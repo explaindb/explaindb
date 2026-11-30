@@ -95,3 +95,6 @@ skips the bytes of the others on disk, which is not possible inside a PAX page, 
 
 In `Data-Layout.ipynb`, run a whole-record query and a single-column aggregation against both layouts and
 compare how many blocks and bytes each has to read.
+
+In `Column-Compression-Playground.ipynb`, compress the lecture's columns or your own with dictionary encoding, RLE
+(run-length encoding) and delta encoding, and see which kind of column each scheme makes smaller.
