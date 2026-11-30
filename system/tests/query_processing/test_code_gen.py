@@ -221,10 +221,10 @@ class OperatorTest(unittest.TestCase):
         self.assertListEqual(query.result, result_tuples)
 
     def test_interpret_close_propagates_to_leaves(self):
-        """Pins that ``interpret_close`` propagates DOWN through a join to both leaf relations.
+        """Closing a query closes each leaf relation below a join exactly once, without raising.
 
-        Would fail if the fix regressed and a leaf ``Relation.interpret_close`` raised the old
-        ``AssertionError``, or if close ever stopped reaching every leaf under an inner operator.
+        Would fail if a leaf ``Relation.interpret_close`` raised, or if closing stopped reaching
+        every leaf under an inner operator.
         """
         _, orders, books = self.create_data()
         rel_orders = Relation("orders", [vars(e) for e in orders])
@@ -242,7 +242,7 @@ class OperatorTest(unittest.TestCase):
                 rel_books, "interpret_close", wraps=rel_books.interpret_close
             ) as books_close,
         ):
-            # must not raise (before the fix the leaf Relation.interpret_close raised AssertionError)
+            # closing the query closes the leaf relations without raising:
             query.interpret_close()
 
         # close must reach BOTH leaves exactly once
@@ -250,10 +250,11 @@ class OperatorTest(unittest.TestCase):
         books_close.assert_called_once()
 
     def test_shj_build_and_probe_end_to_end(self):
-        """Pins that ``SHJ.interpret_open`` opens build+probe and actually emits the joined rows.
+        """``SHJ.interpret_open`` opens both inputs, the one it builds its hash table from and the one
+        it probes with, and emits the joined rows.
 
-        Would fail if the symmetric hash join regressed to only opening one child and thus
-        produced an empty result (the pre-fix ``[]`` bug).
+        Would fail if the simple hash join opened only one child and thus produced an empty
+        result.
         """
         _, orders, books = self.create_data()
         rel_orders = Relation("orders", [vars(e) for e in orders])
@@ -280,7 +281,7 @@ class OperatorTest(unittest.TestCase):
 
         # a hash join does not guarantee output order, so compare order-insensitively
         self.assertCountEqual(query.result, expected)
-        # before the fix the join opened no probe input and produced []
+        # the join opened its probe input, too, so the result is not empty:
         self.assertTrue(query.result)
 
 

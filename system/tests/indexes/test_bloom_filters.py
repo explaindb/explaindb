@@ -107,8 +107,8 @@ class BloomFilterTests(unittest.TestCase):
             for adr in all_addresses:
                 self.assertTrue(bloom_filter_5.contains_key(adr.id))
             self.assertEqual(bloom_filter_5.bit_sequence.as_set(), {0, 1, 2, 4})
-            # False positive
-            self.assertTrue(bloom_filter_1.contains_key(2))
+            # false positive: 5 was never inserted, but its bits 0 and 1 are set:
+            self.assertTrue(bloom_filter_5.contains_key(5))
             # True negative
             self.assertFalse(bloom_filter_5.contains_key(3))
 

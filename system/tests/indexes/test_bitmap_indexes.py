@@ -335,15 +335,8 @@ class BitmapIndexTests(unittest.TestCase):
                 )
 
     def test_get_all_in_range_returns_only_values_in_range(self):
-        """Regression: get_all_in_range must return only values within [min, max].
-
-        Symptom: get_all_in_range combined the two bound bit-sequences with
-        bitwise OR, so for min_key <= max_key it returned ALL values instead of
-        their intersection.
-        Repro: build a bitmap index on the house numbers and query a bounded
-        range that excludes some values.
-        Expected: only the ids whose house number lies in [min_key, max_key].
-        Observed before the fix: every id.
+        """get_all_in_range returns exactly the values whose key lies within [min_key, max_key]: the intersection
+        (bitwise AND) of the two bound bit sequences, here for a range of house numbers that excludes some of them.
         """
         # id -> house_number:
         # 0:-2, 1:1, 2:2, 3:3, 4:4, 5:5, 6:6, 7:7, 8:8, 9:9, 10:11, 11:13
