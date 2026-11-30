@@ -89,6 +89,63 @@ class BloomFilter:
             self.evaluated_hash_functions += 1
             return self.rng.randint(0, self.number_of_available_bits - 1)
 
+    class UniversalHashIterator(HashIterator):
+        """
+        Iterator over hash functions of the universal family of Carter and Wegman: the i-th function (from 0) maps a
+        key x to h_i(x) = ((a_i * x + b_i) mod p) mod M, where p = 2^31 - 1 is a prime, M is the number of bits of
+        the bloom filter, and a_i in [1, p) and b_i in [0, p) are the function's coefficients. The family is
+        universal if the coefficients are drawn at random; here they are drawn once, from a generator seeded with i,
+        so every run, and everyone who recomputes a position, gets the same functions.
+        """
+
+        # the prime p of the hash functions:
+        PRIME: int = 2**31 - 1
+        # the coefficients (a_i, b_i) of the functions drawn so far, at index i; drawn on demand, see coefficients():
+        drawn_coefficients: list[tuple[int, int]] = []
+
+        def __init__(
+            self, key: int, number_of_hash_functions: int, number_of_available_bits: int
+        ) -> None:
+            """See :meth:`BloomFilter.HashIterator.__init__`. The key must lie in [0, p), as keys that differ by a
+            multiple of p would get the same positions from every function.
+            :raise ValueError: If the key lies outside [0, p).
+            """
+            if not 0 <= key < self.PRIME:
+                raise ValueError(
+                    f"The key {key} lies outside [0, {self.PRIME}), the keys of the universal hash functions."
+                )
+            self.key: int = key
+            self.number_of_hash_functions: int = number_of_hash_functions
+            self.number_of_available_bits: int = number_of_available_bits
+            self.evaluated_hash_functions: int = 0
+
+        @classmethod
+        def coefficients(cls, index: int) -> tuple[int, int]:
+            """
+            Returns the coefficients of a hash function, drawing those of the functions up to it if not done yet.
+            Function i draws a_i and then b_i from random.Random(i).random(), the one method of the random module
+            whose numbers Python keeps the same across its versions.
+            :param index: The index i of the function, from 0.
+            :return: The pair (a_i, b_i).
+            """
+            while len(cls.drawn_coefficients) <= index:
+                generator: random.Random = random.Random(len(cls.drawn_coefficients))
+                a: int = 1 + int(generator.random() * (cls.PRIME - 1))
+                b: int = int(generator.random() * cls.PRIME)
+                cls.drawn_coefficients.append((a, b))
+            return cls.drawn_coefficients[index]
+
+        def __next__(self) -> int:
+            """See :meth:`BloomFilter.HashIterator.__next__`. The i-th value is h_i(key) = ((a_i * key + b_i) mod p)
+            mod M.
+            """
+            # If all hash functions have been evaluated, stop the iteration
+            if self.evaluated_hash_functions == self.number_of_hash_functions:
+                raise StopIteration
+            a, b = self.coefficients(self.evaluated_hash_functions)
+            self.evaluated_hash_functions += 1
+            return ((a * self.key + b) % self.PRIME) % self.number_of_available_bits
+
     def __init__(
         self,
         data_objects: list[Any],
@@ -96,6 +153,7 @@ class BloomFilter:
         key_attribute_name: str,
         bit_sequence_type: Type[UncompressedBitSequence],
         hash_iterator_type: Type[HashIterator] = RNGHashIterator,
+        number_of_hash_functions: int | None = None,
     ) -> None:
         """
         Builds a bloom filter for efficient filtering.
@@ -104,12 +162,21 @@ class BloomFilter:
         :param key_attribute_name: The name of the key attribute.
         :param bit_sequence_type: The type of bit-sequence to use.
         :param hash_iterator_type: The type of hash iterator to use.
+        :param number_of_hash_functions: The number of hash functions k, at least 1; None takes the optimal number
+            ln(2) * (m / n), rounded up, for m bits and n data objects.
+        :raise ValueError: If the number of hash functions is given and smaller than 1.
         """
         self.number_of_available_bits: int = number_of_available_bits
-        # Optimal number of hash function = ln(2) * (m / n)
-        self.number_of_hash_functions: int = int(
-            math.ceil(math.log(2) * (number_of_available_bits / len(data_objects)))
-        )
+        if number_of_hash_functions is None:
+            # Optimal number of hash function = ln(2) * (m / n)
+            number_of_hash_functions = int(
+                math.ceil(math.log(2) * (number_of_available_bits / len(data_objects)))
+            )
+        elif number_of_hash_functions < 1:
+            raise ValueError(
+                f"A bloom filter needs at least one hash function, not {number_of_hash_functions}."
+            )
+        self.number_of_hash_functions: int = number_of_hash_functions
         self.bit_sequence: UncompressedBitSequence = (
             bit_sequence_type.create_all_false_bit_sequence(
                 self.number_of_available_bits

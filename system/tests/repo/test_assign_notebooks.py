@@ -66,7 +66,7 @@ EXPECTED_PACKING: dict[int, list[str]] = {
         "PlanEnumeration.ipynb",
         "Result-DB.ipynb",
         "Online-Aggregation.ipynb",
-        "Replacement-Selection-Playground.ipynb",
+        "RAID-Playground.ipynb",
     ],
     2: [
         "Recursive-Model-Index.ipynb",
@@ -74,7 +74,8 @@ EXPECTED_PACKING: dict[int, list[str]] = {
         "Data-Layout.ipynb",
         "Bit-Sequences-in-Pandas.ipynb",
         "Z-Order-Curve.ipynb",
-        "RAID-Playground.ipynb",
+        "MVCC-Playground.ipynb",
+        "External-Merge-Sort.ipynb",
     ],
     3: [
         "Bitmaps-and-Bloom-Filters.ipynb",
@@ -82,8 +83,8 @@ EXPECTED_PACKING: dict[int, list[str]] = {
         "Distributed-Joins.ipynb",
         "Top-k.ipynb",
         "Shared-Scan.ipynb",
-        "MVCC-Playground.ipynb",
-        "External-Merge-Sort.ipynb",
+        "Bitmap-and-Bloom-Filter-Playground.ipynb",
+        "Replacement-Selection-Playground.ipynb",
     ],
 }
 
@@ -134,7 +135,7 @@ class AssignNotebooksTest(unittest.TestCase):
     def test_discover_returns_bare_names_that_resolve_weights(self) -> None:
         """Discovery yields bare names so ``notebook_weights.tsv`` keys match."""
         notebooks = self.module.discover_notebooks()
-        self.assertEqual(len(notebooks), 19)
+        self.assertEqual(len(notebooks), 20)
         self.assertIn("Christmas-Tree.ipynb", notebooks)
         # Bare names, not paths -- otherwise weight lookup silently defaults.
         self.assertFalse(any("/" in name for name in notebooks))
@@ -151,7 +152,7 @@ class AssignNotebooksTest(unittest.TestCase):
             printed.extend(self._slice_for(index))
 
         # No notebook assigned twice and every one assigned exactly once.
-        self.assertEqual(len(printed), 19)
+        self.assertEqual(len(printed), 20)
         self.assertEqual(set(printed), set(self.module.discover_notebooks()))
 
     def test_weights_cover_exactly_the_notebooks(self) -> None:

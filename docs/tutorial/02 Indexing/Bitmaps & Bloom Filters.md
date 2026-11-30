@@ -38,6 +38,9 @@ cheap pre-filter — skip an expensive lookup when the filter says "definitely n
 ## In this repo
 
 - **Notebooks:**
+  [`Bitmap-and-Bloom-Filter-Playground.ipynb`](../../../notebooks/Bitmap-and-Bloom-Filter-Playground.ipynb) — the
+  lecture's examples, step by step: predicates evaluated list by list, Bloom-filter inserts and lookups, and the
+  false-positive rate;
   [`Bitmaps-and-Bloom-Filters.ipynb`](../../../notebooks/Bitmaps-and-Bloom-Filters.ipynb) — bitmap indexes, WAH
   compression, and Bloom-filter membership; and
   [`Bit-Sequences-in-Pandas.ipynb`](../../../notebooks/Bit-Sequences-in-Pandas.ipynb) — the bit-sequence view of
@@ -58,5 +61,8 @@ cheap pre-filter — skip an expensive lookup when the filter says "definitely n
 
 ## Try it
 
-In `Bitmaps-and-Bloom-Filters.ipynb`, compare answering a query with a bitmap index against a Bloom
-filter, and watch how WAH keeps a sparse bitmap compact while still iterating its set bits.
+In `Bitmap-and-Bloom-Filter-Playground.ipynb`, build a predicate on the lecture's table and count the bit lists it
+reads; insert keys into a Bloom filter, find a false positive, and see how the false-positive rate depends on the
+number of bits M, the number of keys inserted n and the number of hash functions k. In
+`Bitmaps-and-Bloom-Filters.ipynb`, compare answering a query with a bitmap index against a Bloom filter, and watch how
+WAH keeps a sparse bitmap compact while still iterating its set bits.
