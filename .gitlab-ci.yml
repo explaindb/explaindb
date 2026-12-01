@@ -817,19 +817,21 @@ ipynb_test:
 # by one merge request could run in another): every run downloads Playwright
 # from PyPI, Chromium from Playwright's servers and the system libraries
 # Chromium needs from the Debian mirrors (about half a minute).
-# The tests take about 6 minutes in one job, as WebGL is drawn without a GPU,
-# so three jobs share the pages (see docs/changes/047-split-visualization-test):
+# The tests take over 20 minutes in one job, as WebGL is drawn without a GPU,
+# so four jobs share the pages (see docs/changes/047-split-visualization-test):
 # each runs the whole module on its share, which it names in VISUALIZATION_JOB
 # ("i/n"; pages_of_job in the test spreads the pages with sound, whose tests
 # take longest, largest first, evenly over the jobs first). A new page needs no
 # change here.
-# Three jobs, as the runner runs only four jobs at a time. Keep `parallel`
-# equal to CI_JOBS in the test (system/tests/repo/test_ci_config.py checks it).
+# Four jobs keep each share short enough for the timeout below (10 minutes);
+# they can take all four slots of the runner, so other jobs may wait. Keep
+# `parallel` equal to CI_JOBS in the test (system/tests/repo/test_ci_config.py
+# checks it).
 visualization_test:
   stage: test
   tags:
     - test
-  parallel: 3
+  parallel: 4
   rules:
     # Not in the nightly scheduled pipeline (see .not_in_scheduled_pipelines),
     # which system/tests/repo/test_ci_config.py requires:

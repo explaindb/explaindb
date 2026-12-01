@@ -70,4 +70,16 @@ Decided at the checkpoint after the first version:
   `CI_JOBS`; the fourth page with sound, Yannakakis, showed that this does not scale.) If the jobs get too long,
   weights per page (deferred above) or a fourth job are the next step.
 
+## Scope-shift 2026-12-01: a fourth job
+
+With the compression page of !329, ten pages, eight of them with sound, the three jobs took between 5½ and 10
+minutes, and the longest (the storage-hierarchy, compression and row-or-column pages) came close to the job's timeout
+of 10 minutes: it hit it once (CI job 580363) and, in a run that took 598 s, two tests failed because the browser did
+not load a page within 5 s (CI job 580503). **`visualization_test` now runs as `parallel: 4`** (`CI_JOBS` = 4),
+instead of the three jobs of the Decision above and of the scope-shift of 2026-11-05; the rule that assigns the pages
+is unchanged. Each job tests at most two pages with sound, the jobs are shorter, and new pages
+have room. The cost: a fourth installation of Playwright and Chromium (about 50 s of runner time), and the four jobs
+can take all four slots of the runner, so that other jobs wait for a slot. Weights per page remain the next step if
+the jobs grow unevenly.
+
 <!-- notes below: skill never overwrites past this marker -->
