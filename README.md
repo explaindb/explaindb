@@ -175,6 +175,20 @@ three.js; a synthetic voice speaks the narration once the sound is switched on.
 Notebook: [Data-Layout](notebooks/Data-Layout.ipynb)
 [![Open Data-Layout on Binder](https://mybinder.org/badge_logo.svg)](https://mybinder.org/v2/gh/explaindb/explaindb/main?urlpath=lab/tree/notebooks/Data-Layout.ipynb)
 
+### [compression-press](https://htmlpreview.github.io/?https://github.com/explaindb/explaindb/blob/main/visualizations/compression-press.html)
+
+[<img src="docs/images/visualizations/compression-press.jpg" width="480" alt="A press flattens racks of parcels at X; a cart takes three pressed racks over a canal to Y">](https://htmlpreview.github.io/?https://github.com/explaindb/explaindb/blob/main/visualizations/compression-press.html)
+
+Compression to save bandwidth, along the slides' formula: 15 racks (pages of the column city) go from X to Y, where a
+customer waits for them; a bridge connects X and Y, and together two carts carry one rack per second over it: the
+bandwidth. Without compression every rack needs its own trip: 15 s. With a cheap compression a press at X flattens three
+racks onto one cart, the cart drives, and a pump station at Y blows them up again: 3 + 5 + 0.5 = 8.5 s. With an
+expensive one a heavy press flattens them to a fifth but needs ten seconds a rack: 150 + 3 + 6 = 159 s, slower than
+without. Compressed beforehand, X needs no press: 5 + 0.5 = 5.5 s; and if the customer can read them pressed, Y needs no
+pump either: 5 s. Signs over the press, the bridge and the pump station show the terms of the formula, an LED their sum;
+a table at the end sets the five ways side by side (in 3D, with three.js; a synthetic voice speaks the narration once
+the sound is switched on).
+
 ## Notebooks
 
 The notebooks are grouped by the chapters of the [tutorial](docs/tutorial/README.md), which explains each
@@ -309,10 +323,11 @@ Copyright (C) 2026 Prof. Dr. Jens Dittrich, Saarland University.
 
 The pages `visualizations/row-or-column.html`, `visualizations/call-through-dbms.html`,
 `visualizations/clock-scan.html`, `visualizations/yannakakis.html`, `visualizations/b-tree.html`,
-`visualizations/storage-hierarchy.html` and `visualizations/external-sorting.html` also embed third-party code and fonts
-under their own licenses: three.js (MIT License) and the fonts Archivo and JetBrains Mono (SIL Open Font License 1.1).
-Each page gives their copyright and license notices. All seven pages also embed a synthetic voice, spoken with the model
-Ming-3.0-tts (MIT License, voice UK_George); each page names it.
+`visualizations/storage-hierarchy.html`, `visualizations/external-sorting.html` and
+`visualizations/compression-press.html` also embed third-party code and fonts under their own licenses: three.js (MIT
+License) and the fonts Archivo and JetBrains Mono (SIL Open Font License 1.1). Each page gives their copyright and
+license notices. All eight pages also embed a synthetic voice, spoken with the model Ming-3.0-tts (MIT License, voice
+UK_George); each page names it.
 `visualizations/storage-hierarchy.html` also embeds map data from Natural Earth (public domain).
 
 ## Contributors

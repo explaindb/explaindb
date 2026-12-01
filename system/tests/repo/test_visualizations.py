@@ -44,6 +44,7 @@ import unittest
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from fractions import Fraction
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
@@ -126,9 +127,15 @@ YANNAKAKIS_PAGE: Path = PAGES_DIR / "yannakakis.html"
 # the storage hierarchy as a mine shaft under the House DBMS, its depth strictly to scale with the access times
 # (decision 045):
 STORAGE_HIERARCHY_PAGE: Path = PAGES_DIR / "storage-hierarchy.html"
+# the compression film: 15 racks move from X to Y in five parts: uncompressed; pressed at X and pumped up at Y,
+# cheaply and then expensively; compressed at X beforehand, so that only Y pumps them up; and never unpacked, so that
+# only their transfer counts; with the slide's formula as signs over the places where its terms happen, and a table of
+# the five at the end (decision 057); it speaks its narration with the same voice as the pages in PAGES_WITH_SOUND
+# (decision 058):
+COMPRESSION_PRESS_PAGE: Path = PAGES_DIR / "compression-press.html"
 # the pages that speak their narration (the B-tree page, B_TREE_PAGE, the storage hierarchy page,
-# STORAGE_HIERARCHY_PAGE, and the external sorting page, EXTERNAL_SORTING_PAGE, with the same voice, decisions 040, 045
-# and 046); each must keep its sound button:
+# STORAGE_HIERARCHY_PAGE, the external sorting page, EXTERNAL_SORTING_PAGE, and the compression film,
+# COMPRESSION_PRESS_PAGE, with the same voice, decisions 040, 045, 046 and 058); each must keep its sound button:
 PAGES_WITH_SOUND: frozenset[Path] = frozenset(
     {
         CLOCK_SCAN_PAGE,
@@ -138,6 +145,7 @@ PAGES_WITH_SOUND: frozenset[Path] = frozenset(
         B_TREE_PAGE,
         STORAGE_HIERARCHY_PAGE,
         EXTERNAL_SORTING_PAGE,
+        COMPRESSION_PRESS_PAGE,
     }
 )
 # the pages with sound whose film has parts, with a button (chapter-1, ...) that jumps to the start of each:
@@ -149,6 +157,7 @@ PAGES_WITH_PARTS: frozenset[Path] = frozenset(
         B_TREE_PAGE,
         STORAGE_HIERARCHY_PAGE,
         EXTERNAL_SORTING_PAGE,
+        COMPRESSION_PRESS_PAGE,
     }
 )
 
@@ -287,6 +296,25 @@ class MadeBySortingPage(TypedDict):
     merged: list[list[int]]
     # the final merge's output:
     output: list[int]
+
+
+class WindowReading(TypedDict):
+    """One moment of the compression film on a window of a given size (CompressionPressPageTest.readings_on_a_window):
+    the moment the slider went to (``seconds``, exactly), the stage's data-* ``t`` (that moment to three decimals),
+    ``speed``, ``focus``, ``leds`` and ``view``, the opacity of the conclusion's table (``table``), and the boxes
+    ([left, top, right, bottom], px) of the table (``table_box``), of the caption's words (``words_box``) and of the
+    fast-forward badge (``badge_box``)."""
+
+    seconds: float
+    t: str
+    speed: str
+    focus: str
+    leds: str
+    view: str
+    table: str
+    table_box: list[float]
+    words_box: list[float]
+    badge_box: list[float]
 
 
 class PageMarks(NamedTuple):
@@ -7723,6 +7751,1774 @@ class ExternalSortingPageTest(_PageTestCase):
 
         # the copy stops there: it never sets up its controls, so Play stays disabled, as the HTML writes it:
         expect(page.get_by_test_id("play")).to_be_disabled()
+
+
+@unittest.skipUnless(PLAYWRIGHT_AVAILABLE, SKIP_REASON)
+class CompressionPressPageTest(_PageTestCase):
+    """Checks the compression film (decisions 057 and 058): 15 racks move from X to Y in five parts. In part 1 they
+    travel uncompressed; in part 2 a cheap press presses them at X and a fast pump station pumps them up again at Y; in
+    part 3 an expensive press and a slow pump station do the same; in part 4 X keeps them compressed beforehand, so that
+    only Y pumps them up; in part 5 they are never unpacked, so that only their transfer counts. Three signs show the
+    terms of the slide's formula, T_compress, T_tr and T_decompress, and an LED adds up their times: 15 s at the end of
+    part 1, 8.5 s at the end of part 2, 159 s at the end of part 3, 5.5 s at the end of part 4 and 5 s at the end of
+    part 5. The film ends with a conclusion, still in part 5: a table of the five parts, while a robot, the keeper,
+    throws each crocodile in the canal a lettuce (which it does not like), then the legend.
+
+    The page's script writes what the film shows at the moment into data-* of ``stage``, among them the time in the film
+    (``data-t``) and its length (``data-duration``), the part (``data-part``), the sum as the LED shows it
+    (``data-led``), the state of the three signs (``data-signs``: off, wait, run or done each), the seconds each term
+    has taken so far (``data-terms``), which press and pump station the part shows (``data-machine``: light or heavy),
+    whether they work (``data-pressing``, ``data-pumping``), where the carts are (``data-carts``), how much each sign's
+    face shows of its running texture (``data-glow``: how much its term ran lately) and of its done one (``data-done``:
+    how far it has turned from waiting to done; 0 to 1 each) and its base texture (``data-faces``: off or wait), whether
+    the keeper shows (``data-keeper``), each crocodile's feeding (``data-feed``: ``-`` not yet, ``f`` its lettuce flies,
+    ``y`` it shakes itself, ``d`` done), which crocodiles snap (``data-snaps``: 0 or 1 each) and how hard each shakes
+    itself (``data-shake``: 0 to 1), the view the camera rests on (``data-view``; empty while it glides), and in the
+    window's pixels the rectangle round all that the feeding shows (``data-focus``) and those of the LEDs that show and
+    of the diner sign over the sum (``data-leds``; "left,top,right,bottom", ";"-separated). The tests check only what
+    holds whatever the film's timing: the film's start and end, the end of each part, what the press, the pump station
+    and the carts do and what the signs and the LED show at each moment, the conclusion's table, where the part buttons
+    and ``q`` jump to, what the legend explains and that it fits the window, and what part 1's captions say about the
+    bridge and n. They also check the voice's credit, the start-up check of its clips, that the sound hint gives way to
+    the table and the end card, that each part begins only after the caption before it has been said, the keeper's
+    round, the crocodiles' snapping, that the formula's steps show their terms, that T_compress counts only while the
+    press presses, that the "Yuck!" bubbles sit at the crocodiles' heads, that the header keeps each step name's case
+    and that no step or caption is lettered, and on 16:9 windows that the round stays clear of the table and the
+    caption and the badge clear of the LEDs and the diner sign. The page
+    writes the stage's data-* whether or not it has drawn its scene, so most tests wait only until it has set up its
+    controls (open_controls); the test of the part buttons waits until it has drawn its scene (open_at), which can take
+    minutes. CompressionPressRacksTest checks the names on the racks, EveryPageTest the controls that every page has,
+    EveryPageWithSoundTest its sound button and voice.
+    """
+
+    PAGE: Path | None = COMPRESSION_PRESS_PAGE
+    # the page is ready once it has prepared its GPU programs, a few per frame: about 3 s on a fast machine with a GPU
+    # emulated in software, several times that on a slow CI runner (as for the external sorting page):
+    READY_TIMEOUT: int = 8 * FILM_TIMEOUT
+    # the texts of the part buttons chapter-1 .. chapter-5, in the order of the parts:
+    PART_NAMES: list[str] = [
+        "1 · Without compression",
+        "2 · With cheap compression",
+        "3 · With expensive compression",
+        "4 · Compressed beforehand",
+        "5 · Never unpacked",
+    ]
+    # the colours of the terms T_compress, T_tr and T_decompress, on their signs and in the conclusion's bars: orange,
+    # blue and purple:
+    TERM_COLOURS: list[str] = ["#e8743b", "#2f6fd0", "#8e5bd0"]
+    # reads the stage's data-* attributes right after a click on the button it is called on, in the same step:
+    CLICK_AND_READ: str = (
+        "(button, stage) => { button.click(); return { ...stage.dataset }; }"
+    )
+
+    def open_controls(self, query: str) -> OpenedPage:
+        """Opens the page with the given URL parameters and waits only until it has set up its controls, at the end of
+        its start-up, not until it has drawn its scene (see open_at).
+
+        @param query: e.g. ``?q=2&paused`` for the start of part 2
+        @return: the opened page, which has had no errors so far
+        """
+        opened: OpenedPage = self.open_page(COMPRESSION_PRESS_PAGE, query=query)
+
+        # the page has set up its controls; if its start-up throws, the page's own error is reported, not a timeout:
+        try:
+            expect(opened.page.get_by_test_id("play")).to_be_enabled(
+                timeout=FILM_TIMEOUT
+            )
+        except AssertionError:
+            self.assert_no_errors(opened)
+            raise
+        self.assert_no_errors(opened)
+        return opened
+
+    def open_at(self, query: str) -> tuple[OpenedPage, dict[str, str]]:
+        """Opens the page with the given URL parameters, waits until it has drawn its scene and reads the stage.
+
+        @param query: e.g. ``?paused`` for the start of the film
+        @return: the opened page, and the stage's data-* attributes as read_stage returns them
+        """
+        opened: OpenedPage = self.open_controls(query)
+        stage = opened.page.get_by_test_id("stage")
+
+        # the browser can draw the scene (WebGL 2), as the script says at once, so that a browser without it fails
+        # here and not after the long wait below:
+        expect(stage).to_have_attribute("data-renderer", "webgl2")
+
+        # the page has prepared its GPU programs and textures and drawn a whole frame, with the text of its textures in
+        # the embedded fonts, not in fallbacks:
+        expect(stage).to_have_attribute(
+            "data-ready", "true", timeout=self.READY_TIMEOUT
+        )
+        expect(stage).to_have_attribute("data-fonts", "embedded")
+        self.assert_no_errors(opened)
+        return opened, self.read_stage(opened)
+
+    @staticmethod
+    def read_stage(opened: OpenedPage) -> dict[str, str]:
+        """Returns the stage's data-* attributes as the page shows them now, named without ``data-`` (e.g. ``led``)."""
+        return opened.page.get_by_test_id("stage").evaluate(
+            "(stage) => ({ ...stage.dataset })"
+        )
+
+    def stage_at(self, opened: OpenedPage, seconds: float) -> dict[str, str]:
+        """Moves the slider of an opened page to a time of the film, with the step ``any`` (so that it can stand at any
+        time, not only at its 1000 steps), and reads the stage's data-* attributes, which the page sets at once when the
+        slider moves. Asserts that the stage shows the time (its data-t, with three decimals).
+
+        @param opened: the page, opened with open_controls or open_at
+        @param seconds: the time
+        @return: the stage's attributes as read_stage returns them
+        """
+        shown: dict[str, str] = opened.page.get_by_test_id("scrub").evaluate(
+            """(scrub, [stage, seconds]) => {
+                scrub.step = 'any';
+                scrub.value = String((seconds / Number(stage.dataset.duration)) * Number(scrub.max));
+                scrub.dispatchEvent(new Event('input', { bubbles: true }));
+                return { ...stage.dataset };
+            }""",
+            [opened.page.get_by_test_id("stage").element_handle(), seconds],
+        )
+        self.assertAlmostEqual(seconds, float(shown["t"]), delta=1e-3)
+        return shown
+
+    def to_the_end(self, opened: OpenedPage) -> dict[str, str]:
+        """Moves the slider of an opened page to its end, which ends the film, and reads the stage. Asserts that the
+        stage shows the film's last moment (its data-t is its data-duration) and that Play says the film has ended.
+
+        @param opened: the page, opened with open_controls or open_at
+        @return: the stage's attributes as read_stage returns them
+        """
+        opened.page.get_by_test_id("scrub").fill("1000")
+        expect(opened.page.get_by_test_id("play")).to_have_attribute(
+            "data-state", "ended"
+        )
+        shown: dict[str, str] = self.read_stage(opened)
+        self.assertEqual(f"{float(shown['duration']):.3f}", shown["t"])
+        return shown
+
+    def sweep(self, opened: OpenedPage, step: float) -> list[dict[str, str]]:
+        """Moves the slider of an opened page through the whole film, from 0 s to its end, step seconds at a time, and
+        reads the stage after each move.
+
+        All in one call into the page, which sets the stage's data-* at once when the slider moves, with the slider's
+        step ``any`` as in stage_at. The window is made small first, so that each drawing of the scene, if the page
+        draws one meanwhile, is cheap; the stage's data-* do not depend on its size. On a page opened with
+        open_controls, a GPU emulated in software (as in the tests) draws nothing until it has prepared its programs,
+        which it cannot do during the call: on a fast machine, a sweep of the whole film every 0.05 s takes less than a
+        second. Asserts that the stage shows each time (its data-t, with three decimals).
+
+        @param opened: the page, opened paused with open_controls
+        @param step: the time between two readings (s)
+        @return: for each time, in order from 0 s, the moment the slider went to (``seconds``, exactly as the page
+            computed it: a re-read at it lands on the same moment), the stage's ``t``, ``part``, ``phase``, ``speed``,
+            ``machine``, ``signs``, ``terms``, ``led``, ``carts``, ``pressing``, ``pumping``, ``glow``, ``done``,
+            ``faces``, ``keeper``, ``feed``, ``snaps``, ``shake``, ``press``, ``yuck`` and ``strides`` (its data-* named
+            without ``data-``), the end card's opacity (``legend``) and the header's step name (``stepNamed``)
+        """
+        opened.page.set_viewport_size({"width": 320, "height": 180})
+
+        # from 0 s on, step by step, to the film's end (in the browser, without a round trip per step):
+        stages: list[dict[str, str]] = opened.page.get_by_test_id("scrub").evaluate(
+            """(scrub, [stage, legendCard, stepName, step]) => {
+                const duration = Number(stage.dataset.duration), stages = [];
+                scrub.step = 'any';
+                for (let k = 0; k * step <= duration; k += 1) {
+                    scrub.value = String(((k * step) / duration) * Number(scrub.max));
+                    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+                    const { t, part, phase, speed, machine, signs, terms, led, carts, pressing, pumping, glow, done,
+                        faces, keeper, feed, snaps, shake, press, yuck, strides } = stage.dataset;
+                    const legend = legendCard.style.opacity, stepNamed = stepName.textContent;
+                    stages.push({ seconds: String(k * step), t, part, phase, speed, machine, signs, terms, led, carts,
+                        pressing, pumping, glow, done, faces, keeper, feed, snaps, shake, press, yuck, strides, legend,
+                        stepNamed });
+                }
+                return stages;
+            }""",
+            [
+                opened.page.get_by_test_id("stage").element_handle(),
+                opened.page.get_by_test_id("legend").element_handle(),
+                opened.page.get_by_test_id("step-name").element_handle(),
+                step,
+            ],
+        )
+
+        # the stage showed each time:
+        for k, shown in enumerate(stages):
+            self.assertAlmostEqual(k * step, float(shown["t"]), delta=1e-3)
+        return stages
+
+    @staticmethod
+    def led_of(seconds: float) -> str:
+        """Returns a time as the LED shows it: rounded to a tenth as the page rounds it, ``Math.round(seconds * 10) /
+        10`` (a half rounds up), with one decimal.
+
+        @param seconds: the time, 0 or more
+        @return: e.g. ``0.4`` for 0.35 or 0.4499
+        """
+        tenths: float = seconds * 10
+        whole: int = math.floor(tenths)
+        return f"{(whole + (1 if tenths - whole >= 0.5 else 0)) / 10:.1f}"
+
+    @staticmethod
+    def rgb(colour: str) -> str:
+        """Returns a colour as the browser gives an element's colour back: ``rgb(r, g, b)``.
+
+        @param colour: e.g. ``#e8743b``
+        @return: e.g. ``rgb(232, 116, 59)``
+        """
+        red, green, blue = (int(colour[k : k + 2], 16) for k in (1, 3, 5))
+        return f"rgb({red}, {green}, {blue})"
+
+    @staticmethod
+    def slide_terms() -> dict[int, tuple[Fraction | None, Fraction, Fraction | None]]:
+        """Returns the times of the slide's terms T_compress, T_tr and T_decompress in each part, computed from the
+        slide's rates: n = 15 racks and the bandwidth BW = 1 rack/s (one rack's worth a second); with cheap compression
+        (parts 2, 4 and 5), the press 5 racks/s with ratio 3 (so n_c = n / 3 = 5 racks' worth: 15 racks pressed to a
+        third) and the pump station 10 racks' worth a second (30 pressed racks/s); with expensive compression (part 3),
+        the press 0.1 racks/s with ratio 5 (so n_c = n / 5 = 3 racks' worth) and the pump station 0.5 racks' worth a
+        second. Part 3's terms, 150 + 3 + 6 = 159 s instead of 15 s, have the proportions of the slide's expensive
+        example for 1 TB, 1000 + 20 + 40 = 1060 s instead of 100 s. Part 1 has only n / BW; parts 2 and 3 all three
+        terms; part 4 no T_compress; part 5 only n_c / BW.
+
+        @return: for each part, 1 to 5, the times of its three terms (s), None for a term the part lacks
+        """
+        # the slide's rates (racks, or racks' worth, a second):
+        n: Fraction = Fraction(15)
+        bandwidth: Fraction = Fraction(1)
+
+        # cheap compression: the press, its ratio, the pump station, and n_c, what the pressed racks are worth in
+        # unpressed racks:
+        cheap_press: Fraction = Fraction(5)
+        cheap_ratio: Fraction = Fraction(3)
+        cheap_pump: Fraction = Fraction(10)
+        cheap_n_c: Fraction = n / cheap_ratio
+
+        # expensive compression, likewise:
+        dear_press: Fraction = Fraction(1, 10)
+        dear_ratio: Fraction = Fraction(5)
+        dear_pump: Fraction = Fraction(1, 2)
+        dear_n_c: Fraction = n / dear_ratio
+        return {
+            1: (None, n / bandwidth, None),
+            2: (n / cheap_press, cheap_n_c / bandwidth, cheap_n_c / cheap_pump),
+            3: (n / dear_press, dear_n_c / bandwidth, dear_n_c / dear_pump),
+            4: (None, cheap_n_c / bandwidth, cheap_n_c / cheap_pump),
+            5: (None, cheap_n_c / bandwidth, None),
+        }
+
+    def sweep_parts(self) -> dict[str, list[dict[str, str]]]:
+        """Opens the page paused at its start (open_controls), reads the stage every 0.05 s of the whole film (sweep)
+        and groups the readings by part. Each test that needs them sweeps once for itself (less than a second).
+        Asserts that the sweep went through all parts (PART_NAMES), in order, and that the page had no errors.
+
+        @return: for each part, ``"1"`` to the last, its readings in order (see sweep)
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        stages: list[dict[str, str]] = self.sweep(opened, 0.05)
+        self.assert_no_errors(opened)
+
+        # the sweep went through all parts, in order:
+        parts: list[str] = [str(part) for part in range(1, len(self.PART_NAMES) + 1)]
+        self.assertEqual(
+            parts, [part for part, _ in groupby(s["part"] for s in stages)]
+        )
+        return {
+            part: [shown for shown in stages if shown["part"] == part] for part in parts
+        }
+
+    def test_at_the_start_the_led_shows_0_0_and_only_the_transfer_counts(self) -> None:
+        """At the film's start (paused, at 0 s), part 1 shows, nothing has been moved yet: the LED and the header show
+        0.0 s, the sign of the transfer (T_tr) waits, and those of the press and the pump station are off, as part 1
+        compresses nothing.
+
+        Fails if the LED does not start at zero, or if part 1 counts a term of the formula that only compression has.
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        shown: dict[str, str] = self.read_stage(opened)
+
+        # part 1 at its start: the LED at zero, only the sign of the transfer counts:
+        self.assertEqual(
+            ("0.000", "1", "0.0", "off,wait,off"),
+            (shown["t"], shown["part"], shown["led"], shown["signs"]),
+        )
+        # the header's 0.0 s is also the HTML's text before the script runs, so it only confirms that the script leaves
+        # it so; the script's own zero is the LED's (data-led) above:
+        expect(opened.page.get_by_test_id("model")).to_have_text("0.0 s")
+        self.assert_no_errors(opened)
+
+    def test_at_the_end_the_led_shows_5_0_and_only_the_transfer_counts(self) -> None:
+        """At the film's end (the slider at its end, the time in the film its length, the film ended), the last part, 5,
+        shows the customer served with racks that are never unpacked: the LED and the header show the transfer of the
+        15 pressed racks (5 racks' worth) alone, 5.0 s; the sign of the transfer (T_tr) is done, and those of the press
+        and the pump station are off, as part 5 neither presses nor pumps up. The narration marks the film's end there
+        (its data-stop-type is end), and only there: 0.01 s earlier it still stands at a scene.
+
+        Fails if the film no longer ends in its last part, if the LED shows another sum than the transfer of the pressed
+        racks, if the last part counts the press or the pump station, or if the narration does not mark the end when
+        the slider reaches it, or marks it before.
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        narration = opened.page.get_by_test_id("narration")
+
+        # 0.01 s before the end, the narration still stands at a scene:
+        duration: float = float(self.read_stage(opened)["duration"])
+        self.stage_at(opened, duration - 0.01)
+        expect(narration).to_have_attribute("data-stop-type", "scene")
+
+        # the slider to its end:
+        shown: dict[str, str] = self.to_the_end(opened)
+
+        # the last part, served after 5.0 s, only the transfer done, and the narration at the end:
+        self.assertEqual(
+            (str(len(self.PART_NAMES)), "5.0", "off,done,off"),
+            (shown["part"], shown["led"], shown["signs"]),
+        )
+        expect(opened.page.get_by_test_id("model")).to_have_text("5.0 s")
+        expect(narration).to_have_attribute("data-stop-type", "end")
+        self.assert_no_errors(opened)
+
+    def test_at_the_end_of_each_part_the_led_shows_its_sum_and_the_signs_its_terms(
+        self,
+    ) -> None:
+        """At the end of each part, each term of the slide's formula that the part has shows its own time
+        (``data-terms``: T_compress, T_tr and T_decompress, comma-separated, each to three decimals, empty for a term
+        the part lacks), the LED and the header show the part's sum of these times, and the signs show which terms the
+        part has: done if it has the term, off if not. The end of parts 1 to 4 is 0.01 s before the time the button of
+        the next part jumps to; part 5 ends with the film. The times are computed from the slide's rates (slide_terms):
+        n = 15 racks, the bandwidth BW = 1 rack/s; with cheap compression (parts 2, 4 and 5) the press 5 racks/s with
+        ratio 3 (so n_c = n / 3 = 5 racks' worth) and the pump station 10 racks' worth a second; with expensive
+        compression (part 3) the press 0.1 racks/s with ratio 5 (so n_c = n / 5 = 3 racks' worth) and the pump station
+        0.5 racks' worth a second:
+
+        ```text
+        part                          T_compress      T_tr           T_decompress     LED (sum)   signs
+        1 without compression         -               n / BW = 15    -                15.0        off,done,off
+        2 with cheap compression      n / 5 = 3       n_c / BW = 5   n_c / 10 = 0.5   8.5         done,done,done
+        3 with expensive compression  n / 0.1 = 150   n_c / BW = 3   n_c / 0.5 = 6    159.0       done,done,done
+        4 compressed beforehand       -               n_c / BW = 5   n_c / 10 = 0.5   5.5         off,done,done
+        5 never unpacked              -               n_c / BW = 5   -                5.0         off,done,off
+        ```
+
+        Fails if a term's own time is not the slide's (e.g. the press and the pump station swap their times, which
+        leaves the sum as it is, or part 3 takes the cheap rates), if a part shows a time for a term it lacks, if a
+        part's LED shows another sum than the slide's formula for it (e.g. part 4 still counts the press, or part 5 the
+        pump station), if a term's sign is not done at the end of a part that has the term or not off in one that lacks
+        it, or if a part ends before its customer is served.
+        """
+        # for each part, the times of its terms T_compress, T_tr and T_decompress (None for a term it lacks), and the
+        # states of their signs:
+        slide: dict[int, tuple[Fraction | None, Fraction, Fraction | None]] = (
+            self.slide_terms()
+        )
+        expected: dict[
+            int, tuple[tuple[Fraction | None, Fraction, Fraction | None], str]
+        ] = {
+            1: (slide[1], "off,done,off"),
+            2: (slide[2], "done,done,done"),
+            3: (slide[3], "done,done,done"),
+            4: (slide[4], "off,done,done"),
+            5: (slide[5], "off,done,off"),
+        }
+        # a part for each part button:
+        self.assertEqual(len(self.PART_NAMES), len(expected))
+
+        opened: OpenedPage = self.open_controls("?paused")
+        page: Page = opened.page
+        stage = page.get_by_test_id("stage")
+        for part, (terms, signs) in expected.items():
+            with self.subTest(part=part):
+                # the part's last moment: 0.01 s before the next part's button jumps to, or the film's end for the last:
+                shown: dict[str, str]
+                if part < len(expected):
+                    jumped: dict[str, str] = page.get_by_test_id(
+                        f"chapter-{part + 1}"
+                    ).evaluate(self.CLICK_AND_READ, stage.element_handle())
+                    shown = self.stage_at(opened, float(jumped["t"]) - 0.01)
+                else:
+                    shown = self.to_the_end(opened)
+
+                # the part, its sum on the LED and in the header (one decimal, as the LED shows it), its signs, and
+                # each term's time (three decimals, empty for a term the part lacks):
+                total: Fraction = sum(
+                    (term for term in terms if term is not None), Fraction(0)
+                )
+                led: str = f"{float(total):.1f}"
+                times: str = ",".join(
+                    "" if term is None else f"{float(term):.3f}" for term in terms
+                )
+                self.assertEqual(
+                    (str(part), led, signs, times),
+                    (shown["part"], shown["led"], shown["signs"], shown["terms"]),
+                )
+                expect(page.get_by_test_id("model")).to_have_text(f"{led} s")
+        self.assert_no_errors(opened)
+
+    def test_at_the_end_a_table_compares_all_parts_before_the_legend(self) -> None:
+        """The film's last step, 26/26 "Conclusion: five ways from X to Y" (opened with the page's ``?step=26``), is
+        still the last part, 5: phase conclusion, the LED at 5.0, the signs off,done,off. In it, the card
+        ``conclusion``, titled "Five ways from X to Y", shows (opacity 1, not inert) and the legend does not, until the
+        legend takes over for the film's last 6 s; 0.01 s before the step begins, the card is hidden (opacity 0, inert).
+        The card's table has a row per part, in order (``conclusion-row-1`` to ``-5``): the part's name as on its button
+        (PART_NAMES), the times of T_compress, T_tr and T_decompress (one decimal, an en dash for a term the part
+        lacks), their sum, and a bar without text. The bar holds a segment (a span) for each term the part has, in the
+        terms' order, in the term's colour (TERM_COLOURS) and as wide as the term's share of the longest sum, part 3's
+        159 s: 100 · time / 159 % of the cell (to 0.01 percentage points). The times are those of slide_terms:
+
+        ```text
+        part                            T_compress   T_tr     T_decompress   sum
+        1 · Without compression         –            15.0 s   –              15.0 s
+        2 · With cheap compression      3.0 s        5.0 s    0.5 s          8.5 s
+        3 · With expensive compression  150.0 s      3.0 s    6.0 s          159.0 s
+        4 · Compressed beforehand       –            5.0 s    0.5 s          5.5 s
+        5 · Never unpacked              –            5.0 s    –              5.0 s
+        ```
+
+        At the film's end, still in the conclusion, the card is hidden again (opacity 0, inert) and the legend shows
+        (opacity 1, not inert).
+
+        Fails if the conclusion is not the film's last step or leaves the last part, if the card does not show in it,
+        shows before it or together with the legend, or still shows at the end; if the card has another title; if a row
+        is missing, out of order or names another part; if a time, a sum or a dash differs from the slide's (e.g. part 3
+        lists the cheap press's time, part 4 still lists the press, or part 5 the pump station); if the bar cell holds
+        text; if a bar has a segment for a term the part lacks or lacks one for a term it has, or its segments come in
+        another order, in another colour or with another width (e.g. scaled to the part's own sum instead of the
+        longest); or if the legend does not show at the end.
+        """
+        opened: OpenedPage = self.open_controls("?step=26&paused")
+        page: Page = opened.page
+        card = page.get_by_test_id("conclusion")
+        legend = page.get_by_test_id("legend")
+        last_part: str = str(len(self.PART_NAMES))
+
+        # the film stands at the start of its last step, the conclusion, still in the last part with the LED at 5.0:
+        start: dict[str, str] = self.read_stage(opened)
+        self.assertEqual(
+            ("26", last_part, "conclusion", "5.0", "off,done,off"),
+            (
+                start["scene"],
+                start["part"],
+                start["phase"],
+                start["led"],
+                start["signs"],
+            ),
+        )
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            "26/26 · Conclusion: five ways from X to Y"
+        )
+        expect(page.get_by_test_id("conclusion-title")).to_have_text(
+            "Five ways from X to Y"
+        )
+
+        # 0.01 s before the step begins, the card is hidden:
+        self.stage_at(opened, float(start["t"]) - 0.01)
+        expect(card).to_have_css("opacity", "0")
+        expect(card).to_have_js_property("inert", True)
+
+        # halfway between the step's start and the legend's (6 s before the film's end), the card shows, the legend
+        # does not:
+        legend_from: float = float(start["duration"]) - 6
+        self.stage_at(opened, (float(start["t"]) + legend_from) / 2)
+        expect(card).to_have_css("opacity", "1")
+        expect(card).to_have_js_property("inert", False)
+        expect(legend).to_have_css("opacity", "0")
+        expect(legend).to_have_js_property("inert", True)
+
+        # a row per part, in order: its name, its terms' times (an en dash, "–", for a term it lacks), their sum, and
+        # the bar without text:
+        rows = card.locator("tbody tr")
+        expect(rows).to_have_count(len(self.PART_NAMES))
+        test_ids: list[str] = rows.evaluate_all(
+            "(rows) => rows.map((row) => row.dataset.testid)"
+        )
+        self.assertEqual(
+            [f"conclusion-row-{part}" for part in range(1, len(self.PART_NAMES) + 1)],
+            test_ids,
+        )
+        cells: list[list[str]] = rows.evaluate_all(
+            "(rows) => rows.map((row) => [...row.cells].map((cell) => cell.textContent))"
+        )
+
+        # each part's sum of its terms' times, and the longest of them (part 3's 159 s), the bars' full width:
+        slide: dict[int, tuple[Fraction | None, Fraction, Fraction | None]] = (
+            self.slide_terms()
+        )
+        totals: dict[int, Fraction] = {
+            part: sum((term for term in terms if term is not None), Fraction(0))
+            for part, terms in slide.items()
+        }
+        longest: Fraction = max(totals.values())
+        for (part, terms), shown in zip(slide.items(), cells, strict=True):
+            with self.subTest(part=part):
+                self.assertEqual(
+                    [
+                        self.PART_NAMES[part - 1],
+                        *(
+                            "–" if term is None else f"{float(term):.1f} s"
+                            for term in terms
+                        ),
+                        f"{float(totals[part]):.1f} s",
+                        "",
+                    ],
+                    shown,
+                )
+
+                # the bar: a segment for each term the part has, in the terms' order, in the term's colour (see rgb),
+                # as wide as the term's share of the longest sum (to 0.01 percentage points):
+                segments: list[list[str]] = (
+                    page.get_by_test_id(f"conclusion-row-{part}")
+                    .locator("td:last-child span")
+                    .evaluate_all(
+                        "(spans) => spans.map((span) => [span.style.backgroundColor, span.style.width])"
+                    )
+                )
+                expected_bar: list[tuple[str, Fraction]] = [
+                    (self.rgb(colour), 100 * term / longest)
+                    for colour, term in zip(self.TERM_COLOURS, terms, strict=True)
+                    if term is not None
+                ]
+                self.assertEqual(
+                    [colour for colour, _ in expected_bar],
+                    [colour for colour, _ in segments],
+                )
+                for (colour, percent), (_, width) in zip(
+                    expected_bar, segments, strict=True
+                ):
+                    self.assertRegex(width, r"^\d+(\.\d+)?%$")
+                    self.assertAlmostEqual(
+                        float(percent),
+                        float(width.removesuffix("%")),
+                        delta=0.01,
+                        msg=f"the segment in {colour}",
+                    )
+
+        # at the film's end, the card is hidden again and the legend shows:
+        end: dict[str, str] = self.to_the_end(opened)
+        self.assertEqual((last_part, "conclusion"), (end["part"], end["phase"]))
+        expect(card).to_have_css("opacity", "0")
+        expect(card).to_have_js_property("inert", True)
+        expect(legend).to_have_css("opacity", "1")
+        expect(legend).to_have_js_property("inert", False)
+        self.assert_no_errors(opened)
+
+    def test_the_legend_explains_x_y_n_n_c_and_bw(self) -> None:
+        """The legend at the end explains the symbols that the captions and signs use and the reviewer of !329 missed:
+        X and Y with examples (two places with their own compute; the bridge between them is the network; a storage
+        layer that can compute, such as processing in memory, PIM), n and n_c together as one term of the legend
+        (``legend-term`` "n, nc": n_c shows as an n with a subscript c) with the film's values (n = 15 racks; n_c 5 or
+        3 racks' worth, at ratio 3 or 5), and BW as what the carts are (``legend-meaning`` of the term "carts": the
+        bandwidth). Every term has a meaning.
+
+        Fails if one of them is missing or empty, e.g. the signs show T_tr(n_c) but the legend never says what n_c is,
+        or X and Y are explained without an example.
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        page: Page = opened.page
+
+        # at the end, the legend shows in full:
+        self.to_the_end(opened)
+        expect(page.get_by_test_id("legend")).to_have_css("opacity", "1")
+
+        # each term has a meaning, none of them empty:
+        terms: list[str] = page.get_by_test_id("legend-term").all_inner_texts()
+        meanings: list[str] = page.get_by_test_id("legend-meaning").all_inner_texts()
+        meaning_of: dict[str, str] = dict(zip(terms, meanings, strict=True))
+        self.assertTrue(all(m.strip() for m in meanings), meaning_of)
+
+        # the terms name X, Y, n and n_c, with an example for X and Y and the film's values for n and n_c:
+        self.assertIn("X, Y", meaning_of, terms)
+        for example in (
+            "their own compute",
+            "the bridge between them is the network",
+            "PIM",
+        ):
+            self.assertIn(example, meaning_of["X, Y"])
+        self.assertIn("n, nc", meaning_of, terms)
+        self.assertIn("n = 15 racks", meaning_of["n, nc"])
+        self.assertIn("5 (ratio 3) or 3 (ratio 5)", meaning_of["n, nc"])
+
+        # the carts are the bandwidth BW:
+        self.assertIn("carts", meaning_of, terms)
+        self.assertIn("the bandwidth BW", meaning_of["carts"])
+        self.assert_no_errors(opened)
+
+    def test_the_legend_fits_above_the_controls_on_16_9_windows(self) -> None:
+        """At the end, on 16:9 windows from a laptop's 1280 × 720 to 1920 × 1080, the legend lies wholly in the window
+        and ends above the controls (``transport``), so that its sources and the credit link can be read (it grew with
+        the review of !329; on a short window its type is a little smaller). Phones are not checked: the card cannot
+        clear the controls there.
+
+        Fails if the card runs off the window or under the controls on one of these windows, or if the page still shows
+        stand-in fonts when the card is measured (the fonts' widths decide where the lines break).
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        page: Page = opened.page
+        # the card is measured in the page's own fonts, not in stand-ins that a slow machine might still show:
+        expect(page.get_by_test_id("stage")).to_have_attribute("data-fonts", "embedded")
+        for width, height in [(1280, 720), (1440, 810), (1600, 900), (1920, 1080)]:
+            with self.subTest(width=width, height=height):
+                page.set_viewport_size({"width": width, "height": height})
+                self.to_the_end(opened)
+                legend = page.get_by_test_id("legend")
+                expect(legend).to_have_css("opacity", "1")
+                card: FloatRect | None = legend.bounding_box()
+                controls: FloatRect | None = page.get_by_test_id(
+                    "transport"
+                ).bounding_box()
+                if card is None or controls is None:
+                    self.fail("the legend or the controls have no box")
+                at: str = f"card {card}, controls {controls}"
+                self.assertGreaterEqual(card["x"], 0, at)
+                self.assertGreaterEqual(card["y"], 0, at)
+                self.assertLessEqual(card["x"] + card["width"], width, at)
+                self.assertLessEqual(card["y"] + card["height"], controls["y"], at)
+        self.assert_no_errors(opened)
+
+    def test_the_opening_says_what_connects_x_and_y_and_what_n_is(self) -> None:
+        """Through part 1, every 0.1 s (until part 2 begins), the captions say that a bridge connects X and Y (not the
+        carts, which carry the racks over it) and what n is (the size of the data), as the review of !329 asked.
+
+        Fails if a caption again says that the carts connect X and Y, or if no caption of part 1 names the bridge or
+        says what n is.
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        # a small window, so that each drawing of the scene, if the page draws one meanwhile, is cheap (as in sweep):
+        opened.page.set_viewport_size({"width": 320, "height": 180})
+        captions: list[str] = opened.page.get_by_test_id("scrub").evaluate(
+            """(scrub, [stage, words]) => {
+                const duration = Number(stage.dataset.duration), seen = new Set();
+                scrub.step = 'any';
+                for (let t = 0; t <= duration; t += 0.1) {
+                    scrub.value = String((t / duration) * Number(scrub.max));
+                    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+                    if (stage.dataset.part !== '1') break;
+                    seen.add(words.textContent.trim());
+                }
+                return [...seen];
+            }""",
+            [
+                opened.page.get_by_test_id("stage").element_handle(),
+                opened.page.get_by_test_id("nar-text").element_handle(),
+            ],
+        )
+        self.assertFalse([c for c in captions if "carts connect" in c], captions)
+        self.assertTrue(
+            [c for c in captions if "A bridge connects X and Y" in c], captions
+        )
+        self.assertTrue(
+            [c for c in captions if "n, the size of the data" in c], captions
+        )
+        self.assert_no_errors(opened)
+
+    def test_the_carts_run_in_real_time_while_the_voice_says_one_rack_per_second(
+        self,
+    ) -> None:
+        """Through part 1, every 0.05 s, the carts carry the first racks over the bridge while the caption says that
+        they carry one rack per second over it (while it shows fully, not as it fades), and they do so in real time
+        (``data-speed`` 1: a second of the scene in a second of film; user, 2026-12-01: the sentence and a slow-motion
+        film side by side were confusing).
+
+        Fails if no trip runs while that caption shows (e.g. the carts wait until it has been said), or if a trip
+        runs then in slow motion or in fast-forward.
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        # a small window, so that each drawing of the scene, if the page draws one meanwhile, is cheap (as in sweep):
+        opened.page.set_viewport_size({"width": 320, "height": 180})
+        readings: list[dict[str, str]] = opened.page.get_by_test_id("scrub").evaluate(
+            """(scrub, [stage, narration, words]) => {
+                const duration = Number(stage.dataset.duration), readings = [];
+                scrub.step = 'any';
+                for (let k = 0; k * 0.05 <= duration; k += 1) {
+                    scrub.value = String(((k * 0.05) / duration) * Number(scrub.max));
+                    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+                    if (stage.dataset.part !== '1') break;
+                    const { t, phase, speed } = stage.dataset;
+                    const shown = narration.style.opacity;
+                    readings.push({ t, phase, speed, shown, caption: words.textContent.trim() });
+                }
+                return readings;
+            }""",
+            [
+                opened.page.get_by_test_id("stage").element_handle(),
+                opened.page.get_by_test_id("narration").element_handle(),
+                opened.page.get_by_test_id("nar-text").element_handle(),
+            ],
+        )
+        self.assert_no_errors(opened)
+
+        # the readings in which the caption shows fully, says it, and a trip runs:
+        saying: list[dict[str, str]] = [
+            shown
+            for shown in readings
+            if "one rack per second over it" in shown["caption"]
+            and shown["shown"] == "1"
+            and shown["phase"] == "transfer"
+        ]
+        self.assertTrue(saying, "no trip runs while the voice says one rack per second")
+
+        # all of them in real time:
+        self.assertEqual({"1"}, {shown["speed"] for shown in saying}, saying)
+
+    def test_at_every_moment_at_most_one_sign_runs_and_press_and_pump_only_under_theirs(
+        self,
+    ) -> None:
+        """Every 0.05 s of the whole film (see sweep), at most one sign runs: the slide's terms happen in turn.
+        The press presses (``data-pressing``) only while the sign of T_compress runs, the pump station pumps
+        (``data-pumping``) only while the sign of T_decompress runs, and while a cart drives loaded from X to Y
+        (``toY`` in ``data-carts``) the sign of T_tr runs and neither of them works. The press works in parts 2 and 3
+        only (cheap and expensive compression), the pump station in parts 2, 3 and 4 only; so that the rules are not
+        met by a film in which nothing happens, the press works at some reading of each of parts 2 and 3, the pump
+        station at some reading of each of parts 2, 3 and 4, and in each part a cart drives to Y at some reading. (In
+        part 3 the film runs up to 10 times faster than real time, but the readings every 0.05 s still see the press and
+        the pump station work.) The press and the pump station that a part shows (``data-machine``) are the heavy ones
+        in part 3, with expensive compression, and the light ones in every other part, at every reading of the part,
+        also in its phases without work (the order, the customer served, the conclusion).
+
+        Fails if two terms run at the same time, if the press or the pump station works while its sign does not run,
+        or while a cart is on its way to Y, or in a part that lacks its term (e.g. part 4 still presses, or part 5 still
+        pumps up), if a cart drives to Y while the transfer's sign does not run, if a part that has the press's or the
+        pump station's term never shows it working, or if no cart drives to Y in a part; or if a part shows the other
+        press and pump station at any moment (e.g. part 3 the light ones while its customer orders, or part 4 still the
+        heavy ones).
+        """
+        for part, in_part in self.sweep_parts().items():
+            with self.subTest(part=part):
+                machine: str = "heavy" if part == "3" else "light"
+                for shown in in_part:
+                    at: str = f"at {shown['t']} s: {shown}"
+                    signs: list[str] = shown["signs"].split(",")
+                    pressing: bool = shown["pressing"] == "true"
+                    pumping: bool = shown["pumping"] == "true"
+
+                    # the part's own press and pump station, heavy in part 3, light in every other part:
+                    self.assertEqual(machine, shown["machine"], at)
+
+                    # at most one term runs; the press and the pump station work only under their running signs:
+                    self.assertLessEqual(signs.count("run"), 1, at)
+                    if pressing:
+                        self.assertEqual("run", signs[0], at)
+                    if pumping:
+                        self.assertEqual("run", signs[2], at)
+
+                    # while a cart drives loaded to Y, the transfer runs and neither of them works:
+                    if "toY" in shown["carts"].split(","):
+                        self.assertEqual(
+                            ("run", False, False), (signs[1], pressing, pumping), at
+                        )
+
+                # the press works in parts 2 and 3 only, the pump station in parts 2, 3 and 4 only, and a cart drives
+                # to Y in each part:
+                self.assertEqual(
+                    (part in {"2", "3"}, part in {"2", "3", "4"}, True),
+                    (
+                        any(shown["pressing"] == "true" for shown in in_part),
+                        any(shown["pumping"] == "true" for shown in in_part),
+                        any("toY" in shown["carts"].split(",") for shown in in_part),
+                    ),
+                )
+
+    def test_at_every_moment_the_signs_show_their_terms_times_and_the_led_their_sum(
+        self,
+    ) -> None:
+        """Every 0.05 s of the whole film (see sweep), a sign that runs or is done shows its term's time in
+        ``data-terms`` and one that waits or is off shows none; within a part, no term's time ever goes down; and the
+        LED (``data-led``) shows the sum of the times, rounded to a tenth as the page rounds it (led_of). The times show
+        three decimals each, so their sum is known only to half a thousandth per term: next to a tie, the LED may show
+        either of the two tenths that such a sum rounds to (e.g. 0.3 or 0.4 for a time of ``0.350``, which the page
+        writes for 0.3499…).
+
+        Fails if a sign that runs or is done shows no time, or one that waits or is off shows one; if a term's time
+        goes back within a part; or if the LED shows another sum than that of the terms' times (e.g. it counts a term
+        that no sign shows).
+        """
+        for part, in_part in self.sweep_parts().items():
+            with self.subTest(part=part):
+                before: list[float] = [0.0, 0.0, 0.0]
+                for shown in in_part:
+                    at: str = f"at {shown['t']} s: {shown}"
+                    signs: list[str] = shown["signs"].split(",")
+                    times: list[str] = shown["terms"].split(",")
+
+                    # a sign that runs or is done shows its term's time, one that waits or is off none:
+                    self.assertEqual(
+                        [state in ("run", "done") for state in signs],
+                        [time != "" for time in times],
+                        at,
+                    )
+
+                    # no term's time goes back (a term without a time has spent none):
+                    spent: list[float] = [
+                        float(time) if time else 0.0 for time in times
+                    ]
+                    self.assertEqual(
+                        spent, [max(now, then) for now, then in zip(spent, before)], at
+                    )
+                    before = spent
+
+                    # the LED shows the times' sum, rounded as the page rounds it; each time shows three decimals,
+                    # so the sum is known to half a thousandth per term, and next to a tie either tenth may show:
+                    slack: float = 0.0005 * sum(1 for time in times if time)
+                    self.assertIn(
+                        shown["led"],
+                        {
+                            self.led_of(sum(spent) - slack),
+                            self.led_of(sum(spent) + slack),
+                        },
+                        at,
+                    )
+
+    def test_the_signs_glow_in_and_out_without_flickering(self) -> None:
+        """Every 0.05 s of the whole film (see sweep), each sign glows (``data-glow``: how much its face shows of its
+        running texture) by how much its term ran lately, not by whether it runs at that moment: within a part, no
+        sign's glow changes by more than 0.2 from one reading to the next (it fades in and out over about half a
+        second, at most about 0.17 in 0.05 s), also where the film runs fast and two terms take turns many times a
+        second (user, 2026-11-30: the signs flickered there). A sign that is off never glows; in each part every term
+        that counts there glows fully (at least 0.99) at some reading, and at each part's end no sign glows any more
+        (each has faded out). What the stage shows depends only on the moment: read again on the page jumping
+        backwards through the film, the glow, the turn to done, the keeper, the crocodiles' feeding, snaps and shaking
+        are the same as in the sweep.
+
+        The face's base texture (``data-faces``, read off the texture the sign shows) is ``off`` exactly while its sign
+        is off and ``wait`` otherwise: the running and the done texture come in only by the glow and the turn to done
+        (an instant swap of the base texture, the cause of the flicker in 057, would show in ``data-faces``).
+
+        Fails if a sign's glow jumps (e.g. the page lights the running sign at once, so that it flickers when the
+        terms take turns fast), if a sign that is off glows, if the face's base texture follows the sign's state (run
+        or done), if a term that counts in a part never glows fully, if a glow never fades out, or if what the stage
+        shows depends on what the page showed before (e.g. the glow is smoothed from frame to frame, or a crocodile's
+        shaking is carried over from an earlier frame).
+        """
+        parts: dict[str, list[dict[str, str]]] = self.sweep_parts()
+        for part, in_part in parts.items():
+            with self.subTest(part=part):
+                glow_before: list[float] | None = None
+                fullest: list[float] = [0.0, 0.0, 0.0]
+                counted: list[bool] = [False, False, False]
+                for shown in in_part:
+                    at: str = f"at {shown['t']} s: {shown}"
+                    glow: list[float] = [float(g) for g in shown["glow"].split(",")]
+                    signs: list[str] = shown["signs"].split(",")
+
+                    # a sign that is off does not glow; its face's base texture is off exactly then, else wait:
+                    for g, state in zip(glow, signs):
+                        if state == "off":
+                            self.assertEqual(0.0, g, at)
+                    self.assertEqual(
+                        ["off" if state == "off" else "wait" for state in signs],
+                        shown["faces"].split(","),
+                        at,
+                    )
+
+                    # no sign's glow jumps from one reading to the next (within the part):
+                    if glow_before is not None:
+                        self.assertLessEqual(
+                            max(
+                                abs(now - then) for now, then in zip(glow, glow_before)
+                            ),
+                            0.2,
+                            at,
+                        )
+                    glow_before = glow
+                    fullest = [max(f, g) for f, g in zip(fullest, glow)]
+                    counted = [
+                        c or s in ("run", "done") for c, s in zip(counted, signs)
+                    ]
+
+                # each term that counts in the part glows fully at some reading, and at the part's end none glows:
+                self.assertEqual(
+                    counted, [f >= 0.99 for f in fullest], f"fullest glow {fullest}"
+                )
+                self.assertEqual("0.00,0.00,0.00", in_part[-1]["glow"], in_part[-1])
+
+        # read again on a page that jumps backwards through the film (every 40th reading, from the end; at exactly the
+        # sweep's moment, so that a switch between two rounded moments cannot make a difference), the stage shows what
+        # the sweep read at that moment:
+        readings: list[dict[str, str]] = [
+            shown for in_part in parts.values() for shown in in_part
+        ]
+        opened: OpenedPage = self.open_controls("?paused")
+        fields: tuple[str, ...] = ("glow", "done", "keeper", "feed", "snaps", "shake")
+        for shown in readings[::-40]:
+            again: dict[str, str] = self.stage_at(opened, float(shown["seconds"]))
+            self.assertEqual(
+                [shown[f] for f in fields],
+                [again[f] for f in fields],
+                f"at {shown['t']} s",
+            )
+        self.assert_no_errors(opened)
+
+    def test_each_sign_turns_from_waiting_to_done_gradually(self) -> None:
+        """Every 0.05 s of the whole film (see sweep), each sign's face turns from its waiting texture to its done one
+        (``data-done``: how much it shows of the done texture) by how long its term has run in the part: within a part
+        it never goes back and changes by at most 0.12 from one reading to the next (fully turned once its term has run
+        for about half a second); it stays 0 while the sign waits or is off; and at each part's end it is full for
+        every term that counts there.
+
+        Fails if a sign turns from waiting to done at once (a jump), turns back, turns while it still waits (e.g. by
+        the part's clock instead of its term's), turns while it is off, or is not fully done at the part's end.
+        """
+        for part, in_part in self.sweep_parts().items():
+            with self.subTest(part=part):
+                # the last reading's turn, in hundredths (as the page writes it):
+                before: list[int] = [0, 0, 0]
+                counted: list[bool] = [False, False, False]
+                for shown in in_part:
+                    at: str = f"at {shown['t']} s (before: {before}): {shown}"
+                    done: list[int] = [
+                        round(float(d) * 100) for d in shown["done"].split(",")
+                    ]
+                    signs: list[str] = shown["signs"].split(",")
+
+                    # a sign that waits or is off shows nothing of its done texture:
+                    for d, state in zip(done, signs):
+                        if state in ("wait", "off"):
+                            self.assertEqual(0, d, at)
+
+                    # each turns gradually and never back (whole hundredths, no rounding error; at most 11.1 in 0.05 s
+                    # for a full turn in 0.45 s, plus 1 for the rounding):
+                    for now, then in zip(done, before):
+                        self.assertTrue(0 <= now - then <= 12, at)
+                    before = done
+                    counted = [
+                        c or s in ("run", "done") for c, s in zip(counted, signs)
+                    ]
+
+                # at the part's end, the sign of each term that counts has turned to done:
+                self.assertEqual(counted, [d == 100 for d in before], in_part[-1])
+
+    def test_in_the_conclusion_the_keeper_throws_each_crocodile_one_lettuce(
+        self,
+    ) -> None:
+        """Every 0.05 s of the whole film (see sweep), the keeper and its lettuces belong to the conclusion: before it
+        no crocodile is fed, and the keeper shows only in it (at some reading). In the conclusion each of the five
+        crocodiles is fed once, in order: its lettuce flies (``f``), it shakes itself (``y``), then it is done
+        (``d``), never back; once its lettuce flies, a crocodile no longer snaps (it sulks), whereas each of the four
+        that snap snaps at some reading of the film. Each crocodile shakes itself as it is drawn (``data-shake``): not
+        before its lettuce has landed, fully (at least 0.99) for at least a second, coming and going smoothly, and no
+        more once it is done. Wherever the end card shows, every crocodile is done (none still shakes itself under the
+        card). (User, 2026-11-30: a robot throws each crocodile a lettuce; they shake themselves, they do not like
+        lettuce at all.)
+
+        Fails if the keeper shows outside the conclusion or not at all, if a crocodile is fed before the conclusion,
+        twice, out of order (e.g. it shakes itself before a lettuce reached it) or never, if a crocodile does not shake
+        itself, only a little or only for a moment, starts or stops shaking at once, or shakes before its lettuce
+        landed or after it is done, if a fed crocodile snaps again, or if one still shakes itself when the end card
+        shows.
+        """
+        order: str = "-fyd"
+        snapped: list[bool] = [False] * 5
+        # how many readings each crocodile shook itself fully (at least 0.99):
+        full: list[int] = [0] * 5
+        keeper_seen: bool = False
+        for part, in_part in self.sweep_parts().items():
+            with self.subTest(part=part):
+                # each crocodile's furthest state so far (an index into order):
+                reached: list[int] = [0] * 5
+                seen: list[set[str]] = [set() for _ in range(5)]
+                shake_before: list[float] = [0.0] * 5
+                for shown in in_part:
+                    at: str = f"at {shown['t']} s: {shown}"
+                    conclusion: bool = shown["phase"] == "conclusion"
+                    feed: str = shown["feed"]
+                    shake: list[float] = [float(v) for v in shown["shake"].split(",")]
+
+                    # the keeper only in the conclusion; no crocodile fed before it:
+                    if shown["keeper"] == "true":
+                        self.assertTrue(conclusion, at)
+                        keeper_seen = True
+                    if not conclusion:
+                        self.assertEqual("-----", feed, at)
+
+                    # each crocodile's feeding goes forward only; once fed (from its lettuce's flight on), it does not
+                    # snap:
+                    for i, (state, snap) in enumerate(zip(feed, shown["snaps"])):
+                        self.assertGreaterEqual(
+                            order.index(state), reached[i], f"crocodile {i} {at}"
+                        )
+                        reached[i] = order.index(state)
+                        seen[i].add(state)
+                        if state != "-":
+                            self.assertEqual("0", snap, f"crocodile {i} {at}")
+                        snapped[i] = snapped[i] or snap == "1"
+
+                        # it shakes itself only from its lettuce's landing until it is done, coming and going smoothly
+                        # (its shake fades in and out over 0.15 s, eased: at most 0.5 in 0.05 s, 0.6 allowed):
+                        if state != "y":
+                            self.assertEqual(0.0, shake[i], f"crocodile {i} {at}")
+                        self.assertLessEqual(
+                            abs(shake[i] - shake_before[i]), 0.6, f"crocodile {i} {at}"
+                        )
+                        full[i] += shake[i] >= 0.99
+                    shake_before = shake
+
+                    # under the end card every crocodile is done:
+                    if float(shown["legend"] or "0") > 0:
+                        self.assertEqual("ddddd", feed, at)
+
+                # in the last part, the one with the conclusion, each crocodile went through all its states:
+                if part == str(len(self.PART_NAMES)):
+                    self.assertEqual([set(order)] * 5, seen)
+
+        # the keeper showed; the four crocodiles that snap (all but the swimming one, the third) snapped at some
+        # reading:
+        self.assertTrue(keeper_seen, "the keeper never showed")
+        self.assertEqual([True, True, False, True, True], snapped)
+
+        # each crocodile shook itself fully for a while (at least 20 readings, a second; its shake lasts 1.8 s):
+        self.assertEqual(
+            [True] * 5, [n >= 20 for n in full], f"readings of full shaking {full}"
+        )
+
+    def readings_on_a_window(
+        self, opened: OpenedPage, width: int, height: int, start: float, step: float
+    ) -> list[WindowReading]:
+        """Gives an opened page a window of the given size and moves its slider from start to the film's end, step
+        seconds at a time (in the browser, as sweep does), reading at each moment what WindowReading holds. A window
+        that changes its size fires its resize event before the first move, so that the page has fitted its camera to
+        the size (a window that already has the size keeps its fitted camera).
+
+        @param opened: the page, opened with open_controls
+        @param width: the window's width (px)
+        @param height: the window's height (px)
+        @param start: the first moment (s)
+        @param step: the time between two readings (s)
+        @return: the readings, in order
+        """
+        page: Page = opened.page
+        if page.viewport_size != {"width": width, "height": height}:
+            page.evaluate("""() => {
+                    window.resized = false;
+                    addEventListener('resize', () => { window.resized = true; }, { once: true });
+                }""")
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_function("() => window.resized")
+        return page.get_by_test_id("scrub").evaluate(
+            """(scrub, [stage, table, words, badge, start, step]) => {
+                const duration = Number(stage.dataset.duration), out = [];
+                const box = (e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+                scrub.step = 'any';
+                for (let t = start; t <= duration; t += step) {
+                    scrub.value = String((t / duration) * Number(scrub.max));
+                    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+                    const { speed, focus, leds, view } = stage.dataset;
+                    out.push({ seconds: t, t: stage.dataset.t, speed, focus, leds, view, table: table.style.opacity,
+                        table_box: box(table), words_box: box(words), badge_box: box(badge) });
+                }
+                return out;
+            }""",
+            [
+                page.get_by_test_id("stage").element_handle(),
+                page.get_by_test_id("conclusion").element_handle(),
+                page.get_by_test_id("nar-text").element_handle(),
+                page.get_by_test_id("fast-forward").element_handle(),
+                start,
+                step,
+            ],
+        )
+
+    @staticmethod
+    def overlap(a: list[float], b: list[float]) -> bool:
+        """Whether two boxes ([left, top, right, bottom], px) overlap by more than a pixel each way.
+
+        @param a: one box
+        @param b: the other
+        @return: True if they share an area more than 1 px wide and high
+        """
+        return (
+            min(a[2], b[2]) - max(a[0], b[0]) > 1
+            and min(a[3], b[3]) - max(a[1], b[1]) > 1
+        )
+
+    def test_the_keepers_round_stays_clear_of_the_table_and_the_caption(self) -> None:
+        """On 16:9 windows (1920 × 1080, 1600 × 900 and 1280 × 720), at every 0.1 s of the conclusion while its table
+        shows in full, the feeding shows something (``data-focus`` is not empty: the keeper shows then), and all it
+        shows lies clear of the table and of the caption's words: the keeper with its crate and the lettuces not yet
+        thrown, and each crocodile whose lettuce flies or who shakes itself, with its lettuce and, while it shows, its
+        "Yuck!" (each by the box round all its parts). The camera frames the canal in the picture's lower right and
+        follows the keeper to the crocodiles behind the bridge. Read again on the page jumping backwards (every 10th
+        of these moments), the feeding's box is the same. The film is made for 16:9; narrower windows are not checked.
+
+        Fails if a crocodile, its lettuce or its "Yuck!", or the keeper, lies under the table or the caption while the
+        table shows (e.g. the camera frames the canal in the middle, or stays in front of the bridge while the keeper
+        feeds the two behind it), if the feeding shows nothing at such a moment, or if its box depends on what the
+        page showed before.
+        """
+        opened: OpenedPage = self.open_controls("?step=26&paused")
+        begins: float = float(self.read_stage(opened)["t"])
+        for width, height in [(1920, 1080), (1600, 900), (1280, 720)]:
+            with self.subTest(width=width, height=height):
+                in_full: list[WindowReading] = [
+                    reading
+                    for reading in self.readings_on_a_window(
+                        opened, width, height, begins, 0.1
+                    )
+                    if reading["table"] == "1"
+                ]
+                self.assertGreater(len(in_full), 100, "the table hardly showed in full")
+                for reading in in_full:
+                    self.assertTrue(reading["focus"], f"at {reading['t']} s")
+                    focus: list[float] = [float(v) for v in reading["focus"].split(",")]
+                    at: str = f"at {reading['t']} s: feeding {focus}"
+                    self.assertFalse(
+                        self.overlap(focus, reading["table_box"]),
+                        f"{at}, table {reading['table_box']}",
+                    )
+                    self.assertFalse(
+                        self.overlap(focus, reading["words_box"]),
+                        f"{at}, caption {reading['words_box']}",
+                    )
+
+                # jumping backwards to the same moments (exactly: a throw may fall between two rounded ones), the box
+                # is the same:
+                for reading in in_full[::-10]:
+                    again: dict[str, str] = self.stage_at(opened, reading["seconds"])
+                    self.assertEqual(
+                        reading["focus"], again["focus"], f"at {reading['t']} s"
+                    )
+        self.assert_no_errors(opened)
+
+    def test_the_fast_forward_badge_leaves_the_leds_free(self) -> None:
+        """On 16:9 windows (1920 × 1080, 1600 × 900 and 1280 × 720), every 0.1 s of the whole film where the badge shows
+        (the film runs faster or slower than normal) and the camera rests on a view (``data-view``), the badge covers
+        none of the LEDs that show (``data-leds``: the signs' and the sum's, and the diner sign over the sum), so that
+        their times stay readable (user, 2026-11-30: in the press view the badge covered the LED of T_compress; the
+        badge grew on 2026-12-01). While the camera glides from one view to the next, the signs slide past the top of
+        the picture for a moment; those moments are not checked. The film is made for 16:9; narrower windows are not
+        checked.
+
+        Fails if the badge covers an LED while the camera rests on a view (e.g. a view frames a sign's LED at the top
+        of the picture), or if the badge hardly ever shows over a resting view.
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        for width, height in [(1920, 1080), (1600, 900), (1280, 720)]:
+            with self.subTest(width=width, height=height):
+                checked: int = 0
+                most_boxes: int = 0
+                for reading in self.readings_on_a_window(opened, width, height, 0, 0.1):
+                    most_boxes = max(
+                        most_boxes, len(list(filter(None, reading["leds"].split(";"))))
+                    )
+                    if abs(float(reading["speed"]) - 1) < 1e-4 or not reading["view"]:
+                        continue
+                    for led in filter(None, reading["leds"].split(";")):
+                        box: list[float] = [float(v) for v in led.split(",")]
+                        self.assertFalse(
+                            self.overlap(box, reading["badge_box"]),
+                            f"at {reading['t']} s: LED {box}, badge {reading['badge_box']}",
+                        )
+                    checked += 1
+                self.assertGreater(checked, 100)
+                # the boxes include the diner sign: five at once (three signs' LEDs, the sum, the diner sign):
+                self.assertEqual(5, most_boxes)
+        self.assert_no_errors(opened)
+
+    def test_the_crocodiles_snap_faster_in_fast_forward_but_never_for_a_moment_only(
+        self,
+    ) -> None:
+        """Every 0.05 s of the whole film (see sweep), each of the four crocodiles that snap (all but the swimming one,
+        the third) snaps at some reading of every part (no snap begins once its lettuce flies, see the keeper's test);
+        they snap more
+        often while the film runs in real time or faster, four or more times its usual pace (``data-speed``, model
+        seconds per film second: 1 or more; at least twice as many snaps begin per reading as at the usual pace, a
+        quarter of real time, before the conclusion; their clock runs up to four times as fast: user, 2026-12-01); and
+        every snap lasts at least two readings, over the whole film: their clock runs at most four times as fast, so
+        that a snap of 0.45 s or more lasts at least 0.11 s of film. Where the model stands (the order, the customer
+        served, the conclusion), ``data-speed`` reads 1 and the crocodiles keep the usual pace.
+
+        Fails if a crocodile stops snapping in a part, if the crocodiles keep their pace in fast-forward (e.g. their
+        clock is the film's), or if a snap flashes by within a single reading (e.g. they run at the film's full
+        fast-forward of up to 10 times real time).
+        """
+        parts: dict[str, list[dict[str, str]]] = self.sweep_parts()
+        for part, in_part in parts.items():
+            with self.subTest(part=part):
+                snapped: list[bool] = [False] * 5
+                for shown in in_part:
+                    snapped = [
+                        s or snap == "1" for s, snap in zip(snapped, shown["snaps"])
+                    ]
+                self.assertEqual([True, True, False, True, True], snapped)
+
+        # over the whole film, in one pass: the snaps begun, fast and at normal speed, and each snap's length
+        readings: list[dict[str, str]] = [
+            shown for in_part in parts.values() for shown in in_part
+        ]
+        # how many readings in a row each crocodile has snapped so far:
+        runs: list[int] = [0] * 5
+        begun: dict[str, int] = {"fast": 0, "normal": 0}
+        seen: dict[str, int] = {"fast": 0, "normal": 0}
+        for shown in readings:
+            at: str = f"at {shown['t']} s: {shown}"
+            speed: float = float(shown["speed"])
+            # (where the model stands, the speed reads 1; the conclusion counts for neither pace)
+            standing: bool = shown["phase"] in ("order", "served")
+            usual: bool = abs(speed - 0.25) < 1e-4
+            pace: str | None = None
+            if shown["phase"] == "conclusion":
+                pace = None
+            elif speed >= 1 and not standing:
+                pace = "fast"
+            elif usual or standing:
+                pace = "normal"
+            if pace:
+                seen[pace] += 1
+            for i, snap in enumerate(shown["snaps"]):
+                if snap == "1":
+                    if runs[i] == 0 and pace:
+                        begun[pace] += 1
+                    runs[i] += 1
+                else:
+                    # a snap that just ended lasted at least two readings:
+                    self.assertNotEqual(1, runs[i], f"crocodile {i} {at}")
+                    runs[i] = 0
+        self.assertNotIn(1, runs, "a snap at the film's end lasted one reading")
+        rates: dict[str, float] = {pace: begun[pace] / seen[pace] for pace in seen}
+        self.assertGreaterEqual(
+            rates["fast"], 2 * rates["normal"], f"snaps begun per reading {rates}"
+        )
+
+    def test_each_formula_step_shows_its_term_running(self) -> None:
+        """Every 0.05 s of the whole film (see sweep), each step of the slides' formula in the header shows its term
+        running: the signs that run during such a step are exactly its term's (T_compress over the pressing, T_tr over
+        the drive; over the pumping T_decompress and, for a moment between two racks while a rack is carried onto the
+        pump station, T_tr). A step's first and last reading are left out: the header and the signs change at the same
+        moment, which a reading may straddle. The formula's steps are those of each part: press, drive and pump in
+        parts 2 and 3; drive and pump in part 4 (no press); the drive in part 5 (no press, no pump).
+
+        Fails if a step's name stands over another term (e.g. "Drive the pressed racks" over the pumping), or if a part
+        loses one of its formula's steps.
+        """
+        press, drive, pump = {0}, {1}, {1, 2}
+        # each step of the formula, by part and name, with the signs that run during it:
+        exact: dict[tuple[str, str], set[int]] = {
+            ("2", "Press at X"): press,
+            ("2", "Drive the pressed racks"): drive,
+            ("2", "Pump them up at Y"): pump,
+            ("3", "The heavy press: 10 s a rack"): press,
+            ("3", "Five pressed racks a trip"): drive,
+            ("3", "The heavy pump"): pump,
+            ("4", "Load the stack, drive"): drive,
+            ("4", "Pump them up at Y"): pump,
+            ("5", "Load, drive, set down"): drive,
+        }
+        readings: list[dict[str, str]] = [
+            shown for in_part in self.sweep_parts().values() for shown in in_part
+        ]
+        # (the header names "06/26 · Press at X": the step's number, then its name)
+        names: list[str] = [
+            shown["stepNamed"].split(" · ", 1)[-1] for shown in readings
+        ]
+
+        # the signs that run inside each of the formula's steps, its first and last reading left out:
+        shown_running: dict[tuple[str, str], set[int]] = {}
+        for k, (shown, name) in enumerate(zip(readings, names)):
+            step: tuple[str, str] = (shown["part"], name)
+            if step not in exact or not 0 < k < len(names) - 1:
+                continue
+            if names[k - 1] != name or names[k + 1] != name:
+                continue
+            running = shown_running.setdefault(step, set())
+            running |= {
+                i for i, s in enumerate(shown["signs"].split(",")) if s == "run"
+            }
+
+        # every step of the formula is in the film, and each runs exactly its term:
+        self.assertEqual(set(exact), set(shown_running))
+        for step, running in shown_running.items():
+            self.assertEqual(exact[step], running, f"part {step[0]}: {step[1]}")
+
+    def test_the_cart_robots_walk_while_their_carts_move(self) -> None:
+        """Every 0.05 s of the whole film (see sweep), each cart's robot swings its legs while its cart drives over the
+        bridge or back (user, 2026-12-01: the robots move their legs as they walk) and stands still on straight legs
+        while the scene's clock stands at the order and while the customer is served (the stage's ``strides``: the
+        swing of each robot's right leg, rad).
+
+        Fails if a cart's robot glides over the bridge on still legs, or if it moves its legs while everything stands.
+        """
+        readings: list[dict[str, str]] = [
+            shown for in_part in self.sweep_parts().values() for shown in in_part
+        ]
+        swung: list[bool] = [False, False]
+        for shown in readings:
+            at: str = f"at {shown['t']} s: {shown}"
+            strides: list[float] = [float(v) for v in shown["strides"].split(",")]
+
+            # while everything stands, the legs are straight:
+            if shown["phase"] in ("order", "served"):
+                self.assertEqual([0.0, 0.0], [abs(v) for v in strides], at)
+
+            # while a cart drives, its robot's legs swing at some reading:
+            for c, where in enumerate(shown["carts"].split(",")):
+                if where in ("toY", "toX") and abs(strides[c]) > 0.1:
+                    swung[c] = True
+        self.assertEqual([True, True], swung)
+
+    def test_each_crocodiles_yuck_bubble_sits_at_its_head(self) -> None:
+        """Every 0.05 s of the whole film (see sweep), whenever a crocodile's "Yuck!" bubble shows, the tip of the
+        bubble's tail is at most 0.8 m from the top of the crocodile's head as the page draws it, shaking and all (the
+        stage's ``yuck``; user, 2026-12-01: the bubbles belong at the heads; the head's shaking takes it up to 0.59 m
+        away); each crocodile shows its bubble at some reading.
+
+        Fails if a bubble's tail tip is more than 0.8 m from its crocodile's head, or if a crocodile never shows its
+        bubble.
+        """
+        limit: float = 0.8
+        readings: list[dict[str, str]] = [
+            shown for in_part in self.sweep_parts().values() for shown in in_part
+        ]
+        crocodiles: int = 5
+
+        # at every reading, each of the five has its entry, and each bubble that shows has its tail tip near its
+        # crocodile's head:
+        shown_at_all: list[bool] = [False] * crocodiles
+        for shown in readings:
+            self.assertEqual(crocodiles, len(shown["yuck"].split(",")), shown["t"])
+            for i, distance in enumerate(shown["yuck"].split(",")):
+                if distance == "-":
+                    continue
+                shown_at_all[i] = True
+                self.assertLessEqual(
+                    float(distance), limit, f"crocodile {i} at {shown['t']} s"
+                )
+
+        # each crocodile shows its bubble at some reading:
+        self.assertEqual([True] * crocodiles, shown_at_all)
+
+    def test_the_film_runs_at_most_10_times_real_time_and_the_heavy_press_first_in_real_time(
+        self,
+    ) -> None:
+        """Every 0.05 s of the whole film (see sweep), the film runs at most 10 times as fast as real time
+        (``data-speed``: model seconds per film second, as the badge shows it; user, 2026-12-01: x1 is real time), and
+        the heavy press of part 3 presses its first rack in real time: 10 s of the scene in 10 s of film, as the
+        caption says. A rack's way into or out of the press takes film time on top while the scene's clock stands, so it
+        does not speed the film up.
+
+        Fails if the film runs faster than 10 times real time (e.g. 13.8 times, with the racks' ways squeezed into the
+        scene's time), or if the first rack of the heavy press is pressed at another speed than real time (e.g. 4 times,
+        as the badge read when it counted from the film's usual slow motion).
+        """
+        parts: dict[str, list[dict[str, str]]] = self.sweep_parts()
+
+        # never faster than 10 times real time:
+        fastest: float = max(
+            float(shown["speed"]) for in_part in parts.values() for shown in in_part
+        )
+        self.assertLessEqual(fastest, 10 + 1e-6)
+
+        # while the heavy press presses its first rack (the first readings of part 3 at which its sign runs): x1
+        first: list[dict[str, str]] = []
+        for shown in parts["3"]:
+            if shown["signs"].split(",")[0] == "run":
+                first.append(shown)
+            elif first:
+                break
+        self.assertTrue(first, "the heavy press never presses")
+        self.assertEqual({"1"}, {shown["speed"] for shown in first})
+
+    def test_the_press_term_counts_only_while_the_platen_comes_down_and_presses(
+        self,
+    ) -> None:
+        """Every 0.05 s of parts 2 and 3 (see sweep), T_compress counts only while the press presses (user, 2026-12-01):
+        while its sign runs, a rack stands on the press's bed and the platen does not go up; while it does not run, its
+        seconds stand still (a rack moved into or out of the press and the platen going back up are no part of the
+        formula's term). All of these are in the film: in each of the two parts T_compress counts at some reading, and
+        a rack moves at the press and the platen goes up while T_compress stands still. Where the racks and the platen
+        are comes from what the page draws (the stage's ``press``: the platen's height over the bed and how far the
+        nearest rack stands from it). Pairs of readings that straddle the start or the end of a pressing are only
+        checked for what holds at their second reading: the sign and the platen change at the same moment.
+
+        Fails if T_compress counts while a rack moves into or out of the press or while the platen goes up, if the
+        press's sign runs without a rack on its bed, or if T_compress never counts.
+        """
+        # a rack within a millimetre of the bed stands on it, a platen that rose by more than that went up; a rack
+        # within 3 m of the bed while a cart waits at X (none drives) is on its way into or out of the press:
+        millimetre: float = 0.001
+        near: float = 3.0
+        parts: dict[str, list[dict[str, str]]] = self.sweep_parts()
+        for part in ("2", "3"):
+            counted: bool = False
+            moved: bool = False
+            rose: bool = False
+            for before, shown in zip(parts[part], parts[part][1:]):
+                at: str = f"part {part} at {shown['t']} s: {shown}"
+                platen, distance = (float(v) for v in shown["press"].split(","))
+                platen_before, distance_before = (
+                    float(v) for v in before["press"].split(",")
+                )
+                running: bool = shown["signs"].split(",")[0] == "run"
+                running_before: bool = before["signs"].split(",")[0] == "run"
+                seconds: str = shown["terms"].split(",")[0]
+                seconds_before: str = before["terms"].split(",")[0]
+
+                # while the sign runs, a rack stands on the bed; within one pressing, the platen does not go up:
+                if running:
+                    self.assertLessEqual(distance, millimetre, at)
+                if running and running_before:
+                    self.assertLessEqual(platen, platen_before + millimetre, at)
+                    counted = counted or float(seconds) > float(seconds_before)
+
+                # while the sign does not run, T_compress stands still; note what moves meanwhile:
+                if not running and not running_before:
+                    self.assertEqual(seconds_before, seconds, at)
+                    close: bool = min(distance, distance_before) < near
+                    loading: bool = "x" in shown["carts"].split(",")
+                    moved = moved or (
+                        close
+                        and loading
+                        and abs(distance - distance_before) > millimetre
+                    )
+                    rose = rose or platen > platen_before + millimetre
+
+            # each of these happens in the part:
+            with self.subTest(part=part):
+                self.assertTrue(counted, "T_compress never counts")
+                self.assertTrue(
+                    moved, "no rack moves at the press without T_compress counting"
+                )
+                self.assertTrue(
+                    rose, "the platen never goes up without T_compress counting"
+                )
+
+    def header_and_captions(self) -> tuple[dict[str, str], set[str]]:
+        """Opens the page paused at its start (open_controls, at the test window's size, so that the header shows) and
+        moves the slider through the whole film every 0.1 s, all in one call into the page.
+
+        @return: each step name the header shows (its text as written, e.g. ``06/26 · Press at X``) with the text the
+            browser shows for it (its innerText, which follows the CSS, e.g. text-transform), and every caption shown
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        expect(opened.page.get_by_test_id("step-name")).to_be_visible()
+        names, captions = opened.page.get_by_test_id("scrub").evaluate(
+            """(scrub, [stage, stepName, words]) => {
+                const duration = Number(stage.dataset.duration), names = {}, captions = new Set();
+                scrub.step = 'any';
+                for (let t = 0; t <= duration; t += 0.1) {
+                    scrub.value = String((t / duration) * Number(scrub.max));
+                    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+                    // (innerText only once a name: it lays the page out)
+                    if (!(stepName.textContent in names)) names[stepName.textContent] = stepName.innerText;
+                    captions.add(words.textContent.trim());
+                }
+                return [names, [...captions]];
+            }""",
+            [
+                opened.page.get_by_test_id("stage").element_handle(),
+                opened.page.get_by_test_id("step-name").element_handle(),
+                opened.page.get_by_test_id("nar-text").element_handle(),
+            ],
+        )
+        self.assert_no_errors(opened)
+        return names, set(captions)
+
+    def test_the_header_shows_each_step_name_as_written(self) -> None:
+        """Through the whole film, every 0.1 s, the header shows each step's name in its own case, not in capitals:
+        "T_tr(n) = n / BW = 15 s" with n as the film writes it everywhere else (user, 2026-12-01).
+
+        Fails if the header puts a step's name in capitals (e.g. text-transform: uppercase, "N / BW").
+        """
+        names, _ = self.header_and_captions()
+        # (the header names "04/26 · T_tr(n) = n / BW = 15 s": the step's number, then its name)
+        self.assertIn(
+            "T_tr(n) = n / BW = 15 s", [name.split(" · ", 1)[-1] for name in names]
+        )
+        for written, shown in names.items():
+            self.assertEqual(written, shown)
+
+    def test_no_step_and_no_caption_is_lettered(self) -> None:
+        """Through the whole film, every 0.1 s, no step name in the header and no caption has a letter "(a)", "(b)" or
+        "(c)" anywhere: the letters had no meaning on their own (user, 2026-12-01).
+
+        Fails if a step or a caption is lettered, e.g. "06/26 · (a) Press at X" or "The press flattens a rack (a)".
+        """
+        names, captions = self.header_and_captions()
+        lettered: re.Pattern[str] = re.compile(r"\([abc]\)")
+        self.assertTrue(names)
+        self.assertTrue(captions)
+        self.assertEqual([], [n for n in names if lettered.search(n)])
+        self.assertEqual([], [c for c in captions if lettered.search(c)])
+
+    def test_the_part_buttons_jump_to_their_parts_and_play_and_the_page_draws_its_scene(
+        self,
+    ) -> None:
+        """The page draws its scene: as the only test of the class that does so, this one first waits until the page has
+        drawn a whole frame in WebGL 2, with its GPU programs prepared and the text of its textures in the embedded
+        fonts (open_at), so that it plays and clicks on a page that is ready, as a reader does. The page has a part
+        button for each of its five parts, named as in PART_NAMES. Each, pressed from the last part down to part 1,
+        starting at the film's end (so that each jumps back from a later time), jumps to its part and plays from there,
+        and marks itself as the current part while no other is marked. The stage is read in the same step as the click:
+        button 1 jumps to 0 s, part 1; each other button to its part, and 0.01 s before the time it jumps to, the
+        previous part still shows, so the button jumps to where its part begins.
+
+        Fails if the page cannot draw its scene (no WebGL 2, its warm-up does not end, or fallback fonts), if a button
+        jumps to another part or into the middle of one, if a button and the film disagree where its part begins, if a
+        button does not jump or play, leaves another part marked, or cannot be clicked (hidden or covered).
+        """
+        opened, _ = self.open_at("?paused")
+        page: Page = opened.page
+        stage = page.get_by_test_id("stage")
+        play = page.get_by_test_id("play")
+        self.to_the_end(opened)
+
+        # a part button for each part, named after it:
+        expect(page.get_by_test_id(re.compile(r"^chapter-\d+$"))).to_have_count(
+            len(self.PART_NAMES)
+        )
+        for part, name in enumerate(self.PART_NAMES, start=1):
+            expect(page.get_by_test_id(f"chapter-{part}")).to_have_text(name)
+
+        for part in range(len(self.PART_NAMES), 0, -1):
+            with self.subTest(part=part):
+                # the button can be clicked; it jumps (the stage read at once), plays, and is the one part marked:
+                button = page.get_by_test_id(f"chapter-{part}")
+                button.click(trial=True)
+                shown: dict[str, str] = button.evaluate(
+                    self.CLICK_AND_READ, stage.element_handle()
+                )
+                expect(play).to_have_attribute("data-state", "playing")
+                play.click()
+                expect(play).to_have_attribute("data-state", "paused")
+                expect(button).to_have_attribute("aria-current", "true")
+                for other in range(1, len(self.PART_NAMES) + 1):
+                    if other != part:
+                        expect(
+                            page.get_by_test_id(f"chapter-{other}")
+                        ).not_to_have_attribute("aria-current", "true")
+
+                # the button jumped into its part:
+                self.assertEqual(str(part), shown["part"])
+                if part == 1:
+                    self.assertEqual("0.000", shown["t"])
+                    continue
+
+                # 0.01 s earlier, the previous part still shows:
+                before: dict[str, str] = self.stage_at(opened, float(shown["t"]) - 0.01)
+                self.assertEqual(str(part - 1), before["part"])
+        self.assert_no_errors(opened)
+
+    def test_q_opens_the_film_at_the_start_of_its_part_whatever_t_says(self) -> None:
+        """``?q=1`` to ``?q=5``, one for each part, open the film at the start of their part: part 1 at 0 s, each other
+        part where its button jumps to; also if the URL gives another time with ``t``: q wins over t.
+
+        Fails if the page ignores q, lets t win over it, or opens a part at another time than where it begins.
+        """
+        for part in range(1, len(self.PART_NAMES) + 1):
+            with self.subTest(part=part):
+                opened: OpenedPage = self.open_controls(f"?q={part}&t=1&paused")
+                stage = opened.page.get_by_test_id("stage")
+                shown: dict[str, str] = self.read_stage(opened)
+
+                # the film stands in the part, at its start (for parts 2 to 5, where the part's button jumps to):
+                self.assertEqual(str(part), shown["part"])
+                if part == 1:
+                    self.assertEqual("0.000", shown["t"])
+                else:
+                    jumped: dict[str, str] = opened.page.get_by_test_id(
+                        f"chapter-{part}"
+                    ).evaluate(self.CLICK_AND_READ, stage.element_handle())
+                    self.assertEqual(jumped["t"], shown["t"])
+                self.assert_no_errors(opened)
+                # close the page before the next one opens, not only at the end of the test:
+                opened.page.context.close()
+
+    def test_the_voice_has_said_the_caption_before_a_part_begins(self) -> None:
+        """Where parts 2, 3, 4 and 5 begin, as their buttons jump there, the voice has said every word of the caption
+        before: a jump to a part with sound on does not begin in the middle of a sentence. The narration is read in the
+        same step as the click on the part's button. The test runs with sound off: the words said so far
+        (``data-words-said`` of the narration) follow the times of the clips' words whether or not the sound is on.
+
+        Fails if a caption is still being said as a part begins, e.g. one that begins too late in the part before for
+        its words to fit.
+        """
+        opened: OpenedPage = self.open_controls("?paused")
+        page: Page = opened.page
+        parts: list[int] = list(range(2, len(self.PART_NAMES) + 1))
+
+        # each part button jumps to its part's start and plays from there; the narration is read at once, then the
+        # film is paused again:
+        readings: list[dict[str, str]] = page.get_by_test_id("play").evaluate(
+            """(play, [stage, narration, buttons]) => buttons.map((button) => {
+                button.click();
+                const reading = { t: stage.dataset.t, words: narration.textContent.trim(),
+                    said: narration.dataset.wordsSaid };
+                play.click();
+                return reading;
+            })""",
+            [
+                page.get_by_test_id("stage").element_handle(),
+                page.get_by_test_id("narration").element_handle(),
+                [
+                    page.get_by_test_id(f"chapter-{part}").element_handle()
+                    for part in parts
+                ],
+            ],
+        )
+
+        # as each part begins, the caption before it has been said in full:
+        for part, reading in zip(parts, readings, strict=True):
+            at: str = f"part {part}, at {reading['t']} s"
+            words: list[str] = reading["words"].split(" ")
+            self.assertGreater(len(words), 1, f"{at}: no caption before it")
+            self.assertEqual(str(len(words)), reading["said"], at)
+        self.assert_no_errors(opened)
+
+    def test_the_end_card_names_the_voice(self) -> None:
+        """The last line of the end card, the credit, ends by saying that the voice is synthetic and naming its model
+        and voice.
+
+        Fails if the credit does not end with that sentence, e.g. names no voice or another model or voice.
+        """
+        voice_named: str = "The voice is synthetic: Ming-3.0 TTS, voice UK_George."
+        opened: OpenedPage = self.open_controls("?paused")
+        page: Page = opened.page
+
+        # at the end, the end card shows, and its credit ends with the voice's (read as shown, so that the line breaks
+        # of the HTML count as spaces):
+        page.get_by_test_id("scrub").fill("1000")
+        expect(page.get_by_test_id("legend")).to_have_css("opacity", "1")
+        expect(page.get_by_test_id("credit")).to_have_text(
+            re.compile(re.escape(voice_named) + "$"), use_inner_text=True
+        )
+        self.assert_no_errors(opened)
+
+    def test_the_sound_hint_gives_way_to_the_conclusions_table_and_the_end_card(
+        self,
+    ) -> None:
+        """With sound off, the hint "Switch on audio (M)" shows until the conclusion, fades out within half a second
+        while the conclusion's table fades in, and stays out through the end card, both of which it would cover on a
+        short window; back at the start, it shows again. The moments are those of the film: the conclusion begins
+        where its step (26 of 26) begins, the end card at the film's end.
+
+        Fails if the hint goes before the conclusion (e.g. with part 5's last load), still shows over the table or
+        over the end card, or does not show again at the start.
+        """
+        opened: OpenedPage = self.open_controls("?step=26&paused")
+        page: Page = opened.page
+        hint = page.get_by_test_id("sound-hint")
+        table = page.get_by_test_id("conclusion")
+        begins: float = float(self.read_stage(opened)["t"])
+
+        # just before the conclusion, with no table yet, the hint shows in full:
+        self.stage_at(opened, begins - 0.01)
+        expect(hint).to_have_text("Switch on audio (M)")
+        expect(table).to_have_css("opacity", "0")
+        expect(hint).to_have_css("opacity", "1")
+
+        # half a second into it, the table shows in full and the hint has faded out:
+        self.stage_at(opened, begins + 0.5)
+        expect(table).to_have_css("opacity", "1")
+        expect(hint).to_have_css("opacity", "0")
+
+        # at the end, where the end card shows, the hint is still out:
+        self.to_the_end(opened)
+        expect(page.get_by_test_id("legend")).to_have_css("opacity", "1")
+        expect(hint).to_have_css("opacity", "0")
+
+        # back at the start, it shows again:
+        self.stage_at(opened, 0)
+        expect(hint).to_have_css("opacity", "1")
+        self.assert_no_errors(opened)
+
+    def test_the_page_stops_if_a_clip_of_its_voice_does_not_belong_to_its_caption(
+        self,
+    ) -> None:
+        """At start-up, the page checks that each clip of its voice belongs to its caption: a copy whose first clip was
+        made for another text stops with an error that says so, whereas the page itself passes the check.
+
+        The clips are matched to the captions by their order, as on the external sorting page, so a voice built for
+        other captions would otherwise speak the wrong words; with the error, the page fails its tests instead.
+
+        Fails if the page no longer checks its clips, checks them only after it has set up its controls, or fails the
+        check itself.
+        """
+        # the page itself passes the check: it sets up its controls, which comes after the check, without an error
+        # (open_controls waits for them):
+        opened: OpenedPage = self.open_controls("?paused")
+        page: Page = opened.page
+
+        # a copy whose voice notes another text for its first clip than the first caption's, loaded into the same tab
+        # (the class opens only its own page) after an empty page, so that it starts with globals of its own (the
+        # page's clips are a global constant), with the errors recorded so far cleared:
+        html: str = COMPRESSION_PRESS_PAGE.read_text(encoding="utf-8")
+        first_clip: str = 'const VOICE = [{"text": "'
+        self.assertEqual(1, html.count(first_clip), "the page's voice was not found")
+        page.goto("about:blank")
+        opened.errors.clear()
+        page.set_content(html.replace(first_clip, first_clip + "Once more: "))
+
+        # the copy throws the error once it has loaded its fonts and built its scene; the error is recorded as soon as
+        # Playwright has handled it. The copy requests nothing but local files:
+        error: str = (
+            "uncaught: the voice does not match caption 1: rebuild it with voice.py"
+        )
+        for _ in range(FILM_TIMEOUT // 100):
+            if error in opened.errors:
+                break
+            page.wait_for_timeout(100)
+        self.assertEqual([error], opened.errors)
+        self.assertEqual([], opened.outside_requests)
+
+        # the copy stops there: it never sets up its controls, so Play stays disabled, as the HTML writes it:
+        expect(page.get_by_test_id("play")).to_be_disabled()
+
+
+class CompressionPressRacksTest(unittest.TestCase):
+    """Checks without a browser the city names on the racks of the compression film (decision 057), which its page's
+    script holds; the names show only as text in the scene's textures."""
+
+    # the column city of table Colleagues on the slides (lecture 10, "Dictionary Compression"), in the slides' order:
+    SLIDE_CITIES: list[str] = [
+        "new york",
+        "cupertino",
+        "saarbruecken",
+        "saarbruecken",
+        "new york",
+        "cupertino",
+        "new york",
+        "saarbruecken",
+        "saarbruecken",
+        "saarbruecken",
+        "new york",
+        "saarbruecken",
+    ]
+
+    @staticmethod
+    def read_racks() -> list[list[str]]:
+        """Reads the city names on the racks from the page's script.
+
+        @return: ``DATA.sections``, for each of the racks its names
+        @raise ValueError: if the script has no literal ``const DATA = { "sections": [...] };``, or if that literal is
+            not JSON
+        """
+        html: str = COMPRESSION_PRESS_PAGE.read_text(encoding="utf-8")
+        # the literal, over many lines, is a JSON object as a whole (the build writes a name's "<" as \u003c, which JSON
+        # reads back as "<"):
+        match: re.Match[str] | None = re.search(
+            r'^\s*const DATA = (\{ "sections": \[.*?\] \});',
+            html,
+            re.MULTILINE | re.DOTALL,
+        )
+        if match is None:
+            raise ValueError(
+                f"{COMPRESSION_PRESS_PAGE.name} has no literal "
+                "'const DATA = { \"sections\": [...] };'"
+            )
+        data: dict[str, list[list[str]]] = json.loads(match.group(1))
+        return data["sections"]
+
+    def test_the_racks_hold_the_city_names_of_the_slides(self) -> None:
+        """The page's script holds 15 racks of 16 names each (its literal ``DATA``), all of them one of the three cities
+        of table Colleagues on the slides, and its first 12 names are the slides' column city, in its order
+        (SLIDE_CITIES). The test reads the page's file.
+
+        Fails if the build of the page changes the racks: another number of racks or of names per rack, a city that is
+        not on the slides, or the slides' names in another order.
+        """
+        racks: list[list[str]] = self.read_racks()
+        names: list[str] = [name for rack in racks for name in rack]
+
+        # 15 racks of 16 names, beginning with the slides' column, and no other city than theirs:
+        self.assertEqual([16] * 15, [len(rack) for rack in racks])
+        self.assertEqual(self.SLIDE_CITIES, names[:12])
+        self.assertEqual(set(self.SLIDE_CITIES), set(names))
 
 
 @unittest.skipUnless(PLAYWRIGHT_AVAILABLE, SKIP_REASON)
