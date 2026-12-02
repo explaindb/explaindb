@@ -39,6 +39,7 @@ from matplotlib.figure import Figure
 from matplotlib.legend import Legend
 
 from system.indexes.bloom_filters import BloomFilter
+from system.playground.bloom_filter_formulas import derivation_html, grouped
 from system.playground.bloom_filter_playground import (
     DEFINITELY_NOT,
     FALSE_POSITIVE,
@@ -58,7 +59,6 @@ from system.playground.bloom_filter_playground import (
     best_whole_k,
     counted,
     curve_keys,
-    false_positive_exponent,
     false_positive_rate,
     measure,
     optimal_k,
@@ -104,6 +104,11 @@ LINE_COLOUR: str = "rgba(128,128,128,0.6)"
 BOX_STYLE: str = (
     "<style>.bf-box {border:1px solid rgba(128,128,128,0.5); background:rgba(128,128,128,0.08); padding:6px; "
     "margin:6px 0; line-height:1.5} "
+    ".bf-frac {display:inline-flex; flex-direction:column; vertical-align:middle; text-align:center; margin:0 2px} "
+    ".bf-frac > span:first-child {border-bottom:1px solid currentColor; padding:0 2px} "
+    ".bf-steps td {padding:1px 4px; vertical-align:middle} "
+    ".bf-steps th {text-align:left; padding:8px 4px 2px} "
+    ".bf-steps .bf-note {opacity:0.7; font-size:0.9em; padding-left:16px} "
     ".bf-dark {display:none} "
     "@media (prefers-color-scheme: dark) {.bf-light {display:none} .bf-dark {display:inline}} "
     'body[data-jp-theme-light="true"] .bf-light, body.vscode-light .bf-light {display:inline} '
@@ -287,32 +292,6 @@ def computations_html(
         + "<br>".join(lines)
         + "</div>"
     )
-
-
-def grouped(number: int) -> str:
-    """Returns a whole number with its digits in groups of three, as the notebook writes them: 100 000.
-
-    @param number: the number
-    @return: the digits, a narrow space between the groups
-    """
-    return f"{number:,}".replace(",", "\u202f")
-
-
-def rate_html(bits: int, keys: int, hash_functions: int) -> str:
-    """Returns the probability of a false positive as the view writes it: with six significant digits, or, if it is
-    too small for a normal floating-point number (below about 10^-308), as a power of ten.
-
-    @param bits: M
-    @param keys: n
-    @param hash_functions: k
-    @return: e.g. ``0.00819372`` or ``about 10<sup>−400</sup>``
-    """
-    rate: float = false_positive_rate(bits, keys, hash_functions)
-    # a rate below the smallest normal floating-point number has lost its digits:
-    if rate >= sys.float_info.min:
-        return f"{rate:.6g}"
-    exponent: int = round(false_positive_exponent(bits, keys, hash_functions))
-    return f"about 10<sup>{exponent}</sup>".replace("-", "−")
 
 
 def error_html(message: str) -> str:
@@ -808,22 +787,12 @@ class FalsePositivePlayground:  # pylint: disable=too-many-instance-attributes
         self.show()
 
     def show(self) -> None:
-        """Shows the formula's rate, the optimal k and the charts."""
+        """Shows the formulas with the values set put in, and the charts."""
         bits: int = self.bits.value
         keys: int = self.keys.value
         k: int = self.hash_functions.value
-        best: float = optimal_k(bits, keys)
-        whole: int = best_whole_k(bits, keys)
-        # above the largest k offered, the best whole k is that largest one:
-        best_text: str = (
-            f"the best whole k up to {MAX_HASH_FUNCTIONS} is {whole}"
-            if best > MAX_HASH_FUNCTIONS
-            else f"the best whole k is {whole}"
-        )
         self.numbers.value = (
-            f'<div class="bf-box">p = (1 − e<sup>−kn/M</sup>)<sup>k</sup> = '
-            f"<b>{rate_html(bits, keys, k)}</b> for k = {k}; optimal k = (M/n) · ln 2 = "
-            f"<b>{best:.1f}</b>, {best_text} (p = {rate_html(bits, keys, whole)})</div>"
+            f'<div class="bf-box">{derivation_html(bits, keys, k)}</div>'
         )
         # the charts, each in a light and a dark variant:
         measured: float | None = self.measurement.rate if self.measurement else None

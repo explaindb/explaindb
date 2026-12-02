@@ -658,7 +658,7 @@ class FalsePositivePlaygroundTest(unittest.TestCase):
 
     def test_optimal_k_button(self) -> None:
         """A click on "optimal k" sets k to the best whole number, 7 for M = 100 000 and n = 10 000, whose optimal k
-        is 6.9, and the rate shown follows: 0.0951626 for k = 1 before the click, 0.00819372 for k = 7 after it.
+        is 6.93, and the rate shown follows: 0.0951626 for k = 1 before the click, 0.00819372 for k = 7 after it.
 
         Would fail if the button rounded 6.93 down, or if the rate shown did not follow the new k.
         """
@@ -668,18 +668,18 @@ class FalsePositivePlaygroundTest(unittest.TestCase):
             (100_000, 10_000), (playground.bits.value, playground.keys.value)
         )
         playground.hash_functions.value = 1
-        self.assertIn("<b>0.0951626</b> for k = 1;", playground.numbers.value)
+        self.assertIn("the false-positive rate for k = 1", playground.numbers.value)
+        self.assertIn("<b>0.0951626</b>", playground.numbers.value)
         # the button sets k to 7, and the numbers follow:
         press(playground.optimal_button)
         self.assertEqual(7, playground.hash_functions.value)
-        self.assertIn("<b>0.00819372</b> for k = 7;", playground.numbers.value)
-        self.assertIn(
-            "optimal k = (M/n) · ln 2 = <b>6.9</b>, the best whole k is 7",
-            playground.numbers.value,
-        )
+        self.assertIn("the false-positive rate for k = 7", playground.numbers.value)
+        self.assertIn("<b>0.00819372</b>", playground.numbers.value)
+        self.assertIn("<b>6.93</b>", playground.numbers.value)
+        self.assertIn("the best whole k is 7", playground.numbers.value)
 
     def test_best_whole_k_up_to_100(self) -> None:
-        """For M = 1 000 000 and n = 1 the optimal k is 693 147.2; the numbers say "the best whole k up to 100 is
+        """For M = 1 000 000 and n = 1 the optimal k is about 693 147; the numbers say "the best whole k up to 100 is
         100", and the "optimal k" button sets k to 100.
 
         Would fail if the text claimed 100 to be the best whole k without its bound, or if the button left k at the
@@ -688,10 +688,12 @@ class FalsePositivePlaygroundTest(unittest.TestCase):
         playground = FalsePositivePlayground()
         playground.bits.value = 1_000_000
         playground.keys.value = 1
-        self.assertIn(
-            "optimal k = (M/n) · ln 2 = <b>693147.2</b>, the best whole k up to 100 is 100",
-            playground.numbers.value,
-        )
+        self.assertIn(f"<b>{grouped(693_147)}</b>", playground.numbers.value)
+        # a single candidate, the largest k offered:
+        self.assertEqual(1, playground.numbers.value.count("p ≈</td>"))
+        self.assertIn("k = 100:", playground.numbers.value)
+        self.assertIn("the largest k offered", playground.numbers.value)
+        self.assertIn("the best whole k up to 100 is 100", playground.numbers.value)
         # the button sets the largest k offered:
         press(playground.optimal_button)
         self.assertEqual(100, playground.hash_functions.value)
@@ -708,10 +710,8 @@ class FalsePositivePlaygroundTest(unittest.TestCase):
         playground.keys.value = 1
         playground.hash_functions.value = 100
         # the rate as a power of ten, for the k chosen and for the best whole k:
-        self.assertIn(
-            "= <b>about 10<sup>−400</sup></b> for k = 100", playground.numbers.value
-        )
-        self.assertIn("(p = about 10<sup>−400</sup>)", playground.numbers.value)
+        self.assertIn("<td><b>10<sup>−400</sup></b></td>", playground.numbers.value)
+        self.assertIn("<sup>100</sup> ≈ 10<sup>−400</sup>", playground.numbers.value)
         # the chart: its axis as on the slide, no point of the n chosen among the plotted lines:
         figure: Figure = rate_figure(1_000_000, 1, 100, None, "light")
         self.assertEqual(1e-6, figure.axes[0].get_ylim()[0])
@@ -742,12 +742,43 @@ class FalsePositivePlaygroundTest(unittest.TestCase):
             png(figure)
         self.assertEqual([], [str(warning.message) for warning in caught])
         # the rate as a power of ten, for the k chosen and for the best whole k, 100 as well:
-        self.assertIn(
-            "= <b>about 10<sup>−323</sup></b> for k = 100", playground.numbers.value
-        )
-        self.assertIn("(p = about 10<sup>−323</sup>)", playground.numbers.value)
+        self.assertIn("<td><b>10<sup>−323</sup></b></td>", playground.numbers.value)
+        self.assertIn("<sup>100</sup> ≈ 10<sup>−323</sup>", playground.numbers.value)
         # no point of the n chosen:
         self.assertNotIn("n chosen (formula)", plotted(figure))
+
+    def test_derivation_of_the_start_values(self) -> None:
+        """For the start values M = 100 000, n = 10 000 and k = 7 the numbers put the values into the formulas, step
+        by step: k_opt = (100 000 / 10 000) · ln 2 ≈ 10 · 0.6931 ≈ 6.93; p = (1 − e^(−7 · 10 000 / 100 000))^7
+        = (1 − e^(−0.7))^7 ≈ (1 − 0.4966)^7 ≈ 0.5034^7 ≈ 0.00819372; k = 6 gives 0.4512^6 ≈ 0.00843621, so the best
+        whole k is 7.
+
+        Would fail if a step lost its values, the sections or steps came in another order, the exponent 0.7 were
+        not marked as exact, or the best whole k were chosen by another rate.
+        """
+        numbers: str = FalsePositivePlayground().numbers.value
+        # the three sections and their steps, in this order: the optimal k (M over n as a fraction, times ln 2), the
+        # rate for k = 7 (the values put in, the share of 0s, the share of 1s, the rate), and the best whole k:
+        steps: list[str] = [
+            "the optimal number of hash functions",
+            f"<span>{grouped(100_000)}</span><span>{grouped(10_000)}</span>",
+            "10 · 0.6931",
+            "<b>6.93</b>",
+            "the false-positive rate for k = 7",
+            f"(1 − e<sup>−7 · {grouped(10_000)} / {grouped(100_000)}</sup>)<sup>7</sup>",
+            "(1 − e<sup>−0.7</sup>)<sup>7</sup>",
+            "(1 − 0.4966)<sup>7</sup>",
+            "0.5034<sup>7</sup>",
+            "<b>0.00819372</b>",
+            "the best whole k",
+            "0.4512<sup>6</sup> ≈ 0.00843621",
+            "0.5034<sup>7</sup> ≈ 0.00819372",
+            "the lower p wins: the best whole k is 7",
+        ]
+        positions: list[int] = [numbers.index(step) for step in steps]
+        self.assertEqual(sorted(positions), positions)
+        # 7 · 10 000 / 100 000 is exactly 0.7, so that step is an equation:
+        self.assertIn("<td>=</td><td>(1 − e<sup>−0.7</sup>)<sup>7</sup>", numbers)
 
     def test_new_seed_clears_the_measurement(self) -> None:
         """A new seed after a measurement removes the measured numbers and shows the charts without the measured

@@ -435,6 +435,57 @@ class NotebookNumbersTest(unittest.TestCase):
             f"about 80 of the {written(measurement.lookups)} lookups are false positives",
         )
 
+    def test_why_more_keys_mean_fewer_hash_functions(self) -> None:
+        """The notebook derives the optimal k in four steps, and each step holds: (1 - 1/M)^(kn) is about e^(-kn/M);
+        p ≈ (1 - e^(-kn/M))^k, which is the rate of the playground; with q = e^(-kn/M), ln p = -(M/n) · ln q ·
+        ln(1 - q), where ln q · ln(1 - q) is symmetric and largest at q = 1/2; so k_opt = (M/n) · ln 2 ≈ 0.69 · M/n
+        with p_opt = (1/2)^k_opt, which the rate of the best whole k only just exceeds, and twice as many keys halve
+        the optimal k.
+
+        Would fail if the formula of the optimal k changed without the notebook's text, or if the text quoted another
+        formula.
+        """
+        bits: int = 100_000
+        keys: int = 10_000
+        best: float = optimal_k(bits, keys)
+        # step 1: the share of bits still 0 is about e^(-kn/M), here for the start values:
+        self.assertAlmostEqual(
+            (1 - 1 / bits) ** (7 * keys), math.exp(-7 * keys / bits), places=5
+        )
+
+        # step 3: ln p of the playground's rate is -(M/n) · ln q · ln(1 - q), and that product is the same for q and
+        # 1 - q, and largest at q = 1/2:
+        def product(q: float) -> float:
+            """Returns ln q · ln(1 - q)."""
+            return math.log(q) * math.log(1 - q)
+
+        self.assertAlmostEqual(
+            math.log(false_positive_rate(bits, keys, 7)),
+            -(bits / keys) * product(math.exp(-7 * keys / bits)),
+        )
+        for q in (i / 100 for i in range(1, 100)):
+            self.assertAlmostEqual(product(q), product(1 - q))
+            self.assertLessEqual(product(q), product(0.5))
+        # step 4: at the optimal k half of the bits are still 0, p is (1/2)^k_opt there, the rate of the best whole
+        # k, 7, lies less than 1 % above it, and twice as many keys halve k_opt:
+        self.assertAlmostEqual(math.exp(-best * keys / bits), 0.5)
+        p_opt: float = 0.5**best
+        self.assertAlmostEqual((-math.expm1(-best * keys / bits)) ** best / p_opt, 1.0)
+        whole_rate: float = false_positive_rate(bits, keys, best_whole_k(bits, keys))
+        self.assertGreater(whole_rate, p_opt)
+        self.assertLess(whole_rate, 1.01 * p_opt)
+        self.assertAlmostEqual(optimal_k(bits, 2 * keys), best / 2)
+        # the formulas of the four steps as the notebook writes them:
+        self.assert_quoted(
+            r"$$\left(1 - \frac{1}{M}\right)^{kn} = \left(\left(1 - \frac{1}{M}\right)^{M}\right)^{kn/M} "
+            r"\approx e^{-kn/M},$$",
+            r"$$p \approx \left(1 - e^{-kn/M}\right)^{k}.$$",
+            r"$$\ln p = k \cdot \ln(1 - q) = -\frac{M}{n} \cdot \ln q \cdot \ln(1 - q).$$",
+            r"k_\text{opt} = \frac{M}{n} \cdot \ln 2 \approx "
+            + digits(math.log(2), 2)
+            + r" \cdot \frac{M}{n}, \qquad p_\text{opt} = \left(\frac{1}{2}\right)^{k_\text{opt}}.$$",
+        )
+
     def test_lecture_filter_rates(self) -> None:
         """The lecture's filter, M = 42, n = 3 and k = 3, has p = 0.0072; its optimal k is 9.7, k = 10 gives
         p = 0.00120 and k = 9 gives 0.00121, so the best whole k is 10.
