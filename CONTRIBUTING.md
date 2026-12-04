@@ -378,7 +378,8 @@ longer film, or a later second caption, needs a faster runner: the B-tree page (
 after 13.4 s) is such an exception, which passed the shared sound tests in CI (see
 [`docs/changes/040-b-tree`](docs/changes/040-b-tree/DECISION.md)). The external sorting page (6:03, its
 second caption after 10.7 s) is another (see
-[`docs/changes/046-external-sorting`](docs/changes/046-external-sorting/DECISION.md)). The other rules are
+[`docs/changes/046-external-sorting`](docs/changes/046-external-sorting/DECISION.md)), and so is the database buffer
+page (5:43; see [`docs/changes/060-database-buffer`](docs/changes/060-database-buffer/DECISION.md)). The other rules are
 checked by the author and the reviewers.
 
 The words used here: a page plays a *film* from its start to its end. A longer film is cut into
@@ -448,7 +449,7 @@ clip of its own (on the row/column page); these are not the segments of the slid
   ([decision 034](docs/changes/034-narration-voice/DECISION.md); e.g. the clock-scan page,
   `clock-scan.html`). Each caption has a clip (a caption said in segments, as on the row/column page, has
   one per segment), embedded as an MP3 `data:` URL (mono, at a constant 48 or 64 kbit/s; at 48 kbit/s the
-  voice adds about 0.5 MB to the page per minute of speech, 0.4 to 1.9 MB on the eight pages that speak),
+  voice adds about 0.5 MB to the page per minute of speech, 0.4 to 1.9 MB on the nine pages that speak),
   which the page's Content-Security-Policy allows with `media-src data:` (see the note at the end of
   decision 030). Its words light up at the moments the voice says them, so that the subtitles keep the
   voice's pace also with sound off. Sound is off at load, as browsers allow sound only after a click or

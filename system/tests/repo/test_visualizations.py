@@ -100,6 +100,7 @@ if TYPE_CHECKING:
         Browser,
         ConsoleMessage,
         FloatRect,
+        Locator,
         Page,
         Playwright,
         Route,
@@ -133,6 +134,10 @@ STORAGE_HIERARCHY_PAGE: Path = PAGES_DIR / "storage-hierarchy.html"
 # the five at the end (decision 057); it speaks its narration with the same voice as the pages in PAGES_WITH_SOUND
 # (decision 058):
 COMPRESSION_PRESS_PAGE: Path = PAGES_DIR / "compression-press.html"
+# the database buffer: six picture frames, the slots of a buffer, in front of a wall of blocks, the disk; GET runs
+# line by line through the slides' pseudo-code, over a buffer that the page simulates (decision 060); it speaks its
+# narration with the same voice as the pages in PAGES_WITH_SOUND:
+DATABASE_BUFFER_PAGE: Path = PAGES_DIR / "database-buffer.html"
 # the pages that speak their narration (the B-tree page, B_TREE_PAGE, the storage hierarchy page,
 # STORAGE_HIERARCHY_PAGE, the external sorting page, EXTERNAL_SORTING_PAGE, and the compression film,
 # COMPRESSION_PRESS_PAGE, with the same voice, decisions 040, 045, 046 and 058); each must keep its sound button:
@@ -146,6 +151,7 @@ PAGES_WITH_SOUND: frozenset[Path] = frozenset(
         STORAGE_HIERARCHY_PAGE,
         EXTERNAL_SORTING_PAGE,
         COMPRESSION_PRESS_PAGE,
+        DATABASE_BUFFER_PAGE,
     }
 )
 # the pages with sound whose film has parts, with a button (chapter-1, ...) that jumps to the start of each:
@@ -158,6 +164,7 @@ PAGES_WITH_PARTS: frozenset[Path] = frozenset(
         STORAGE_HIERARCHY_PAGE,
         EXTERNAL_SORTING_PAGE,
         COMPRESSION_PRESS_PAGE,
+        DATABASE_BUFFER_PAGE,
     }
 )
 
@@ -9519,6 +9526,209 @@ class CompressionPressRacksTest(unittest.TestCase):
         self.assertEqual([16] * 15, [len(rack) for rack in racks])
         self.assertEqual(self.SLIDE_CITIES, names[:12])
         self.assertEqual(set(self.SLIDE_CITIES), set(names))
+
+
+class BufferStop(NamedTuple):
+    """What the database buffer page shows at a stop of Next: the caption, the six slots as the page notes them on its
+    picture (``data-frames``, e.g. ``P7:AB|P12*:|-|-|-|-``: per slot the page, a star if it was modified, and the
+    processes that hold a fix on it; ``-`` for a free slot), and the buffer's totals so far.
+    """
+
+    caption: str
+    frames: list[str]
+    gets: int
+    hits: int
+    misses: int
+    reads: int
+    writes: int
+
+    @property
+    def totals(self) -> tuple[int, int, int, int, int]:
+        """Returns the totals: GETs, hits, misses, disk reads and disk writes."""
+        return (self.gets, self.hits, self.misses, self.reads, self.writes)
+
+
+@unittest.skipUnless(PLAYWRIGHT_AVAILABLE, SKIP_REASON)
+class DatabaseBufferPageTest(_PageTestCase):
+    """Checks what is particular to the database buffer page: the buffer it simulates, as its picture notes it."""
+
+    PAGE: Path | None = DATABASE_BUFFER_PAGE
+    # the stops of Next from the start of the film to its end, read once for all tests of the class:
+    stops: list[BufferStop]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Opens the page once and reads what it shows at every stop of Next."""
+        super().setUpClass()
+        opened: OpenedPage = cls.open_page_in(
+            cls.browser, cls.addClassCleanup, DATABASE_BUFFER_PAGE
+        )
+        page: Page = opened.page
+        stage = page.get_by_test_id("stage")
+        narration = page.get_by_test_id("narration")
+        cls.stops = []
+        for _ in range(MAX_NEXT_CLICKS):
+            page.get_by_test_id("next").click()
+            if narration.get_attribute("data-stop-type") == "end":
+                break
+            cls.stops.append(cls.read_stop(page, stage))
+        cls.stops.append(cls.read_stop(page, stage))
+        if opened.errors or opened.outside_requests:
+            raise AssertionError(f"{opened.errors} {opened.outside_requests}")
+
+    @staticmethod
+    def read_stop(page: Page, stage: Locator) -> BufferStop:
+        """Reads what the page shows now.
+
+        @param page: the opened page
+        @param stage: its picture, which carries the state
+        @return: the caption, the slots and the totals
+        """
+
+        def number(name: str) -> int:
+            """Returns a total as the picture notes it (-1 if it is missing)."""
+            return int(stage.get_attribute(f"data-{name}") or "-1")
+
+        return BufferStop(
+            caption=page.get_by_test_id("nar-text").inner_text(),
+            frames=(stage.get_attribute("data-frames") or "").split("|"),
+            gets=number("gets"),
+            hits=number("hits"),
+            misses=number("misses"),
+            reads=number("reads"),
+            writes=number("writes"),
+        )
+
+    @staticmethod
+    def pages_in(stop: BufferStop) -> set[str]:
+        """Returns the pages in the buffer at a stop, e.g. {"P7", "P12"}.
+
+        @param stop: a stop of Next
+        @return: the names of the pages in its slots
+        """
+        return {
+            frame.split(":")[0].rstrip("*") for frame in stop.frames if frame != "-"
+        }
+
+    def stop_saying(self, text: str) -> BufferStop:
+        """Returns the one stop whose caption contains the text.
+
+        @param text: part of a caption
+        @return: the stop with that caption
+        """
+        found: list[BufferStop] = [s for s in self.stops if text in s.caption]
+        self.assertEqual(1, len(found), text)
+        return found[0]
+
+    def test_the_buffer_has_six_slots_and_starts_empty(self) -> None:
+        """Every stop shows six slots; at the first one, all are free and nothing is counted."""
+        for stop in self.stops:
+            self.assertEqual(6, len(stop.frames), stop.caption)
+        first: BufferStop = self.stops[0]
+        self.assertEqual(["-"] * 6, first.frames)
+        self.assertEqual((0, 0, 0, 0, 0), first.totals)
+
+    def test_a_second_get_of_the_same_page_adds_a_fix_and_reads_nothing(self) -> None:
+        """Process B asks for the page that process A holds: a hit, a second fix on it, and no further disk read."""
+        stop: BufferStop = self.stop_saying("2 fixes hold it now")
+        self.assertEqual(["P7:AB", "-", "-", "-", "-", "-"], stop.frames)
+        self.assertEqual((2, 1, 1, 1, 0), stop.totals)
+
+    def test_only_the_modified_page_is_written_back(self) -> None:
+        """Nothing is written to disk until the modified page P12 is flushed; the flush is the one write of the film,
+        and after it P12 is in its slot once more, clean again, before it leaves."""
+        self.assertIn(
+            "P12*:", self.stop_saying("its block on disk is out of date").frames
+        )
+        flush: int = self.stops.index(self.stop_saying("First write P12 back to disk"))
+        for stop in self.stops[:flush]:
+            self.assertEqual(0, stop.writes, stop.caption)
+        self.assertIn("P12:", self.stops[flush].frames)
+        for stop in self.stops[flush:]:
+            self.assertEqual(1, stop.writes, stop.caption)
+            self.assertNotIn("P12*:", stop.frames, stop.caption)
+        # the clean page P3 left before, without a write:
+        self.assertNotIn(
+            "P3", self.pages_in(self.stop_saying("P3 is dropped from the buffer"))
+        )
+
+    def test_a_fixed_page_stays_in_the_buffer(self) -> None:
+        """P21, which process B keeps fixed for its scan, is in its slot at every stop from its GET to the end, though
+        it is used least recently for most of the film."""
+        from_stop: int = self.stops.index(self.stop_saying("keeps it fixed")) + 1
+        for stop in self.stops[from_stop:]:
+            self.assertIn("P21:B", stop.frames, stop.caption)
+
+    def test_get_waits_while_every_page_is_fixed(self) -> None:
+        """Where the film says that nothing can be evicted, every slot holds a page with a fix on it; the page asked
+        for comes in only after a process has let go of one."""
+        blocked: BufferStop = self.stop_saying("Nothing can be evicted")
+        for frame in blocked.frames:
+            self.assertRegex(frame, r"^P\d+\*?:[AB]+$")
+        self.assertNotIn("P70", self.pages_in(blocked))
+        self.assertIn("P30:B", blocked.frames)
+        end: BufferStop = self.stops[-1]
+        self.assertIn("P70:A", end.frames)
+        self.assertNotIn("P30", self.pages_in(end))
+
+    def test_the_totals_at_the_end_add_up(self) -> None:
+        """At the end: 15 GETs, of which 6 hits and 9 misses, a disk read per miss, and the one disk write; the
+        header shows the same numbers."""
+        end: BufferStop = self.stops[-1]
+        self.assertEqual((15, 6, 9, 9, 1), end.totals)
+        self.assertEqual(end.gets, end.hits + end.misses)
+        self.assertEqual(end.misses, end.reads)
+        opened: OpenedPage = self.open_page(DATABASE_BUFFER_PAGE)
+        page: Page = opened.page
+        page.get_by_test_id("scrub").fill("1000")
+        for name, value in zip(
+            ("gets", "hits", "misses", "reads", "writes"), end.totals
+        ):
+            expect(page.get_by_test_id(name)).to_have_text(str(value))
+        self.assert_no_errors(opened)
+
+    def test_no_total_ever_goes_down(self) -> None:
+        """From stop to stop, no total of the buffer goes down."""
+        for before, after in zip(self.stops, self.stops[1:]):
+            for was, now in zip(before.totals, after.totals):
+                self.assertLessEqual(was, now, after.caption)
+
+    def test_a_part_button_opens_its_part(self) -> None:
+        """``q=4`` opens the film where part 4 begins, in the step that evicts a clean page, with the full buffer of
+        part 3; the fourth part button is the current one."""
+        opened: OpenedPage = self.open_page(DATABASE_BUFFER_PAGE, query="?q=4&paused")
+        page: Page = opened.page
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            "05/08 · Evicting a clean page"
+        )
+        expect(page.get_by_test_id("chapter-4")).to_have_attribute(
+            "aria-current", "true"
+        )
+        expect(page.get_by_test_id("stage")).to_have_attribute(
+            "data-frames", "P7:|P3:|P12*:|P21:B|P30:|P44:"
+        )
+        self.assert_no_errors(opened)
+
+    def test_the_end_card_names_the_voice_and_the_sound_hint_gives_way_to_it(
+        self,
+    ) -> None:
+        """At the end, the card shows in full, its last line names ExplainDB and the synthetic voice, and the hint
+        "Switch on audio (M)", which the card would cover on a narrow window, has faded out.
+        """
+        opened: OpenedPage = self.open_page(DATABASE_BUFFER_PAGE)
+        page: Page = opened.page
+        hint = page.get_by_test_id("sound-hint")
+        expect(hint).to_have_css("opacity", "1")
+        page.get_by_test_id("scrub").fill("1000")
+        expect(page.get_by_test_id("legend")).to_have_css("opacity", "1")
+        expect(hint).to_have_css("opacity", "0")
+        expect(page.get_by_test_id("credit")).to_contain_text(
+            "The voice is synthetic: Ming-3.0 TTS, voice UK_George."
+        )
+        expect(page.get_by_test_id("credit-link")).to_have_attribute(
+            "href", "https://github.com/explaindb/explaindb"
+        )
+        self.assert_no_errors(opened)
 
 
 @unittest.skipUnless(PLAYWRIGHT_AVAILABLE, SKIP_REASON)

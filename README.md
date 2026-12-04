@@ -189,6 +189,19 @@ pump either: 5 s. Signs over the press, the bridge and the pump station show the
 a table at the end sets the five ways side by side (in 3D, with three.js; a synthetic voice speaks the narration once
 the sound is switched on).
 
+### [database-buffer](https://htmlpreview.github.io/?https://github.com/explaindb/explaindb/blob/main/visualizations/database-buffer.html)
+
+[<img src="docs/images/visualizations/database-buffer.jpg" width="480" alt="Six wooden picture frames, each with a page fixed by a red clip, in front of a wall of blocks; beside them the pseudo-code of GET">](https://htmlpreview.github.io/?https://github.com/explaindb/explaindb/blob/main/visualizations/database-buffer.html)
+
+How a database buffer works, along the slides' pseudo-code of GET: the disk is a wall of thousands of blocks, main
+memory a small platform in front of it with six picture frames, the slots of the buffer. A miss copies a block across
+the gap into a frame, a hit finds the page there. A fix is a red clip turned across the page, one per GET, with the
+letter of the process that holds it: the page cannot be taken out of its frame. A page changed in memory turns amber
+and is written back to its block before it may leave; a clean one is just dropped. When every page is fixed, GET has
+to wait. The page simulates the buffer (the least recently used page that is not fixed goes) and shows that
+simulation; labels under the frames show for how many GETs each page has not been used, and the header counts hits, misses, disk reads and disk
+writes (in 3D, with three.js; a synthetic voice speaks the narration once the sound is switched on).
+
 ## Notebooks
 
 The notebooks are grouped by the chapters of the [tutorial](docs/tutorial/README.md), which explains each
@@ -323,10 +336,10 @@ Copyright (C) 2026 Prof. Dr. Jens Dittrich, Saarland University.
 
 The pages `visualizations/row-or-column.html`, `visualizations/call-through-dbms.html`,
 `visualizations/clock-scan.html`, `visualizations/yannakakis.html`, `visualizations/b-tree.html`,
-`visualizations/storage-hierarchy.html`, `visualizations/external-sorting.html` and
-`visualizations/compression-press.html` also embed third-party code and fonts under their own licenses: three.js (MIT
-License) and the fonts Archivo and JetBrains Mono (SIL Open Font License 1.1). Each page gives their copyright and
-license notices. All eight pages also embed a synthetic voice, spoken with the model Ming-3.0-tts (MIT License, voice
+`visualizations/storage-hierarchy.html`, `visualizations/external-sorting.html`,
+`visualizations/compression-press.html` and `visualizations/database-buffer.html` also embed third-party code and
+fonts under their own licenses: three.js (MIT License) and the fonts Archivo and JetBrains Mono (SIL Open Font License
+1.1). Each page gives their copyright and license notices. All nine pages also embed a synthetic voice, spoken with the model Ming-3.0-tts (MIT License, voice
 UK_George); each page names it.
 `visualizations/storage-hierarchy.html` also embeds map data from Natural Earth (public domain).
 
