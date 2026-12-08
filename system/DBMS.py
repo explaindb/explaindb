@@ -62,9 +62,9 @@ class PyDBMS(DBMS):
     def _get_next_prepared_query_id(self) -> int:
         """Get the next prepared query id"""
 
-        ret: int = self.prepared_queries_counter
+        next_prepared_query_id: int = self.prepared_queries_counter
         self.prepared_queries_counter += 1
-        return ret
+        return next_prepared_query_id
 
     @deprecation.deprecated(details="Use the prepare_query function instead!")
     def execute_unprepared_query(
