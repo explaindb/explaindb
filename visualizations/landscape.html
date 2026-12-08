@@ -19091,9 +19091,15 @@ void main() {
      * Takes the place out of the address once the reader leaves it, so that a reload does not jump back there.
      * @param {number} [k] the stop the flight goes to now (its own place stays in the address); -1: none
      */
+    /**
+     * @returns {string} the page's own address in full, without a place. Written in full wherever the address is
+     *     set: a relative one is read against a <base> element, which a preview service (htmlpreview.github.io) puts
+     *     into the pages it shows, and the browser refuses an address at another site
+     */
+    const ownAddress = () => location.href.split('#')[0];
     const forgetPlace = (k = -1) => {
       if (!PAGE || !location.hash || k === placeInAddress()) return;
-      try { history.replaceState(null, '', `${location.pathname}${location.search}`); } catch (_) { /* the address stays as it is */ }
+      try { history.replaceState(null, '', ownAddress()); } catch (_) { /* the address stays as it is */ }
     };
     /**
      * Draws the picture of a time (seconds). Null until the scene is built and the GPU is ready (see setPicture);
@@ -19558,6 +19564,7 @@ void main() {
     // Back or Esc returns to it). In the page it opens as its own page in the same tab: before leaving, the place
     // goes into the address (#clock), so that the browser's Back returns to this place
     let openFilm = null, wasPlaying = false;
+    let filmEntry = false; // whether the open film has an entry of its own in the browser's history
     /**
      * Lays the film of stop k over the landscape, in a frame under a bar with the way back. The place goes into the
      * address as a new entry of the history, so that the browser's Back also closes the film, and a reload opens the
@@ -19566,14 +19573,18 @@ void main() {
     const showFilm = (k) => {
       if (openFilm) return;
       wasPlaying = playing; setPlaying(false);
-      const film = document.createElement('iframe'); film.src = filmUrl(k); film.title = STOPS[k].name; film.dataset.testid = 'film';
+      // (under a <base> element the film's page is named in full too, beside this page and not beside the base)
+      const film = document.createElement('iframe'); film.src = document.querySelector('base') ? new URL(filmUrl(k), location.href).href : filmUrl(k); film.title = STOPS[k].name; film.dataset.testid = 'film';
       film.allow = 'fullscreen; autoplay'; film.setAttribute('allowfullscreen', '');
       film.addEventListener('load', () => { // Esc inside the film returns as well (same origin)
-        try { film.contentWindow.addEventListener('keydown', (e) => { if (e.key === 'Escape') history.back(); }); } catch (_) { /* not ours: the Back button stays */ }
+        try { film.contentWindow.addEventListener('keydown', (e) => { if (e.key === 'Escape') leaveFilm(); }); } catch (_) { /* not ours: the Back button stays */ }
       });
       $('filmName').textContent = STOPS[k].name; $('filmLayer').appendChild(film); $('filmLayer').hidden = false; openFilm = film;
       // (the page's own address with the place, not a bare '#place': a preview service may give the page a <base>)
-      history.pushState({ film: STOPS[k].id }, '', PAGE ? `${location.pathname}${location.search}#${STOPS[k].id}` : `#film=${STOPS[k].id}`);
+      // the film gets an entry of its own in the history, so that the browser's Back closes it too; should the browser
+      // refuse the entry, the film still opens, and leaveFilm() closes it without going back
+      try { history.pushState({ film: STOPS[k].id }, '', PAGE ? `${ownAddress()}#${STOPS[k].id}` : `#film=${STOPS[k].id}`); filmEntry = true; }
+      catch (_) { filmEntry = false; }
       $('back').focus();
     };
     /** Takes the film away again (it stops with its frame); the landscape is where it was. */
@@ -19581,6 +19592,15 @@ void main() {
       if (!openFilm) return;
       openFilm.remove(); openFilm = null; $('filmLayer').hidden = true; watch.focus();
       if (wasPlaying && !PAGE) setPlaying(true); // (the page stays paused at the place)
+    };
+    /**
+     * The way back from a film by the bar's button or Esc: takes the film away first (whatever the film's own page
+     * has added to the history in its frame goes with the frame), then goes back over the film's entry, if it has one.
+     */
+    const leaveFilm = () => {
+      const entry = filmEntry; filmEntry = false;
+      hideFilm();
+      if (entry) history.back();
     };
     // a place put into the address of the open page (a link to landscape.html#press, or by hand) goes there
     if (PAGE) addEventListener('hashchange', () => { const k = placeInAddress(); if (k >= 0) visit(k); });
@@ -19592,9 +19612,9 @@ void main() {
       if (PAGE && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button)) return;
       e.preventDefault(); showFilm(shown);
     });
-    $('back').addEventListener('click', () => history.back());
+    $('back').addEventListener('click', leaveFilm);
     addEventListener('popstate', hideFilm);
-    addEventListener('keydown', (e) => { if (e.key === 'Escape' && openFilm) history.back(); });
+    addEventListener('keydown', (e) => { if (e.key === 'Escape' && openFilm) leaveFilm(); });
     toc.hidden = false;
     // ---- where the flight starts: at the first review clip, else at the place the address names (a link to a place,
     // or the way back from its film: landscape.html#clock), else in the page at ?t=<seconds>, else at the start

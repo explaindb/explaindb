@@ -10211,6 +10211,42 @@ class LandscapePageTest(_PageTestCase):
         page.wait_for_url(f"**/{LANDSCAPE_PAGE.name}")
         self.assert_no_errors(opened)
 
+    def test_back_from_a_film_stays_on_the_landscape_under_a_base_address(self) -> None:
+        """Also in a page whose links are read against another address (a ``<base>`` element, as a preview service
+        such as htmlpreview.github.io puts into the pages it shows), the film of a place opens over the landscape with
+        the place in the page's own address, and "Back to the landscape" closes the film and stays on the landscape.
+
+        Fails if the place is written into the address relative to the base (the browser refuses an address of another
+        site, the film then has no entry of its own in the history, and Back leaves the landscape for the page the
+        reader came from; reported on htmlpreview.github.io).
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        layer = page.get_by_test_id("film-layer")
+        expect(page.get_by_test_id("scrub")).to_be_enabled()
+
+        # as on a preview service: the page's links are read against the address of another site
+        page.evaluate("""() => {
+                const base = document.createElement("base");
+                base.href = "https://raw.githubusercontent.com/explaindb/explaindb/main/visualizations/";
+                document.head.prepend(base);
+            }""")
+
+        # the film of the clock opens, and the page's own address names the place:
+        page.get_by_test_id(f"toc-{self.CLOCK}").click()
+        page.get_by_test_id("watch").click()
+        expect(layer).to_be_visible()
+        page.wait_for_url(f"**/{LANDSCAPE_PAGE.name}#clock")
+
+        # Back closes the film; the page is still the landscape, at the clock:
+        page.get_by_test_id("back").click()
+        expect(layer).to_be_hidden()
+        page.wait_for_url(f"**/{LANDSCAPE_PAGE.name}")
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.CLOCK)
+        )
+        self.assert_no_errors(opened)
+
     def test_a_film_opened_from_the_picture_leaves_the_flight_where_it_is(
         self,
     ) -> None:
