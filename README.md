@@ -202,6 +202,19 @@ to wait. The page simulates the buffer (the least recently used page that is not
 simulation; labels under the frames show for how many GETs each page has not been used, and the header counts hits, misses, disk reads and disk
 writes (in 3D, with three.js; a synthetic voice speaks the narration once the sound is switched on).
 
+### [landscape](https://htmlpreview.github.io/?https://github.com/explaindb/explaindb/blob/main/visualizations/landscape.html)
+
+[<img src="docs/images/visualizations/landscape.jpg" width="480" alt="The whole landscape from afar: three wooded hills cut open at the front, each with a website on its summit and houses on its slope; under the middle one a great brick hall and a lift shaft down through the strata">](https://htmlpreview.github.io/?https://github.com/explaindb/explaindb/blob/main/visualizations/landscape.html)
+
+All visualizations in one world, as a table of contents: a flight over a hillside with the website on its summit,
+the app below it and the DBMS house further down, then through a great hall beside the house with the house's three
+floors (queries, store, data store) and down the lift shaft to main memory. Every other page has its place there,
+built from that page's own parts: the clock, the Yannakakis join tree as a relief, the index warehouse, external merge
+sort, the press at the canal, the buffer's frames; Row or Column runs in a small cinema. A list names the places; a
+click on a place, or the button "Watch the film", lays its page over the landscape, and "Back to the landscape"
+returns to the same place (in 3D, with three.js; a synthetic voice speaks the narration once the sound is switched
+on).
+
 ## Notebooks
 
 The notebooks are grouped by the chapters of the [tutorial](docs/tutorial/README.md), which explains each
@@ -341,6 +354,9 @@ The pages `visualizations/row-or-column.html`, `visualizations/call-through-dbms
 fonts under their own licenses: three.js (MIT License) and the fonts Archivo and JetBrains Mono (SIL Open Font License
 1.1). Each page gives their copyright and license notices. All nine pages also embed a synthetic voice, spoken with the model Ming-3.0-tts (MIT License, voice
 UK_George); each page names it.
+`visualizations/landscape.html` embeds three.js, the two fonts and the same synthetic voice as well, which it names
+too, and code of the other pages' scenes. It also embeds a short silent film clip of a lecture (the lecturer at the
+blackboard).
 `visualizations/storage-hierarchy.html` also embeds map data from Natural Earth (public domain).
 
 ## Contributors

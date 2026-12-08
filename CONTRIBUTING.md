@@ -304,7 +304,7 @@ to the console, if a control does not work, or if the page requests anything but
 The CI job `visualization_test` runs them in every merge request that changes a page, the test, the
 modules it imports for the B-tree and the external sorting pages (`system/tests/repo/b_tree_page_trees.py`,
 `system/tests/repo/external_sorting_page_data.py`), `.gitlab-ci.yml`, `pyproject.toml` or `uv.lock`.
-It runs in four jobs, each on its share of the pages (the pages with sound, whose tests take longest,
+It runs in five jobs, each on its share of the pages (the pages with sound, whose tests take longest,
 are spread evenly over the jobs first; see
 [`docs/changes/047-split-visualization-test`](docs/changes/047-split-visualization-test/DECISION.md)).
 A new page, with or without sound, is assigned to a job without a change to the CI configuration.
@@ -449,7 +449,7 @@ clip of its own (on the row/column page); these are not the segments of the slid
   ([decision 034](docs/changes/034-narration-voice/DECISION.md); e.g. the clock-scan page,
   `clock-scan.html`). Each caption has a clip (a caption said in segments, as on the row/column page, has
   one per segment), embedded as an MP3 `data:` URL (mono, at a constant 48 or 64 kbit/s; at 48 kbit/s the
-  voice adds about 0.5 MB to the page per minute of speech, 0.4 to 1.9 MB on the nine pages that speak),
+  voice adds about 0.5 MB to the page per minute of speech, 0.4 to 1.9 MB on the ten pages that speak),
   which the page's Content-Security-Policy allows with `media-src data:` (see the note at the end of
   decision 030). Its words light up at the moments the voice says them, so that the subtitles keep the
   voice's pace also with sound off. Sound is off at load, as browsers allow sound only after a click or

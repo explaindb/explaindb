@@ -138,9 +138,13 @@ COMPRESSION_PRESS_PAGE: Path = PAGES_DIR / "compression-press.html"
 # line by line through the slides' pseudo-code, over a buffer that the page simulates (decision 060); it speaks its
 # narration with the same voice as the pages in PAGES_WITH_SOUND:
 DATABASE_BUFFER_PAGE: Path = PAGES_DIR / "database-buffer.html"
+# the landscape: a flight through one world with a place for every other page, the table of contents of the pages; it
+# has no voice:
+LANDSCAPE_PAGE: Path = PAGES_DIR / "landscape.html"
 # the pages that speak their narration (the B-tree page, B_TREE_PAGE, the storage hierarchy page,
 # STORAGE_HIERARCHY_PAGE, the external sorting page, EXTERNAL_SORTING_PAGE, and the compression film,
-# COMPRESSION_PRESS_PAGE, with the same voice, decisions 040, 045, 046 and 058); each must keep its sound button:
+# COMPRESSION_PRESS_PAGE, with the same voice, decisions 040, 045, 046 and 058; so does the landscape, LANDSCAPE_PAGE);
+# each must keep its sound button:
 PAGES_WITH_SOUND: frozenset[Path] = frozenset(
     {
         CLOCK_SCAN_PAGE,
@@ -152,6 +156,7 @@ PAGES_WITH_SOUND: frozenset[Path] = frozenset(
         EXTERNAL_SORTING_PAGE,
         COMPRESSION_PRESS_PAGE,
         DATABASE_BUFFER_PAGE,
+        LANDSCAPE_PAGE,
     }
 )
 # the pages with sound whose film has parts, with a button (chapter-1, ...) that jumps to the start of each:
@@ -184,7 +189,7 @@ FILM_TIMEOUT: int = 15_000
 JOB_VARIABLE: str = "VISUALIZATION_JOB"
 # the `parallel` of the CI job visualization_test in .gitlab-ci.yml, which system/tests/repo/test_ci_config.py checks
 # against it:
-CI_JOBS: int = 4
+CI_JOBS: int = 5
 
 
 def job_of_this_run() -> tuple[int, int]:
@@ -9890,6 +9895,534 @@ class ValidationPageTest(_PageTestCase):
             {"begin", "validate", "morph", "abort", "end"}, set(stop_types)
         )
         self.assert_no_errors(self.opened)
+
+
+@unittest.skipUnless(PLAYWRIGHT_AVAILABLE, SKIP_REASON)
+class LandscapePageTest(_PageTestCase):
+    """Checks the landscape page as the table of contents of the other pages: its header, its list of places, the
+    link to the film of each place, a place in the address, the way to the end card, the line that names its voice,
+    and that what it shows depends on the playback time only.
+
+    The flight has 16 stops. The camera holds at a stop (HOLDS: 2.5 s, or longer where the voice needs longer to say
+    the stop's caption) and takes MOVE seconds to the next; a line of the list and Next go to the end of a hold, where
+    the stop's caption has been said in full. The tests here run with sound off.
+    """
+
+    PAGE: Path | None = LANDSCAPE_PAGE
+
+    # the names of the 16 stops, as the header shows them; the first and the last show the whole landscape:
+    PLACES: list[str] = [
+        "The landscape",
+        "The website",
+        "The app",
+        "The DBMS house",
+        "The DBMS house · validation",
+        "The great hall",
+        "Queries · the clock",
+        "Queries · Yannakakis algorithm",
+        "Store · the index warehouse",
+        "External merge sort",
+        "Data store · row or column",
+        "Data store · the press",
+        "The shaft",
+        "The shaft · main memory",
+        "Main memory · the buffer",
+        "The landscape",
+    ]
+    # the stops without a film (counted from 0): the landscape at the start and at the end, the website and the great
+    # hall:
+    WITHOUT_FILM: frozenset[int] = frozenset({0, 1, 5, 15})
+    # the stop of the clock, which the address names as #clock:
+    CLOCK: int = 6
+    # the shaft and its second view, which has no line of its own in the list:
+    SHAFT: int = 12
+    SECOND_VIEW_OF_SHAFT: int = 13
+    # the seconds the camera holds at each stop, those it takes from one stop to the next, and the length of the
+    # flight (to the millisecond, as the page counts):
+    HOLDS: list[float] = [
+        3.2,
+        2.5,
+        2.5,
+        2.5,
+        4.4,
+        2.5,
+        2.5,
+        2.5,
+        2.5,
+        2.5,
+        2.5,
+        2.5,
+        2.5,
+        4.2,
+        2.8,
+        2.5,
+    ]
+    MOVE: float = 4.5
+    DURATION: float = round(sum(HOLDS) + (len(PLACES) - 1) * MOVE, 3)
+    # the scene needs up to about 10 s in a headless browser until its picture is drawn (data-ready of the stage):
+    READY_TIMEOUT: int = 4 * FILM_TIMEOUT
+    # a page that played would have moved on by then: on its own, a page starts playing 0.8 s after it has loaded (ms):
+    WOULD_HAVE_STARTED: int = 1_200
+
+    def header_at(self, stop: int) -> str:
+        """Returns what the header shows of a stop: its number among the 16 stops and its name.
+
+        @param stop: the stop, counted from 0
+        @return: e.g. ``07/16 · Queries · the clock`` for stop 6
+        """
+        return f"{stop + 1:02d}/{len(self.PLACES)} · {self.PLACES[stop]}"
+
+    def arrives_at(self, stop: int) -> float:
+        """Returns when the flight arrives at a stop: after the holds of the stops before it and the moves to it.
+
+        @param stop: the stop, counted from 0
+        @return: the seconds from the start of the flight, to the millisecond
+        """
+        return round(sum(self.HOLDS[:stop]) + stop * self.MOVE, 3)
+
+    def slider_at(self, stop: int) -> str:
+        """Returns the slider's value (0 to 1000) at the end of the hold of a stop.
+
+        @param stop: the stop, counted from 0
+        @return: the value as the slider gives it, a whole number as text
+        """
+        seconds: float = min(
+            self.DURATION, round(self.arrives_at(stop) + self.HOLDS[stop], 3)
+        )
+        return str(math.floor(seconds / self.DURATION * 1000 + 0.5))
+
+    def marked_lines(self, page: Page) -> list[int]:
+        """Returns the lines of the list that are marked as the current place (``aria-current``).
+
+        @param page: the opened page
+        @return: the numbers k of the marked lines ``toc-k``, in their order
+        """
+        return [
+            line
+            for line in range(len(self.PLACES))
+            if page.get_by_test_id(f"toc-{line}").get_attribute("aria-current")
+            == "true"
+        ]
+
+    def test_the_header_names_the_page_and_the_first_stop_at_the_start(self) -> None:
+        """At the start, the header reads "ExplainDB · The landscape · 01/16 · The landscape", and the first line of
+        the list is the marked one.
+
+        Fails if the header loses the name of the project or of the page, or if the page does not open at stop 1.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+
+        # the header begins with the project, then names the page and the step:
+        expect(page.get_by_test_id("step")).to_have_text(
+            f"ExplainDB · The landscape · {self.header_at(0)}"
+        )
+        expect(page.get_by_test_id("step-name")).to_have_text("01/16 · The landscape")
+
+        # the list shows, with the first place marked:
+        expect(page.get_by_test_id("toc")).to_be_visible()
+        self.assertEqual([0], self.marked_lines(page))
+        self.assert_no_errors(opened)
+
+    def test_a_click_on_a_line_of_the_list_pauses_the_film_at_that_place(self) -> None:
+        """A click on the line of the clock, while the film plays, pauses it at the stop of the clock: the header names
+        the stop, the slider stands at the end of its hold, and its line is the only marked one.
+
+        Fails if a line jumps to another stop, lets the film play on, or leaves the line of the place before marked.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        play = page.get_by_test_id("play")
+
+        # the film plays:
+        play.click()
+        expect(play).to_have_attribute("data-state", "playing")
+
+        # a click on the line of the clock pauses it at that stop:
+        page.get_by_test_id(f"toc-{self.CLOCK}").click()
+        expect(play).to_have_attribute("data-state", "paused")
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.CLOCK)
+        )
+        expect(page.get_by_test_id("scrub")).to_have_value(self.slider_at(self.CLOCK))
+        self.assertEqual([self.CLOCK], self.marked_lines(page))
+
+        # a click on another line marks that one instead:
+        page.get_by_test_id(f"toc-{self.SHAFT}").click()
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.SHAFT)
+        )
+        self.assertEqual([self.SHAFT], self.marked_lines(page))
+        self.assert_no_errors(opened)
+
+    def test_the_second_view_of_the_shaft_keeps_the_line_of_the_shaft_marked(
+        self,
+    ) -> None:
+        """The second view of the shaft, "The shaft · main memory", has no line in the list; while the film is at that
+        stop, the line of "The shaft" stays the marked one.
+
+        Fails if the second view gets a line of its own (its film would be listed twice) or if no line is marked there.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+
+        # every stop has a line that shows, but the second view of the shaft:
+        for stop in range(len(self.PLACES)):
+            line = page.get_by_test_id(f"toc-{stop}")
+            if stop == self.SECOND_VIEW_OF_SHAFT:
+                expect(line).to_be_hidden()
+            else:
+                expect(line).to_be_visible()
+
+        # from the shaft, Next leads to its second view, where the line of the shaft is still the marked one:
+        page.get_by_test_id(f"toc-{self.SHAFT}").click()
+        page.get_by_test_id("next").click()
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.SECOND_VIEW_OF_SHAFT)
+        )
+        self.assertEqual([self.SHAFT], self.marked_lines(page))
+        self.assert_no_errors(opened)
+
+    def test_every_other_page_is_linked_from_exactly_one_line_of_the_list(
+        self,
+    ) -> None:
+        """Line by line, the film link shows for the places with a film and leads to a page next to this one; together
+        the lines link every other page in visualizations/ exactly once. The places without a film (the landscape at
+        the start and the end, the website, the great hall) show no film link.
+
+        Fails if a new page has no place in the landscape, if a place links a page that does not exist or that another
+        line links already, or if the link of the place before stays on at a place without a film.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        watch = page.get_by_test_id("watch")
+        # the file name of the page that each line links:
+        linked: dict[int, str] = {}
+
+        # at the start, the page shows the whole landscape, which has no film:
+        expect(watch).to_be_hidden()
+
+        # a click on each line goes to its stop; there the link shows if the place has a film:
+        for stop in range(len(self.PLACES)):
+            if stop == self.SECOND_VIEW_OF_SHAFT:
+                continue
+            with self.subTest(place=self.PLACES[stop]):
+                page.get_by_test_id(f"toc-{stop}").click()
+                expect(page.get_by_test_id("step-name")).to_have_text(
+                    self.header_at(stop)
+                )
+                if stop in self.WITHOUT_FILM:
+                    expect(watch).to_be_hidden()
+                    continue
+                # a real link, which the browser can also open in a new tab:
+                expect(watch).to_be_visible()
+                expect(watch).to_have_role("link")
+                linked[stop] = (watch.get_attribute("href") or "").rsplit("/", 1)[-1]
+
+        # the second view of the shaft, reached with Next, links the film of the shaft:
+        page.get_by_test_id(f"toc-{self.SHAFT}").click()
+        page.get_by_test_id("next").click()
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.SECOND_VIEW_OF_SHAFT)
+        )
+        expect(watch).to_have_attribute("href", linked[self.SHAFT])
+
+        # the lines link all other pages, each of them once:
+        others: list[str] = sorted(
+            path.name for path in self.all_pages() if path != LANDSCAPE_PAGE
+        )
+        self.assertEqual(others, sorted(linked.values()))
+        self.assert_no_errors(opened)
+
+    def test_a_place_in_the_address_opens_the_page_paused_at_that_place(self) -> None:
+        """Opened as ``landscape.html#clock``, the page stays paused at the stop "Queries · the clock", also in a
+        browser in which it would start playing on its own, with its line marked and its film link to clock-scan.html.
+
+        Fails if a link to a place opens the page elsewhere, or if the page starts playing there.
+        """
+        opened: OpenedPage = self.open_page(
+            LANDSCAPE_PAGE, reduced_motion=False, query="#clock"
+        )
+        page: Page = opened.page
+
+        # the page shows the stop of the clock, at the end of its hold:
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.CLOCK)
+        )
+        expect(page.get_by_test_id("scrub")).to_have_value(self.slider_at(self.CLOCK))
+        self.assertEqual([self.CLOCK], self.marked_lines(page))
+        expect(page.get_by_test_id("watch")).to_have_attribute(
+            "href", CLOCK_SCAN_PAGE.name
+        )
+
+        # it does not start playing on its own, also not once the scene is built (while the script builds the scene, a
+        # pending start could not run; so wait for the picture first, then for as long as a start takes):
+        expect(page.get_by_test_id("stage")).to_have_attribute(
+            "data-ready", "true", timeout=self.READY_TIMEOUT
+        )
+        page.wait_for_timeout(self.WOULD_HAVE_STARTED)
+        expect(page.get_by_test_id("play")).to_have_attribute("data-state", "paused")
+        expect(page.get_by_test_id("scrub")).to_have_value(self.slider_at(self.CLOCK))
+        self.assert_no_errors(opened)
+
+    def test_the_film_of_a_place_lies_over_the_landscape_until_back(self) -> None:
+        """A click on the film link of a place lays the film's page over the landscape, in a frame under a bar that
+        names the place; the place is then in the address. The bar's button "Back to the landscape" takes the film
+        away again: the landscape is still paused at that place. Moving on takes the place out of the address.
+
+        Fails if the film link leaves the landscape instead, if the frame shows another page, if Back does not close
+        the film or loses the place, or if the place stays in the address after the reader has left it (a reload
+        would jump back).
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        name = page.get_by_test_id("step-name")
+        layer = page.get_by_test_id("film-layer")
+
+        # at the start, no film lies over the landscape:
+        expect(layer).to_be_hidden()
+
+        # at the clock, the film link lays the clock's page over the landscape, and the address names the place:
+        page.get_by_test_id(f"toc-{self.CLOCK}").click()
+        expect(name).to_have_text(self.header_at(self.CLOCK))
+        page.get_by_test_id("watch").click()
+        expect(layer).to_be_visible()
+        expect(page.get_by_test_id("film-name")).to_have_text(self.PLACES[self.CLOCK])
+        expect(page.get_by_test_id("film")).to_have_attribute(
+            "src", CLOCK_SCAN_PAGE.name
+        )
+        page.wait_for_url(f"**/{LANDSCAPE_PAGE.name}#clock")
+
+        # Back takes the film away; the landscape is still at the clock, paused:
+        page.get_by_test_id("back").click()
+        expect(layer).to_be_hidden()
+        expect(page.get_by_test_id("film")).to_have_count(0)
+        expect(name).to_have_text(self.header_at(self.CLOCK))
+        expect(page.get_by_test_id("play")).to_have_attribute("data-state", "paused")
+        self.assertEqual([self.CLOCK], self.marked_lines(page))
+
+        # a place in the address leaves it when the reader moves on:
+        page.get_by_test_id("watch").click()
+        page.wait_for_url(f"**/{LANDSCAPE_PAGE.name}#clock")
+        page.keyboard.press("Escape")
+        expect(layer).to_be_hidden()
+        page.get_by_test_id(f"toc-{self.CLOCK}").click()
+        page.get_by_test_id("next").click()
+        page.wait_for_url(f"**/{LANDSCAPE_PAGE.name}")
+        self.assert_no_errors(opened)
+
+    def test_a_film_opened_from_the_picture_leaves_the_flight_where_it_is(
+        self,
+    ) -> None:
+        """A click on a place in the picture lays that place's film over the landscape without moving the flight: after
+        "Back to the landscape", the page shows the very moment at which the reader left, paused. Here: in the view of
+        the great hall, a click on the Yannakakis board on the top floor.
+
+        Fails if the click first flies to the clicked place, so that the way back from its film ends there and not
+        where the reader was (reported in the review of the page).
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        stage = page.get_by_test_id("stage")
+        name = page.get_by_test_id("step-name")
+        layer = page.get_by_test_id("film-layer")
+        hall: int = (
+            5  # the stop "The great hall", which shows the whole hall from the front
+        )
+        # a point on the Yannakakis board in that view, in a window of 1280 x 720 (Playwright's default):
+        board: tuple[int, int] = (836, 300)
+
+        # the picture is drawn (the place under a point is worked out from the camera of the picture):
+        expect(stage).to_have_attribute(
+            "data-ready", "true", timeout=self.READY_TIMEOUT
+        )
+        page.get_by_test_id(f"toc-{hall}").click()
+        expect(name).to_have_text(self.header_at(hall))
+        moment: str = stage.get_attribute("data-t") or ""
+        slider: str = page.get_by_test_id("scrub").input_value()
+
+        # the pointer on the board names the place; a click there opens its film:
+        page.mouse.move(*board)
+        expect(page.get_by_test_id("hint")).to_contain_text(self.PLACES[7])
+        page.mouse.click(*board)
+        expect(layer).to_be_visible()
+        expect(page.get_by_test_id("film")).to_have_attribute(
+            "src", YANNAKAKIS_PAGE.name
+        )
+
+        # back: the landscape is where the reader left it, at the great hall, paused:
+        page.get_by_test_id("back").click()
+        expect(layer).to_be_hidden()
+        expect(name).to_have_text(self.header_at(hall))
+        expect(stage).to_have_attribute("data-t", moment)
+        expect(page.get_by_test_id("scrub")).to_have_value(slider)
+        expect(page.get_by_test_id("play")).to_have_attribute("data-state", "paused")
+        self.assertEqual([hall], self.marked_lines(page))
+        self.assert_no_errors(opened)
+
+    def test_the_slider_has_a_segment_per_stop_as_long_as_the_stop(self) -> None:
+        """The slider is cut into 16 segments, ``segment-1`` to ``segment-16``, one per stop in the flight's order, like
+        the chapters of a video. A segment is as long as the header names its stop: the first ends 3 s before the
+        flight arrives at the second stop, the others last from 3 s before the flight arrives at their stop to 3 s
+        before it arrives at the next (7 s, or longer by what the stop's hold is longer), the last one to the flight's
+        end.
+
+        Fails if a stop has no segment or one too many, or if the segments are not as long as their stops (e.g. one
+        segment for the whole flight, or all of the same length).
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+
+        # the page has made the segments when it has set up its controls; one per stop, in order:
+        expect(page.get_by_test_id("scrub")).to_be_enabled()
+        segments = page.get_by_test_id("segments")
+        test_ids: list[str] = segments.evaluate(
+            "box => [...box.children].map((segment) => segment.dataset.testid)"
+        )
+        self.assertEqual(
+            [f"segment-{k}" for k in range(1, len(self.PLACES) + 1)], test_ids
+        )
+
+        # each takes its stop's share of the slider (the lengths in seconds are the segments' shares of the row):
+        shares: list[float] = segments.evaluate(
+            "box => [...box.children].map((segment) => Number(segment.style.flexGrow))"
+        )
+        lead: float = (
+            3.0  # the header names a stop from 3 s before the flight arrives there
+        )
+        # where the header begins to name each stop, and the flight's end:
+        named_from: list[float] = [0.0] + [
+            round(self.arrives_at(stop) - lead, 3)
+            for stop in range(1, len(self.PLACES))
+        ]
+        ends: list[float] = [*named_from[1:], self.DURATION]
+        self.assertEqual(
+            [round(end - start, 3) for start, end in zip(named_from, ends)], shares
+        )
+        # so most last 7 s, and the stops of the longest captions longer (e.g. main memory in the shaft):
+        self.assertEqual([4.7, 7.0, 7.0, 7.0, 8.9], shares[:5])
+        self.assertEqual([8.7, 7.3, 5.5], shares[-3:])
+        self.assert_no_errors(opened)
+
+    def test_next_leads_through_the_16_stops_to_the_end_card_and_play_starts_again(
+        self,
+    ) -> None:
+        """Next shows the 16 stops one after the other; at the last one the film has ended and the end card shows, with
+        the credit line and its link to the repository, which opens in a new tab. Play then starts again at stop 1.
+
+        Fails if Next skips a stop, if the end card stays hidden (or cannot be clicked) at the end, or if Play at the
+        end does not go back to the beginning.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        play = page.get_by_test_id("play")
+        name = page.get_by_test_id("step-name")
+        card = page.get_by_test_id("end-card")
+
+        # at the start, the end card does not show:
+        expect(card).to_have_css("opacity", "0")
+        expect(card).to_have_js_property("inert", True)
+
+        # each click on Next shows the next stop, and the last one ends the film:
+        seen: list[str] = []
+        for stop in range(len(self.PLACES)):
+            page.get_by_test_id("next").click()
+            expect(page.get_by_test_id("scrub")).to_have_value(self.slider_at(stop))
+            seen.append(name.text_content() or "")
+        self.assertEqual(
+            [self.header_at(stop) for stop in range(len(self.PLACES))], seen
+        )
+        expect(play).to_have_attribute("data-state", "ended")
+
+        # the end card shows, with the credit line and the link to the repository:
+        expect(card).to_have_css("opacity", "1")
+        expect(card).to_have_js_property("inert", False)
+        expect(page.get_by_test_id("credit")).to_have_text(
+            "ExplainDB · github.com/explaindb/explaindb"
+        )
+        link = page.get_by_test_id("credit-link")
+        expect(link).to_be_visible()
+        expect(link).to_have_attribute("href", "https://github.com/explaindb/explaindb")
+        expect(link).to_have_attribute("target", "_blank")
+
+        # Play starts again from the beginning:
+        play.click()
+        expect(play).to_have_attribute("data-state", "playing")
+        expect(name).to_have_text(self.header_at(0))
+        expect(card).to_have_js_property("inert", True)
+        play.click()
+        self.assert_no_errors(opened)
+
+    def test_a_time_in_the_address_opens_the_same_moment_each_time_and_stays_there(
+        self,
+    ) -> None:
+        """Opened twice as ``?t=30&paused``, the page shows the same moment both times: 30 s into the flight, in stop 5.
+        Once its picture is drawn, the paused page does not move on.
+
+        Fails if the moment shown depends on anything but the time in the address (e.g. on when the page was opened),
+        or if drawing the picture sets the flight going.
+        """
+        # the moment each of the two pages shows: the playback time and the stop (data-t and data-scene of the stage):
+        moments: list[tuple[str | None, str | None]] = []
+        both: list[OpenedPage] = [
+            self.open_page(LANDSCAPE_PAGE, reduced_motion=False, query="?t=30&paused")
+            for _ in range(2)
+        ]
+        for one in both:
+            shown = one.page.get_by_test_id("stage")
+            expect(shown).to_have_attribute("data-t", re.compile(r"."))
+            moments.append(
+                (shown.get_attribute("data-t"), shown.get_attribute("data-scene"))
+            )
+        self.assertEqual([("30.000", "5")] * 2, moments)
+
+        # the second page draws its picture and then stays where it is:
+        opened: OpenedPage = both[1]
+        page: Page = opened.page
+        stage = page.get_by_test_id("stage")
+        scrub = page.get_by_test_id("scrub")
+        position: str = scrub.input_value()
+        expect(stage).to_have_attribute(
+            "data-ready", "true", timeout=self.READY_TIMEOUT
+        )
+        page.wait_for_timeout(self.WOULD_HAVE_STARTED)
+        expect(page.get_by_test_id("play")).to_have_attribute("data-state", "paused")
+        expect(stage).to_have_attribute("data-t", "30.000")
+        expect(stage).to_have_attribute("data-scene", "5")
+        expect(scrub).to_have_value(position)
+        self.assert_no_errors(opened)
+
+    def test_the_end_card_names_the_voice_and_the_sound_hint_gives_way_to_it(
+        self,
+    ) -> None:
+        """At the end, the card shows in full; its line above the credit says that the voice is synthetic and names its
+        model and voice, and the hint "Switch on audio (M)", which the card would cover on a short window, has faded
+        out. Back at the start, the hint shows again.
+
+        Fails if the card names no voice or another model or voice, or if the hint still shows over the card.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        hint = page.get_by_test_id("sound-hint")
+        scrub = page.get_by_test_id("scrub")
+
+        # at the start, the hint shows in full:
+        expect(hint).to_have_text("Switch on audio (M)")
+        expect(hint).to_have_css("opacity", "1")
+
+        # at the end, the card shows with the line on the voice, and the hint has faded out:
+        scrub.fill("1000")
+        expect(page.get_by_test_id("end-card")).to_have_css("opacity", "1")
+        expect(page.get_by_test_id("voice-credit")).to_be_visible()
+        expect(page.get_by_test_id("voice-credit")).to_have_text(
+            "The voice is synthetic: Ming-3.0 TTS, voice UK_George."
+        )
+        expect(hint).to_have_css("opacity", "0")
+
+        # back at the start, the hint shows again:
+        scrub.fill("0")
+        expect(hint).to_have_css("opacity", "1")
+        self.assert_no_errors(opened)
 
 
 class JobShareTest(unittest.TestCase):
