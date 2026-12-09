@@ -248,7 +248,8 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
 
             In addition to the buffered node drawn by the superclass, draws a "crystal ball" (a gradient-filled
             circle) whose opacity reflects how empty the bloom filter still is: the fuller the filter, the less
-            useful it is and the fainter the ball.
+            useful it is and the fainter the ball. The ball lies 25 to the left or to the right of the center of the
+            descriptor of the node, on the side on which the first sub-descriptor lies.
             """
             super().draw(
                 canvas,
@@ -257,14 +258,20 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
                 y_offset,
             )
             radius: int = 25
-            # get a consistent pseudo-random x_shift for the crystal ball:
-            x_shift: int = -25 if self.__hash__() % 2 == 0 else 25
-            # place the ball next to the center of the descriptor; only a node with a descriptor can be drawn:
+            # only a node with a descriptor, and thus with sub-descriptors for its children, can be drawn:
             assert (
                 self.parent_descriptor is not None
+                and self.children_descriptors is not None
             ), "only a node with a descriptor can be drawn"
-            x: int = x_shift + x_offset + self.parent_descriptor.center().x
-            y: int = canvas_height - (y_offset + self.parent_descriptor.center().y)
+            center: Vector = self.parent_descriptor.center()
+            # place the ball next to the center of the descriptor, on the side on which the first sub-descriptor
+            # lies: the same node gets the same side in every run, and a node and its middle child, which share
+            # their center but are turned by 180 degrees, get opposite sides (unless the first sub-descriptor
+            # lies exactly above or below the center: then every ball is on the right):
+            first_center: Vector = self.children_descriptors[0].center()
+            x_shift: int = -25 if first_center.x < center.x else 25
+            x: float = x_shift + x_offset + center.x
+            y: float = canvas_height - (y_offset + center.y)
             gradient = canvas.create_linear_gradient(
                 x - radius / 2,
                 y - radius / 2,  # Start position (x0, y0)

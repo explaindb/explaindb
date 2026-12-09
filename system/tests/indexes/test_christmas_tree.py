@@ -304,6 +304,46 @@ class ChristmasTreeDrawTest(unittest.TestCase):
             [(name, [(x, y - 40) for x, y in points]) for name, points in recorded_0],
         )
 
+    def test_crystal_ball_lies_on_the_side_of_the_first_sub_triangle(self) -> None:
+        """The crystal ball of a node is drawn 25 to the left or right of the center of its triangle: on the side
+        on which the first sub-triangle lies. A node and its middle child, which share their center, get opposite
+        sides.
+        """
+        # build a tree with two levels of crystal-ball nodes: the root and its four children:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="crystalball"
+            ),
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, ChristmasTree.CrystalBallBufferedInnerNode)
+
+        # draw the root and each of its children onto an own mock canvas, and take the x of the last circle, which
+        # is the crystal ball of the drawn node, relative to the center of the triangle of the node:
+        shifts: list[float] = []
+        for node in [root, *root.children]:
+            assert isinstance(node, ChristmasTree.CrystalBallBufferedInnerNode)
+            assert node.parent_descriptor is not None
+            canvas: mock.MagicMock = mock.MagicMock()
+            node.draw(canvas, canvas_height=300)
+            balls: list[float] = [
+                points[0][0]
+                for name, points in _recorded_drawing(canvas)
+                if name == "fill_arc"
+            ]
+            shifts.append(balls[-1] - node.parent_descriptor.center().x)
+
+        # the root and its lower-left, top and lower-right child stand on their base: their first sub-triangle is the
+        # lower-left one, so the ball is on the left; the middle child stands on its tip: its first sub-triangle is
+        # the upper-right one, so the ball is on the right; the centers are thirds of the corners, so the shifts are
+        # compared up to rounding:
+        self.assertEqual(len(shifts), 5)
+        for shift, expected in zip(shifts, [-25, -25, -25, -25, 25]):
+            self.assertAlmostEqual(shift, expected)
+
 
 class ChristmasTreeLeafDescriptorTest(unittest.TestCase):
     """The descriptor of a leaf: the part of the region of its parent inner node that the leaf covers."""
