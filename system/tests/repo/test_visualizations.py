@@ -39,8 +39,10 @@ import json
 import math
 import os
 import re
+import struct
 import tempfile
 import unittest
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -286,6 +288,127 @@ def sections_that_were_there(before: list[int], after: list[int]) -> list[int]:
     @return: after without the places that are not in before; equal to before if no section moved
     """
     return [place for place in after if place in before]
+
+
+def png_rows(png: bytes) -> tuple[int, list[bytes]]:
+    """Returns the rows of pixels of a PNG picture as the file stores them, each behind its filter (see unfiltered_row).
+
+    Reads the kind of picture that Chromium's screenshots are: 8 bits a channel, RGB or RGBA, not interlaced.
+
+    @param png: the bytes of a PNG file
+    @return: the bytes of a pixel (3 for RGB, 4 for RGBA), and the rows from the top, each the number of its filter
+        followed by its bytes
+    @raise ValueError: if the bytes do not begin with the PNG signature and the header chunk IHDR, if the picture is
+        of another kind or has no pixels, or if its pixels do not inflate to as many bytes as its rows need
+    """
+    # a PNG file begins with its signature, then the header chunk (its length, its type IHDR, its 13 bytes of data):
+    if len(png) < 29 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR":
+        raise ValueError("not a PNG file that begins with its header chunk IHDR")
+    # the header's data: width, height, bits a channel, colour type, compression, filter method, interlace:
+    columns, rows, depth, colour, _, _, interlace = struct.unpack(
+        ">IIBBBBB", png[16:29]
+    )
+    if depth != 8 or colour not in (2, 6) or interlace != 0:
+        raise ValueError(
+            f"a PNG of {depth} bits, colour type {colour}, interlace {interlace}"
+        )
+    if columns == 0 or rows == 0:
+        raise ValueError(f"a PNG of {columns} x {rows} pixels")
+    # the pixels are in the IDAT chunks, deflated together; each chunk: its length, its type, the data, a checksum:
+    data: bytearray = bytearray()
+    at: int = 8
+    while at < len(png):
+        length: int = int.from_bytes(png[at : at + 4], "big")
+        if png[at + 4 : at + 8] == b"IDAT":
+            data += png[at + 8 : at + 8 + length]
+        at += 12 + length
+    try:
+        raw: bytes = zlib.decompress(data)
+    except zlib.error as error:
+        raise ValueError(f"the pixels of the PNG do not inflate: {error}") from error
+    size: int = 3 if colour == 2 else 4
+    stride: int = 1 + columns * size
+    if len(raw) != rows * stride:
+        raise ValueError(
+            f"the pixels of the PNG inflate to {len(raw)} bytes, its rows need {rows * stride}"
+        )
+    return size, [raw[k * stride : (k + 1) * stride] for k in range(rows)]
+
+
+def unfiltered_row(row: bytes, above: bytearray, size: int) -> bytearray:
+    """Undoes the filter of a row of a PNG picture. A filter stores each byte as the difference to a guess from the
+    bytes of the pixels to its left (a), above it (b) and above left (c); the guess is added back, byte by byte.
+
+    @param row: the row as png_rows returns it: the number of its filter, then its bytes
+    @param above: the row above it, unfiltered (zeros above the top row)
+    @param size: the bytes of a pixel
+    @return: the row's bytes
+    @raise ValueError: if the row's filter is none of PNG's filter types 0 to 4
+    """
+    kind: int = row[0]
+    if kind > 4:
+        raise ValueError(f"a row behind filter type {kind}; PNG has the types 0 to 4")
+    pixels: bytearray = bytearray(len(row) - 1)
+    for x, stored in enumerate(row[1:]):
+        a: int = pixels[x - size] if x >= size else 0
+        b: int = above[x]
+        c: int = above[x - size] if x >= size else 0
+        guess: int = 0
+        if kind == 1:
+            guess = a
+        elif kind == 2:
+            guess = b
+        elif kind == 3:
+            guess = (a + b) // 2
+        elif kind == 4:
+            # the Paeth filter guesses whichever of a, b and c is nearest to a + b - c, in this order on a tie:
+            p: int = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            guess = a if pa <= pb and pa <= pc else b if pb <= pc else c
+        pixels[x] = (stored + guess) & 0xFF
+    return pixels
+
+
+def grey_levels(png: bytes) -> list[float]:
+    """Returns the grey level of each pixel of a PNG picture, row by row from the top left: 0 (black) to 255 (white),
+    from its red, green and blue as the eye weighs them (0.299, 0.587, 0.114).
+
+    The picture is decoded in plain Python, as the CI job installs no library for pictures; it must be of the kind
+    that png_rows reads (an alpha channel is left out).
+
+    @param png: the bytes of a PNG file
+    @return: the grey levels, width times height of them
+    @raise ValueError: if the bytes are not a whole PNG file, if the picture is of another kind or has no pixels, or
+        if a row is behind a filter that PNG does not have
+    """
+    size, rows = png_rows(png)
+    above: bytearray = bytearray(len(rows[0]) - 1)
+    levels: list[float] = []
+    for row in rows:
+        pixels: bytearray = unfiltered_row(row, above, size)
+        levels.extend(
+            0.299 * pixels[x] + 0.587 * pixels[x + 1] + 0.114 * pixels[x + 2]
+            for x in range(0, len(pixels), size)
+        )
+        above = pixels
+    return levels
+
+
+def share_apart(first: list[float], second: list[float], levels: float) -> float:
+    """Returns the share of pixels whose grey level differs by more than levels between two pictures of one size.
+
+    @param first: a picture's grey levels, as grey_levels returns them
+    @param second: another picture's, of the same size
+    @param levels: the difference in grey level (of 0 to 255) above which a pixel counts as changed
+    @return: the share in per cent, 0 to 100
+    @raise ValueError: if the two pictures have different numbers of pixels, or none
+    """
+    if not first:
+        raise ValueError("no pixels to compare")
+    changed: int = sum(
+        abs(one - other) > levels for one, other in zip(first, second, strict=True)
+    )
+    return 100 * changed / len(first)
 
 
 @dataclass
@@ -10016,7 +10139,9 @@ class ValidationPageTest(_PageTestCase):
 class LandscapePageTest(_PageTestCase):
     """Checks the landscape page as the table of contents of the other pages: its header, its list of places, the
     link to the film of each place, a place in the address, the way to the end card, the line that names its voice,
-    and that what it shows depends on the playback time only.
+    that what it shows depends on the playback time only, and that its cinema shows the short film also in a browser
+    that gives no pictures of a video, at each moment the short film's picture of that moment, and hands the short
+    film to a GPU as soon as it has loaded.
 
     The flight has 16 stops. The camera holds at a stop (HOLDS: 2.5 s, or longer where the voice needs longer to say
     the stop's caption) and takes MOVE seconds to the next; a line of the list and Next go to the end of a hold, where
@@ -10053,6 +10178,90 @@ class LandscapePageTest(_PageTestCase):
     # the shaft and its second view, which has no line of its own in the list:
     SHAFT: int = 12
     SECOND_VIEW_OF_SHAFT: int = 13
+    # the stop of the small cinema on the bottom floor, "Data store · row or column":
+    CINEMA: int = 10
+    # a rectangle inside the cinema's screen as the camera sees it from that stop, in a window of 1280 x 720
+    # (Playwright's default): the screen stands at a steep angle in the right part of the picture, and the rectangle
+    # keeps clear of the screen's frame above it and of the sound hint below it:
+    CINEMA_SCREEN: FloatRect = {"x": 1120, "y": 350, "width": 150, "height": 160}
+    # an init script that makes Chromium give no pictures of a video that has not played, as Firefox for Android (it
+    # draws an empty picture and reports no error, Bugzilla 1526207) and the browsers of an iPad do, in each way of
+    # taking a picture of a video and without an error: drawImage draws nothing of a video into a canvas, also into an
+    # OffscreenCanvas, createImageBitmap makes an empty (transparent) picture of the video's size (1 x 1 if it has
+    # none), and texImage2D and texSubImage2D of WebGL take nothing of it into a texture:
+    NO_PICTURES_OF_VIDEOS: str = """(() => {
+        /** Returns whether a source of pictures is a video. @param {*} source @returns {boolean} */
+        const isVideo = (source) => source instanceof HTMLVideoElement;
+        const canvases = [CanvasRenderingContext2D];
+        if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
+            canvases.push(OffscreenCanvasRenderingContext2D);
+        }
+        for (const canvas of canvases) {
+            const drawImage = canvas.prototype.drawImage;
+            canvas.prototype.drawImage = function (...args) {
+                if (!isVideo(args[0])) drawImage.apply(this, args);
+            };
+        }
+        const createImageBitmap = window.createImageBitmap;
+        window.createImageBitmap = (source, ...rest) =>
+            isVideo(source)
+                ? createImageBitmap(new ImageData(source.videoWidth || 1, source.videoHeight || 1))
+                : createImageBitmap(source, ...rest);
+        for (const gl of [WebGLRenderingContext, WebGL2RenderingContext]) {
+            for (const name of ["texImage2D", "texSubImage2D"]) {
+                const upload = gl.prototype[name];
+                gl.prototype[name] = function (...args) {
+                    if (!args.some(isVideo)) upload.apply(this, args);
+                };
+            }
+        }
+    })();"""
+    # an init script that makes the page take Chromium's GPU, which SwiftShader emulates in software, for the GPU of a
+    # graphics card (WEBGL_debug_renderer_info names the renderer of one), and holds back the cinema's short film: the
+    # image whose src is ROWCOL_CLIP loads only once the test calls releaseShortFilm(), whose promise resolves after
+    # the page's own load handler has run. shortFilmUploads names each call of texImage2D and texSubImage2D that hands
+    # that image's pixels to the GPU:
+    REAL_GPU_LATE_SHORT_FILM: str = """(() => {
+        const UNMASKED_RENDERER_WEBGL = 0x9246;
+        window.shortFilmUploads = [];
+        let shortFilm = null; // the short film's image, once the page has made it
+        for (const gl of [WebGLRenderingContext, WebGL2RenderingContext]) {
+            const getParameter = gl.prototype.getParameter;
+            gl.prototype.getParameter = function (name) {
+                return name === UNMASKED_RENDERER_WEBGL
+                    ? "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+                    : getParameter.call(this, name);
+            };
+            for (const name of ["texImage2D", "texSubImage2D"]) {
+                const upload = gl.prototype[name];
+                gl.prototype[name] = function (...args) {
+                    if (shortFilm !== null && args.includes(shortFilm)) window.shortFilmUploads.push(name);
+                    return upload.apply(this, args);
+                };
+            }
+        }
+        const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+        Object.defineProperty(HTMLImageElement.prototype, "src", {
+            ...src,
+            set(url) {
+                let held = false;
+                try {
+                    held = url === ROWCOL_CLIP;
+                } catch {
+                    // the page's data script has not declared ROWCOL_CLIP yet
+                }
+                if (!held) {
+                    src.set.call(this, url);
+                    return;
+                }
+                shortFilm = this;
+                window.releaseShortFilm = () => new Promise((loaded) => {
+                    this.addEventListener("load", () => loaded(), { once: true });
+                    src.set.call(this, url);
+                });
+            },
+        });
+    })();"""
     # the seconds the camera holds at each stop, those it takes from one stop to the next, and the length of the
     # flight (to the millisecond, as the page counts):
     HOLDS: list[float] = [
@@ -10692,6 +10901,487 @@ class LandscapePageTest(_PageTestCase):
         scrub.fill("0")
         expect(hint).to_have_css("opacity", "1")
         self.assert_no_errors(opened)
+
+    def test_the_cinema_shows_its_short_film_also_in_a_browser_that_gives_no_pictures_of_a_video(
+        self,
+    ) -> None:
+        """At the stop "Data store · row or column", the cinema's screen shows the short film of the lecturer at the
+        blackboard in its turn also in a browser that gives no pictures of a video, as Firefox for Android and the
+        browsers of an iPad (here Chromium with NO_PICTURES_OF_VIDEOS): while the camera holds at the cinema, the
+        screen is lit, the lecturer moves on it, and it shows the same as in Chromium itself.
+
+        The screen is read from screenshots, as the WebGL picture is the only place where its film shows: a data-*
+        attribute of the page could name the short film while the screen is black.
+
+        Fails if, in such a browser, the screen stays black or keeps the still of the Row or Column film during the
+        short film's turn, or shows something else than in Chromium itself.
+        """
+        arrival: float = self.arrives_at(self.CINEMA)
+        # two moments of the short film's turn (from 1 s before the flight arrives, for 8 s) while the camera holds at
+        # the cinema (2.5 s): 0.2 s and 1.85 s after the arrival, at 72.8 s and 74.45 s; the projector's light, which
+        # flickers, dips at neither of them:
+        early: float = round(arrival + 0.2, 3)
+        late: float = round(arrival + 1.85, 3)
+        # a pixel counts as changed if its grey level (0 to 255) changes by more than this:
+        apart: float = 30
+
+        def screen_at(moment: float, init_script: str = "") -> list[float]:
+            """Opens the page paused at a moment of the cinema's stop and returns what its screen shows once the
+            picture is drawn and stands still: the grey levels of CINEMA_SCREEN; asserts that the page had no errors.
+            """
+            opened: OpenedPage = self.open_page(
+                LANDSCAPE_PAGE, query=f"?t={moment}&paused", init_script=init_script
+            )
+            page: Page = opened.page
+            stage = page.get_by_test_id("stage")
+
+            # the page is at that moment, at the cinema, and its picture is drawn:
+            expect(page.get_by_test_id("step-name")).to_have_text(
+                self.header_at(self.CINEMA)
+            )
+            expect(stage).to_have_attribute("data-t", f"{moment:.3f}")
+            expect(stage).to_have_attribute(
+                "data-ready", "true", timeout=self.READY_TIMEOUT
+            )
+
+            # the short film's picture may come a moment after the scene's: so wait a second, then until two
+            # screenshots a quarter of a second apart are the same (for at most FILM_TIMEOUT):
+            page.wait_for_timeout(1_000)
+            shot: bytes = page.screenshot(clip=self.CINEMA_SCREEN)
+            for _ in range(FILM_TIMEOUT // 250):
+                page.wait_for_timeout(250)
+                before, shot = shot, page.screenshot(clip=self.CINEMA_SCREEN)
+                if shot == before:
+                    self.assert_no_errors(opened)
+                    return grey_levels(shot)
+            self.fail(f"the cinema's screen does not stand still at {moment} s")
+
+        # in such a browser, the screen is lit at the early moment: the mean grey level of its pixels is about 73 with
+        # the short film on it, and about 4 on a black screen, which only the projector's beam lights a little:
+        early_screen: list[float] = screen_at(early, self.NO_PICTURES_OF_VIDEOS)
+        self.assertGreater(
+            sum(early_screen) / len(early_screen),
+            30.0,
+            f"the cinema's screen is black at {early} s",
+        )
+
+        # and the lecturer moves on it from the early moment to the late one: arm and head change some per cent of the
+        # pixels (about 7.5 %); a black screen, or the still, changes none:
+        late_screen: list[float] = screen_at(late, self.NO_PICTURES_OF_VIDEOS)
+        self.assertGreater(
+            share_apart(early_screen, late_screen, apart),
+            3.0,
+            f"no film runs on the screen from {early} s to {late} s",
+        )
+
+        # a browser that gives no pictures of a video shows the same screen as one that does (Chromium itself):
+        chromium_screen: list[float] = screen_at(early)
+        self.assertLess(
+            share_apart(early_screen, chromium_screen, apart),
+            1.0,
+            f"the screen at {early} s is not what Chromium itself shows",
+        )
+
+    def test_the_cinema_screen_shows_at_each_moment_of_the_short_film_the_picture_of_that_moment(
+        self,
+    ) -> None:
+        """The cinema's screen shows at each moment of the short film that moment's picture of its 100 (one image of
+        ten rows of ten, 12.5 pictures a second): drawn face-on three quarters into the first picture, the last of the
+        image's first row and the first of its second (9 and 10), one in the middle (55) and the last (99), the screen
+        is closest to the picture of that moment among the 100. In the still's turn, it shows none of them. rowcolParts
+        calls back exactly once, with the texture of the short film's face, once its image has loaded.
+
+        The test builds and draws the screen in a scene of its own with the page's own ``THREE``, ``rowcolParts`` and
+        ``ROWCOL_CLIP``: the page's classic scripts declare them at their top level, so page.evaluate reaches them by
+        name.
+
+        Fails if the screen shows another picture than that of the moment (e.g. takes the image's rows from the bottom
+        up, its pictures column by column, or rounds the moment to the nearest picture), or shows the short film in
+        the still's turn; or if rowcolParts calls back without the short film's texture (the page's callback then has
+        nothing to hand to the GPU), before its image has loaded, or more than once.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        expect(page.get_by_test_id("stage")).to_have_attribute(
+            "data-ready", "true", timeout=self.READY_TIMEOUT
+        )
+
+        # three quarters into pictures 0, 9, 10, 55 and 99 of the short film, which begins at 0 s (moments that
+        # rounding to the nearest picture would give to the next one); then a moment of the still's turn, which follows
+        # the short film's 8 s:
+        pictures: list[int] = [0, 9, 10, 55, 99]
+        moments: list[float] = [(k + 0.75) / 12.5 for k in pictures] + [8.5]
+
+        # the screen drawn at each moment, and how far it is from each of the 100 pictures; and, for each call back of
+        # rowcolParts up to the end of the drawing, whether it got the texture of the short film's face and whether
+        # that texture's image had loaded and the texture was marked to go to the GPU anew (three.js counts the marks
+        # in its version; only a marked texture goes to the GPU, and the browser may have the image from the sheet
+        # below before its load event):
+        distances: list[list[float]]
+        calls: list[dict[str, bool]]
+        distances, calls = page.evaluate(
+            """async (moments) => {
+                // the 100 pictures, as the browser decodes the short film's image:
+                const sheet = new Image();
+                sheet.src = ROWCOL_CLIP;
+                await sheet.decode();
+                const width = sheet.width / 10, height = sheet.height / 10;
+                const board = document.createElement("canvas").getContext("2d");
+                [board.canvas.width, board.canvas.height] = [sheet.width, sheet.height];
+                board.drawImage(sheet, 0, 0);
+                const pictures = board.getImageData(0, 0, sheet.width, sheet.height).data;
+
+                // the screen, 2.4 m high, its short film from 0 s on, once both its images have loaded (rowcolParts
+                // calls back for the short film's; the still's face is the group's first child, the short film's the
+                // second):
+                const scene = new THREE.Scene(), screen = new THREE.Group();
+                scene.add(screen);
+                const calls = [];
+                await new Promise((loaded) => rowcolParts(screen, 2.4, 0, (texture) => {
+                    calls.push({
+                        filmTexture: texture === screen.children[1].material.map,
+                        loaded: texture?.image?.naturalWidth > 0 && texture.version > 0,
+                    });
+                    loaded();
+                }));
+                const still = screen.children[0].material.map.image;
+                if (!still.complete) await new Promise((loaded) => still.addEventListener("load", loaded));
+
+                // a camera that sees exactly the screen face-on, and a canvas of one picture's size to draw on:
+                const camera = new THREE.OrthographicCamera((-16 / 9) * 1.2, (16 / 9) * 1.2, 2.4, 0, 0.1, 10);
+                camera.position.set(0, 0, 5);
+                const canvas = document.createElement("canvas");
+                [canvas.width, canvas.height] = [width, height];
+                const renderer = new THREE.WebGLRenderer({ canvas, preserveDrawingBuffer: true });
+                renderer.outputColorSpace = THREE.SRGBColorSpace;
+                const shot = document.createElement("canvas").getContext("2d");
+                [shot.canvas.width, shot.canvas.height] = [width, height];
+
+                // at each moment, the screen's mean difference to each picture k, over the red, green and blue of
+                // all pixels (0 to 255):
+                const distances = moments.map((seconds) => {
+                    screen.userData.show(seconds);
+                    renderer.render(scene, camera);
+                    shot.drawImage(canvas, 0, 0);
+                    const drawn = shot.getImageData(0, 0, width, height).data;
+                    return Array.from({ length: 100 }, (_, k) => {
+                        const left = (k % 10) * width, top = Math.floor(k / 10) * height;
+                        let sum = 0;
+                        for (let y = 0; y < height; y += 1) {
+                            for (let x = 0; x < width; x += 1) {
+                                const at = 4 * (y * width + x), there = 4 * ((top + y) * sheet.width + left + x);
+                                for (let c = 0; c < 3; c += 1) sum += Math.abs(drawn[at + c] - pictures[there + c]);
+                            }
+                        }
+                        return sum / (3 * width * height);
+                    });
+                });
+                renderer.dispose();
+                return [distances, calls];
+            }""",
+            moments,
+        )
+
+        # rowcolParts called back once, with the short film's texture, after its image had loaded:
+        self.assertEqual([{"filmTexture": True, "loaded": True}], calls)
+
+        # at each moment of the short film, the closest of the 100 is the picture of that moment (less than a grey
+        # level apart, while the next closest is about 0.2 to 0.8 levels farther):
+        self.assertEqual(
+            pictures,
+            [min(range(100), key=apart.__getitem__) for apart in distances[:-1]],
+        )
+
+        # in the still's turn, the screen is far from every picture (about 45 grey levels), farther than any two
+        # pictures of the short film are from each other (at most about 6):
+        self.assertGreater(
+            min(distances[-1]), 20.0, "the screen shows the short film at 8.5 s"
+        )
+        self.assert_no_errors(opened)
+
+    def test_the_cinema_hands_its_short_film_to_a_real_gpu_as_soon_as_it_has_loaded(
+        self,
+    ) -> None:
+        """On the GPU of a graphics card (here SwiftShader under another name, see REAL_GPU_LATE_SHORT_FILM), the
+        cinema's short film goes to the GPU as soon as its image has loaded, also if that is after the page's warm-up
+        and while the screen shows the still, so that no picture of the flight has to wait for it.
+
+        Fails if the page's callback to rowcolParts leaves the short film's image to the first picture that shows it
+        (a jolt in the flight on a real GPU), or if rowcolParts calls back before the image has loaded.
+        """
+        # a moment of the still's turn, 1.6 s before the flight arrives at the cinema: the short film begins a second
+        # before the arrival and runs for 8 s, then the still for 4 s; so no picture drawn at this moment shows the
+        # short film's face, and only the page's callback can hand its image to the GPU:
+        moment: float = round(self.arrives_at(self.CINEMA) - 1.6, 3)
+        opened: OpenedPage = self.open_page(
+            LANDSCAPE_PAGE,
+            query=f"?t={moment}&paused",
+            init_script=self.REAL_GPU_LATE_SHORT_FILM,
+        )
+        page: Page = opened.page
+        stage = page.get_by_test_id("stage")
+        expect(stage).to_have_attribute(
+            "data-ready", "true", timeout=self.READY_TIMEOUT
+        )
+
+        # the page takes the GPU for a real one: it draws at the window's full pixel density (at half of it on a GPU
+        # emulated in software); the warm-up is done, and the short film's image has not gone to the GPU yet:
+        self.assertEqual(
+            1280,
+            stage.locator("canvas").evaluate("(canvas) => canvas.width"),
+            "the page takes the GPU for one emulated in software",
+        )
+        self.assertEqual([], page.evaluate("shortFilmUploads"))
+
+        # the short film's image loads; once the page has handled that, its pixels have gone to the GPU, once:
+        page.evaluate("releaseShortFilm()")
+        uploads: list[str] = page.evaluate("shortFilmUploads")
+        self.assertEqual(
+            1,
+            len(uploads),
+            f"the short film's image went to the GPU by {uploads} when it loaded",
+        )
+        self.assert_no_errors(opened)
+
+
+class PngGreyLevelsTest(unittest.TestCase):
+    """Checks without a browser the helpers that read screenshots (png_rows, unfiltered_row, grey_levels and
+    share_apart), on small PNG files built here byte by byte."""
+
+    # a picture of 3 x 5 pixels (red, green, blue) whose rows make each filter's guess matter: differences below 0,
+    # which wrap around, in row 1 (Sub) and row 2 (Up); a left and an upper byte that sum to more than 255 in row 3
+    # (Average); guesses from the left, from above and from above left in row 4 (Paeth):
+    PIXELS: list[list[tuple[int, ...]]] = [
+        [(200, 10, 90), (30, 220, 140), (250, 5, 60)],
+        [(10, 240, 100), (240, 10, 100), (5, 250, 200)],
+        [(250, 20, 30), (0, 255, 128), (100, 100, 100)],
+        [(200, 200, 60), (180, 30, 250), (90, 160, 20)],
+        [(10, 190, 70), (250, 40, 200), (250, 60, 130)],
+    ]
+
+    @staticmethod
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        """Returns a chunk of a PNG file: the length of its data, its type, the data, and the checksum (CRC-32) of type
+        and data."""
+        checksum: bytes = struct.pack(">I", zlib.crc32(kind + data))
+        return struct.pack(">I", len(data)) + kind + data + checksum
+
+    @classmethod
+    def png(cls, pixels: list[list[tuple[int, ...]]], filters: list[int]) -> bytes:
+        """Returns a PNG file of the pixels, 8 bits a channel (RGB for pixels of three values, RGBA for four), row k
+        stored behind filter filters[k], 0 to 4: each byte less the filter's guess, modulo 256. The guess is made of
+        the bytes of the pixels to the left (a), above (b) and above left (c): none, a, b, their mean rounded down, or
+        (Paeth) whichever of a, b and c is nearest to a + b - c, in this order on a tie. The deflated rows are split
+        into two IDAT chunks, as those of a large picture are.
+        """
+        size: int = len(pixels[0][0])
+        stored: bytearray = bytearray()
+        above: bytes = bytes(size * len(pixels[0]))
+        for row, kind in zip(pixels, filters, strict=True):
+            line: bytes = bytes(value for pixel in row for value in pixel)
+            stored.append(kind)
+            for x, value in enumerate(line):
+                a: int = line[x - size] if x >= size else 0
+                b: int = above[x]
+                c: int = above[x - size] if x >= size else 0
+                # the nearest of a, b and c, the first on a tie (the tuples compare by distance, then by order):
+                paeth: int = min(
+                    (abs(a + b - c - guess), order, guess)
+                    for order, guess in enumerate((a, b, c))
+                )[2]
+                stored.append((value - [0, a, b, (a + b) // 2, paeth][kind]) & 0xFF)
+            above = line
+        header: bytes = struct.pack(
+            ">IIBBBBB", len(pixels[0]), len(pixels), 8, 2 if size == 3 else 6, 0, 0, 0
+        )
+        data: bytes = zlib.compress(bytes(stored))
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + cls.chunk(b"IHDR", header)
+            + cls.chunk(b"IDAT", data[: len(data) // 2])
+            + cls.chunk(b"IDAT", data[len(data) // 2 :])
+            + cls.chunk(b"IEND", b"")
+        )
+
+    def test_grey_levels_weigh_red_green_and_blue_as_the_eye_does(self) -> None:
+        """A row of red, green, blue, white and black has the grey levels 76.245, 149.685, 29.07, 255 and 0, in RGB as
+        in RGBA, whose alpha channel is left out.
+
+        Fails if grey_levels weighs the colours otherwise, or reads an RGBA picture's alpha as a colour or with the
+        wrong number of bytes a pixel.
+        """
+        colours: list[tuple[int, ...]] = [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 255),
+            (0, 0, 0),
+        ]
+        alphas: list[int] = [0, 128, 255, 255, 0]
+        # the RGB row stored without a filter, the RGBA row behind Sub, whose guess is the pixel 4 bytes to the left:
+        pictures: dict[str, bytes] = {
+            "RGB": self.png([colours], [0]),
+            "RGBA": self.png(
+                [[(*colour, alpha) for colour, alpha in zip(colours, alphas)]], [1]
+            ),
+        }
+        for kind, png in pictures.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(
+                    [76.245, 149.685, 29.07, 255.0, 0.0],
+                    [round(level, 3) for level in grey_levels(png)],
+                )
+
+    def test_each_filter_of_a_row_is_undone(self) -> None:
+        """PIXELS with its rows stored behind the filters 0 to 4, one each, has the grey levels of PIXELS stored
+        without filters.
+
+        Fails if unfiltered_row adds back a wrong guess for one of the filters (e.g. a mean rounded up, or a Paeth
+        guess from another neighbour), or if grey_levels hands it another row as the one above, or reads only the
+        first IDAT chunk.
+        """
+        self.assertEqual(
+            grey_levels(self.png(self.PIXELS, [0, 0, 0, 0, 0])),
+            grey_levels(self.png(self.PIXELS, [0, 1, 2, 3, 4])),
+        )
+
+    def test_a_row_behind_a_filter_that_png_does_not_have_is_an_error(self) -> None:
+        """A row behind filter type 5 is an error: PNG has the filter types 0 to 4 only.
+
+        Fails if unfiltered_row reads such a row as one without a filter, so that a broken screenshot gives grey levels.
+        """
+        with self.assertRaisesRegex(ValueError, "filter type 5"):
+            unfiltered_row(bytes([5, 10, 20, 30]), bytearray(3), 3)
+
+    def test_bytes_that_are_no_png_of_the_kind_read_here_are_an_error(self) -> None:
+        """Bytes with another signature than PNG's, a PNG whose first chunk is not its header IHDR (even if it holds a
+        header's data), and a PNG of colours from a palette are each an error.
+
+        Fails if png_rows reads a header from bytes that are not a PNG's header chunk, or a picture of another kind,
+        and so returns rows of nonsense.
+        """
+        # a PNG's bytes: the signature (8), then the header chunk: its length (4), its type IHDR (4), its data (13)
+        # and its checksum (4):
+        plain: bytes = self.png(self.PIXELS, [0] * 5)
+        palette_header: bytes = struct.pack(">IIBBBBB", 3, 5, 8, 3, 0, 0, 0)
+        cases: dict[str, bytes] = {
+            "another signature": b"GIF89a" + plain[6:],
+            "another chunk first": plain[:12] + b"tEXt" + plain[16:],
+            "a palette": plain[:8] + self.chunk(b"IHDR", palette_header) + plain[33:],
+        }
+        for case, data in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaises(ValueError):
+                    grey_levels(data)
+
+    def test_a_png_cut_off_inside_its_header_chunk_is_an_error(self) -> None:
+        """A PNG cut off right after the type IHDR of its header chunk, and one cut off a byte before the end of the
+        header's 13 bytes of data, are each an error of the kind ValueError.
+
+        Fails if png_rows reads the header's data from fewer than 13 bytes, which raises struct.error, an error that a
+        caller expecting ValueError for a broken screenshot does not catch.
+        """
+        plain: bytes = self.png(self.PIXELS, [0] * 5)
+        # the signature (8 bytes), the header chunk's length (4) and type (4), then its data (13):
+        for end in (16, 28):
+            with self.subTest(end=end):
+                with self.assertRaisesRegex(ValueError, "header chunk IHDR"):
+                    png_rows(plain[:end])
+
+    def test_a_png_of_no_pixels_is_an_error(self) -> None:
+        """A PNG whose header gives it a width of 0, or a height of 0, is an error, whatever its pixel data.
+
+        Fails if png_rows returns rows for such a picture (rows of a filter byte only, or none), from which
+        grey_levels gives no grey levels or fails with an IndexError.
+        """
+        plain: bytes = self.png(self.PIXELS, [0] * 5)
+        for columns, rows in ((0, 5), (3, 0)):
+            with self.subTest(columns=columns, rows=rows):
+                header: bytes = struct.pack(">IIBBBBB", columns, rows, 8, 2, 0, 0, 0)
+                with self.assertRaisesRegex(ValueError, f"{columns} x {rows} pixels"):
+                    png_rows(plain[:8] + self.chunk(b"IHDR", header) + plain[33:])
+
+    def test_pixels_that_do_not_inflate_are_an_error(self) -> None:
+        """A PNG whose deflated pixels end early (its second IDAT chunk is missing) and one whose IDAT chunk holds
+        bytes that are not deflated are each an error of the kind ValueError.
+
+        Fails if png_rows lets zlib.error through, an error that a caller expecting ValueError for a broken screenshot
+        does not catch.
+        """
+        plain: bytes = self.png(self.PIXELS, [0] * 5)
+        # the second of the two IDAT chunks begins where the first ends: after the signature, the header chunk
+        # (25 bytes) and the first IDAT chunk (12 bytes and its data):
+        first_idat: int = int.from_bytes(plain[33:37], "big")
+        second_idat: int = 33 + 12 + first_idat
+        cases: dict[str, bytes] = {
+            "the second IDAT chunk missing": plain[:second_idat]
+            + self.chunk(b"IEND", b""),
+            "bytes that are not deflated": plain[:33]
+            + self.chunk(b"IDAT", b"no deflated pixels")
+            + self.chunk(b"IEND", b""),
+        }
+        for case, data in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(ValueError, "do not inflate"):
+                    png_rows(data)
+
+    def test_pixels_that_inflate_to_other_than_the_bytes_of_the_rows_are_an_error(
+        self,
+    ) -> None:
+        """A PNG whose pixels inflate to fewer or more bytes than its rows need is an error: a header of 5 rows over
+        the pixels of 4 rows (4 x 10 bytes, 40 instead of 50), one of 4 rows over those of 5 (50 instead of 40), and
+        one of RGBA over the pixels of RGB (5 rows of 1 + 3 x 3 bytes, 50 instead of 5 x (1 + 3 x 4) = 65).
+
+        Fails if png_rows returns rows cut short or empty, or leaves bytes over, so that a header that does not fit
+        its pixels gives rows of nonsense or an IndexError in unfiltered_row.
+        """
+        cases: dict[str, tuple[list[list[tuple[int, ...]]], bytes, str]] = {
+            "a row missing": (
+                self.PIXELS[:4],
+                struct.pack(">IIBBBBB", 3, 5, 8, 2, 0, 0, 0),
+                "inflate to 40 bytes, its rows need 50",
+            ),
+            "a row too many": (
+                self.PIXELS,
+                struct.pack(">IIBBBBB", 3, 4, 8, 2, 0, 0, 0),
+                "inflate to 50 bytes, its rows need 40",
+            ),
+            "RGBA over RGB": (
+                self.PIXELS,
+                struct.pack(">IIBBBBB", 3, 5, 8, 6, 0, 0, 0),
+                "inflate to 50 bytes, its rows need 65",
+            ),
+        }
+        for case, (pixels, header, message) in cases.items():
+            with self.subTest(case=case):
+                plain: bytes = self.png(pixels, [0] * len(pixels))
+                with self.assertRaisesRegex(ValueError, message):
+                    png_rows(plain[:8] + self.chunk(b"IHDR", header) + plain[33:])
+
+    def test_share_apart_counts_the_pixels_farther_apart_than_the_given_levels(
+        self,
+    ) -> None:
+        """Of four pixels whose grey levels differ by 0, 31 (lighter), 31 (darker) and 30, those that differ by more
+        than 30 are two, 50 % of the picture; pictures of different sizes are an error.
+
+        Fails if share_apart counts a pixel that differs by exactly the given levels, misses one that got darker, gives
+        the share as a fraction of 1, or compares pictures of different sizes.
+        """
+        self.assertEqual(
+            50.0, share_apart([0.0, 10.0, 100.0, 200.0], [0.0, 41.0, 69.0, 230.0], 30)
+        )
+        with self.assertRaises(ValueError):
+            share_apart([0.0, 10.0, 100.0], [0.0, 10.0], 30)
+
+    def test_share_apart_of_two_pictures_without_pixels_is_an_error(self) -> None:
+        """Two pictures without pixels have no share of changed pixels: comparing them is an error of the kind
+        ValueError.
+
+        Fails if share_apart divides by the number of pixels without checking it first, which raises
+        ZeroDivisionError, an error that a caller expecting ValueError does not catch.
+        """
+        with self.assertRaisesRegex(ValueError, "no pixels"):
+            share_apart([], [], 30)
 
 
 class JobShareTest(unittest.TestCase):
