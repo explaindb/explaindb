@@ -189,16 +189,32 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
                 False for _ in range(self.poor_mans_bloom_filter_size)
             ]
 
+        def _filter_slot(self, key: Key) -> int:
+            """Returns the position of the given key in the bloom filter.
+            @param key: The key to locate; it must have a ``my_hash`` method (see :class:`_BloomFilterKey`).
+            @return: The position of the filter bit of the key, from 0 to ``poor_mans_bloom_filter_size`` - 1.
+            """
+            # the bloom filter hashes the key with my_hash (see _BloomFilterKey):
+            return (
+                cast(_BloomFilterKey, key).my_hash() % self.poor_mans_bloom_filter_size
+            )
+
+        def might_contain(self, key: Key) -> bool:
+            """Returns whether the filter bit of the given key is set.
+            @param key: The key to look up in the bloom filter.
+            @return: False if the key was never put into this node; True if it may have been put into it (other
+            keys can set the same bit).
+            """
+            return self.poor_mans_bloom_filter[self._filter_slot(key)]
+
         def get(self, key: Key, level: int = 0) -> Iterator[Value]:
             """See :meth:`ChristmasTree.BufferedInnerNode.get`.
 
             Consults the bloom filter first: if the key's bit is not set the key cannot be present, so an empty
             iterator is returned without descending; otherwise the buffered-node lookup is delegated to.
             """
-            # the bloom filter hashes the key with my_hash (see _BloomFilterKey):
-            if self.poor_mans_bloom_filter[
-                cast(_BloomFilterKey, key).my_hash() % self.poor_mans_bloom_filter_size
-            ]:
+            # only a key whose filter bit is set can be in this node or below it:
+            if self.might_contain(key):
                 return super().get(key, level)
             return iter([])
 
@@ -208,10 +224,8 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
             Additionally records the key in the bloom filter before delegating the insertion to the buffered
             node.
             """
-            # the bloom filter hashes the key with my_hash (see _BloomFilterKey):
-            self.poor_mans_bloom_filter[
-                cast(_BloomFilterKey, key).my_hash() % self.poor_mans_bloom_filter_size
-            ] = True
+            # set the filter bit of the key:
+            self.poor_mans_bloom_filter[self._filter_slot(key)] = True
             return super().put(key, value, level)
 
         def show(self, indent: str = "") -> None:

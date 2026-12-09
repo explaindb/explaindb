@@ -24,6 +24,7 @@
 """Tests for the Christmas tree index (system/indexes/christmas_tree.py)."""
 
 import unittest
+from typing import cast
 from unittest import mock
 
 from system.indexes.christmas_tree import ChristmasTree
@@ -491,6 +492,78 @@ class ChristmasTreeLeafDescriptorTest(unittest.TestCase):
             assert leaf.parent_descriptor is not None
             for key, _ in leaf.values:
                 self.assertTrue(leaf.parent_descriptor.contains(key))
+
+
+class ChristmasTreeCrystalBallFilterTest(unittest.TestCase):
+    """The bloom filter of a crystal-ball node: which keys it may contain, and which lookups it answers itself."""
+
+    def _new_root(self) -> ChristmasTree.CrystalBallBufferedInnerNode:
+        """Returns the root of a new Christmas tree with one level of crystal-ball inner nodes and 4 leaves."""
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # build the tree; its only inner node is the root:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=1,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="crystalball"
+            ),
+        )
+        root: RadixTrie.AbstractNode | None = tree.root
+        assert isinstance(root, ChristmasTree.CrystalBallBufferedInnerNode)
+        return root
+
+    def test_fresh_node_does_not_claim_to_contain_a_key(self) -> None:
+        """A fresh crystal-ball node reports that it does not contain a key that was never put into it."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+        self.assertFalse(root.might_contain(Vector(150, 100)))
+
+    def test_node_might_contain_a_key_after_the_key_was_put(self) -> None:
+        """A crystal-ball node reports for a key that was put into it that it might contain it."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+        root.put(Vector(150, 100), "a")
+        self.assertTrue(root.might_contain(Vector(150, 100)))
+
+    def test_get_of_a_key_whose_filter_bit_is_unset_does_not_ask_any_child(
+        self,
+    ) -> None:
+        """A lookup of a key whose filter bit is not set returns nothing, and the node does not ask any child."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+
+        # replace the four leaves by mock objects that record every call:
+        children: list[mock.MagicMock] = [mock.MagicMock() for _ in range(4)]
+        root.children = cast(list[RadixTrie.AbstractNode], children)
+
+        # look up a key in the fresh node, whose filter has no bit set:
+        self.assertFalse(root.might_contain(Vector(150, 100)))
+        self.assertEqual(list(root.get(Vector(150, 100))), [])
+        for child in children:
+            child.get.assert_not_called()
+
+    def test_get_of_a_key_whose_filter_bit_is_set_asks_the_child_of_the_key(
+        self,
+    ) -> None:
+        """A lookup of a key whose filter bit is set goes on to the child whose sub-triangle contains the key."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+
+        # put the key, which sets its filter bit; the pair stays in the buffer of the node:
+        key: Vector = Vector(150, 250)
+        root.put(key, "a")
+        self.assertTrue(root.might_contain(key))
+
+        # replace the four leaves by mock objects whose lookups find nothing:
+        children: list[mock.MagicMock] = [mock.MagicMock() for _ in range(4)]
+        for child in children:
+            child.get.return_value = iter([])
+        root.children = cast(list[RadixTrie.AbstractNode], children)
+
+        # the lookup returns the buffered value and asks only the child of the top sub-triangle (child 1), one level
+        # below the node:
+        self.assertEqual(list(root.get(key)), ["a"])
+        children[1].get.assert_called_once_with(key, 1)
+        for child in [children[0], children[2], children[3]]:
+            child.get.assert_not_called()
 
 
 if __name__ == "__main__":
