@@ -100,6 +100,7 @@ if TYPE_CHECKING:
         Browser,
         ConsoleMessage,
         FloatRect,
+        FrameLocator,
         Locator,
         Page,
         Playwright,
@@ -184,6 +185,25 @@ LETTER_NAME: re.Pattern[str] = re.compile(r"(?<![\w-])(?!A\b)[A-Z](?![\w-])")
 # this many milliseconds, not after the 5 s of a control: on a slow machine (software rendering) a frame may advance
 # the film by only 0.1 s:
 FILM_TIMEOUT: int = 15_000
+
+# the marker after `#` in a page's address that starts the page with sound on, as the landscape adds it to a film's
+# address while its own sound is on (decision 061):
+SOUND_ON: str = "#sound=on"
+
+# a function, for page.evaluate, that makes the browser refuse a page's sound from now on (its argument true) or allow
+# it again (false); see _SoundPageTestCase.hold_back_sound:
+HOLD_BACK_SOUND: str = """heldBack => {
+    if (!("blockSound" in window)) {
+        const play = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+            if (window.blockSound) {
+                return Promise.reject(new DOMException("no sound before a click", "NotAllowedError"));
+            }
+            return play.call(this);
+        };
+    }
+    window.blockSound = heldBack;
+}"""
 
 # the variable in which a CI job names its share of the pages, as "i/n": job i of n (see pages_of_job):
 JOB_VARIABLE: str = "VISUALIZATION_JOB"
@@ -392,7 +412,11 @@ class _PageTestCase(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def open_page(
-        self, path: Path, reduced_motion: bool = True, query: str = ""
+        self,
+        path: Path,
+        reduced_motion: bool = True,
+        query: str = "",
+        init_script: str = "",
     ) -> OpenedPage:
         """Opens the page at path in a new browser context, which is closed after the test.
 
@@ -403,11 +427,13 @@ class _PageTestCase(unittest.TestCase):
         @param reduced_motion: whether the browser asks for reduced motion; the pages then do not start playing on
             their own, so that every test starts from a paused page at time 0
         @param query: added to the page's URL, e.g. ``?t=12.5&paused`` for a page that opens at the time given there
+        @param init_script: JavaScript that runs in the page, and in each of its frames, before the page's own script,
+            e.g. one that makes the browser refuse sound from the start (see HOLD_BACK_SOUND); none if empty
         @return: the opened page with the lists of errors and outside requests
         @raise AssertionError: if the class has a PAGE and path is another page; raised before the browser is used
         """
         return self.open_page_in(
-            self.browser, self.addCleanup, path, reduced_motion, query
+            self.browser, self.addCleanup, path, reduced_motion, query, init_script
         )
 
     @classmethod
@@ -418,6 +444,7 @@ class _PageTestCase(unittest.TestCase):
         path: Path,
         reduced_motion: bool = True,
         query: str = "",
+        init_script: str = "",
     ) -> OpenedPage:
         """Opens the page at path as open_page does, in a new context of the given browser, and hands the closing of
         that context to add_cleanup: open_page closes it after the test, while setUpClass, with ``cls.addClassCleanup``,
@@ -429,6 +456,8 @@ class _PageTestCase(unittest.TestCase):
         @param reduced_motion: whether the browser asks for reduced motion; the pages then do not start playing on
             their own, so that every test starts from a paused page at time 0
         @param query: added to the page's URL, e.g. ``?t=12.5&paused`` for a page that opens at the time given there
+        @param init_script: JavaScript that runs in the page, and in each of its frames, before the page's own script;
+            none if empty
         @return: the opened page with the lists of errors and outside requests
         @raise AssertionError: if the class has a PAGE and path is another page; raised before the browser is used
         """
@@ -467,6 +496,8 @@ class _PageTestCase(unittest.TestCase):
         )
         opened.page.on("pageerror", record_error)
         opened.page.on("console", record_console)
+        if init_script:
+            opened.page.add_init_script(init_script)
         opened.page.goto(path.as_uri() + query)
         return opened
 
@@ -581,15 +612,18 @@ class EveryPageTest(_PageTestCase):
 class _SoundPageTestCase(_PageTestCase):
     """Opens the pages with a sound button and reads the state of their voice; holds no tests of its own."""
 
-    def check_each_page_with_sound(self, check: Callable[[Page], None]) -> None:
+    def check_each_page_with_sound(
+        self, check: Callable[[Page], None], query: str = ""
+    ) -> None:
         """Runs a check on each page with a sound button that this run tests (see pages).
 
         First it asserts that the pages of PAGES_WITH_SOUND are among all pages with a sound button. The pages with a
         sound button are found in their HTML, so that the others are not opened in the browser. Each page is opened at
-        its start, paused and with sound off; after the check, the page must have had no errors. A job without a page
-        with sound skips the test.
+        its start and paused, with sound off unless query asks for it (SOUND_ON); after the check, the page must have
+        had no errors. A job without a page with sound skips the test.
 
         @param check: the steps of a test on one page
+        @param query: added to each page's URL, e.g. SOUND_ON for a page that starts with sound on
         """
         # the pages that speak have a sound button, so that a test cannot pass without them:
         self.assertLessEqual(
@@ -605,14 +639,16 @@ class _SoundPageTestCase(_PageTestCase):
 
         for path in pages_with_sound:
             with self.subTest(page=path.name):
-                opened: OpenedPage = self.open_page(path)
+                opened: OpenedPage = self.open_page(path, query=query)
                 check(opened.page)
                 self.assert_no_errors(opened)
                 # close the page, which would go on playing, before the next one opens:
                 opened.page.context.close()
 
     @staticmethod
-    def expect_sound(page: Page, on: bool, held_back: bool = False) -> None:
+    def expect_sound(
+        page: Page | FrameLocator, on: bool, held_back: bool = False
+    ) -> None:
         """Expects the sound to be on or off, as the sound button, its icon, the narration and the hint show it.
 
         The button shows a speaker with waves while the sound is on, and a crossed-out one while it is off. While the
@@ -622,7 +658,7 @@ class _SoundPageTestCase(_PageTestCase):
         while the browser holds the voice back, that a click or key press brings it, and the sound button pulses for
         that click.
 
-        @param page: a page with a sound button
+        @param page: a page with a sound button, or the frame of one (e.g. a film laid over the landscape)
         @param on: whether the sound is expected to be on
         @param held_back: whether the browser is expected to hold the voice back (only with sound on)
         """
@@ -698,21 +734,7 @@ class _SoundPageTestCase(_PageTestCase):
         @param page: an open page
         @param held_back: whether the browser refuses the sound from now on
         """
-        page.evaluate(
-            """heldBack => {
-                if (!("blockSound" in window)) {
-                    const play = HTMLMediaElement.prototype.play;
-                    HTMLMediaElement.prototype.play = function () {
-                        if (window.blockSound) {
-                            return Promise.reject(new DOMException("no sound before a click", "NotAllowedError"));
-                        }
-                        return play.call(this);
-                    };
-                }
-                window.blockSound = heldBack;
-            }""",
-            held_back,
-        )
+        page.evaluate(HOLD_BACK_SOUND, held_back)
 
     @staticmethod
     def record_voice_starts(page: Page) -> None:
@@ -1830,6 +1852,30 @@ class EveryPageWithSoundTest(_SoundPageTestCase):
 
         self.check_each_page_with_sound(check)
 
+    def test_a_page_opened_with_sound_on_in_its_address_starts_with_sound_on(
+        self,
+    ) -> None:
+        """Opened with ``#sound=on`` after its address, as the landscape links a film while its own sound is on, each
+        page with a sound button starts with sound on; Play then lets the voice speak the first caption, without a
+        click on the sound button.
+
+        Fails if a page ignores the marker (e.g. a page rebuilt from a source without the line of decision 061), or if
+        it shows the sound on but its voice stays silent.
+        """
+
+        def check(page: Page) -> None:
+            """Checks one page, opened at its start with sound on."""
+            # sound is on at load: the voice, not the subtitles, will tell the captions:
+            self.expect_sound(page, on=True)
+
+            # play from the start: the voice speaks the clip of the first caption:
+            page.get_by_test_id("play").click()
+            expect(page.get_by_test_id("stage")).to_have_attribute(
+                "data-voice", "playing", timeout=FILM_TIMEOUT
+            )
+
+        self.check_each_page_with_sound(check, query=SOUND_ON)
+
 
 @unittest.skipUnless(PLAYWRIGHT_AVAILABLE, SKIP_REASON)
 class ClockScanPageTest(_SoundPageTestCase):
@@ -1889,6 +1935,75 @@ class ClockScanPageTest(_SoundPageTestCase):
         scrub.fill("0")
         expect(hint).to_have_css("opacity", "1")
         self.assert_no_errors(opened)
+
+    def test_opened_with_sound_on_the_film_keeps_it_on_if_the_browser_holds_the_voice_back(
+        self,
+    ) -> None:
+        """Opened as ``clock-scan.html#sound=on`` in a browser that refuses the page's sound until the reader clicks or
+        presses a key, the film starts playing on its own and, as its first caption begins, keeps the sound on: the
+        sound button pulses, and the captions show with the hint "Click or press a key for sound". Once the browser
+        allows sound, a key press lets the voice speak.
+
+        Fails if a refusal of the voice outside the sound button and M switches the sound off, so that a reader who
+        came from the landscape with sound on would have to switch it on again (decision 061). One page is enough: each
+        page handles the refusal with the same code, and EveryPageWithSoundTest checks the marker on each page; on this
+        page the first caption begins after about 0.75 s, so the film reaches it soon also with software rendering.
+        """
+        # the browser refuses sound from before the page's script runs, and the page may start playing on its own:
+        opened: OpenedPage = self.open_page(
+            CLOCK_SCAN_PAGE,
+            reduced_motion=False,
+            query=SOUND_ON,
+            init_script=f"({HOLD_BACK_SOUND})(true)",
+        )
+        page: Page = opened.page
+        sound = page.get_by_test_id("sound")
+
+        # the film plays on its own, and the browser refuses the voice as the first caption begins: the voice is held
+        # back, the sound stays on, and the caption shows:
+        expect(sound).to_have_attribute("data-blocked", "", timeout=FILM_TIMEOUT)
+        self.expect_sound(page, on=True, held_back=True)
+        expect(page.get_by_test_id("play")).to_have_attribute("data-state", "playing")
+        expect(page.get_by_test_id("nar-text")).to_be_visible()
+
+        # the browser allows sound again, and a press of X lets the voice speak; X has no binding of its own on the page
+        # (Space, F, M and the arrow keys have), so it reaches only unlockOnReaderAction, which lets a held-back voice
+        # speak on any key press but M:
+        self.hold_back_sound(page, False)
+        page.keyboard.press("x")
+        self.expect_sound(page, on=True)
+        expect(page.get_by_test_id("stage")).to_have_attribute(
+            "data-voice", "playing", timeout=FILM_TIMEOUT
+        )
+        self.assert_no_errors(opened)
+
+    def test_the_page_starts_with_sound_on_only_if_the_part_after_the_hash_contains_sound_on(
+        self,
+    ) -> None:
+        """Opened as ``clock-scan.html#sound``, ``#sound=off``, ``#sound=``, ``#sound=onx`` or ``#sound=ON``, the page
+        starts with sound off: only the setting ``sound`` with exactly the value ``on`` switches it on. Opened as
+        ``#x=1&sound=on``, where the marker stands after another key, it starts with sound on.
+
+        Fails if a page reads the part after ``#`` more loosely than decision 061 says (e.g. any address that mentions
+        "sound", so that ``#sound``, a link to the sound button's id, would start the sound, or any value that begins
+        with "on" or is "on" in capitals), or more strictly (e.g. only an address that is exactly ``#sound=on``, so that
+        a further setting after ``#`` would lose the sound). One page is enough: every page that speaks reads the marker
+        with the same line, and EveryPageWithSoundTest checks ``#sound=on`` on each page.
+        """
+        addresses: list[tuple[str, bool]] = [
+            ("#sound", False),
+            ("#sound=off", False),
+            ("#sound=", False),
+            ("#sound=onx", False),
+            ("#sound=ON", False),
+            ("#x=1&sound=on", True),
+        ]
+        for marker, on in addresses:
+            with self.subTest(marker=marker):
+                # the page opens paused at its start, with sound on only if the part after # contains sound=on:
+                opened: OpenedPage = self.open_page(CLOCK_SCAN_PAGE, query=marker)
+                self.expect_sound(opened.page, on=on)
+                self.assert_no_errors(opened)
 
 
 @unittest.skipUnless(PLAYWRIGHT_AVAILABLE, SKIP_REASON)
@@ -9905,7 +10020,8 @@ class LandscapePageTest(_PageTestCase):
 
     The flight has 16 stops. The camera holds at a stop (HOLDS: 2.5 s, or longer where the voice needs longer to say
     the stop's caption) and takes MOVE seconds to the next; a line of the list and Next go to the end of a hold, where
-    the stop's caption has been said in full. The tests here run with sound off.
+    the stop's caption has been said in full. The tests here run with sound off, except those that check how the film
+    link passes the sound on to the film (decision 061).
     """
 
     PAGE: Path | None = LANDSCAPE_PAGE
@@ -10294,6 +10410,123 @@ class LandscapePageTest(_PageTestCase):
         expect(page.get_by_test_id("scrub")).to_have_value(slider)
         expect(page.get_by_test_id("play")).to_have_attribute("data-state", "paused")
         self.assertEqual([hall], self.marked_lines(page))
+        self.assert_no_errors(opened)
+
+    def test_the_film_link_of_a_place_asks_for_sound_while_the_sound_is_on(
+        self,
+    ) -> None:
+        """At the clock, a click on the sound button switches the sound on, and the film link then leads to
+        ``clock-scan.html#sound=on``, so that the film starts with sound on also where the browser opens the link
+        itself (e.g. in a new tab); a second click switches the sound off, and the link leads to ``clock-scan.html``
+        again.
+
+        Fails if the link keeps the address it got when the flight arrived at the place, so that switching the sound
+        there does not reach a film opened in a new tab, or if the marker stays on the link with sound off.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        sound = page.get_by_test_id("sound")
+        watch = page.get_by_test_id("watch")
+
+        # at the clock, with sound off, the link leads to the film's page:
+        page.get_by_test_id(f"toc-{self.CLOCK}").click()
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.CLOCK)
+        )
+        expect(watch).to_have_attribute("href", CLOCK_SCAN_PAGE.name)
+
+        # the sound button switches the sound on (the browser allows it after the click), and the link asks the film
+        # for sound as well:
+        sound.click()
+        expect(sound).to_have_attribute("aria-pressed", "true")
+        expect(watch).to_have_attribute("href", CLOCK_SCAN_PAGE.name + SOUND_ON)
+
+        # a second click switches the sound off, and the link leads to the film's page as before:
+        sound.click()
+        expect(sound).to_have_attribute("aria-pressed", "false")
+        expect(watch).to_have_attribute("href", CLOCK_SCAN_PAGE.name)
+        self.assert_no_errors(opened)
+
+    def test_with_sound_on_the_film_of_a_place_starts_with_its_sound_on(
+        self,
+    ) -> None:
+        """With the sound on, the film link of the clock leads to ``clock-scan.html#sound=on``, and a click on it lays
+        that page over the landscape: the film in the frame starts with its own sound on, its sound button pressed and
+        the voice, not the subtitles, to tell its captions; its Play then lets the voice speak inside the frame.
+
+        Fails if the frame opens the film without the marker, or if the film does not read it, so that a reader who
+        listens to the landscape would have to switch the sound on again in every film (decision 061); or if the film
+        shows its sound on, but its voice stays silent in the frame.
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE)
+        page: Page = opened.page
+        sound = page.get_by_test_id("sound")
+        watch = page.get_by_test_id("watch")
+        film = page.get_by_test_id("film")
+
+        # sound on (the browser allows it after the click), then to the clock, whose link asks the film for sound:
+        sound.click()
+        expect(sound).to_have_attribute("aria-pressed", "true")
+        page.get_by_test_id(f"toc-{self.CLOCK}").click()
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.CLOCK)
+        )
+        expect(watch).to_have_attribute("href", CLOCK_SCAN_PAGE.name + SOUND_ON)
+
+        # the link lays the film over the landscape, with the marker in the frame's address:
+        watch.click()
+        expect(page.get_by_test_id("film-layer")).to_be_visible()
+        expect(film).to_have_attribute("src", CLOCK_SCAN_PAGE.name + SOUND_ON)
+
+        # the film in the frame starts with sound on, once its script has run (its page is large, and with software
+        # rendering its scene takes a while to build):
+        frame: FrameLocator = film.content_frame
+        expect(frame.get_by_test_id("sound")).to_have_attribute(
+            "aria-pressed", "true", timeout=FILM_TIMEOUT
+        )
+        _SoundPageTestCase.expect_sound(frame, on=True)
+
+        # a click on Play in the frame plays the film from its start: the voice speaks the clip of its first caption:
+        frame.get_by_test_id("play").click()
+        expect(frame.get_by_test_id("stage")).to_have_attribute(
+            "data-voice", "playing", timeout=FILM_TIMEOUT
+        )
+        self.assert_no_errors(opened)
+
+    def test_opened_with_sound_on_after_another_setting_the_landscape_passes_on_only_the_sound(
+        self,
+    ) -> None:
+        """Opened as ``landscape.html#x=1&sound=on``, the landscape starts with its own sound on; at the clock, its film
+        link leads to exactly ``clock-scan.html#sound=on``, and so does the frame that a click on the link lays over
+        the landscape: of the landscape's own address, only the sound setting reaches the film's.
+
+        Fails if the landscape does not read the marker after another key, or if the film's address takes over the
+        part after ``#`` of the landscape's address (e.g. ``clock-scan.html#x=1&sound=on``), whose other settings mean
+        nothing to the film or something else (decision 061).
+        """
+        opened: OpenedPage = self.open_page(LANDSCAPE_PAGE, query="#x=1&sound=on")
+        page: Page = opened.page
+        watch = page.get_by_test_id("watch")
+
+        # the landscape starts with its own sound on:
+        _SoundPageTestCase.expect_sound(page, on=True)
+
+        # clicks on Next go to the clock, stop by stop; unlike a line of the list, which takes the part after # out of
+        # the address, Next leaves the landscape's address as it is, so the film link is made while x=1 is still there:
+        for _ in range(self.CLOCK + 1):
+            page.get_by_test_id("next").click()
+        expect(page.get_by_test_id("step-name")).to_have_text(
+            self.header_at(self.CLOCK)
+        )
+        page.wait_for_url(f"**/{LANDSCAPE_PAGE.name}#x=1&sound=on")
+
+        # the link, and after a click on it the frame, ask the film for sound and for nothing else:
+        expect(watch).to_have_attribute("href", CLOCK_SCAN_PAGE.name + SOUND_ON)
+        watch.click()
+        expect(page.get_by_test_id("film-layer")).to_be_visible()
+        expect(page.get_by_test_id("film")).to_have_attribute(
+            "src", CLOCK_SCAN_PAGE.name + SOUND_ON
+        )
         self.assert_no_errors(opened)
 
     def test_the_slider_has_a_segment_per_stop_as_long_as_the_stop(self) -> None:

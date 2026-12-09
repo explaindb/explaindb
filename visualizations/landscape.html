@@ -18765,7 +18765,7 @@ void main() {
   'use strict';
   const PAGE = true; // set by build.py: whether this is the page (the flight only), not the prototype
   const params = new URLSearchParams(location.search);
-  // the page reads only t, paused and clips (further down): its picture depends on the playback time alone
+  // the page reads only t, paused, clips (further down) and #sound=on: its picture depends on the playback time alone
   const LOOK = PAGE ? 'L1' : (params.get('look') || 'L1').toUpperCase();
   const NIGHT = !PAGE && params.has('night'); // the first look, at dusk; by day otherwise (the user: brighter)
   const SHOT = PAGE ? 0 : Number(params.get('shot')) || 0; // a frame of the storyboard (1 …)
@@ -19120,8 +19120,11 @@ void main() {
     // film's link has the README's form
     const FILMS = !PAGE ? 'films/'
       : location.hostname === 'htmlpreview.github.io' ? 'https://htmlpreview.github.io/?https://github.com/explaindb/explaindb/blob/main/visualizations/' : '';
-    /** @param {number} k a stop with a film @returns {string} the address of its film's page */
-    const filmUrl = (k) => FILMS + STOPS[k].film;
+    /**
+     * @param {number} k a stop with a film @returns {string} the address of its film's page; while the sound is on, with
+     * #sound=on, so that the film starts with sound on as well (decision 061; off is every film's default)
+     */
+    const filmUrl = (k) => FILMS + STOPS[k].film + (soundOn ? '#sound=on' : '');
     /** Shows what belongs to the stop in the header: its line in the list and the film's button (in the page a link). */
     const showPlace = () => {
       const line = STOPS[shown].pass ? shown - 1 : shown;
@@ -19369,7 +19372,9 @@ void main() {
     const VOICE_BEHIND = 1.0; // seconds it may lag behind before it is moved forward
     const VOICE_SLACK = 0.6; // a clip whose caption began less than this long ago (in clip time) starts from its start
     const VOICE_END = 0.05; // a clip is not started (or moved to) this close to its end
-    let soundOn = false; // whether the reader has switched the sound on: off at load
+    // whether the reader has switched the sound on: off at load, unless the address asks for it with #sound=on, as in
+    // the films (decision 061)
+    let soundOn = new URLSearchParams(location.hash.slice(1)).get('sound') === 'on';
     // whether the browser refused a clip (it allows a page sound only after the reader's click or key press); the voice
     // then waits for the reader's next click or key press instead of being asked again every frame
     let voiceBlocked = false;
@@ -19477,7 +19482,8 @@ void main() {
     /**
      * Shows whether the sound is on: the button's state and icon. While the voice may speak, the narration is neither
      * shown as text nor read out by a screen reader. While it is silent, the narration shows as subtitles, with a hint
-     * how to get the sound; while the browser holds it back, the button pulses as well.
+     * how to get the sound; while the browser holds it back, the button pulses as well. The film's link follows the
+     * sound setting too (see filmUrl).
      */
     function showSound() {
       if (!PAGE) return;
@@ -19489,6 +19495,8 @@ void main() {
       soundHint.hidden = voiced();
       soundHint.textContent = soundOn ? 'Click or press a key for sound' : 'Switch on audio (M)';
       soundButton.toggleAttribute('data-blocked', soundOn && voiceBlocked);
+      // the film's link carries the sound setting (filmUrl), also when the browser opens it itself (e.g. in a new tab)
+      if (shown >= 0 && STOPS[shown].film) watch.setAttribute('href', filmUrl(shown));
       updateHud(time); // the narration's stop type depends on it (the picture does not: it is not drawn anew)
     }
     /**

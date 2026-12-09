@@ -453,7 +453,8 @@ clip of its own (on the row/column page); these are not the segments of the slid
   which the page's Content-Security-Policy allows with `media-src data:` (see the note at the end of
   decision 030). Its words light up at the moments the voice says them, so that the subtitles keep the
   voice's pace also with sound off. Sound is off at load, as browsers allow sound only after a click or
-  key press: the narration shows as subtitles, with the hint "Switch on audio (M)" (`sound-hint`). The
+  key press: the narration shows as subtitles, with the hint "Switch on audio (M)" (`sound-hint`). (A
+  link can ask for sound on at load with `sound=on` after the `#`, see URL parameters.) The
   sound button (a speaker, crossed out while the sound is off; title "Sound: synthetic voice (M)") and M
   switch the sound on and off. The voice *may speak* while the sound is on and the browser does not hold
   it back; then the narration and the hint are hidden, and the narration's `aria-live` is `off`, so that a
@@ -515,7 +516,11 @@ clip of its own (on the row/column page); these are not the segments of the slid
   row/column, B-tree, storage hierarchy and external sorting pages have them): `clips=A-B,C-D` plays
   only these passages (seconds) one after another and pauses after the last with a hint
   (`clips-hint`); `step=a-b` is one such passage from step a to the end of step b, and `step=a` starts
-  at step a and plays on. Both win over `t` and `q`.
+  at step a and plays on. Both win over `t` and `q`. A page that speaks also reads `#sound=on` after
+  the `#` (not a parameter after `?`, which htmlpreview.github.io keeps for itself) and starts with sound
+  on; if the browser then holds the voice back, the sound stays on and the page shows its hint. The
+  landscape adds it to a film's address while its own sound is on
+  ([decision 061](docs/changes/061-landscape-sound-to-films/DECISION.md)).
 - **Test ids:** every control, and every element that shows a value (e.g. the clock or a counter),
   has a `data-testid`; those in the table above are needed on every page. The script also writes state
   for tests into `data-*` attributes, e.g. `data-scene` (the number of the step, `1` … `13` on the
