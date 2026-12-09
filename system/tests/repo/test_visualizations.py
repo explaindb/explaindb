@@ -209,7 +209,7 @@ HOLD_BACK_SOUND: str = """heldBack => {
 JOB_VARIABLE: str = "VISUALIZATION_JOB"
 # the `parallel` of the CI job visualization_test in .gitlab-ci.yml, which system/tests/repo/test_ci_config.py checks
 # against it:
-CI_JOBS: int = 5
+CI_JOBS: int = 6
 
 
 def job_of_this_run() -> tuple[int, int]:
