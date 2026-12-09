@@ -18,7 +18,7 @@
 #
 #
 
-"""Radix trie (compressed prefix tree) index implementation with pluggable key mapping."""
+"""Radix trie (prefix tree of fixed depth) index implementation with pluggable key mapping."""
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
