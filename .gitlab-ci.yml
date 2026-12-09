@@ -436,10 +436,13 @@ semgrep_sast:
     # Semgrep's servers. --max-target-bytes=0: scan files of any size (by
     # default Semgrep skips files over 1 MB without failing). Python files and
     # notebooks are scanned with p/python, the JavaScript of HTML pages with
-    # p/javascript.
+    # p/javascript. --timeout 30 for the pages: Semgrep gives up a rule on a
+    # file after 5 s by default, and --strict turns that warning into a failure;
+    # a page's script of over 1 MB (e.g. one with its voice clips) took longer
+    # under one rule when a merge request changed ten pages at once (061).
     COMMON_SCAN_OPTIONS: --metrics=off --max-target-bytes=0 --config p/security-audit
     SCAN_OPTIONS: $COMMON_SCAN_OPTIONS --config p/python
-    HTML_SCAN_OPTIONS: $COMMON_SCAN_OPTIONS --config p/javascript
+    HTML_SCAN_OPTIONS: $COMMON_SCAN_OPTIONS --config p/javascript --timeout 30
   # The job fetches from GitLab and downloads the rulesets; one retry absorbs a
   # network hiccup. A real finding simply fails twice.
   retry:
