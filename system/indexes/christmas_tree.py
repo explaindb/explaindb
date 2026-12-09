@@ -189,16 +189,32 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
                 False for _ in range(self.poor_mans_bloom_filter_size)
             ]
 
+        def _filter_slot(self, key: Key) -> int:
+            """Returns the position of the given key in the bloom filter.
+            @param key: The key to locate; it must have a ``my_hash`` method (see :class:`_BloomFilterKey`).
+            @return: The position of the filter bit of the key, from 0 to ``poor_mans_bloom_filter_size`` - 1.
+            """
+            # the bloom filter hashes the key with my_hash (see _BloomFilterKey):
+            return (
+                cast(_BloomFilterKey, key).my_hash() % self.poor_mans_bloom_filter_size
+            )
+
+        def might_contain(self, key: Key) -> bool:
+            """Returns whether the filter bit of the given key is set.
+            @param key: The key to look up in the bloom filter.
+            @return: False if the key was never put into this node; True if it may have been put into it (other
+            keys can set the same bit).
+            """
+            return self.poor_mans_bloom_filter[self._filter_slot(key)]
+
         def get(self, key: Key, level: int = 0) -> Iterator[Value]:
             """See :meth:`ChristmasTree.BufferedInnerNode.get`.
 
             Consults the bloom filter first: if the key's bit is not set the key cannot be present, so an empty
             iterator is returned without descending; otherwise the buffered-node lookup is delegated to.
             """
-            # the bloom filter hashes the key with my_hash (see _BloomFilterKey):
-            if self.poor_mans_bloom_filter[
-                cast(_BloomFilterKey, key).my_hash() % self.poor_mans_bloom_filter_size
-            ]:
+            # only a key whose filter bit is set can be in this node or below it:
+            if self.might_contain(key):
                 return super().get(key, level)
             return iter([])
 
@@ -208,10 +224,8 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
             Additionally records the key in the bloom filter before delegating the insertion to the buffered
             node.
             """
-            # the bloom filter hashes the key with my_hash (see _BloomFilterKey):
-            self.poor_mans_bloom_filter[
-                cast(_BloomFilterKey, key).my_hash() % self.poor_mans_bloom_filter_size
-            ] = True
+            # set the filter bit of the key:
+            self.poor_mans_bloom_filter[self._filter_slot(key)] = True
             return super().put(key, value, level)
 
         def show(self, indent: str = "") -> None:
@@ -234,7 +248,8 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
 
             In addition to the buffered node drawn by the superclass, draws a "crystal ball" (a gradient-filled
             circle) whose opacity reflects how empty the bloom filter still is: the fuller the filter, the less
-            useful it is and the fainter the ball.
+            useful it is and the fainter the ball. The ball lies 25 to the left or to the right of the center of the
+            descriptor of the node, on the side on which the first sub-descriptor lies.
             """
             super().draw(
                 canvas,
@@ -243,14 +258,20 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
                 y_offset,
             )
             radius: int = 25
-            # get a consistent pseudo-random x_shift for the crystal ball:
-            x_shift: int = -25 if self.__hash__() % 2 == 0 else 25
-            # place the ball next to the center of the descriptor; only a node with a descriptor can be drawn:
+            # only a node with a descriptor, and thus with sub-descriptors for its children, can be drawn:
             assert (
                 self.parent_descriptor is not None
+                and self.children_descriptors is not None
             ), "only a node with a descriptor can be drawn"
-            x: int = x_shift + x_offset + self.parent_descriptor.center().x
-            y: int = canvas_height - (y_offset + self.parent_descriptor.center().y)
+            center: Vector = self.parent_descriptor.center()
+            # place the ball next to the center of the descriptor, on the side on which the first sub-descriptor
+            # lies: the same node gets the same side in every run, and a node and its middle child, which share
+            # their center but are turned by 180 degrees, get opposite sides (unless the first sub-descriptor
+            # lies exactly above or below the center: then every ball is on the right):
+            first_center: Vector = self.children_descriptors[0].center()
+            x_shift: int = -25 if first_center.x < center.x else 25
+            x: float = x_shift + x_offset + center.x
+            y: float = canvas_height - (y_offset + center.y)
             gradient = canvas.create_linear_gradient(
                 x - radius / 2,
                 y - radius / 2,  # Start position (x0, y0)

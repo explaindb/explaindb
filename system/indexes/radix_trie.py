@@ -18,7 +18,7 @@
 #
 #
 
-"""Radix trie (compressed prefix tree) index implementation with pluggable key mapping."""
+"""Radix trie (prefix tree of fixed depth) index implementation with pluggable key mapping."""
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
@@ -250,10 +250,15 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
             left_sibling: RadixTrie.LeafNode[K, V] | None = None,
         ):
             """Create a new leaf node.
-            @param parent_descriptor: The parent descriptor. THis is technically not needed but required for the
-            visualization.
-            @param left_sibling: The left sibling of this leaf node. This allows us to put all leaves in a chain for
-            ISAM.
+            @param parent_descriptor: The sub-descriptor of the parent inner node at the position of this leaf, i.e.
+            this leaf's own part of the parent's region (the name matches ``InnerNode.parent_descriptor``, which is
+            also the region of that node itself). In a trie without inner node levels the only leaf gets the
+            descriptor of the whole trie; a leaf whose parent has no sub-descriptor at its position gets None. It is
+            the region of the keys in this leaf only if the trie routes by descriptors; with a key mapping, the
+            mapping alone decides where a key goes. A lookup does not need it; the visualization draws the chain of
+            the leaves through its center.
+            @param left_sibling: The left sibling of this leaf node. This allows us to put all leaves in a chain, as
+            in ISAM (Indexed Sequential Access Method, a static index whose leaves are read in sequence).
 
             """
             super().__init__()
@@ -470,10 +475,17 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
         for node in nodes_to_process[max_level]:
             assert isinstance(node, RadixTrie.InnerNode), "not an inner node"
 
-            # create leaf nodes as children of the inner node:
+            # create leaf nodes as children of the inner node; like an inner node, each leaf gets the sub-descriptor
+            # of its own position, and none if the node has no sub-descriptor at that position (no descriptor at
+            # all, or more children than its descriptor has parts):
             for i in range(self.children_per_inner_node):
+                leaf_descriptor: Descriptor | None = None
+                if node.children_descriptors is not None and i < len(
+                    node.children_descriptors
+                ):
+                    leaf_descriptor = node.children_descriptors[i]
                 new_leaf = self.leaf_factory.new_instance(
-                    node.parent_descriptor, previous_leaf
+                    leaf_descriptor, previous_leaf
                 )
                 node.children.append(new_leaf)
                 node_count += 1

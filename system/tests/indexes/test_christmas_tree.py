@@ -24,10 +24,11 @@
 """Tests for the Christmas tree index (system/indexes/christmas_tree.py)."""
 
 import unittest
+from typing import cast
 from unittest import mock
 
 from system.indexes.christmas_tree import ChristmasTree
-from system.indexes.radix_trie import KeyMapping, RadixTrie
+from system.indexes.radix_trie import KeyMapping, PrefixDigitMapping, RadixTrie
 from system.indexes.utils import Descriptor, Triangle, Vector
 
 
@@ -302,6 +303,307 @@ class ChristmasTreeDrawTest(unittest.TestCase):
             recorded_40,
             [(name, [(x, y - 40) for x, y in points]) for name, points in recorded_0],
         )
+
+    def test_crystal_ball_lies_on_the_side_of_the_first_sub_triangle(self) -> None:
+        """The crystal ball of a node is drawn 25 to the left or right of the center of its triangle: on the side
+        on which the first sub-triangle lies. A node and its middle child, which share their center, get opposite
+        sides.
+        """
+        # build a tree with two levels of crystal-ball nodes: the root and its four children:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="crystalball"
+            ),
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, ChristmasTree.CrystalBallBufferedInnerNode)
+
+        # draw the root and each of its children onto an own mock canvas, and take the x of the last circle, which
+        # is the crystal ball of the drawn node, relative to the center of the triangle of the node:
+        shifts: list[float] = []
+        for node in [root, *root.children]:
+            assert isinstance(node, ChristmasTree.CrystalBallBufferedInnerNode)
+            assert node.parent_descriptor is not None
+            canvas: mock.MagicMock = mock.MagicMock()
+            node.draw(canvas, canvas_height=300)
+            balls: list[float] = [
+                points[0][0]
+                for name, points in _recorded_drawing(canvas)
+                if name == "fill_arc"
+            ]
+            shifts.append(balls[-1] - node.parent_descriptor.center().x)
+
+        # the root and its lower-left, top and lower-right child stand on their base: their first sub-triangle is the
+        # lower-left one, so the ball is on the left; the middle child stands on its tip: its first sub-triangle is
+        # the upper-right one, so the ball is on the right; the centers are thirds of the corners, so the shifts are
+        # compared up to rounding:
+        self.assertEqual(len(shifts), 5)
+        for shift, expected in zip(shifts, [-25, -25, -25, -25, 25]):
+            self.assertAlmostEqual(shift, expected)
+
+
+class ChristmasTreeLeafDescriptorTest(unittest.TestCase):
+    """The descriptor of a leaf: the part of the region of its parent inner node that the leaf covers."""
+
+    def test_every_leaf_carries_the_sub_triangle_of_its_parent_inner_node_at_its_own_index(
+        self,
+    ) -> None:
+        """Every leaf of a Christmas tree carries its own sub-triangle as its descriptor: leaf i of an inner node has
+        the i-th child descriptor of that node.
+        """
+        # build a tree with 4 children per inner node and two inner node levels, i.e. 4 inner nodes above 16 leaves:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            number_of_inner_node_levels=2,
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        self.assertIsInstance(root, RadixTrie.InnerNode)
+        assert isinstance(root, RadixTrie.InnerNode)
+        self.assertEqual(len(root.children), 4)
+
+        # visit the four inner nodes of the last inner node level; each has four sub-triangles and four leaves:
+        for node in root.children:
+            self.assertIsInstance(node, RadixTrie.InnerNode)
+            assert isinstance(node, RadixTrie.InnerNode)
+            assert node.children_descriptors is not None
+            self.assertEqual(len(node.children_descriptors), 4)
+            self.assertEqual(len(node.children), 4)
+
+            # leaf i carries the very object that is sub-triangle i of its parent (Triangle has no equality of its
+            # own, so the check is by identity):
+            for i in range(4):
+                leaf: RadixTrie.AbstractNode = node.children[i]
+                self.assertIsInstance(leaf, RadixTrie.LeafNode)
+                assert isinstance(leaf, RadixTrie.LeafNode)
+                self.assertIs(leaf.parent_descriptor, node.children_descriptors[i])
+
+    def test_chain_of_the_leaves_is_drawn_from_the_centre_of_each_sub_triangle_to_the_centre_of_the_next(
+        self,
+    ) -> None:
+        """The chain of the leaves is drawn as one line per pair of neighbouring leaves, from the centre of the
+        sub-triangle of the left leaf to the centre of the sub-triangle of the right leaf.
+        """
+        # build a tree whose root is a plain inner node with four leaves, and store no keys:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            number_of_inner_node_levels=1,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="inner"
+            ),
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        self.assertIsInstance(root, RadixTrie.InnerNode)
+        assert isinstance(root, RadixTrie.InnerNode)
+        assert root.children_descriptors is not None
+
+        # compute the centres of the four sub-triangles in canvas coordinates: the canvas is 300 high and its y axis
+        # points down, so a point (x, y) of the tree is drawn at (x, 300 - y):
+        centres: list[tuple[float, float]] = [
+            (descriptor.center().x, 300 - descriptor.center().y)
+            for descriptor in root.children_descriptors
+        ]
+        self.assertEqual(len(centres), 4)
+
+        # the four centres are four different points, so every line below has a length:
+        for k in range(4):
+            for m in range(k + 1, 4):
+                self.assertNotEqual(centres[k], centres[m])
+
+        # draw the root onto a mock canvas that records every call, and keep the start and end points of the lines:
+        canvas: mock.MagicMock = mock.MagicMock()
+        root.draw(canvas, canvas_height=300)
+        recorded: list[tuple[str, list[tuple[float, float]]]] = _recorded_drawing(
+            canvas
+        )
+        starts: list[tuple[float, float]] = [
+            points[0] for name, points in recorded if name == "move_to"
+        ]
+        ends: list[tuple[float, float]] = [
+            points[0] for name, points in recorded if name == "line_to"
+        ]
+
+        # four leaves are chained by three lines:
+        self.assertEqual(len(starts), 3)
+        self.assertEqual(len(ends), 3)
+
+        # line k runs from the centre of sub-triangle k to the centre of sub-triangle k + 1; the comparison allows
+        # for rounding, as a centre is computed with a division by 3:
+        for k in range(3):
+            self.assertAlmostEqual(starts[k][0], centres[k][0])
+            self.assertAlmostEqual(starts[k][1], centres[k][1])
+            self.assertAlmostEqual(ends[k][0], centres[k + 1][0])
+            self.assertAlmostEqual(ends[k][1], centres[k + 1][1])
+
+    def test_leaves_of_a_radix_trie_without_descriptor_have_no_descriptor_and_store_and_find_keys(
+        self,
+    ) -> None:
+        """The leaves of a radix trie that routes by a key mapping and has no descriptor carry no descriptor, and the
+        trie stores and finds keys.
+        """
+        # build a radix trie with 2 children per inner node and two inner node levels that routes by the digits of
+        # the key; a Christmas tree cannot be used here, as it always needs a descriptor:
+        trie: RadixTrie[str, str] = RadixTrie[str, str](
+            key_mapping=PrefixDigitMapping(),
+            children_per_inner_node=2,
+            number_of_inner_node_levels=2,
+        )
+
+        # none of the four leaves has a descriptor:
+        leaves: list[RadixTrie.LeafNode] = _leaves(trie.root)
+        self.assertEqual(len(leaves), 4)
+        for leaf in leaves:
+            self.assertIsNone(leaf.parent_descriptor)
+
+        # put two pairs; the digits 1 and 0 of the key "10" name the third leaf from the left:
+        trie.put("10", "a")
+        trie.put("01", "b")
+        self.assertEqual(leaves[2].values, [("10", "a")])
+
+        # the trie finds both values under their keys, and nothing under a key that was not stored:
+        self.assertEqual(list(trie.get("10")), ["a"])
+        self.assertEqual(list(trie.get("01")), ["b"])
+        self.assertEqual(list(trie.get("11")), [])
+
+    def test_trie_with_more_children_per_inner_node_than_sub_descriptors_builds_and_stores_and_finds_keys(
+        self,
+    ) -> None:
+        """A Christmas tree with one inner node level whose inner node has more children than a triangle has
+        sub-triangles can be built if it routes by a key mapping: the leaves beyond the fourth carry no descriptor,
+        and the tree stores and finds keys.
+        """
+        # build a tree with 5 children per inner node and one inner node level over a triangle, which splits into
+        # only four sub-triangles; the key mapping routes every key to the first child:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=5,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            key_mapping=_FirstChildMapping(),
+            number_of_inner_node_levels=1,
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, RadixTrie.InnerNode)
+        assert root.children_descriptors is not None
+
+        # the first four leaves carry the four sub-triangles, the fifth leaf carries no descriptor:
+        leaves: list[RadixTrie.LeafNode] = _leaves(root)
+        self.assertEqual(len(leaves), 5)
+        for i in range(4):
+            self.assertIs(leaves[i].parent_descriptor, root.children_descriptors[i])
+        self.assertIsNone(leaves[4].parent_descriptor)
+
+        # the tree stores a pair and finds it again:
+        tree.put(Vector(100, 50), "a")
+        self.assertEqual(list(tree.get(Vector(100, 50))), ["a"])
+
+    def test_every_key_stored_in_a_leaf_lies_inside_the_descriptor_of_that_leaf(
+        self,
+    ) -> None:
+        """Every key that a Christmas tree stores in a leaf lies inside the descriptor of that leaf."""
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # build a tree with 4 children per inner node and two levels of plain inner nodes, i.e. 16 leaves:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=2,
+        )
+
+        # put ten points with whole-number coordinates that all lie inside the triangle:
+        points: list[Vector] = [Vector(100 + 7 * i, 20 + 5 * i) for i in range(10)]
+        for i, point in enumerate(points):
+            self.assertTrue(triangle.contains(point))
+            tree.put(point, str(i))
+
+        # plain inner nodes have no buffer, so all ten pairs are in the leaves:
+        leaves: list[RadixTrie.LeafNode] = _leaves(tree.root)
+        self.assertEqual(len(leaves), 16)
+        self.assertEqual(sum(len(leaf.values) for leaf in leaves), 10)
+
+        # the 16 leaves carry 16 different descriptors, one sub-triangle each:
+        self.assertEqual(len({id(leaf.parent_descriptor) for leaf in leaves}), 16)
+
+        # every leaf has a descriptor, and that descriptor contains every key the leaf stores:
+        for leaf in leaves:
+            self.assertIsNotNone(leaf.parent_descriptor)
+            assert leaf.parent_descriptor is not None
+            for key, _ in leaf.values:
+                self.assertTrue(leaf.parent_descriptor.contains(key))
+
+
+class ChristmasTreeCrystalBallFilterTest(unittest.TestCase):
+    """The bloom filter of a crystal-ball node: which keys it may contain, and which lookups it answers itself."""
+
+    def _new_root(self) -> ChristmasTree.CrystalBallBufferedInnerNode:
+        """Returns the root of a new Christmas tree with one level of crystal-ball inner nodes and 4 leaves."""
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # build the tree; its only inner node is the root:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=1,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="crystalball"
+            ),
+        )
+        root: RadixTrie.AbstractNode | None = tree.root
+        assert isinstance(root, ChristmasTree.CrystalBallBufferedInnerNode)
+        return root
+
+    def test_fresh_node_does_not_claim_to_contain_a_key(self) -> None:
+        """A fresh crystal-ball node reports that it does not contain a key that was never put into it."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+        self.assertFalse(root.might_contain(Vector(150, 100)))
+
+    def test_node_might_contain_a_key_after_the_key_was_put(self) -> None:
+        """A crystal-ball node reports for a key that was put into it that it might contain it."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+        root.put(Vector(150, 100), "a")
+        self.assertTrue(root.might_contain(Vector(150, 100)))
+
+    def test_get_of_a_key_whose_filter_bit_is_unset_does_not_ask_any_child(
+        self,
+    ) -> None:
+        """A lookup of a key whose filter bit is not set returns nothing, and the node does not ask any child."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+
+        # replace the four leaves by mock objects that record every call:
+        children: list[mock.MagicMock] = [mock.MagicMock() for _ in range(4)]
+        root.children = cast(list[RadixTrie.AbstractNode], children)
+
+        # look up a key in the fresh node, whose filter has no bit set:
+        self.assertFalse(root.might_contain(Vector(150, 100)))
+        self.assertEqual(list(root.get(Vector(150, 100))), [])
+        for child in children:
+            child.get.assert_not_called()
+
+    def test_get_of_a_key_whose_filter_bit_is_set_asks_the_child_of_the_key(
+        self,
+    ) -> None:
+        """A lookup of a key whose filter bit is set goes on to the child whose sub-triangle contains the key."""
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+
+        # put the key, which sets its filter bit; the pair stays in the buffer of the node:
+        key: Vector = Vector(150, 250)
+        root.put(key, "a")
+        self.assertTrue(root.might_contain(key))
+
+        # replace the four leaves by mock objects whose lookups find nothing:
+        children: list[mock.MagicMock] = [mock.MagicMock() for _ in range(4)]
+        for child in children:
+            child.get.return_value = iter([])
+        root.children = cast(list[RadixTrie.AbstractNode], children)
+
+        # the lookup returns the buffered value and asks only the child of the top sub-triangle (child 1), one level
+        # below the node:
+        self.assertEqual(list(root.get(key)), ["a"])
+        children[1].get.assert_called_once_with(key, 1)
+        for child in [children[0], children[2], children[3]]:
+            child.get.assert_not_called()
 
 
 if __name__ == "__main__":

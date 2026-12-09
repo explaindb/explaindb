@@ -5732,7 +5732,9 @@ var THREE={AdditiveBlending:dr,BackSide:ye,BoxGeometry:ri,CanvasTexture:kr,Circl
   const VOICE_BEHIND = 1.0; // seconds it may lag behind before it is moved forward
   const VOICE_SLACK = 0.6; // a clip whose caption began less than this long ago (in clip time) starts from its start
   const VOICE_END = 0.05; // a clip is not started (or moved to) this close to its end
-  let soundOn = false; // whether the reader has switched the sound on: off at load
+  // whether the reader has switched the sound on: off at load, unless the address asks for it with #sound=on (a link
+  // from the landscape to a film, decision 061)
+  let soundOn = new URLSearchParams(location.hash.slice(1)).get('sound') === 'on';
   // whether the browser refused a clip (it allows a page sound only after the reader's click or key press); the voice
   // then waits for the reader's next click or key press instead of being asked again every frame
   let voiceBlocked = false;

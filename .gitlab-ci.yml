@@ -436,10 +436,13 @@ semgrep_sast:
     # Semgrep's servers. --max-target-bytes=0: scan files of any size (by
     # default Semgrep skips files over 1 MB without failing). Python files and
     # notebooks are scanned with p/python, the JavaScript of HTML pages with
-    # p/javascript.
+    # p/javascript. --timeout 30 for the pages: Semgrep gives up a rule on a
+    # file after 5 s by default, and --strict turns that warning into a failure;
+    # a page's script of over 1 MB (e.g. one with its voice clips) took longer
+    # under one rule when a merge request changed ten pages at once (061).
     COMMON_SCAN_OPTIONS: --metrics=off --max-target-bytes=0 --config p/security-audit
     SCAN_OPTIONS: $COMMON_SCAN_OPTIONS --config p/python
-    HTML_SCAN_OPTIONS: $COMMON_SCAN_OPTIONS --config p/javascript
+    HTML_SCAN_OPTIONS: $COMMON_SCAN_OPTIONS --config p/javascript --timeout 30
   # The job fetches from GitLab and downloads the rulesets; one retry absorbs a
   # network hiccup. A real finding simply fails twice.
   retry:
@@ -818,22 +821,21 @@ ipynb_test:
 # from PyPI, Chromium from Playwright's servers and the system libraries
 # Chromium needs from the Debian mirrors (about half a minute).
 # The tests take over 20 minutes in one job, as WebGL is drawn without a GPU,
-# so five jobs share the pages (see docs/changes/047-split-visualization-test;
-# four until the tenth page with sound, the landscape, made one share too long):
+# so six jobs share the pages (see docs/changes/047-split-visualization-test):
 # each runs the whole module on its share, which it names in VISUALIZATION_JOB
 # ("i/n"; pages_of_job in the test spreads the pages with sound, whose tests
 # take longest, largest first, evenly over the jobs first). A new page needs no
 # change here.
-# Five jobs keep each share short enough for the timeout below (10 minutes):
-# two pages with sound each. They take all four slots of the runner and one
-# waits, so other jobs may wait too. Keep
+# Six jobs keep each share short enough for the timeout below (10 minutes),
+# also while four of them run at once on the four slots of the runner: at most
+# two pages with sound each. Two jobs wait, so other jobs may wait too. Keep
 # `parallel` equal to CI_JOBS in the test (system/tests/repo/test_ci_config.py
 # checks it).
 visualization_test:
   stage: test
   tags:
     - test
-  parallel: 5
+  parallel: 6
   rules:
     # Not in the nightly scheduled pipeline (see .not_in_scheduled_pipelines),
     # which system/tests/repo/test_ci_config.py requires:
