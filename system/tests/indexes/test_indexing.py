@@ -79,6 +79,23 @@ class IndexingTest(AbstractUnitTest):
         index.delete("key1", "value3")
         self.assertEqual(index.size(), 0)
 
+    def test_flushing(self):
+        """Flushing a ``PythonDictionaryIndex`` works for a present key and without a key; a missing key raises a
+        ``KeyError``."""
+        # fill the index with three key->value mappings:
+        index: PythonDictionaryIndex[str, str] = PythonDictionaryIndex[str, str]()
+        index.put("key1", "value1")
+        index.put("key2", "value2")
+        index.put("key3", "value3")
+
+        # flushing a key that is not in the index is an error:
+        with self.assertRaises(KeyError):
+            index.flush("non-existent-key")
+
+        # flushing a present key and flushing everything (no key given) both succeed:
+        index.flush("key1")
+        index.flush()
+
     def test_create_and_drop_index_transactional_store(self):
         store = IndexedTransactionalKeyValueStore()
         fake_data = self._create_fake_data()

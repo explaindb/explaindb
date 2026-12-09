@@ -81,7 +81,7 @@ class PythonDictionaryIndex[Key, Value](KeyValueStore[Key, Value]):
         No-op: a Python dictionary lives in volatile memory and is not backed by persistent storage. Raises
         ``KeyError`` if the given key is not present.
         """
-        if key not in self.index:
+        if key is not None and key not in self.index:
             raise KeyError(f"Key {key} not found")
 
         # no action needed, as we are using a Python dictionary which is not backed by persistent storage
