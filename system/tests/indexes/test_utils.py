@@ -24,6 +24,7 @@
 """Tests for the utility classes."""
 
 import unittest
+from dataclasses import FrozenInstanceError
 
 from system.indexes.utils import Vector, Triangle
 
@@ -52,6 +53,16 @@ class UtilsTest(unittest.TestCase):
 
         i: int = v2.my_hash()
         self.assertEqual(i, 1079245023883434373)
+
+    def test_vector_cannot_be_changed(self) -> None:
+        """A Vector cannot be changed once it is made: setting its x or its y raises a FrozenInstanceError."""
+        v: Vector = Vector(1, 2)
+
+        # neither coordinate can be set (setattr, as the type checker rejects v.x = 3 for a frozen dataclass):
+        for coordinate in ["x", "y"]:
+            with self.subTest(coordinate=coordinate):
+                with self.assertRaises(FrozenInstanceError):
+                    setattr(v, coordinate, 3)
 
     def test_triangle(self):
         t: Triangle = Triangle(Vector(0, 0), Vector(1, 0), Vector(0.5, 1))

@@ -49,9 +49,10 @@ class Drawable(ABC):
         """
 
 
-@dataclass
+@dataclass(frozen=True)
 class Vector(Drawable):
-    """A simple implementation of a two-dimensional vector."""
+    """A simple implementation of a two-dimensional vector. It cannot be changed, so a vector used as a key keeps
+    the place (and the filter bit) it was put under."""
 
     x: float
     y: float

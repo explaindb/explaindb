@@ -169,6 +169,45 @@ class _BinaryDigitsOfXMapping(KeyMapping[Vector, str]):
         return int(f"{int(key.x):03b}"[level])
 
 
+class _TwoChildrenDigitMapping(KeyMapping[str, str]):
+    """Maps a key of decimal digits to a child of an inner node with two children by the digit at the level of the
+    node, like :class:`PrefixDigitMapping`; unlike that mapping, it rejects a digit of 2 or more, which names no child.
+
+    Example: the key "10" goes to child 1 on level 0 and to child 0 on level 1; the key "12" goes to child 1 on level
+    0 and is rejected on level 1.
+    """
+
+    def map(self, key: str, level: int, descriptor: Descriptor | None = None) -> int:
+        """See :meth:`KeyMapping.map`.
+
+        Raises a ValueError if the digit is 2 or more; ``descriptor`` is ignored.
+        """
+        digit: int = int(key[level])
+        if digit >= 2:
+            raise ValueError(
+                f"digit {digit} of the key {key} names no child of an inner node with two children"
+            )
+        return digit
+
+
+def _put_ten_keys_into_the_four_sub_triangles(tree: ChristmasTree[Vector, str]) -> None:
+    """Puts 10 keys into a Christmas tree over the triangle (0, 0), (300, 0), (150, 300): key i, with the value
+    ``str(i)``, lies in sub-triangle i % 4. So the keys 0, 4 and 8 lie in the lower-left sub-triangle (child 0), 1, 5
+    and 9 in the top one (child 1), 2 and 6 in the lower-right one (child 2) and 3 and 7 in the centre one (child 3).
+    """
+    # one point in each sub-triangle, in the order of the children:
+    points: list[Vector] = [
+        Vector(50, 20),
+        Vector(150, 250),
+        Vector(250, 20),
+        Vector(150, 100),
+    ]
+
+    # key i is the point of its sub-triangle moved up by i, so that no two keys are equal:
+    for i in range(10):
+        tree.put(points[i % 4] + Vector(0, i), str(i))
+
+
 def _leaves(node: RadixTrie.AbstractNode) -> list[RadixTrie.LeafNode]:
     """Returns the leaves below the given node from left to right."""
     if isinstance(node, RadixTrie.LeafNode):
@@ -604,6 +643,440 @@ class ChristmasTreeCrystalBallFilterTest(unittest.TestCase):
         children[1].get.assert_called_once_with(key, 1)
         for child in [children[0], children[2], children[3]]:
             child.get.assert_not_called()
+
+    def test_get_of_a_key_outside_the_triangle_returns_nothing_until_its_filter_bit_is_set(
+        self,
+    ) -> None:
+        """A lookup of a key outside the triangle returns nothing while the filter bit of the key is unset, as the
+        node answers it itself; once the bit is set, the node routes the key, which no sub-triangle contains, and
+        raises a ValueError.
+        """
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+        outside: Vector = Vector(-1, -1)
+
+        # the fresh node has no filter bit set, so it answers the lookup without routing the key:
+        self.assertEqual(list(root.get(outside)), [])
+
+        # set every filter bit, as many puts would, so that the bit of the key is set whatever its hash value is; now
+        # the node routes the key and finds no child for it:
+        root.poor_mans_bloom_filter = [True] * root.poor_mans_bloom_filter_size
+        with self.assertRaisesRegex(
+            ValueError, "not contained in any child descriptor"
+        ):
+            list(root.get(outside))
+
+    def test_put_of_a_key_outside_the_triangle_raises_and_sets_no_filter_bit(
+        self,
+    ) -> None:
+        """A crystal-ball node rejects a key that no sub-triangle contains with a ValueError and sets no filter bit
+        for it, so that a later lookup of the key returns nothing.
+        """
+        root: ChristmasTree.CrystalBallBufferedInnerNode = self._new_root()
+        outside: Vector = Vector(-1, -1)
+
+        # the put raises at once:
+        with self.assertRaisesRegex(
+            ValueError, "not contained in any child descriptor"
+        ):
+            root.put(outside, "x")
+
+        # the filter is still empty, and nothing was buffered:
+        self.assertEqual(
+            root.poor_mans_bloom_filter, [False] * root.poor_mans_bloom_filter_size
+        )
+        self.assertEqual(root.buffer, [])
+
+        # so the node answers a lookup of the key itself, with nothing:
+        self.assertEqual(list(root.get(outside)), [])
+
+    def test_put_of_a_key_the_filter_cannot_hash_raises_and_stores_nothing(
+        self,
+    ) -> None:
+        """A crystal-ball node computes the filter bit of a key before it stores the key, so a key the filter cannot
+        hash is not stored: a string has no ``my_hash``, so its put raises an AttributeError, and the buffer, the
+        filter and the sizes of the node and of the tree stay empty.
+        """
+        # build a tree whose root is a crystal-ball node with 2 leaves, routed by the digits of the string keys; a
+        # Christmas tree needs a triangle, which the mapping does not use:
+        tree: ChristmasTree[str, str] = ChristmasTree[str, str](
+            children_per_inner_node=2,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            key_mapping=PrefixDigitMapping(),
+            number_of_inner_node_levels=1,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[str, str](
+                config="crystalball"
+            ),
+        )
+        root: RadixTrie.AbstractNode[str, str] = tree.root
+        assert isinstance(root, ChristmasTree.CrystalBallBufferedInnerNode)
+
+        # the digit 1 of the key "1" names child 1 of the root, but the filter cannot hash the key, so the put raises:
+        with self.assertRaisesRegex(AttributeError, "my_hash"):
+            tree.put("1", "a")
+
+        # nothing was buffered, the node and the tree are empty, and no filter bit is set:
+        self.assertEqual(root.buffer, [])
+        self.assertEqual(root.size(), 0)
+        self.assertEqual(tree.size(), 0)
+        self.assertEqual(
+            root.poor_mans_bloom_filter, [False] * root.poor_mans_bloom_filter_size
+        )
+
+
+class ChristmasTreeSizeTest(unittest.TestCase):
+    """The number of keys in a Christmas tree and in each of its nodes."""
+
+    def test_size_of_every_buffered_node_counts_the_keys_in_its_buffer_and_below_it(
+        self,
+    ) -> None:
+        """The size of a buffered inner node is the number of pairs in its buffer and below it, so the root has the
+        size of the tree, whether the keys wait in buffers or have reached the leaves.
+        """
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # build a tree with two levels of buffered inner nodes: the root and its four children, above 16 leaves:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="buffered"
+            ),
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, ChristmasTree.BufferedInnerNode)
+
+        # let the root buffer 4 pairs and each child 1 pair, so that a few puts move keys down:
+        root.max_buffer_size = 4
+        for child in root.children:
+            assert isinstance(child, ChristmasTree.BufferedInnerNode)
+            child.max_buffer_size = 1
+
+        # put 10 keys: the puts of the keys 4 and 8 flush the root, so keys 0 to 3 reach the leaves, keys 4 to 7 wait
+        # in the buffers of the children, and keys 8 and 9 wait in the buffer of the root:
+        _put_ten_keys_into_the_four_sub_triangles(tree)
+        self.assertEqual(len(root.buffer), 2)
+        for child in root.children:
+            assert isinstance(child, ChristmasTree.BufferedInnerNode)
+            self.assertEqual(len(child.buffer), 1)
+
+        # each child holds two keys, one in its buffer and one in a leaf; the root counts all 10 keys:
+        self.assertEqual([child.size() for child in root.children], [2, 2, 2, 2])
+        self.assertEqual(root.size(), 10)
+        self.assertEqual(tree.size(), 10)
+
+        # after flushing, all keys are in the leaves: the children hold 3, 3, 2 and 2 keys, and the root still 10:
+        tree.flush_all_buffers()
+        self.assertEqual([child.size() for child in root.children], [3, 3, 2, 2])
+        self.assertEqual(root.size(), 10)
+        self.assertEqual(tree.size(), 10)
+
+    def test_size_of_every_plain_inner_node_counts_the_keys_below_it(self) -> None:
+        """The size of a plain inner node is the number of pairs in the leaves below it, so the root has the size of
+        the tree.
+        """
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # build a tree with two levels of plain inner nodes, which pass every key straight on to the leaves:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="inner"
+            ),
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, RadixTrie.InnerNode)
+
+        # put 10 keys; the four children hold 3, 3, 2 and 2 of them, and the root all 10:
+        _put_ten_keys_into_the_four_sub_triangles(tree)
+        self.assertEqual([child.size() for child in root.children], [3, 3, 2, 2])
+        self.assertEqual(root.size(), 10)
+        self.assertEqual(tree.size(), 10)
+
+    def test_put_of_a_key_outside_the_triangle_raises_and_leaves_the_size_unchanged(
+        self,
+    ) -> None:
+        """A put whose key no sub-triangle contains raises a ValueError and is not counted in the size of the tree."""
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # build a tree with one level of plain inner nodes:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=1,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="inner"
+            ),
+        )
+
+        # the point (-1, -1) lies outside the triangle: the put raises, and the tree is still empty:
+        with self.assertRaisesRegex(
+            ValueError, "not contained in any child descriptor"
+        ):
+            tree.put(Vector(-1, -1), "x")
+        self.assertEqual(tree.size(), 0)
+
+    def test_delete_is_not_supported_and_leaves_the_size_unchanged(self) -> None:
+        """delete raises a NotImplementedError and leaves the size of the tree as it was, both for an empty tree and
+        for a tree with one key.
+        """
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=1,
+        )
+
+        # deleting from the empty tree raises, and the tree stays empty:
+        with self.assertRaises(NotImplementedError):
+            tree.delete(Vector(150, 100), "a")
+        self.assertEqual(tree.size(), 0)
+
+        # deleting the only pair of a tree raises, and the tree still has the pair:
+        tree.put(Vector(150, 100), "a")
+        with self.assertRaises(NotImplementedError):
+            tree.delete(Vector(150, 100), "a")
+        self.assertEqual(tree.size(), 1)
+        self.assertEqual(list(tree.get(Vector(150, 100))), ["a"])
+
+
+class ChristmasTreeBufferTest(unittest.TestCase):
+    """The buffers of the buffered inner nodes of a Christmas tree: their size, the keys they take, how they are
+    flushed and the order in which a lookup returns the values in them."""
+
+    def test_buffer_must_hold_at_least_one_pair(self) -> None:
+        """A buffered node needs room for at least one pair: a maximum buffer size of 0 or below raises a
+        ValueError, and 1 is accepted.
+        """
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # a buffer without room, or with less than none, is rejected:
+        for max_buffer_size in [0, -1]:
+            with self.subTest(max_buffer_size=max_buffer_size):
+                with self.assertRaisesRegex(
+                    ValueError, "max_buffer_size must be at least 1"
+                ):
+                    ChristmasTree.BufferedInnerNode(
+                        parent_descriptor=triangle, max_buffer_size=max_buffer_size
+                    )
+
+        # a buffer for a single pair is the smallest one:
+        node: ChristmasTree.BufferedInnerNode = ChristmasTree.BufferedInnerNode(
+            parent_descriptor=triangle, max_buffer_size=1
+        )
+        self.assertEqual(node.max_buffer_size, 1)
+
+    def test_put_of_a_key_outside_the_triangle_raises_before_it_is_buffered(
+        self,
+    ) -> None:
+        """A buffered node rejects a key that no sub-triangle contains with a ValueError at once, without buffering
+        it; flushing afterwards works, the keys put before are found once, and the tree counts only them.
+        """
+        triangle: Triangle = Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300))
+
+        # build a tree whose root is a buffered node with four leaves:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=triangle,
+            number_of_inner_node_levels=1,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="buffered"
+            ),
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, ChristmasTree.BufferedInnerNode)
+
+        # put a key inside the triangle; it waits in the buffer of the root:
+        inside: Vector = Vector(150, 100)
+        tree.put(inside, "a")
+        self.assertEqual(root.buffer, [(inside, "a")])
+
+        # the point (-1, -1) lies outside the triangle: the put raises, and the buffer is as before:
+        with self.assertRaisesRegex(
+            ValueError, "not contained in any child descriptor"
+        ):
+            tree.put(Vector(-1, -1), "x")
+        self.assertEqual(root.buffer, [(inside, "a")])
+
+        # flushing moves the inside key into its leaf; it is found once, and the tree counts one key:
+        tree.flush_all_buffers()
+        self.assertEqual(root.buffer, [])
+        self.assertEqual(list(tree.get(inside)), ["a"])
+        self.assertEqual(tree.size(), 1)
+
+    def test_put_of_a_key_whose_digit_names_no_child_raises_before_it_is_buffered(
+        self,
+    ) -> None:
+        """A buffered node routed by a key mapping rejects a key whose digit names no child with a ValueError at
+        once, without buffering or counting it; flushing afterwards works, and the key put before is found once.
+        """
+        # build a tree with two levels of buffered inner nodes and 2 children each, routed by the digits of the key;
+        # a Christmas tree needs a triangle, which the mapping does not use:
+        tree: ChristmasTree[str, str] = ChristmasTree[str, str](
+            children_per_inner_node=2,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            key_mapping=PrefixDigitMapping(),
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[str, str](
+                config="buffered"
+            ),
+        )
+        root: RadixTrie.AbstractNode[str, str] = tree.root
+        assert isinstance(root, ChristmasTree.BufferedInnerNode)
+
+        # put the key "10", whose digits name child 1 and then leaf 0; it waits in the buffer of the root:
+        tree.put("10", "a")
+        self.assertEqual(root.buffer, [("10", "a")])
+
+        # the digit 9 of the key "9" names no child of the root, which has only 2: the put raises, the buffer is as
+        # before, and the root and the tree still count one key:
+        with self.assertRaisesRegex(ValueError, "names no child"):
+            tree.put("9", "x")
+        self.assertEqual(root.buffer, [("10", "a")])
+        self.assertEqual(root.size(), 1)
+        self.assertEqual(tree.size(), 1)
+
+        # flushing moves the key "10" into its leaf; it is found once, and the tree counts one key:
+        tree.flush_all_buffers()
+        self.assertEqual(root.buffer, [])
+        self.assertEqual(list(tree.get("10")), ["a"])
+        self.assertEqual(tree.size(), 1)
+
+    def test_pair_whose_push_fails_stays_at_the_front_of_the_buffer(self) -> None:
+        """If a child rejects a pair while the root flushes its buffer, the flush raises; the pairs pushed before
+        are in the child exactly once, and the rejected pair stays at the front of the buffer of the root, so the next
+        flush raises again, and still nothing is lost or duplicated.
+        """
+        # build a tree with two levels of buffered inner nodes and 2 children each, routed by the digits of the key;
+        # a Christmas tree needs a triangle, which the mapping does not use:
+        tree: ChristmasTree[str, str] = ChristmasTree[str, str](
+            children_per_inner_node=2,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            key_mapping=_TwoChildrenDigitMapping(),
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[str, str](
+                config="buffered"
+            ),
+        )
+        root: RadixTrie.AbstractNode[str, str] = tree.root
+        assert isinstance(root, ChristmasTree.BufferedInnerNode)
+
+        # put the key "10", then the key "12": the root takes both, as their first digit names its child 1; they wait
+        # in the buffer of the root:
+        tree.put("10", "a")
+        tree.put("12", "b")
+        self.assertEqual(root.buffer, [("10", "a"), ("12", "b")])
+
+        # flushing pushes "10" into child 1, which then rejects "12", as its second digit names no child:
+        with self.assertRaisesRegex(ValueError, "names no child"):
+            tree.flush_all_buffers()
+
+        # "10" is found exactly once, and "12" is still at the front of the buffer of the root:
+        self.assertEqual(list(tree.get("10")), ["a"])
+        self.assertEqual(root.buffer, [("12", "b")])
+
+        # the next flush raises again and changes nothing:
+        with self.assertRaisesRegex(ValueError, "names no child"):
+            tree.flush_all_buffers()
+        self.assertEqual(list(tree.get("10")), ["a"])
+        self.assertEqual(root.buffer, [("12", "b")])
+
+    def _check_values_of_a_key_come_back_in_insertion_order(
+        self, tree: ChristmasTree[Vector, str], key: Vector, filler: Vector
+    ) -> None:
+        """Puts the values "a", "b" and "c" under the given key, with values of the filler key in between, so that
+        "a" lands in a leaf, "b" in the buffer of child 1 of the root and "c" in the buffer of the root; checks that
+        a lookup returns them in this order, before and after all buffers are flushed.
+
+        @param tree: an empty tree with two levels of buffered inner nodes
+        @param key: a key that the tree routes to child 1 of the root and on to leaf 1 of that child
+        @param filler: a key that the tree routes to child 0 of the root
+        """
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, ChristmasTree.BufferedInnerNode)
+
+        # let the root buffer 2 pairs and each of its children 1 pair, so that a few puts fill the buffers:
+        root.max_buffer_size = 2
+        for child in root.children:
+            assert isinstance(child, ChristmasTree.BufferedInnerNode)
+            child.max_buffer_size = 1
+
+        # put the values of the key with filler values in between: the puts of "y" and "z" find the buffer of the root
+        # full and flush it, so first "a" and then "b" move into child 1, where "b" pushes "a" on into the leaf:
+        pairs: list[tuple[Vector, str]] = [
+            (key, "a"),
+            (filler, "x"),
+            (filler, "y"),
+            (key, "b"),
+            (filler, "z"),
+            (key, "c"),
+        ]
+        for k, v in pairs:
+            tree.put(k, v)
+
+        # "a" is in leaf 1 of child 1, "b" in the buffer of child 1 and "c" in the buffer of the root:
+        child: RadixTrie.AbstractNode[Vector, str] = root.children[1]
+        assert isinstance(child, ChristmasTree.BufferedInnerNode)
+        leaf: RadixTrie.AbstractNode[Vector, str] = child.children[1]
+        assert isinstance(leaf, RadixTrie.LeafNode)
+        self.assertEqual(leaf.values, [(key, "a")])
+        self.assertEqual(child.buffer, [(key, "b")])
+        self.assertEqual(root.buffer, [(filler, "z"), (key, "c")])
+
+        # a lookup returns the values in the order they were put:
+        self.assertEqual(list(tree.get(key)), ["a", "b", "c"])
+
+        # after flushing, all three values are in the leaf, and a lookup returns them in the same order:
+        tree.flush_all_buffers()
+        self.assertEqual(leaf.values, [(key, "a"), (key, "b"), (key, "c")])
+        self.assertEqual(list(tree.get(key)), ["a", "b", "c"])
+
+    def test_values_of_a_key_routed_by_sub_triangles_come_back_in_insertion_order(
+        self,
+    ) -> None:
+        """A lookup returns the values of a key in the order they were put, wherever they wait: in a leaf, in the
+        buffer of a child or in the buffer of the root; here the sub-triangles route the keys.
+        """
+        # build a tree with two levels of buffered inner nodes over the triangle, with 4 children each:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=4,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="buffered"
+            ),
+        )
+
+        # the key (150, 250) lies in the top sub-triangle (child 1) on both levels, the filler (50, 20) in the
+        # lower-left one (child 0):
+        self._check_values_of_a_key_come_back_in_insertion_order(
+            tree, key=Vector(150, 250), filler=Vector(50, 20)
+        )
+
+    def test_values_of_a_key_routed_by_a_key_mapping_come_back_in_insertion_order(
+        self,
+    ) -> None:
+        """A lookup returns the values of a key in the order they were put, wherever they wait: in a leaf, in the
+        buffer of a child or in the buffer of the root; here a key mapping routes the keys.
+        """
+        # build a tree with two levels of buffered inner nodes with 2 children each, routed by the binary digits of x:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=2,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            key_mapping=_BinaryDigitsOfXMapping(),
+            number_of_inner_node_levels=2,
+            inner_node_factory=ChristmasTree.InnerNodeFactory[Vector, str](
+                config="buffered"
+            ),
+        )
+
+        # 6 is 110 in binary, so the key (6, 0) goes to child 1 and on to its leaf 1; 1 is 001, so the filler (1, 0)
+        # goes to child 0:
+        self._check_values_of_a_key_come_back_in_insertion_order(
+            tree, key=Vector(6, 0), filler=Vector(1, 0)
+        )
 
 
 if __name__ == "__main__":

@@ -54,11 +54,13 @@ from system.playground.christmas_tree_playground import (
 
 @dataclass(frozen=True)
 class _Square:
-    """A rectangle filled on a :class:`_RecordingCanvas`: its upper left corner and the fill colour set at the time
-    it was drawn."""
+    """A rectangle filled on a :class:`_RecordingCanvas`: its upper left corner, its width and height, and the fill
+    colour set at the time it was drawn."""
 
     x: float
     y: float
+    width: float
+    height: float
     colour: object
 
 
@@ -86,9 +88,10 @@ class _RecordingCanvas:
         self.polygons.append(list(points))
 
     def fill_rect(self, x: float, y: float, width: float, height: float) -> None:
-        """Records the upper left corner of a filled rectangle together with the current fill colour."""
+        """Records the upper left corner, the width and the height of a filled rectangle together with the current
+        fill colour."""
         self.calls.append("fill_rect")
-        self.squares.append(_Square(x, y, self.fill_style))
+        self.squares.append(_Square(x, y, width, height, self.fill_style))
 
     def clear(self) -> None:
         """Counts the call."""
@@ -133,6 +136,27 @@ def _left_edges(polygons: list[list[tuple[float, float]]], width: int) -> list[f
         for points in polygons
         if max(x for x, _ in points) - min(x for x, _ in points) == width
     ]
+
+
+def _noting_draw(
+    tree: ChristmasTree[Vector, str], note: Callable[[], None]
+) -> Callable[..., None]:
+    """Returns a stand-in for ``tree.draw`` that first calls ``note`` and then draws the tree with its own draw
+    method, so that a test can note something at every drawing and still check what was drawn.
+
+    @param tree: the tree whose draw method the stand-in replaces; it must not be replaced yet
+    @param note: the function to call before every drawing, e.g. one that notes the size of the tree
+    @return: a function that takes the arguments of ``tree.draw``, to pass as ``side_effect`` of a mock
+    """
+    # keep the draw method of the tree, before a test replaces it by the stand-in:
+    draw: Callable[..., None] = tree.draw
+
+    def noting_draw(*args: Any, **kwargs: Any) -> None:
+        """Calls ``note``, then draws the tree with the given arguments."""
+        note()
+        draw(*args, **kwargs)
+
+    return noting_draw
 
 
 class RecursiveSplitDrawingTest(unittest.TestCase):
@@ -191,8 +215,8 @@ class ContainmentGridTest(unittest.TestCase):
     """Drawing which grid points of the canvas a triangle contains."""
 
     def test_grid_has_one_square_per_grid_point_coloured_by_containment(self) -> None:
-        """Every grid point of the canvas gets exactly one square, centred on the point: white if the triangle
-        contains the point, pink otherwise."""
+        """Every grid point of the canvas gets exactly one square, GRID_SQUARE_SIZE wide and high and centred on the
+        point: white if the triangle contains the point, pink otherwise."""
         triangle: Triangle = _new_triangle(120)
         canvas: _RecordingCanvas = _RecordingCanvas()
         draw_containment_grid(
@@ -206,8 +230,13 @@ class ContainmentGridTest(unittest.TestCase):
         }
         self.assertEqual(len(colours), 49)
 
-        # a square is 2 wide and high, so its upper left corner is 1 to the left of and 1 above its point:
+        # every square is GRID_SQUARE_SIZE, i.e. 2, wide and high, so its upper left corner is 1 to the left of and 1
+        # above its point:
         self.assertEqual(GRID_SQUARE_SIZE, 2)
+        for square in canvas.squares:
+            self.assertEqual(
+                (square.width, square.height), (GRID_SQUARE_SIZE, GRID_SQUARE_SIZE)
+            )
 
         # the point (60, 20) is inside the triangle; on the canvas, its y is 120 - 20 = 100:
         self.assertEqual(INSIDE_COLOUR, "#FFFFFF")
@@ -225,6 +254,33 @@ class ContainmentGridTest(unittest.TestCase):
         # the square of the lower right corner point (120, 0) of the canvas starts inside the canvas, so a part of
         # it is visible:
         self.assertIn((119, 119), colours)
+
+    def test_step_below_1_is_rejected_before_the_canvas_is_held(self) -> None:
+        """A step below 1 raises a ValueError that names the step, before the canvas is held, and nothing is drawn."""
+        triangle: Triangle = _new_triangle(120)
+
+        for step in [0, -10]:
+            with self.subTest(step=step):
+                canvas: _RecordingCanvas = _RecordingCanvas()
+
+                # draw with hold_canvas of the module replaced by a mock, which notes whether the canvas was held:
+                with mock.patch(
+                    "system.playground.christmas_tree_playground.hold_canvas"
+                ) as hold_canvas:
+                    with self.assertRaisesRegex(
+                        ValueError, f"step must be at least 1, but is {step}"
+                    ):
+                        draw_containment_grid(
+                            triangle,
+                            canvas.as_canvas(),
+                            canvas_width=120,
+                            canvas_height=120,
+                            step=step,
+                        )
+
+                # the canvas was neither held nor drawn on:
+                hold_canvas.assert_not_called()
+                self.assertEqual(canvas.calls, [])
 
 
 class RandomVectorsTest(unittest.TestCase):
@@ -334,16 +390,26 @@ class TreeGrowthTest(unittest.TestCase):
             self.assertIn(str(i), list(tree.get(key)))
 
     def test_animation_clears_the_canvas_and_inserts_keys_once_per_frame(self) -> None:
-        """An animation of 3 frames with 10 keys per frame clears the canvas 3 times, each time before it draws
-        the frame, and leaves 30 keys in the tree; with pause 0 it does not wait."""
+        """An animation of 3 frames with 10 keys per frame puts 10 more keys into the tree before it draws each
+        frame, so the frames show 10, 20 and 30 keys; it clears the canvas 3 times, each time before it draws the
+        frame, and with pause 0 it does not wait."""
         triangle: Triangle = _new_triangle(300)
         tree: ChristmasTree[Vector, str] = _new_crystal_ball_tree(triangle)
         canvas: _RecordingCanvas = _RecordingCanvas()
 
-        # run the animation with pause 0, with the sleep function of the module replaced by a mock:
-        with mock.patch(
-            "system.playground.christmas_tree_playground.time.sleep"
-        ) as sleep:
+        # run the animation with pause 0, with the sleep function of the module replaced by a mock and the draw
+        # method of the tree by a stand-in that notes the size of the tree and then draws it:
+        sizes: list[int] = []
+        with (
+            mock.patch.object(
+                tree,
+                "draw",
+                side_effect=_noting_draw(tree, lambda: sizes.append(tree.size())),
+            ),
+            mock.patch(
+                "system.playground.christmas_tree_playground.time.sleep"
+            ) as sleep,
+        ):
             animate_growth(
                 tree,
                 triangle,
@@ -355,6 +421,9 @@ class TreeGrowthTest(unittest.TestCase):
                 pause=0,
             )
         sleep.assert_not_called()
+
+        # each frame is drawn after 10 more keys were put:
+        self.assertEqual(sizes, [10, 20, 30])
         self.assertEqual(tree.size(), 30)
         self.assertEqual(canvas.clear_calls, 3)
 
@@ -375,15 +444,26 @@ class TreeGrowthTest(unittest.TestCase):
             self.assertIn("fill_polygon", calls_of_frame)
 
     def test_animation_waits_for_the_pause_after_every_frame(self) -> None:
-        """With a pause above 0, the animation sleeps for the pause once after each frame."""
+        """With a pause above 0, the animation sleeps for the pause once after each frame: it draws a frame, then
+        waits, and only then draws the next frame."""
         triangle: Triangle = _new_triangle(300)
         tree: ChristmasTree[Vector, str] = _new_crystal_ball_tree(triangle)
         canvas: _RecordingCanvas = _RecordingCanvas()
 
-        # run 2 frames with a pause of half a second; the mock in place of sleep returns at once:
-        with mock.patch(
-            "system.playground.christmas_tree_playground.time.sleep"
-        ) as sleep:
+        # run 2 frames with a pause of half a second; the mock in place of sleep returns at once; it and the stand-in
+        # for the draw method of the tree note each pause and each drawing in one list:
+        events: list[str] = []
+        with (
+            mock.patch.object(
+                tree,
+                "draw",
+                side_effect=_noting_draw(tree, lambda: events.append("draw")),
+            ),
+            mock.patch(
+                "system.playground.christmas_tree_playground.time.sleep",
+                side_effect=lambda seconds: events.append("sleep"),
+            ) as sleep,
+        ):
             animate_growth(
                 tree,
                 triangle,
@@ -395,6 +475,9 @@ class TreeGrowthTest(unittest.TestCase):
                 pause=0.5,
             )
         self.assertEqual(sleep.call_args_list, [mock.call(0.5), mock.call(0.5)])
+
+        # every pause follows the drawing of its frame:
+        self.assertEqual(events, ["draw", "sleep", "draw", "sleep"])
 
     def test_failing_insert_raises_before_anything_is_cleared_or_drawn(self) -> None:
         """If the keys of a frame or snapshot cannot be inserted, the error reaches the caller, and the canvas is
@@ -437,24 +520,35 @@ class TreeGrowthTest(unittest.TestCase):
         self.assertEqual(tree.size(), 0)
 
     def test_snapshots_are_drawn_side_by_side_without_clearing(self) -> None:
-        """A row of 3 snapshots with 10 keys each leaves 30 keys in the tree, never clears the canvas and draws
-        snapshot s at the x offset s * (slot width + gap)."""
+        """A row of 3 snapshots with 10 keys each puts 10 more keys into the tree before it draws each snapshot, so
+        the snapshots show 10, 20 and 30 keys; it never clears the canvas and draws snapshot s at the x offset
+        s * (slot width + gap)."""
         triangle: Triangle = _new_triangle(200)
         tree: ChristmasTree[Vector, str] = _new_crystal_ball_tree(triangle)
         canvas: _RecordingCanvas = _RecordingCanvas()
 
-        # draw 3 snapshots that are 200 wide, with 20 free space in between:
-        draw_growth_snapshots(
+        # draw 3 snapshots that are 200 wide, with 20 free space in between, with the draw method of the tree
+        # replaced by a stand-in that notes the size of the tree and then draws it:
+        sizes: list[int] = []
+        with mock.patch.object(
             tree,
-            triangle,
-            canvas.as_canvas(),
-            canvas_height=200,
-            snapshots=3,
-            keys_per_snapshot=10,
-            rng=random.Random(5),
-            slot_width=200,
-            gap=20,
-        )
+            "draw",
+            side_effect=_noting_draw(tree, lambda: sizes.append(tree.size())),
+        ):
+            draw_growth_snapshots(
+                tree,
+                triangle,
+                canvas.as_canvas(),
+                canvas_height=200,
+                snapshots=3,
+                keys_per_snapshot=10,
+                rng=random.Random(5),
+                slot_width=200,
+                gap=20,
+            )
+
+        # each snapshot is drawn after 10 more keys were put:
+        self.assertEqual(sizes, [10, 20, 30])
         self.assertEqual(tree.size(), 30)
         self.assertEqual(canvas.clear_calls, 0)
 

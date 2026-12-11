@@ -61,20 +61,31 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
             @param key_mapping: The key mapping for this node.
             @param parent_descriptor: The parent descriptor for this node.
             @param max_buffer_size: The maximum number of key-value pairs that can be buffered in this node.
+            @raise ValueError: if ``max_buffer_size`` is smaller than 1
             """
+            if max_buffer_size < 1:
+                raise ValueError(
+                    f"max_buffer_size must be at least 1, but is {max_buffer_size}"
+                )
             super().__init__(key_mapping, parent_descriptor)
             self.buffer: list[tuple[Key, Value]] = list[tuple[Key, Value]]()
             self.max_buffer_size: int = max_buffer_size
 
         def _flush_buffer(self, level: int = 0) -> None:
-            """Flush the buffer to the children."""
-            # buffer is full, push down all the buffered pairs to the children:
-            for k, v in self.buffer:
+            """Flush the buffer to the children.
+
+            Each pair leaves the buffer as soon as its child has taken it. If a child rejects a pair, the error reaches
+            the caller, and that pair stays at the front of the buffer, followed by the pairs not pushed yet: no pair
+            is lost or stored twice, and every later flush of this node raises again for that pair.
+            """
+            # push down the buffered pairs in the order they were put, the oldest first:
+            while self.buffer:
+                k, v = self.buffer[0]
                 radix: int = self._get_radix(k, level)
                 self.children[radix].put(k, v, level + 1)
 
-            # empty the buffer:
-            self.buffer.clear()
+                # the child holds the pair now, so remove it from the buffer:
+                del self.buffer[0]
 
         def flush_all_buffers(self, level: int = 0) -> None:
             """Flush all buffers in this node and its children.
@@ -93,9 +104,18 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
             """See :meth:`Index.put`.
 
             Buffer-tree variant: appends the pair to this node's in-memory buffer instead of pushing it down
-            immediately; when the buffer is full it is first flushed to the children. The extra ``level``
-            parameter is the current depth of this node in the trie.
+            immediately; when the buffer is full it is first flushed to the children. The child of the key is
+            computed first, so a key that no child takes (such as a point outside the triangle) raises before anything
+            is buffered or flushed. The extra ``level`` parameter is the current depth of this node in the trie.
             """
+            # find the child of the key, which raises for a key that no child takes; a key mapping may also name a
+            # child that the node does not have:
+            radix: int = self._get_radix(key, level)
+            if not 0 <= radix < len(self.children):
+                raise ValueError(
+                    f"Key {key} names no child: child {radix} of {len(self.children)}"
+                )
+
             if len(self.buffer) >= self.max_buffer_size:
                 # buffer is full, then flush it:
                 self._flush_buffer(level)
@@ -106,9 +126,10 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
         def get(self, key: Key, level: int = 0) -> Iterator[Value]:
             """See :meth:`PointQueryMixIn.get`.
 
-            Buffer-tree variant: yields matching values from this node's buffer first and then chains in the
-            values returned by the children, so pairs still sitting in the buffer are not missed. The extra
-            ``level`` parameter is the current depth of this node in the trie.
+            Buffer-tree variant: yields the values returned by the children first and then the matching values
+            from this node's buffer, so pairs still sitting in the buffer are not missed. A pair below this node was
+            put before every pair still in its buffer, so the values of a key come back in the order they were put,
+            before and after a flush. The extra ``level`` parameter is the current depth of this node in the trie.
             """
             # filter the buffer for the given search key:
             buffer_it: Iterator[tuple[Key, Value]] = filter(
@@ -122,8 +143,15 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
             # delegate get() to the child iterator (which one is done in super()):
             child_it: Iterator[Value] = super().get(key, level)
 
-            # return the union of the buffer and the child iterator:
-            return chain(buffer_it_mapped_to_val, child_it)
+            # return the union of the child iterator and the buffer, the older values first:
+            return chain(child_it, buffer_it_mapped_to_val)
+
+        def size(self) -> int:
+            """See :meth:`RadixTrie.InnerNode.size`.
+
+            Also counts the pairs that wait in this node's buffer.
+            """
+            return super().size() + len(self.buffer)
 
         def draw(
             self,
@@ -211,7 +239,10 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
             """See :meth:`ChristmasTree.BufferedInnerNode.get`.
 
             Consults the bloom filter first: if the key's bit is not set the key cannot be present, so an empty
-            iterator is returned without descending; otherwise the buffered-node lookup is delegated to.
+            iterator is returned without descending; otherwise the buffered-node lookup is delegated to. A key that no
+            child takes (such as a point outside the triangle) is never put into the node, so the empty answer for an
+            unset bit is right for it as well; if other keys have set its bit, the lookup goes on to the routing,
+            which raises for it.
             """
             # only a key whose filter bit is set can be in this node or below it:
             if self.might_contain(key):
@@ -221,12 +252,17 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
         def put(self, key: Key, value: Value, level: int = 0) -> None | PutInfo:
             """See :meth:`ChristmasTree.BufferedInnerNode.put`.
 
-            Additionally records the key in the bloom filter before delegating the insertion to the buffered
-            node.
+            Additionally records the key in the bloom filter: its bit is computed before and set after the buffered
+            node has taken the key, so a key that the filter cannot hash, or that the node rejects, is not stored and
+            sets no bit.
             """
-            # set the filter bit of the key:
-            self.poor_mans_bloom_filter[self._filter_slot(key)] = True
-            return super().put(key, value, level)
+            # compute the filter bit of the key first, so that a key the filter cannot hash is not stored:
+            slot: int = self._filter_slot(key)
+            put_info: None | PutInfo = super().put(key, value, level)
+
+            # the node has taken the key, so set its filter bit:
+            self.poor_mans_bloom_filter[slot] = True
+            return put_info
 
         def show(self, indent: str = "") -> None:
             """See :meth:`ChristmasTree.BufferedInnerNode.show`.

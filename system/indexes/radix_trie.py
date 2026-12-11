@@ -75,7 +75,8 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
         """
 
         def __init__(self):
-            """Create a new abstract node. Sets a node counter to 0"""
+            """Create a new abstract node. Sets its counter of stored pairs to 0; only a leaf stores pairs, an inner
+            node computes its size from its children."""
             self.count: int = 0
 
         @abstractmethod
@@ -171,6 +172,13 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
                 # print(indent + "\t", index, ":")
                 child.show(indent=indent + "\t")
             print(indent + "}")
+
+        def size(self) -> int:
+            """See :meth:`Index.size`.
+
+            An inner node stores no pairs itself, so its size is the sum of the sizes of its children.
+            """
+            return sum(child.size() for child in self.children)
 
         def draw(
             self,
@@ -499,8 +507,9 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
 
     def put(self, key: Key, value: Value) -> None | PutInfo:
         """See :meth:`Index.put`."""
-        self.count += 1
         self.root.put(key, value, 0)
+        # count the pair only once the root has taken it, so a rejected key is not counted:
+        self.count += 1
 
     def size(self) -> int:
         """See :meth:`Index.size`."""
@@ -511,7 +520,6 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
 
         Not implemented yet: always raises ``NotImplementedError``.
         """
-        self.count -= 1
         # TODO: implement delete
         raise NotImplementedError
 

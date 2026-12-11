@@ -117,8 +117,13 @@ def draw_containment_grid(
     and so on, up to and including ``canvas_width``
     @param canvas_height: the height of the canvas; the y coordinates run the same way up to and including
     ``canvas_height``
-    @param step: the distance of two neighbouring grid points
+    @param step: the distance of two neighbouring grid points, a whole number of at least 1
+    @raise ValueError: if ``step`` is smaller than 1
     """
+    # check the step before holding the canvas: ipycanvas does not end its hold mode when an error leaves the block:
+    if step < 1:
+        raise ValueError(f"step must be at least 1, but is {step}")
+
     with hold_canvas():
         for x in range(0, canvas_width + 1, step):
             for y in range(0, canvas_height + 1, step):
