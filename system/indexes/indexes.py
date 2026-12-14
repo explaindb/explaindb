@@ -48,14 +48,19 @@ class PythonDictionaryIndex[Key, Value](KeyValueStore[Key, Value]):
         """
         self.index.setdefault(key, []).append(value)
 
-    def delete(self, key: Key, value: Value = None) -> None:
+    def delete(self, key: Key, value: Value | None = None) -> None:
         """See :meth:`Index.delete`.
 
-        Removes the given value from the list stored for the key and drops the key entirely once its last
-        value has been removed. Raises ``KeyError`` if the key or the value is not present.
+        With a value, removes its first occurrence from the list stored for the key and drops the key entirely
+        once its last value has been removed. Without a value, drops the key with its whole list.
         """
         if key not in self.index:
             raise KeyError(f"Key {key} not found")
+
+        # no value given? then delete the key with all its values:
+        if value is None:
+            del self.index[key]
+            return
 
         # get value list:
         list_of_values = self.index[key]

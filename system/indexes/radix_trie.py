@@ -105,7 +105,7 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
             """
             raise NotImplementedError
 
-        def delete(self, key: K, value: V = None) -> None:
+        def delete(self, key: K, value: V | None = None) -> None:
             """See :meth:`Index.delete`.
 
             Not supported for trie nodes: always raises ``NotImplementedError``.
@@ -515,7 +515,7 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
         """See :meth:`Index.size`."""
         return self.count
 
-    def delete(self, key: Key, value: Value = None) -> None:
+    def delete(self, key: Key, value: Value | None = None) -> None:
         """See :meth:`Index.delete`.
 
         Not implemented yet: always raises ``NotImplementedError``.

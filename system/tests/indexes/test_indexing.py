@@ -79,6 +79,83 @@ class IndexingTest(AbstractUnitTest):
         index.delete("key1", "value3")
         self.assertEqual(index.size(), 0)
 
+    def test_delete_without_value_removes_the_key_with_all_its_values(self):
+        """``delete(key)`` without a value removes the key with all its values, whether it holds several values or
+        exactly one, and leaves the other keys untouched."""
+        # fill the index: key1 holds three values, key2 exactly one, key3 two:
+        index: PythonDictionaryIndex[str, str] = PythonDictionaryIndex[str, str]()
+        index.put("key1", "value1")
+        index.put("key1", "value2")
+        index.put("key1", "value3")
+        index.put("key2", "value4")
+        index.put("key3", "value5")
+        index.put("key3", "value6")
+        self.assertEqual(index.size(), 3)
+
+        # deleting the key with several values removes all of them at once:
+        index.delete("key1")
+        self.assertEqual(index.size(), 2)
+        with self.assertRaises(KeyError):
+            list(index.get("key1"))
+
+        # deleting the key with exactly one value removes it as well:
+        index.delete("key2")
+        self.assertEqual(index.size(), 1)
+        with self.assertRaises(KeyError):
+            list(index.get("key2"))
+
+        # the remaining key still holds both of its values:
+        self.assertEqual(list(index.get("key3")), ["value5", "value6"])
+
+    def test_delete_without_value_removes_a_key_that_holds_the_value_none(self):
+        """``delete(key)`` without a value removes a key that holds the value ``None`` next to another value, with
+        both values."""
+        # store None and a string under the same key:
+        index: PythonDictionaryIndex[str, str | None] = PythonDictionaryIndex[
+            str, str | None
+        ]()
+        index.put("key1", None)
+        index.put("key1", "value1")
+        self.assertEqual(list(index.get("key1")), [None, "value1"])
+
+        # deleting the key removes both values, so the key is gone:
+        index.delete("key1")
+        self.assertEqual(index.size(), 0)
+        with self.assertRaises(KeyError):
+            list(index.get("key1"))
+
+        # passing None explicitly means the same as passing no value:
+        index.put("key2", None)
+        index.put("key2", "value2")
+        index.delete("key2", None)
+        self.assertEqual(index.size(), 0)
+
+    def test_delete_with_value_removes_one_occurrence_of_a_duplicate(self):
+        """``delete(key, value)`` removes only the first occurrence of a value that is stored twice for the key."""
+        # store the same value twice under one key, with another value in between:
+        index: PythonDictionaryIndex[str, str] = PythonDictionaryIndex[str, str]()
+        index.put("k", "v")
+        index.put("k", "w")
+        index.put("k", "v")
+        self.assertEqual(list(index.get("k")), ["v", "w", "v"])
+
+        # one delete removes the first of the two occurrences, the key stays:
+        index.delete("k", "v")
+        self.assertEqual(list(index.get("k")), ["w", "v"])
+        self.assertEqual(index.size(), 1)
+
+    def test_delete_without_value_of_a_missing_key_raises_key_error(self):
+        """``delete(key)`` without a value raises a ``KeyError`` if the key is not in the index, and the index
+        stays unchanged."""
+        index: PythonDictionaryIndex[str, str] = PythonDictionaryIndex[str, str]()
+        index.put("key1", "value1")
+
+        # the missing key is reported, the present key keeps its value:
+        with self.assertRaises(KeyError):
+            index.delete("non-existent-key")
+        self.assertEqual(index.size(), 1)
+        self.assertEqual(list(index.get("key1")), ["value1"])
+
     def test_flushing(self):
         """Flushing a ``PythonDictionaryIndex`` works for a present key and without a key; a missing key raises a
         ``KeyError``."""

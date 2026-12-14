@@ -247,7 +247,7 @@ class BPlusTree[Key: _OrderedKey, Value](AbstractBTree[Key, Value]):
             consists of ``assert`` statements, so it does nothing when Python runs with ``-O``.
             """
 
-        def delete(self, key: Key, value: Value = None) -> None:
+        def delete(self, key: Key, value: Value | None = None) -> None:
             """See :meth:`Index.delete`.
 
             Not supported for b+-tree nodes.
@@ -891,7 +891,7 @@ class BPlusTree[Key: _OrderedKey, Value](AbstractBTree[Key, Value]):
 
         yield from self.root.get_all_in_range(min_key, max_key)
 
-    def delete(self, key: Key, value: Value = None):
+    def delete(self, key: Key, value: Value | None = None) -> None:
         """See :meth:`Index.delete`.
 
         Not implemented in this simple B+tree.

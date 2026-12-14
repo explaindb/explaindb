@@ -68,12 +68,20 @@ class Index[Key, Value](ABC):
         """
 
     @abstractmethod
-    def delete(self, key: Key, value: Value = None) -> None:
-        """Deletes the key->value mapping from the index.
+    def delete(self, key: Key, value: Value | None = None) -> None:
+        """Deletes mappings of the given key from the index.
+
+        With a value, one key->value mapping is deleted; if the index stores the same mapping several times, one
+        occurrence of it. Without a value (None), all mappings of the key are deleted. Consequently, a stored value
+        None cannot be deleted individually.
+
+        An index that maps a key to at most one value may ignore the value or require it to be None; it says so in
+        its docstring.
 
         @param key: the key
-        @param value: the value to delete
-
+        @param value: the value to delete, or None to delete all values of the key
+        @raise KeyError: if the key is not present, or if the given value is not stored for the key
+        @raise NotImplementedError: if the index does not support deletes
         """
 
     @abstractmethod
