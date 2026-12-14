@@ -15,9 +15,12 @@ Recursive Model Index is developed in its notebook only:
 - [**Recursive Model Index**](<Recursive Model Index.md>) — a "learned index": models that *predict*
   a key's position instead of navigating pointers.
 
-The B⁺-tree, the bitmap indexes and the radix trie share the common key/value index interface in
+The B⁺-tree, the bitmap indexes, the radix trie and the adaptive radix tree
+([`system/indexes/adaptive_radix_tree.py`](../../../system/indexes/adaptive_radix_tree.py)) share the common
+key/value index interface in
 [`system/interfaces/indexing/Index.py`](../../../system/interfaces/indexing/Index.py); the Bloom filter
 is a membership filter of its own. They differ in what they support: none of them supports deletes, the
-bitmap indexes can only be bulkloaded, and unlike the others the B⁺-tree keeps only one value per key.
+bitmap indexes can only be bulkloaded, and unlike the others the B⁺-tree and the adaptive radix tree keep only
+one value per key.
 The indexed MVCC store uses none of them yet: its indexes are `PythonDictionaryIndex`es, which map a key
 to all of its values.

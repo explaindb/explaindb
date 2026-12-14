@@ -30,7 +30,8 @@ A small DBMS written for reading, not for speed. Interfaces in
 - **Storage** ([`storage/`](system/storage)): the storage hierarchy (DRAM, caches, SSD, disk) and RAID
   block assignment (RAID 0/1/4/5) with a reliability and performance cost model.
 - **Indexes** ([`indexes/`](system/indexes)): B⁺-tree, bitmap indexes (equality- and range-encoded),
-  Bloom filters, radix tries and the "Christmas tree" (a radix trie with node buffers).
+  Bloom filters, radix tries, the "Christmas tree" (a radix trie with node buffers) and the adaptive radix tree
+  (a radix tree whose nodes grow with their number of children).
 - **Bit sequences** ([`indexes/bit_sequences.py`](system/indexes/bit_sequences.py)): plain and WAH-compressed bit
   sequences used by the bitmap indexes.
 - **Transactional stores** ([`stores/`](system/stores)): a versioned key-value store and MVCC
