@@ -174,12 +174,25 @@ class VersionedKeyValueStore(KeyValueStore[str, object]):
         """See :meth:`Index.delete`.
 
         Non-transactional delete: requires ``_object`` to be None and appends a delete marker as a committed
-        version with start timestamp 0. Raises if the object_id is not present.
+        version with start timestamp 0. Raises KeyError if the object_id is not present, or if it has no committed
+        value (as for :meth:`get`): it is deleted already, or it has no committed version at all.
         """
         assert _object is None
 
         if object_id not in self.key_value_store:
             raise KeyError(f"object {object_id} not found in the store")
+
+        # get the most recent committed version of the object, None if it has no committed version:
+        committed: list[VersionedKeyValueStore.VersionEntry] = self.key_value_store[
+            object_id
+        ].committed
+        newest: VersionedKeyValueStore.VersionEntry | None = (
+            committed[-1] if committed else None
+        )
+
+        # a delete marker or no committed version at all: there is no value to delete:
+        if not isinstance(newest, VersionedKeyValueStore.UpdateEntry):
+            raise KeyError(f"object {object_id} has no committed value in the store")
 
         # create a new entry for the kv store that marks the object as deleted:
         new_entry: VersionedKeyValueStore.DeleteEntry = (
@@ -187,7 +200,7 @@ class VersionedKeyValueStore(KeyValueStore[str, object]):
         )
 
         # add the new entry to the kv store as committed:
-        self.key_value_store[object_id].committed.append(new_entry)
+        committed.append(new_entry)
 
     # the parameter is named object_id (not key as in Index), as in the transactional operations of the store:
     def flush(  # pyright: ignore[reportIncompatibleMethodOverride]

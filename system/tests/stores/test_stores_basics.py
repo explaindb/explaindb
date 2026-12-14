@@ -137,6 +137,75 @@ class StoreTestBasics(AbstractUnitTest):
                     "object B has no committed value in the store",
                 )
 
+    def test_delete_of_an_object_without_committed_value_raises_key_error(
+        self,
+    ) -> None:
+        """delete raises KeyError for an object the store has an entry for but no committed value: its newest
+        committed version is a delete marker, or it has no committed version at all, as an insert of a transaction of
+        TransactionalKeyValueStore leaves it before the transaction commits or after it aborts. The entry of the
+        object stays unchanged. Deleting an object with a committed value appends exactly one delete marker.
+        """
+        with self.subTest(case="delete marker"):
+            # put A and delete it again:
+            store: VersionedKeyValueStore = VersionedKeyValueStore()
+            store.put("A", self.Stuff(1, 2))
+            store.delete("A")
+
+            # A now has exactly two committed versions, its value followed by one delete marker:
+            committed: list[VersionedKeyValueStore.VersionEntry] = (
+                store.key_value_store["A"].committed
+            )
+            versions: list[VersionedKeyValueStore.VersionEntry] = list(committed)
+            self.assertEqual(len(versions), 2)
+            self.assertIsInstance(versions[0], VersionedKeyValueStore.UpdateEntry)
+            self.assertIsInstance(versions[1], VersionedKeyValueStore.DeleteEntry)
+
+            # a second delete of A raises KeyError:
+            with self.assertRaises(KeyError) as context:
+                store.delete("A")
+            self.assertEqual(
+                context.exception.args[0],
+                "object A has no committed value in the store",
+            )
+
+            # the committed versions of A are still the same two entries, no second delete marker was appended:
+            self.assertEqual(len(committed), 2)
+            self.assertIs(committed[0], versions[0])
+            self.assertIs(committed[1], versions[1])
+
+        # an insert of a transaction leaves only a work-in-progress version until the transaction commits, and no
+        # version at all after it aborts:
+        case: str
+        wip: VersionedKeyValueStore.VersionEntry | None
+        for case, wip in [
+            (
+                "insert not committed yet",
+                VersionedKeyValueStore.UpdateEntry(
+                    start_validity=1, value=self.Stuff(5, 6)
+                ),
+            ),
+            ("insert aborted", None),
+        ]:
+            with self.subTest(case=case):
+                # give B no committed version:
+                store = VersionedKeyValueStore()
+                store.key_value_store["B"] = VersionedKeyValueStore.KVStoreEntry(
+                    committed=[], wip=wip
+                )
+
+                # delete of B raises KeyError:
+                with self.assertRaises(KeyError) as context:
+                    store.delete("B")
+                self.assertEqual(
+                    context.exception.args[0],
+                    "object B has no committed value in the store",
+                )
+
+                # the entry of B is unchanged: no committed version was appended, and the work-in-progress version
+                # is still the same object (or still None):
+                self.assertEqual(store.key_value_store["B"].committed, [])
+                self.assertIs(store.key_value_store["B"].wip, wip)
+
     def test_TransactionalKeyValueStore(self):
         """A new transactional store is empty and hands out the transaction ids 1, 2, ... in this order."""
         tkvs: TransactionalKeyValueStore = TransactionalKeyValueStore()
