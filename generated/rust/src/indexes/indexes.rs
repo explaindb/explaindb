@@ -56,19 +56,31 @@ impl<K: Hash + Eq, V> DictionaryIndex<K, V> {
         self.index.entry(key).or_default().push(value);
     }
 
-    /// Removes `value` (its first occurrence) from the list stored for `key` and drops the key entirely once its
-    /// last value has been removed; the other keys keep their order, as in Python's dict. Unlike Python's
-    /// constant-time delete, dropping a key takes time proportional to the number of keys after it.
+    /// With `Some(value)`, removes the first occurrence of `value` from the list stored for `key` and drops the key
+    /// entirely once its last value has been removed. With `None`, drops the key with its whole list. The other
+    /// keys keep their order, as in Python's dict. Unlike Python's constant-time delete, dropping a key takes time
+    /// proportional to the number of keys after it.
+    ///
+    /// Python passes `None` for "no value given", so a stored value `None` cannot be deleted individually there;
+    /// here `Some(&None)` deletes one stored `None` of an index whose values are `Option`s.
     ///
     /// # Errors
     ///
     /// [`StoreError::IndexKeyNotFound`] if the key is not present, [`StoreError::IndexValueNotFound`] if the value
     /// is not stored for the key (Python: `KeyError`).
-    pub fn delete(&mut self, key: &K, value: &V) -> Result<(), StoreError>
+    pub fn delete(&mut self, key: &K, value: Option<&V>) -> Result<(), StoreError>
     where
         K: fmt::Display,
         V: PartialEq + fmt::Debug,
     {
+        // no value given? then delete the key with all its values:
+        let Some(value) = value else {
+            // shift_remove keeps the order of the other keys, as deleting from Python's dict does
+            return match self.index.shift_remove(key) {
+                Some(_) => Ok(()),
+                None => Err(StoreError::IndexKeyNotFound(key.to_string())),
+            };
+        };
         let Some(values) = self.index.get_mut(key) else {
             return Err(StoreError::IndexKeyNotFound(key.to_string()));
         };

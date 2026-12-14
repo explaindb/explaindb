@@ -139,6 +139,83 @@ fn test_get_of_an_object_without_committed_value_raises_key_error() {
     }
 }
 
+/// `delete` fails with `NotVisible` for an object the store has an entry for but no committed value: its newest
+/// committed version is a delete marker, or it has no committed version at all, as an insert of a transaction of
+/// `TransactionalKeyValueStore` leaves it before the transaction commits or after it aborts. The entry of the object
+/// stays unchanged. Deleting an object with a committed value appends exactly one delete marker.
+///
+/// Python's test checks a `KeyError` with the message of `NotVisible` and runs the cases as subtests; Rust names the
+/// case in the message of a failed assertion. Python's test checks that the versions are still the same objects;
+/// Rust compares their values.
+#[test]
+fn test_delete_of_an_object_without_committed_value_raises_key_error() {
+    // put A and delete it again:
+    let mut store: VersionedKeyValueStore<Stuff> = VersionedKeyValueStore::new();
+    store.put("A", Stuff { a: 1, b: 2 }).unwrap();
+    store.delete("A").unwrap();
+
+    // A now has exactly two committed versions, its value followed by one delete marker:
+    let versions: Vec<VersionEntry<Stuff>> =
+        vec![update(0, Stuff { a: 1, b: 2 }), delete_marker(0)];
+    assert_eq!(
+        store.key_value_store["A"].committed, versions,
+        "delete marker"
+    );
+
+    // a second delete of A fails with `NotVisible`:
+    let error: StoreError = store.delete("A").unwrap_err();
+    assert_eq!(
+        error,
+        StoreError::NotVisible("A".to_string()),
+        "delete marker"
+    );
+    assert_eq!(
+        error.to_string(),
+        "object A has no committed value in the store",
+        "delete marker"
+    );
+
+    // the committed versions of A are still the same two entries, no second delete marker was appended:
+    assert_eq!(
+        store.key_value_store["A"].committed, versions,
+        "delete marker"
+    );
+
+    // an insert of a transaction leaves only a work-in-progress version until the transaction commits, and no
+    // version at all after it aborts:
+    for (case, wip) in [
+        (
+            "insert not committed yet",
+            Some(update(1, Stuff { a: 5, b: 6 })),
+        ),
+        ("insert aborted", None),
+    ] {
+        // give B no committed version:
+        let mut store: VersionedKeyValueStore<Stuff> = VersionedKeyValueStore::new();
+        store.key_value_store.insert(
+            "B".to_string(),
+            KvStoreEntry {
+                committed: vec![],
+                wip: wip.clone(),
+            },
+        );
+
+        // delete of B fails with `NotVisible`:
+        let error: StoreError = store.delete("B").unwrap_err();
+        assert_eq!(error, StoreError::NotVisible("B".to_string()), "{case}");
+        assert_eq!(
+            error.to_string(),
+            "object B has no committed value in the store",
+            "{case}"
+        );
+
+        // the entry of B is unchanged: no committed version was appended, and the work-in-progress version is
+        // still the same:
+        assert_eq!(store.key_value_store["B"].committed, vec![], "{case}");
+        assert_eq!(store.key_value_store["B"].wip, wip, "{case}");
+    }
+}
+
 /// A new transactional store is empty (no objects, no transactions, no journal entries) and hands out the
 /// transaction ids 1, 2, ... in this order.
 #[test]
@@ -467,8 +544,8 @@ fn get_and_delete_of_missing_key_fail() {
 }
 
 /// Checks what a delete leaves behind in the store `S`: the key stays in the store, so `size` still counts it and
-/// `put` still fails with `KeyExists`, but `get` fails with `NotVisible`. Deleting again succeeds and appends a
-/// second delete marker, so the versions are update, delete, delete, all with `start_validity` 0.
+/// `put` still fails with `KeyExists`, but `get` fails with `NotVisible`. Deleting again fails with `NotVisible`
+/// and appends no second delete marker, so the versions are update, delete, both with `start_validity` 0.
 fn check_delete_keeps_key_with_delete_marker<S>()
 where
     S: VersionedStore<Value = Stuff> + Default,
@@ -484,15 +561,14 @@ where
         Err(StoreError::KeyExists("A".to_string()))
     );
 
-    assert_eq!(store.delete("A"), Ok(()));
+    assert_eq!(
+        store.delete("A"),
+        Err(StoreError::NotVisible("A".to_string()))
+    );
     let entry: &KvStoreEntry<Stuff> = &store.key_value_store()["A"];
     assert_eq!(
         entry.committed,
-        vec![
-            update(0, Stuff { a: 1, b: 2 }),
-            delete_marker(0),
-            delete_marker(0),
-        ]
+        vec![update(0, Stuff { a: 1, b: 2 }), delete_marker(0)]
     );
     assert_eq!(entry.wip, None);
 }

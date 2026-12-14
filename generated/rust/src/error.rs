@@ -39,8 +39,9 @@ pub enum StoreError {
     KeyNotFound(String),
     /// The object id is in the store, but has no committed value: its last committed version is a delete marker, or
     /// it has no committed version at all, e.g. because its insert is not committed yet or was aborted. Returned by
-    /// `get` of the versioned store, and of the MVCC store without autocommit before the first transaction begins
-    /// (Python: `KeyError` in `get`). The key still counts for `put` and `size`, as in Python.
+    /// `get` and `delete` of the versioned store, and by `get` of the MVCC store without autocommit before the first
+    /// transaction begins (Python: `KeyError` in `get` and `delete`). The key still counts for `put` and `size`, as
+    /// in Python.
     NotVisible(String),
     /// The transaction id is not in the transaction dictionary (Python: `KeyError` in `read_objects` and
     /// `update_object`, and in validation method 2 for a transaction that committed meanwhile and was aborted

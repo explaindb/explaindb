@@ -166,7 +166,7 @@ committed results.
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
 | [`system/tests/stores/test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/stores/test_store_anomalies.rs`](tests/stores/test_store_anomalies.rs) |
-| [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (`test_indexing_basics_with_duplicates` only) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
+| [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (`test_indexing_basics_with_duplicates` and the `test_delete_...` tests of the dictionary index only) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
 | (no Python test file; tests of [`system/stores/MVCC.py`](../../system/stores/MVCC.py), with `StoreWithoutValidation` of [`system/playground/mvcc_playground.py`](../../system/playground/mvcc_playground.py)) | [`tests/stores/mvcc.rs`](tests/stores/mvcc.rs): error paths, the read set without duplicates, overriding of the MVCC store (also of the transactional operations under autocommit), what tells the two validation methods apart, the behaviour of method 1, the settings of the isolation level and of autocommit |
 | [`system/tests/abstract_unit_test.py`](../../system/tests/abstract_unit_test.py), `Named` (stands in for the `Stuff` with a string attribute in [`test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py)) and the value type `Account` of [`test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/common/mod.rs`](tests/common/mod.rs) |
 
@@ -222,10 +222,12 @@ includes the test files of that folder and the shared `tests/common/mod.rs`.
 - `show` and `show_transaction_dictionary` print all levels; Python's `pprint` stops at depth 3.
 - Validation method 2 returns `Err(StoreError::TransactionNotFound)` for a transaction that committed meanwhile and
   was aborted afterwards; Python raises a `KeyError` there.
-- `DictionaryIndex` has no `flush` without a key (in Python it raises a `KeyError`); dropping a key takes time
-  proportional to the number of keys after it, as it keeps their order like Python's dict. Its `delete` needs the
-  value (Python's default `None` fails unless `None` is stored), its `get` reports a missing key at once, and its
-  error message for a missing value shows the value as Rust's `Debug` text, e.g. `"value4"` with quotes.
+- `DictionaryIndex` has no `flush` without a key (in Python it does nothing); dropping a key takes time
+  proportional to the number of keys after it, as it keeps their order like Python's dict. Its `delete` takes the
+  value as `Option<&V>`: `None` stands for Python's call without a value and drops the key with all its values;
+  Python cannot delete a stored value `None` individually, Rust can, with `Some(&None)`. Its `get` reports a
+  missing key at once, and its error message for a missing value shows the value as Rust's `Debug` text, e.g.
+  `"value4"` with quotes.
 - The error for snapshot isolation with validation method 1 (`InvalidConfiguration`, Python: `ValueError`) names
   the Rust settings `Validation::BruteForce` and `IsolationLevel::Serializable` instead of Python's parameters.
 - Under serializable, `validate_transaction` panics for an unknown transaction; Python raises a `KeyError`. Under
@@ -245,6 +247,7 @@ includes the test files of that folder and the shared `tests/common/mod.rs`.
 | `test_query_processing.py::test_disjunction` | `test_query_processing.rs::test_disjunction` |
 | `test_stores_basics.py::test_KeyValueStore_basics` | `test_stores_basics.rs::test_key_value_store_basics`, for the versioned and the transactional store; the indexed store follows in step 2 |
 | `test_stores_basics.py::test_get_of_an_object_without_committed_value_raises_key_error` | `test_stores_basics.rs::test_get_of_an_object_without_committed_value_raises_key_error`, checking `Err(StoreError::NotVisible)` and its message where Python checks the `KeyError`; the cases are named in the assertion messages instead of subtests; without the check that the error comes only when the iterator is advanced (Rust's `get` returns it at once) |
+| `test_stores_basics.py::test_delete_of_an_object_without_committed_value_raises_key_error` | `test_stores_basics.rs::test_delete_of_an_object_without_committed_value_raises_key_error`, checking `Err(StoreError::NotVisible)` and its message where Python checks the `KeyError`; the cases are named in the assertion messages instead of subtests; comparing the values of the versions where Python checks that they are the same objects |
 | `test_stores_basics.py::test_TransactionalKeyValueStore` | `test_stores_basics.rs::test_transactional_key_value_store` |
 | `test_stores_basics.py::test_begin_transaction` | `test_stores_basics.rs::test_begin_transaction`, checking the length of the trace (0) where Python checks the index -1 |
 | `test_stores_basics.py::test_journaling` | `test_stores_basics.rs::test_journaling` |
@@ -259,7 +262,9 @@ includes the test files of that folder and the shared `tests/common/mod.rs`.
 | `test_store_anomalies.py::test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin` | `test_store_anomalies.rs::test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin`; its variant with the indexed store follows in step 2 |
 | `test_store_anomalies.py::test_snapshot_isolation_level_rejects_invalid_configuration` | `test_store_anomalies.rs::test_snapshot_isolation_level_rejects_invalid_configuration`, without the unknown level, which cannot be written in Rust |
 | (no Python test file) | `tests/stores/mvcc.rs`: Rust-only tests of the MVCC store (`system/stores/MVCC.py`, with `StoreWithoutValidation` of `system/playground/mvcc_playground.py`): the errors and panics of each operation, the read set without duplicates, stores that override `abort_transaction` or `validate_transaction`, stores that override the transactional operations under autocommit or `load` in the load phase, what tells the two validation methods apart, the behaviour of validation method 1, and the settings of the isolation level and of autocommit |
-| `test_indexing.py::test_indexing_basics_with_duplicates` | `test_indexing.rs::test_indexing_basics_with_duplicates`; the other tests of `test_indexing.py` (B-trees, radix tries, ...) are not ported; those of the indexed transactional store follow in step 2 |
+| `test_indexing.py::test_indexing_basics_with_duplicates` | `test_indexing.rs::test_indexing_basics_with_duplicates`, passing the value as `Some(..)`; the other tests of `test_indexing.py` (B-trees, radix tries, ...) are not ported; those of the indexed transactional store follow in step 2 |
+| `test_indexing.py::test_delete_without_value_removes_the_key_with_all_its_values`, `test_indexing.py::test_delete_with_value_removes_one_occurrence_of_a_duplicate`, `test_indexing.py::test_delete_without_value_of_a_missing_key_raises_key_error` | `test_indexing.rs`, same names, passing `None` where Python passes no value and checking `Err(StoreError::IndexKeyNotFound)` where Python checks the `KeyError` |
+| `test_indexing.py::test_delete_without_value_removes_a_key_that_holds_the_value_none` | not ported: Rust tells "no value given" (`None`) apart from "the stored value is None" (`Some(&None)`), so a stored `None` can be deleted individually and the limitation exists in Python only |
 | `test_mvcc_serializability.py` | step 2 |
 | `test_DBMS.py` (uses the versioned store) | not ported: the DBMS is not part of the port |
 | `test_store_benchmark.py` (tests of the benchmarks) | the tests at the end of `examples/benchmarks/workloads.rs`: the same fingerprints of the same small runs, plus the Rust program's own argument parsing and the fingerprints of the runs the runner measures, with 1 000 objects and 100 reads or 1 000 transactions (`fingerprints_of_realistic_runs`, Rust only, too slow for the Python tests); the runner (`system/benchmarks/run.py`) is tested in Python only |

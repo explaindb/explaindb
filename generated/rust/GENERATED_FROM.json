@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:b798f033b923cedd",
+      "sha256": "sha256:916a59caa587197d",
       "sources": [],
       "path": "README.md"
     },
@@ -35,10 +35,10 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:eecb9e77ecfa5a7c",
+      "sha256": "sha256:6b255a9625949c07",
       "sources": [
         {
-          "sha256": "sha256:ef1269ff84536383",
+          "sha256": "sha256:2badddba761e1ebf",
           "path": "system/stores/VersionedKeyValueStore.py"
         },
         {
@@ -46,7 +46,7 @@
           "path": "system/stores/MVCC.py"
         },
         {
-          "sha256": "sha256:febd3617388ff80d",
+          "sha256": "sha256:d12e774cc1cc7033",
           "path": "system/indexes/indexes.py"
         }
       ],
@@ -58,14 +58,14 @@
       "path": "src/indexes.rs"
     },
     {
-      "sha256": "sha256:c342d24a4e0f9760",
+      "sha256": "sha256:f68421f0eb2b0e9d",
       "sources": [
         {
-          "sha256": "sha256:febd3617388ff80d",
+          "sha256": "sha256:d12e774cc1cc7033",
           "path": "system/indexes/indexes.py"
         },
         {
-          "sha256": "sha256:85cf14725bb24f6d",
+          "sha256": "sha256:7117d4ef8244f253",
           "path": "system/interfaces/indexing/Index.py"
         }
       ],
@@ -108,21 +108,21 @@
           "path": "system/interfaces/stores.py"
         },
         {
-          "sha256": "sha256:ef1269ff84536383",
+          "sha256": "sha256:2badddba761e1ebf",
           "path": "system/stores/VersionedKeyValueStore.py"
         }
       ],
       "path": "src/stores/mvcc.rs"
     },
     {
-      "sha256": "sha256:9c9dc64089e2840d",
+      "sha256": "sha256:41c583b20681b9b7",
       "sources": [
         {
-          "sha256": "sha256:ef1269ff84536383",
+          "sha256": "sha256:2badddba761e1ebf",
           "path": "system/stores/VersionedKeyValueStore.py"
         },
         {
-          "sha256": "sha256:85cf14725bb24f6d",
+          "sha256": "sha256:7117d4ef8244f253",
           "path": "system/interfaces/indexing/Index.py"
         }
       ],
@@ -152,10 +152,10 @@
       "path": "tests/indexes/main.rs"
     },
     {
-      "sha256": "sha256:d9bc71b7e1ada1e4",
+      "sha256": "sha256:ba917cbf4b6d411f",
       "sources": [
         {
-          "sha256": "sha256:f675e88bd141d8b5",
+          "sha256": "sha256:31a81e3510fde83f",
           "path": "system/tests/indexes/test_indexing.py"
         }
       ],
@@ -206,10 +206,10 @@
       "path": "tests/stores/test_store_anomalies.rs"
     },
     {
-      "sha256": "sha256:222ee3852671a53e",
+      "sha256": "sha256:0ac2fffca18f700e",
       "sources": [
         {
-          "sha256": "sha256:603e0212be0c2064",
+          "sha256": "sha256:834af6c2b5c1be20",
           "path": "system/tests/stores/test_stores_basics.py"
         }
       ],

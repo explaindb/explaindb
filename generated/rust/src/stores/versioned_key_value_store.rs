@@ -135,18 +135,30 @@ pub trait VersionedStore {
     /// Deletes the object `object_id` from the store.
     ///
     /// Non-transactional delete: appends a delete marker as a committed version with start timestamp 0. As in
-    /// Python, the object id stays in the store, so `put` still reports it as existing and `size` still counts it;
-    /// deleting it again appends another delete marker. Python's parameter `_object`, which must be `None`, is
-    /// dropped.
+    /// Python, the object id stays in the store, so `put` still reports it as existing and `size` still counts it.
+    /// Python's parameter `_object`, which must be `None`, is dropped.
     ///
     /// # Errors
     ///
-    /// [`StoreError::KeyNotFound`] if the object id is not in the store (Python: `KeyError`).
+    /// - [`StoreError::KeyNotFound`] if the object id is not in the store (Python: `KeyError`);
+    /// - [`StoreError::NotVisible`] if the object has no committed value (as for [`VersionedStore::get`]): it is
+    ///   deleted already, or it has no committed version at all (Python: `KeyError`).
     fn delete(&mut self, object_id: &str) -> Result<(), StoreError> {
         let entry: &mut KvStoreEntry<Self::Value> =
             self.key_value_store_mut()
                 .get_mut(object_id)
                 .ok_or_else(|| StoreError::KeyNotFound(object_id.to_string()))?;
+        // get the most recent committed version of the object; a delete marker or no committed version at all:
+        // there is no value to delete:
+        if !matches!(
+            entry.committed.last(),
+            Some(VersionEntry {
+                version: Version::Update(_),
+                ..
+            })
+        ) {
+            return Err(StoreError::NotVisible(object_id.to_string()));
+        }
         // create a new entry for the kv store that marks the object as deleted and add it as committed:
         entry.committed.push(VersionEntry {
             start_validity: 0,
