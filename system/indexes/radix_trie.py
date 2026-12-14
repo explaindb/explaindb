@@ -64,6 +64,44 @@ class PrefixDigitMapping[Value](KeyMapping[str, Value]):
         return int(key[level])
 
 
+class BitSliceMapping[Value](KeyMapping[int, Value]):
+    """A key mapping for keys that are non-negative whole numbers of a fixed width in bits.
+    The bits of a key are cut into ``levels`` sections of ``bits_per_level`` bits each; on each level we take one
+    section, the most significant section on level 0, and use its value as the bucket.
+    The mapping never sees the values, so it works for a trie with any value type.
+
+    Example: with 2 bits per level and 3 levels, the key 0b101101 has the sections 10, 11 and 01, so it is mapped to
+    the buckets 2, 3 and 1 on the levels 0, 1 and 2.
+    """
+
+    def __init__(self, bits_per_level: int, levels: int):
+        """Creates a mapping for keys of ``bits_per_level * levels`` bits.
+
+        @param bits_per_level: the number of bits of a key used on each level; an inner node then has
+        ``2 ** bits_per_level`` children.
+        @param levels: the number of levels, i.e. the number of sections a key is cut into.
+        """
+        assert bits_per_level > 0 and levels > 0
+        self.bits_per_level: int = bits_per_level
+        self.levels: int = levels
+
+    def map(self, key: int, level: int, descriptor: Descriptor | None = None) -> int:
+        """See :meth:`KeyMapping.map`.
+
+        Returns the value of the section of bits of the key at ``level``; the key must fit into
+        ``bits_per_level * levels`` bits and ``level`` must be smaller than ``levels``. ``descriptor`` is ignored.
+        """
+        assert 0 <= level < self.levels
+        assert 0 <= key < 2 ** (self.bits_per_level * self.levels)
+
+        # move the section of this level to the lowest bits (the sections of the levels after it lie below it) and
+        # cut off the sections of the levels before it:
+        sections_below: int = self.levels - 1 - level
+        return (key >> (self.bits_per_level * sections_below)) & (
+            2**self.bits_per_level - 1
+        )
+
+
 class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
     """A simple implementation of a radix trie data structure."""
 
