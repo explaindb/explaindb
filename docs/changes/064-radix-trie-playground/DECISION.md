@@ -1,6 +1,6 @@
 # 064 — Radix trie playground: the way of a key through the trie
 **Date:** 2026-12
-**MR:** link TBD
+**MR:** https://gitlab.cs.uni-saarland.de/bigdata/dbsys/explaindb/-/merge_requests/351
 ---
 ## Context
 
@@ -62,5 +62,19 @@ that motivate creating nodes on demand, which a later playground on page tables 
 - Draw the whole trie: too large; the path with the full row of slots per level shows what matters.
 - A trie class of its own in the playground: would duplicate the radix trie; the playground shows the real index.
 - A method on the radix trie that returns the path: the Christmas tree inherits from it and routes differently.
+
+## Scope-shift 2026-12-14
+
+The picture shows the whole trie instead of only the nodes on the way of the key: the user found the first view, one
+visited node per level, not good and asked for all nodes of every level, at least hinted at.
+
+- Each level is one row with all its nodes, each node a row of child slots with a line from every slot to its child;
+  the bottom row shows the 256 leaves. With 8 bits the widest row has 256 small nodes or one node of 256 slots, which
+  still fits the width of a page; no grid of 16 by 16 is needed.
+- Nodes and leaves with stored keys in or below them are tinted. These are exactly the nodes of a trie built on
+  demand, so the picture now shows what the on-demand counters count.
+- The way of the key is marked on top: its nodes are framed, the selected slot and the line to its child have the
+  colour of the section of bits.
+- The model gained a function that says for every node whether stored keys lie below it.
 
 <!-- notes below: skill never overwrites past this marker -->

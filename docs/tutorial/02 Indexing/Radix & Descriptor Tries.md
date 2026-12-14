@@ -35,6 +35,8 @@ The leaves are linked in a chain from left to right. Deletes are not supported.
 
 - **Notebook:** [`Christmas-Tree.ipynb`](../../../notebooks/Christmas-Tree.ipynb) — builds radix and descriptor
   tries (and related buffered / filtered-node variants) from the "Christmas lecture".
+- **Playground:** [`Radix-Trie-Playground.ipynb`](../../../notebooks/Radix-Trie-Playground.ipynb) — the way of a
+  key through a radix trie, level by level, and what the number of bits per level costs in nodes and pointers.
 - **Implementation:** [`system/indexes/radix_trie.py`](../../../system/indexes/radix_trie.py) and
   [`system/indexes/christmas_tree.py`](../../../system/indexes/christmas_tree.py); descriptors and triangles
   are in [`system/indexes/utils.py`](../../../system/indexes/utils.py).
