@@ -7,7 +7,8 @@ prefix share a path, so a lookup costs one step per key-piece — independent of
 In the literature, "radix trie" (also radix tree or Patricia trie) usually names the variant that merges
 chains of single-child nodes into one edge (path compression). The `RadixTrie` of this repo does not
 compress paths: it builds a complete trie of fixed depth up front, in which every inner node has the same
-number of children and every leaf holds a list of key/value pairs.
+number of children and every leaf holds a list of key/value pairs. The
+[adaptive radix tree](<Adaptive Radix Tree.md>) of this repo compresses paths and creates its nodes on demand.
 
 An inner node finds the child of a key in one of two ways:
 
@@ -60,7 +61,7 @@ insert "CAR", "CAT", "CATS", "DOG"
 
 `CAR` and `CAT` share the `C-A` prefix and split only at the third character; `CATS` extends `CAT`.
 A path-compressed trie would merge the single-child `D-O-G` chain into one edge; the `RadixTrie` of this
-repo keeps one node per level.
+repo keeps one node per level. The [adaptive radix tree](<Adaptive Radix Tree.md>) merges such chains.
 
 ## Try it
 

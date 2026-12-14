@@ -4,7 +4,7 @@ An **index** is an auxiliary data structure that lets a query find matching rows
 whole relation. Different indexes make different trade-offs — the shape of the data, the kind of
 predicate (equality, range, set membership), and the read/write mix all decide which one wins.
 
-This section walks through four index families. Three are implemented in `system/indexes/`; the
+This section walks through five index families. Four are implemented in `system/indexes/`; the
 Recursive Model Index is developed in its notebook only:
 
 - [**B⁺-Tree**](<B+-Tree.md>) — the ordered, balanced default; equality *and* range lookups.
@@ -12,6 +12,8 @@ Recursive Model Index is developed in its notebook only:
   predicates, and a probabilistic membership pre-filter.
 - [**Radix & Descriptor Tries**](<Radix & Descriptor Tries.md>) — trees that route a key by its
   digits or by the region it lies in.
+- [**Adaptive Radix Tree**](<Adaptive Radix Tree.md>) — a radix tree whose nodes exist only where keys
+  are and grow with their number of children.
 - [**Recursive Model Index**](<Recursive Model Index.md>) — a "learned index": models that *predict*
   a key's position instead of navigating pointers.
 

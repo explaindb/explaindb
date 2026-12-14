@@ -39,6 +39,7 @@ Data structures that turn a full scan into a lookup.
 - [B⁺-Tree](<02 Indexing/B+-Tree.md>)
 - [Bitmaps & Bloom Filters](<02 Indexing/Bitmaps & Bloom Filters.md>)
 - [Radix & Descriptor Tries](<02 Indexing/Radix & Descriptor Tries.md>)
+- [Adaptive Radix Tree](<02 Indexing/Adaptive Radix Tree.md>)
 - [Recursive Model Index](<02 Indexing/Recursive Model Index.md>)
 
 ### [03 Query Processing](<03 Query Processing>)
