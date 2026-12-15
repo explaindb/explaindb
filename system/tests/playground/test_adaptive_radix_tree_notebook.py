@@ -229,6 +229,31 @@ def bytes_per_key_bound() -> int:
     return max(quotients)
 
 
+def signed_key_bytes(number: int) -> bytes:
+    """Returns the binary-comparable key of a whole number with a sign, as the paper transforms it: the number in
+    the two's complement of :data:`KEY_BYTES` bytes, with its sign bit flipped, most significant byte first.
+    """
+    bits: int = 8 * KEY_BYTES
+    return ((number % 2**bits) ^ 2 ** (bits - 1)).to_bytes(KEY_BYTES, "big")
+
+
+def keys_in_order(tree: AdaptiveRadixTree[int]) -> list[bytes]:
+    """Returns the keys of a tree as a walk finds them that visits the children of every node in the order in which
+    the node lists them."""
+    found: list[bytes] = []
+    # a stack of the nodes still to visit, the next one on top, so the children go on it in reverse order:
+    to_visit: list[InnerNode[int] | Leaf[int]] = (
+        [tree.root] if tree.root is not None else []
+    )
+    while to_visit:
+        node: InnerNode[int] | Leaf[int] = to_visit.pop()
+        if isinstance(node, Leaf):
+            found.append(node.key)
+        else:
+            to_visit.extend(child for _, child in reversed(node.children()))
+    return found
+
+
 def variant(keys: tuple[int, ...], name: str) -> VariantSizes:
     """Returns the sizes of the variant with the given name for the given keys."""
     return next(sizes_of for sizes_of in sizes(keys) if sizes_of.name == name)
@@ -1155,6 +1180,87 @@ class SizesNumbersTest(unittest.TestCase):
         self.assert_quoted(
             f"never take more than {bound} bytes per key, however long the keys are. Compare the "
             f"bytes of the first row with {bound} times the number of keys."
+        )
+
+
+class AssumptionsTest(unittest.TestCase):
+    """The assumptions of the notebook on the keys and on range scans, each checked against the tree, and each
+    found in the text."""
+
+    def setUp(self) -> None:
+        """Reads the notebook's text."""
+        self.text: str = notebook_text()
+
+    def test_signed_keys_with_flipped_sign_bit(self) -> None:
+        """Whole numbers with a sign, each with its sign bit flipped, are stored in the order of the numbers: ``-1``
+        becomes ``7fffffff`` and ``1`` becomes ``80000001``.
+
+        Would fail if the transformation of the notebook's text did not give the bytes it names, or if the tree did
+        not keep the transformed keys in the order of the numbers.
+        """
+        # the two examples of the text:
+        self.assertEqual("7fffffff", signed_key_bytes(-1).hex())
+        self.assertEqual("80000001", signed_key_bytes(1).hex())
+        self.assertIn(
+            "flipped: `-1` (`ffffffff`) becomes `7fffffff`, and `1` (`00000001`) becomes `80000001`.",
+            self.text,
+        )
+
+        # the bytes of -1 that the text names, without the transformation: those of the greatest number without a
+        # sign:
+        self.assertEqual(
+            "ffffffff", (-1 % 2 ** (8 * KEY_BYTES)).to_bytes(KEY_BYTES, "big").hex()
+        )
+
+        # insert numbers of both signs in a mixed order: a walk over the tree finds them sorted by number:
+        numbers: list[int] = [3, -1, 0, -(2**31), 1, -300, 2**31 - 1, 256]
+        tree: AdaptiveRadixTree[int] = AdaptiveRadixTree(KEY_BYTES)
+        for number in numbers:
+            tree.put(signed_key_bytes(number), number)
+        self.assertEqual(
+            [signed_key_bytes(number) for number in sorted(numbers)],
+            keys_in_order(tree),
+        )
+
+    def test_keys_of_one_length(self) -> None:
+        """The tree takes only keys of its one length, so no key is the beginning of another.
+
+        Would fail if the tree stored a key that is shorter or longer than the key length, while the notebook's text
+        says that all keys have the same length.
+        """
+        tree: AdaptiveRadixTree[int] = AdaptiveRadixTree(KEY_BYTES)
+        for key in (b"ab", b"abc", bytes(KEY_BYTES + 1)):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    tree.put(key, 1)
+        self.assertEqual(0, tree.size())
+        self.assertIn(
+            "**All keys have the same length,** so no key is the beginning of another, and every key ends at a leaf.",
+            self.text,
+        )
+
+    def test_keys_in_sorted_order(self) -> None:
+        """A walk that visits the children of every node in the order in which the node lists them finds the keys
+        of every example in sorted order, the order a range scan needs, whether the keys were inserted in their own
+        order or in reverse.
+
+        Would fail if a node type listed its children in another order than that of their bytes, e.g. a Node16 or a
+        Node48 in the order in which they were added.
+        """
+        for name, text in PRESETS.items():
+            keys: tuple[int, ...] = parse_keys(text)
+            # the examples insert most of their keys in ascending order, so the reverse order differs from the
+            # order of the bytes:
+            for order, inserted in (("own", keys), ("reverse", keys[::-1])):
+                with self.subTest(example=name, order=order):
+                    self.assertEqual(
+                        sorted(key_bytes(key) for key in keys),
+                        keys_in_order(build_tree(inserted)),
+                    )
+        self.assertIn(
+            "A node can list its children in the order of their bytes, so the tree can visit its keys in sorted "
+            "order,",
+            self.text,
         )
 
 
