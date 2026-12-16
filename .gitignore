@@ -26,3 +26,6 @@ docs/api/modules.rst
 /generated/rust/target/
 # hidden files an interrupted check_generated.py --update may leave next to the copies:
 /generated/python_sources/.*.partial
+
+# data written at run time (log and store of the database system):
+/data/

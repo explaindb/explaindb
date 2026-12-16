@@ -40,7 +40,9 @@ A small DBMS written for reading, not for speed. Interfaces in
   filter, hash join, semi-join and count, plus WHERE-clause predicates.
 - **Sorting and queues** ([`query_processing/sorting.py`](system/query_processing/sorting.py),
   [`query_processing/queues/`](system/query_processing/queues)): external merge sort, its runs made by
-  sorting chunks or by replacement selection, with in-memory and disk-backed queues.
+  sorting chunks or by replacement selection, with in-memory and disk-backed queues. The folder also holds the
+  durable queue ([`durable_queues.py`](system/query_processing/queues/durable_queues.py)): a queue on a named file
+  whose flushed entries survive a crash, meant as the file of the log (not used by the stores yet).
 - **Query optimization** ([`query_optimization/`](system/query_optimization)): join graphs (chain,
   star, cycle, clique), cardinality estimation, the C_out cost function, plan tables and the
   dynamic-programming join-order enumeration algorithms DPsize, DPsub and DPccp.
