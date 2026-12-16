@@ -280,8 +280,13 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         """See :meth:`TransactionalKeyValueStore.abort_transaction`.
 
         Before delegating to the base implementation, de-indexes every work-in-progress version created by the
-        transaction from all indexes, so the indexes stay consistent with the reverted store.
+        transaction from all indexes, so the indexes stay consistent with the reverted store. Raises RuntimeError
+        before that if the transaction has committed already.
         """
+
+        # a committed transaction has no work-in-progress versions of its own left to de-index (see the base class):
+        if self.TD[TA_id].committed_timestamp is not None:
+            raise RuntimeError(f"transaction {TA_id} committed already")
 
         # iterate over all wip entries of this TA, i.e. all objects that were updated by this TA but not yet committed:
         # -> for each object_id in the write set of this TA:

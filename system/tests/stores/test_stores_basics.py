@@ -431,6 +431,136 @@ class StoreTestBasics(AbstractUnitTest):
                     context.exception.args[0], f"transaction {T1} committed already"
                 )
 
+    def test_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing(
+        self,
+    ) -> None:
+        """`abort_transaction` of a committed transaction raises the RuntimeError "committed already" and changes
+        nothing: the journal of the transaction still ends with its `Commit`, the transaction stays in the transaction
+        dictionary, and the work-in-progress version another transaction wrote to the same object afterwards stays.
+
+        T1                          T2
+        begin
+        update x
+        commit
+                                    begin
+                                    update x
+        abort -> RuntimeError
+                                    commit
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in [
+            TransactionalKeyValueStore,
+            IndexedTransactionalKeyValueStore,
+        ]:
+            with self.subTest(store_class=store_class.__name__):
+                # create the store; the indexed store gets an index on attribute a, so its index maintenance runs:
+                store: TransactionalKeyValueStore = store_class()
+                if isinstance(store, IndexedTransactionalKeyValueStore):
+                    store.create_index("a_idx", "a", "=")
+
+                # T1 inserts x and commits with timestamp 2:
+                T1: int = store.begin_transaction()
+                store.update_object("x", StoreTestBasics.Stuff(1, 1), T1)
+                store.commit_transaction(T1)
+
+                # T2 begins afterwards and writes a work-in-progress version of x:
+                T2: int = store.begin_transaction()
+                store.update_object("x", StoreTestBasics.Stuff(2, 2), T2)
+                wip_of_T2: VersionedKeyValueStore.VersionEntry | None = (
+                    store.key_value_store["x"].wip
+                )
+                self.assertIsNotNone(wip_of_T2)
+
+                # aborting the committed T1 raises the RuntimeError:
+                with self.assertRaises(RuntimeError) as context:
+                    store.abort_transaction(T1)
+                self.assertEqual(
+                    context.exception.args[0], f"transaction {T1} committed already"
+                )
+
+                # the journal of T1 still ends with its Commit and holds no Abort, and T1 is still known:
+                journal_of_T1: list[object] = list(store.journal.get(T1))
+                self.assertEqual(
+                    journal_of_T1[-1], Commit(TA_id=T1, commit_timestamp=2)
+                )
+                self.assertNotIn(Abort(TA_id=T1), journal_of_T1)
+                self.assertIn(T1, store.TD)
+
+                # the work-in-progress version of x is still the one T2 wrote:
+                self.assertIs(store.key_value_store["x"].wip, wip_of_T2)
+
+                # T2 commits with the next counter value, so x has the two committed versions of T1 and T2:
+                store.commit_transaction(T2)
+                self.assertEqual(
+                    [
+                        version.start_validity
+                        for version in store.key_value_store["x"].committed
+                    ],
+                    [2, 4],
+                )
+
+                # a new transaction finds the version of T2 by a == 2; in the indexed store this read uses the index,
+                # so the refused abort left the index entry of T2's version in place:
+                T3: int = store.begin_transaction()
+                self.assertEqual(
+                    store.read_objects(T3, WHERE_Clause("a", "==", 2)),
+                    [("x", StoreTestBasics.Stuff(2, 2))],
+                )
+                store.commit_transaction(T3)
+
+    def test_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing(
+        self,
+    ) -> None:
+        """`commit_transaction` of a committed transaction raises the RuntimeError "committed already" and changes
+        nothing: the journal of the transaction holds one `Commit`, the trace of committed transactions lists the
+        transaction once, and no value of the counter for transaction ids and commit timestamps is used. This holds
+        for a transaction that only began and for one that also wrote an object (`update x` after `begin`).
+
+        T1
+        begin
+        commit
+        commit -> RuntimeError
+        """
+        store_class: type[TransactionalKeyValueStore]
+        writes: bool
+        for store_class in [
+            TransactionalKeyValueStore,
+            IndexedTransactionalKeyValueStore,
+        ]:
+            for writes in [False, True]:
+                with self.subTest(store_class=store_class.__name__, writes=writes):
+                    # create the store; the indexed store gets an index on attribute a:
+                    store: TransactionalKeyValueStore = store_class()
+                    if isinstance(store, IndexedTransactionalKeyValueStore):
+                        store.create_index("a_idx", "a", "=")
+
+                    # T1 begins, writes x in the writing case, and commits:
+                    T1: int = store.begin_transaction()
+                    if writes:
+                        store.update_object("x", StoreTestBasics.Stuff(1, 1), T1)
+                    store.commit_transaction(T1)
+                    counter_before: int = store.TA_id
+
+                    # committing T1 a second time raises the RuntimeError:
+                    with self.assertRaises(RuntimeError) as context:
+                        store.commit_transaction(T1)
+                    self.assertEqual(
+                        context.exception.args[0],
+                        f"transaction {T1} committed already",
+                    )
+
+                    # the journal of T1 holds exactly one Commit, and the trace lists T1 exactly once:
+                    commits: list[object] = [
+                        entry
+                        for entry in store.journal.get(T1)
+                        if isinstance(entry, Commit)
+                    ]
+                    self.assertEqual(commits, [Commit(TA_id=T1, commit_timestamp=2)])
+                    self.assertEqual(store.committed_transactions_trace, [T1])
+
+                    # the refused commit used no counter value:
+                    self.assertEqual(store.TA_id, counter_before)
+
     def test_IndexedTransactionalKeyValueStore_basics(self):
         """A new indexed store has no indexes; `create_index` adds an index to both catalogues, `drop_index` removes
         it from both.

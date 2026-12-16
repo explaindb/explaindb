@@ -857,7 +857,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
     def commit_transaction(self, TA_id: int) -> None:
         """See :meth:`ACIDStore.commit_transaction`.
 
-        Runs the validation phase first: on a conflict the transaction is aborted and
+        Raises RuntimeError if the transaction has committed already. Otherwise runs the validation phase: on a
+        conflict the transaction is aborted and
         :class:`TransactionAbortedException` is raised. On success, a :class:`Commit` journal entry is written and
         flushed, and the transaction's work-in-progress versions become visible by moving them from ``wip`` to the
         ``committed`` list under the commit timestamp.
@@ -895,6 +896,10 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         """
 
         assert TA_id in self.TD, f"transaction {TA_id} not found in the system"
+
+        # a transaction commits only once: refuse before the counter, the journal or the store are touched:
+        if self.TD[TA_id].committed_timestamp is not None:
+            raise RuntimeError(f"transaction {TA_id} committed already")
 
         # get a unique commit timestamp just for validating and committing this TA:
         commit_timestamp_for_this_TA: int = self._get_next_TA_id()
@@ -973,11 +978,17 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
     def abort_transaction(self, TA_id: int) -> None:
         """See :meth:`ACIDStore.abort_transaction`.
 
-        Writes an :class:`Abort` journal entry, removes every work-in-progress version created by the transaction,
-        and deletes the transaction from the transaction dictionary.
+        Raises RuntimeError if the transaction has committed already. Otherwise writes an :class:`Abort` journal
+        entry, removes every work-in-progress version created by the transaction, and deletes the transaction from
+        the transaction dictionary.
         """
 
         assert TA_id in self.TD, f"transaction {TA_id} not found in the system"
+
+        # a committed transaction cannot be aborted: its versions are visible to others, and the work-in-progress
+        # versions of the objects it wrote may belong to other transactions by now:
+        if self.TD[TA_id].committed_timestamp is not None:
+            raise RuntimeError(f"transaction {TA_id} committed already")
 
         # append Abort entry to the journal:
         # note: actually, this entry is of no use: it does not matter whether a transaction has no Commit journal entry
