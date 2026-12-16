@@ -10,6 +10,8 @@ The building block is a **versioned key/value store**: a mapping from key to a *
 values, with visibility decided by version/timestamp. On top of it, an MVCC store enforces transaction
 isolation and detects the anomalies a weaker scheme would allow.
 
+How the store makes a commit survive a crash is the topic of [Durability & the Log](<Durability & the Log.md>).
+
 ## In this repo
 
 - **Implementation:**
