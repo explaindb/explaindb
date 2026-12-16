@@ -468,9 +468,10 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         transaction has committed already. Aborts the transaction and raises :class:`TransactionAbortedException` if
         another transaction currently holds a work-in-progress version of the object; under the isolation level
         snapshot isolation, also if another transaction changed the object and committed after the transaction
-        began. Otherwise writes an :class:`Update` journal entry, stores a deep copy of the value as the
-        work-in-progress version of the object (a second write by the same transaction replaces it; the committed
-        versions stay untouched), and records the object_id in the transaction's write set.
+        began. Otherwise makes a deep copy of the value, writes an :class:`Update` journal entry with that copy, stores
+        the same copy as the work-in-progress version of the object (a second write by the same transaction replaces
+        it; the committed versions stay untouched), and records the object_id in the transaction's write set. If the
+        value cannot be copied, the exception propagates and neither the journal nor the store is changed.
 
         The transaction id None writes in a transaction of its own and needs autocommit (see the class docstring);
         this method then calls ``self.update_object`` with the id of that transaction, which runs an override if
@@ -515,21 +516,26 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # under snapshot isolation, no other transaction may have committed the object since TA <TA_id> began:
         self._abort_if_committed_after_begin(object_id, TA_id)
 
+        # copy the value first: if it cannot be copied, nothing has been written yet; the journal and the store share
+        # this one copy, so a later change by the caller to its object reaches neither (stored versions are never
+        # changed in place, and readers get copies of their own):
+        copied_object: object = copy.deepcopy(updated_object)
+
         # 1. write to the journal:
         # update the journal for this TA:
         self.journal.put(
             TA_id,
-            Update(TA_id=TA_id, object_id=object_id, nev_value=updated_object),
+            Update(TA_id=TA_id, object_id=object_id, nev_value=copied_object),
         )
 
         # post: the entry is now considered updated in the journal (might not have been flushed though)
 
         # 2. now update the actual store:
 
-        # create a new entry and copy of the updated object for the kv store:
+        # create a new entry for the kv store with the copy of the updated object:
         new_entry: VersionedKeyValueStore.UpdateEntry = (
             VersionedKeyValueStore.UpdateEntry(
-                start_validity=TA_id, value=copy.deepcopy(updated_object)
+                start_validity=TA_id, value=copied_object
             )
         )
 

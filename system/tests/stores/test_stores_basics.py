@@ -45,6 +45,7 @@ from system.stores.MVCC import (
 from faker import Faker
 
 from system.tests.abstract_unit_test import AbstractUnitTest
+from system.tests.stores.test_store_reads_return_copies import MutableStuff
 
 Faker.seed(42)
 
@@ -560,6 +561,147 @@ class StoreTestBasics(AbstractUnitTest):
 
                     # the refused commit used no counter value:
                     self.assertEqual(store.TA_id, counter_before)
+
+    def test_update_journal_entry_keeps_the_value_the_caller_changes_afterwards(
+        self,
+    ) -> None:
+        """The `Update` journal entry holds a deep copy of the value: a change the caller makes to its object
+        afterwards, also to a list inside it, reaches neither the journal nor the store.
+
+        T1
+        begin
+        update x to MutableStuff(1, 1, [1])
+        caller sets a to 99 and appends 99 to c
+        commit
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in [
+            TransactionalKeyValueStore,
+            IndexedTransactionalKeyValueStore,
+        ]:
+            with self.subTest(store_class=store_class.__name__):
+                # create the store; the indexed store gets an index on attribute a:
+                store: TransactionalKeyValueStore = store_class()
+                if isinstance(store, IndexedTransactionalKeyValueStore):
+                    store.create_index("a_idx", "a", "=")
+
+                # T1 begins and updates x with an object the caller keeps, then the caller changes that object and
+                # the list inside it:
+                T1: int = store.begin_transaction()
+                stuff: MutableStuff = MutableStuff(1, 1, [1])
+                store.update_object("x", stuff, T1)
+                stuff.a = 99
+                stuff.c.append(99)
+                store.commit_transaction(T1)
+
+                # the Update entry still holds the value at the time of the update, in an object and a list of its
+                # own:
+                updates: list[Update] = [
+                    entry
+                    for entry in store.journal.get(T1)
+                    if isinstance(entry, Update)
+                ]
+                self.assertEqual(len(updates), 1)
+                journaled: MutableStuff = updates[0].nev_value
+                self.assertEqual(journaled, MutableStuff(1, 1, [1]))
+                self.assertIsNot(journaled, stuff)
+                self.assertIsNot(journaled.c, stuff.c)
+
+                # the store holds the same value: a new transaction finds x by a == 1 (in the indexed store through
+                # the index):
+                T2: int = store.begin_transaction()
+                self.assertEqual(
+                    store.read_objects(T2, WHERE_Clause("a", "==", 1)),
+                    [("x", MutableStuff(1, 1, [1]))],
+                )
+                store.commit_transaction(T2)
+
+    class Uncopyable:
+        """An object whose deep copy raises a ValueError."""
+
+        def __deepcopy__(self, memo: dict[int, object]) -> "StoreTestBasics.Uncopyable":
+            """Raises ValueError("cannot be copied")."""
+            raise ValueError("cannot be copied")
+
+    def test_update_object_with_a_value_that_cannot_be_copied_changes_nothing(
+        self,
+    ) -> None:
+        """`update_object` with a value whose deep copy raises passes that exception on and changes nothing: the
+        journal of the transaction holds only its `Begin` and its write set is empty; a new object x does not enter
+        the store, and an existing x keeps its committed version and gets no work-in-progress version, so a new
+        transaction still finds it by a == 1 (in the indexed store through the index). The transaction can still
+        commit.
+
+        T0 (only if x exists)       T1
+        begin
+        update x to Stuff(1, 1)
+        commit
+                                    begin
+                                    update x to Uncopyable() -> ValueError
+                                    commit
+        """
+        store_class: type[TransactionalKeyValueStore]
+        existing: bool
+        for store_class in [
+            TransactionalKeyValueStore,
+            IndexedTransactionalKeyValueStore,
+        ]:
+            for existing in [False, True]:
+                with self.subTest(store_class=store_class.__name__, existing=existing):
+                    # create the store; the indexed store gets an index on attribute a:
+                    store: TransactionalKeyValueStore = store_class()
+                    if isinstance(store, IndexedTransactionalKeyValueStore):
+                        store.create_index("a_idx", "a", "=")
+
+                    # if x exists, T0 inserts it and commits with timestamp 2:
+                    if existing:
+                        T0: int = store.begin_transaction()
+                        store.update_object("x", self.Stuff(1, 1), T0)
+                        store.commit_transaction(T0)
+
+                    # T1 begins; its update of x with an object that cannot be copied raises the ValueError:
+                    T1: int = store.begin_transaction()
+                    with self.assertRaises(ValueError) as context:
+                        store.update_object("x", StoreTestBasics.Uncopyable(), T1)
+                    self.assertEqual(context.exception.args[0], "cannot be copied")
+
+                    # neither the journal nor the write set of T1 hold a trace of the update:
+                    self.assertEqual(list(store.journal.get(T1)), [Begin(TA_id=T1)])
+                    self.assertEqual(store.TD[T1].write_set, set())
+
+                    # the store is unchanged: a new x is missing; an existing x has only the version of T0 and no
+                    # work-in-progress version:
+                    if not existing:
+                        self.assertNotIn("x", store.key_value_store)
+                    else:
+                        self.assertEqual(
+                            store.key_value_store["x"].committed,
+                            [
+                                VersionedKeyValueStore.UpdateEntry(
+                                    start_validity=2, value=self.Stuff(1, 1)
+                                )
+                            ],
+                        )
+                        self.assertIsNone(store.key_value_store["x"].wip)
+
+                    # T1 still commits, with the next counter value as commit timestamp (2 without T0, 4 after it):
+                    store.commit_transaction(T1)
+                    self.assertEqual(
+                        list(store.journal.get(T1)),
+                        [
+                            Begin(TA_id=T1),
+                            Commit(TA_id=T1, commit_timestamp=4 if existing else 2),
+                        ],
+                    )
+
+                    # a new transaction finds x by a == 1 exactly if it exists (in the indexed store through the
+                    # index):
+                    T2: int = store.begin_transaction()
+                    self.assertEqual(
+                        store.read_objects(T2, WHERE_Clause("a", "==", 1)),
+                        [("x", self.Stuff(1, 1))] if existing else [],
+                    )
+                    store.commit_transaction(T2)
 
     def test_IndexedTransactionalKeyValueStore_basics(self):
         """A new indexed store has no indexes; `create_index` adds an index to both catalogues, `drop_index` removes
