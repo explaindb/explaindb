@@ -607,7 +607,9 @@ class StoreTestAnomalies(AbstractUnitTest):
         """
         for first_write in ["update", "delete"]:
             with self.subTest(first_write=first_write):
-                tkvs: TransactionalKeyValueStore = TransactionalKeyValueStore()
+                tkvs: TransactionalKeyValueStore = TransactionalKeyValueStore(
+                    record_journal=True
+                )
                 object_id: str = "4242"
                 tkvs.put(object_id, StoreTestAnomalies.Stuff(1, 0))
 
@@ -1757,7 +1759,7 @@ class StoreTestAnomalies(AbstractUnitTest):
                 store_class=store_class.__name__, write_j=write_j, write_i=write_i
             ):
                 tkvs: TransactionalKeyValueStore = store_class(
-                    isolation_level="snapshot isolation"
+                    isolation_level="snapshot isolation", record_journal=True
                 )
                 object_id: str = "x"
                 if write_j != "insert":

@@ -23,10 +23,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterator, cast
+from typing import Any, Dict, Iterator, cast
 
 from system.indexes.indexes import PythonDictionaryIndex
 from system.interfaces.indexing.Index import IndexProperties, Index, KeyValueStore
+from system.interfaces.queues import ReadWriteQueue
 from system.interfaces.stores import IndexedACIDStore
 from system.query_processing.predicates import Clause, WHERE_Clause
 from system.stores.MVCC import IsolationLevel, TransactionalKeyValueStore
@@ -70,6 +71,8 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         use_brute_force_validation: bool = False,
         isolation_level: IsolationLevel = "serializable",
         autocommit: bool = False,
+        log: ReadWriteQueue[dict[str, Any]] | None = None,
+        record_journal: bool = False,
     ):
         """Initialize the store and its (initially empty) index catalogues.
 
@@ -80,12 +83,18 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         :param autocommit: if True, put, bulkload, get and delete without a transaction id, and read_objects,
             update_object and delete_object with the transaction id None, each run as a transaction of their own (see
             :class:`~system.stores.MVCC.TransactionalKeyValueStore`).
+        :param log: the queue that receives one record for every committed transaction that wrote something (see
+            :class:`~system.stores.MVCC.TransactionalKeyValueStore`).
+        :param record_journal: if True, the underlying store keeps the journal of the operations of every
+            transaction (see :class:`~system.stores.MVCC.TransactionalKeyValueStore`).
         """
         # set up the transactional store:
         super().__init__(
             use_brute_force_validation=use_brute_force_validation,
             isolation_level=isolation_level,
             autocommit=autocommit,
+            log=log,
+            record_journal=record_journal,
         )
 
         # a dictionary mapping from the index name to (IndexProperties, Index):
@@ -207,6 +216,8 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         lookups return a superset of matches that still has to be post-filtered. If filling the index fails, no index
         is created.
         """
+        self._refuse_if_stopped()
+
         # index names are unique:
         if index_name in self.indexes_by_name:
             raise KeyError(f"index {index_name} already exists")
@@ -265,6 +276,8 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         Removes the index from both catalogues (by name and by properties). Raises if no index with the given
         name exists.
         """
+        self._refuse_if_stopped()
+
         # only an existing index can be dropped:
         if index_name not in self.indexes_by_name:
             raise KeyError(f"index {index_name} does not exist")
@@ -283,6 +296,7 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         transaction from all indexes, so the indexes stay consistent with the reverted store. Raises RuntimeError
         before that if the transaction has committed already.
         """
+        self._refuse_if_stopped()
 
         # a committed transaction has no work-in-progress versions of its own left to de-index (see the base class):
         if self.TD[TA_id].committed_timestamp is not None:

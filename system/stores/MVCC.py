@@ -18,7 +18,8 @@
 #
 #
 
-"""Multi-version concurrency control transactional key-value store with journaling."""
+"""Multi-version concurrency control transactional key-value store, with an optional durable log of its commits
+and an optional journal of the operations of each transaction."""
 
 from __future__ import annotations
 
@@ -27,12 +28,13 @@ import hashlib
 import pprint
 from abc import ABC
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterator, Literal, cast
+from typing import Any, Callable, Dict, Iterator, Literal, cast
 
 from pydantic import BaseModel
 
 from system.indexes.indexes import PythonDictionaryIndex
 from system.interfaces.indexing.Index import KeyValueStore
+from system.interfaces.queues import ReadWriteQueue
 from system.interfaces.stores import ACIDStore
 from system.query_processing.predicates import Clause
 from system.stores.VersionedKeyValueStore import HashableDict, VersionedKeyValueStore
@@ -44,6 +46,12 @@ ISOLATION_LEVELS: tuple[IsolationLevel, ...] = ("serializable", "snapshot isolat
 
 class TransactionAbortedException(Exception):
     """An exception that is raised when a transaction is aborted by the store."""
+
+
+class LogWriteFailedError(Exception):
+    """An exception that is raised when the log record of a committing transaction could not be forced to disk, so
+    that it is unknown whether the transaction committed, and by every operation of the store from then on.
+    """
 
 
 class JournalEntry(ABC, BaseModel):
@@ -76,7 +84,7 @@ class Update[Key, Value](JournalEntry):
     object_id: Key
 
     # the new value object
-    nev_value: Value
+    new_value: Value
 
 
 class Delete[Key](JournalEntry):
@@ -124,6 +132,23 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
     inserts (KeyError if the object is visible), while update_object inserts or overwrites; delete raises KeyError if
     the object is not visible, while delete_object raises KeyError only for an object id the store has no entry for
     (an aborted insert leaves an empty entry) and writes another delete marker on an object deleted already.
+
+    Log and journal are two different things, both optional and chosen in ``__init__``:
+
+    - The log makes commits durable. Given a queue as ``log``, the store appends one record for every committed
+      transaction that wrote something and forces it to disk before the commit takes effect (write-ahead logging);
+      see :meth:`commit_transaction` and :meth:`_log_record`. Nothing of an uncommitted transaction is ever written
+      to the log. Not logged yet: the initial state loaded before the first transaction. Not implemented yet:
+      rebuilding the store from the log after a crash.
+    - The journal is the history of every transaction in main memory, for understanding and debugging: with
+      ``record_journal``, each begin, update, delete, commit and abort adds a :class:`JournalEntry` to ``journal``
+      under the id of its transaction. It is never written to disk.
+
+    If the log record of a commit cannot be forced to disk, or the commit is interrupted after that point, it is
+    unknown whether the transaction committed: its record may be on disk although main memory does not hold its
+    versions. The store then stops: the commit raises :class:`LogWriteFailedError`, and so does every operation
+    afterwards that begins, commits or aborts a transaction, reads or writes objects, or creates or drops an index.
+    Only the log can tell what holds; the store has to be rebuilt from it.
     """
 
     @dataclass
@@ -150,6 +175,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         persistence_layer: KeyValueStore | None = None,
         isolation_level: IsolationLevel = "serializable",
         autocommit: bool = False,
+        log: ReadWriteQueue[dict[str, Any]] | None = None,
+        record_journal: bool = False,
     ):
         """Initializes the store.
 
@@ -166,6 +193,11 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         update_object and delete_object with the transaction id None, each run as a transaction of their own; if False
         (the default), only put, bulkload and get are allowed without a transaction id, and only before the first
         transaction begins (see the class docstring)
+        @param log: the queue that receives one record for every committed transaction that wrote something, e.g. a
+        :class:`~system.query_processing.queues.durable_queues.DurableQueue`; the caller creates and closes it. None
+        (the default) means the store keeps no log (see the class docstring)
+        @param record_journal: if set to True, the store keeps the journal, i.e. the entries of every operation of
+        every transaction in main memory; if False (the default), the journal stays empty (see the class docstring)
         """
 
         # reject an unknown isolation level and the combination of snapshot isolation with brute force validation:
@@ -179,9 +211,16 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
                 "isolation_level='serializable'"
             )
 
-        # set up the versioned store, the journal (it maps a transaction id to the list of its journal entries;
-        # called journal to avoid confusion with Python's logging module) and the settings:
+        # set up the versioned store, the log, the journal (it maps a transaction id to the list of its journal
+        # entries) and the settings:
         super().__init__(persistence_layer=persistence_layer)
+
+        self.log: ReadWriteQueue[dict[str, Any]] | None = log
+        self.record_journal: bool = record_journal
+
+        # set while a commit writes to the log and installs its versions, and left set if that is interrupted or
+        # fails: the store then refuses every operation (see _refuse_if_stopped)
+        self.stopped: bool = False
 
         self.journal: KeyValueStore[int, JournalEntry] = PythonDictionaryIndex[
             int, JournalEntry
@@ -199,7 +238,6 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         ]()
 
         # a trace of the committed transactions:
-        # TODO: integrated with persisted journal
         self.committed_transactions_trace: list[int] = list[int]()
 
     def _get_visible_object_version(
@@ -386,6 +424,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
         @return: a list of (object id, object) pairs that match the given conditions, with deep copies of the objects
         """
+        self._refuse_if_stopped()
 
         # without a transaction id, read in a transaction of its own (only with autocommit):
         if TA_id is None:
@@ -468,8 +507,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         transaction has committed already. Aborts the transaction and raises :class:`TransactionAbortedException` if
         another transaction currently holds a work-in-progress version of the object; under the isolation level
         snapshot isolation, also if another transaction changed the object and committed after the transaction
-        began. Otherwise makes a deep copy of the value, writes an :class:`Update` journal entry with that copy, stores
-        the same copy as the work-in-progress version of the object (a second write by the same transaction replaces
+        began. Otherwise makes a deep copy of the value, writes an :class:`Update` journal entry with that copy if
+        the journal is kept, stores the same copy as the work-in-progress version of the object (a second write by the same transaction replaces
         it; the committed versions stay untouched), and records the object_id in the transaction's write set. If the
         value cannot be copied, the exception propagates and neither the journal nor the store is changed.
 
@@ -478,6 +517,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         there is one. So an override must hand None straight to this method, before any lookup of its own, and do
         its own work in that second call.
         """
+        self._refuse_if_stopped()
 
         # without a transaction id, write in a transaction of its own (only with autocommit):
         if TA_id is None:
@@ -521,14 +561,12 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # changed in place, and readers get copies of their own):
         copied_object: object = copy.deepcopy(updated_object)
 
-        # 1. write to the journal:
-        # update the journal for this TA:
-        self.journal.put(
-            TA_id,
-            Update(TA_id=TA_id, object_id=object_id, nev_value=copied_object),
-        )
-
-        # post: the entry is now considered updated in the journal (might not have been flushed though)
+        # 1. write to the journal, if it is kept:
+        if self.record_journal:
+            self.journal.put(
+                TA_id,
+                Update(TA_id=TA_id, object_id=object_id, new_value=copied_object),
+            )
 
         # 2. now update the actual store:
 
@@ -565,7 +603,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         another delete marker). Aborts the transaction and raises :class:`TransactionAbortedException` if another
         transaction currently holds a work-in-progress version of the object; under the isolation level snapshot
         isolation, also if another transaction changed the object and committed after the transaction began.
-        Otherwise writes a :class:`Delete` journal entry, adds a delete-marker work-in-progress version, and records
+        Otherwise writes a :class:`Delete` journal entry if the journal is kept, adds a delete-marker
+        work-in-progress version, and records
         the object_id in the transaction's write set.
 
         The transaction id None deletes in a transaction of its own and needs autocommit (see the class docstring);
@@ -573,6 +612,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         there is one. So an override must hand None straight to this method, before any lookup of its own, and do
         its own work in that second call.
         """
+        self._refuse_if_stopped()
 
         # without a transaction id, delete in a transaction of its own (only with autocommit):
         if TA_id is None:
@@ -605,12 +645,9 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # under snapshot isolation, no other transaction may have committed the object since TA <TA_id> began:
         self._abort_if_committed_after_begin(object_id, TA_id)
 
-        # 1. write to the journal:
-
-        # update the journal for this TA:
-        self.journal.put(TA_id, Delete(TA_id=TA_id, object_id=object_id))
-
-        # post: the entry is now considered deleted in the journal (might not have been flushed though)
+        # 1. write to the journal, if it is kept:
+        if self.record_journal:
+            self.journal.put(TA_id, Delete(TA_id=TA_id, object_id=object_id))
 
         # 2. now update the store:
 
@@ -643,15 +680,16 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
     def begin_transaction(self) -> int:
         """See :meth:`ACIDStore.begin_transaction`.
 
-        Additionally appends a :class:`Begin` entry to the journal.
+        Additionally appends a :class:`Begin` entry to the journal, if the journal is kept.
         """
+        self._refuse_if_stopped()
+
         # obtain the next transaction id:
         next_TA_id: int = self._get_next_TA_id()
 
-        # append Begin entry to the journal:
-        self.journal.put(next_TA_id, Begin(TA_id=next_TA_id))
-
-        # post: the transaction is now marked as started in the journal (might not have been flushed though)
+        # append Begin entry to the journal, if it is kept:
+        if self.record_journal:
+            self.journal.put(next_TA_id, Begin(TA_id=next_TA_id))
 
         # create a new metadata entry for this transaction, i.e. TA <next_TA_id>, in the transaction dictionary TD:
         self.TD[next_TA_id] = TransactionalKeyValueStore.TDEntry(
@@ -860,14 +898,64 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # validation was successful:
         return True
 
+    def _refuse_if_stopped(self) -> None:
+        """Raises LogWriteFailedError if the store is stopped, i.e. if a commit failed or was interrupted while it
+        wrote to the log or installed its versions. Main memory and log may then disagree, so the store is of no
+        use until it is rebuilt from the log.
+
+        @raise LogWriteFailedError: if the store is stopped
+        """
+        if self.stopped:
+            raise LogWriteFailedError(
+                "the store is stopped: a commit failed while writing to the log, so it is unknown whether its "
+                "transaction committed"
+            )
+
+    def _log_record(self, TA_id: int, commit_timestamp: int) -> dict[str, Any]:
+        """Builds the log record of TA <TA_id>, which is about to commit: its id (which is its begin timestamp), its
+        commit timestamp, and for every object of its write set the final state from the work-in-progress entry,
+        i.e. the new value under "updates" or the object id under "deletes". Example::
+
+            {"ta_id": 5, "commit_timestamp": 9, "updates": {"a": 1}, "deletes": ["b"]}
+
+        @param TA_id: the id of the transaction
+        @param commit_timestamp: the commit timestamp of the transaction
+        @return: the log record
+        """
+        updates: dict[str, object] = {}
+        deletes: list[str] = []
+
+        # sorted, so that equal transactions give equal records:
+        object_id: str
+        for object_id in sorted(self.TD[TA_id].write_set):
+            wip_entry: VersionedKeyValueStore.VersionEntry | None = (
+                self.key_value_store[object_id].wip
+            )
+            if isinstance(wip_entry, VersionedKeyValueStore.UpdateEntry):
+                updates[object_id] = wip_entry.value
+            else:
+                deletes.append(object_id)
+
+        return {
+            "ta_id": TA_id,
+            "commit_timestamp": commit_timestamp,
+            "updates": updates,
+            "deletes": deletes,
+        }
+
     def commit_transaction(self, TA_id: int) -> None:
         """See :meth:`ACIDStore.commit_transaction`.
 
         Raises RuntimeError if the transaction has committed already. Otherwise runs the validation phase: on a
         conflict the transaction is aborted and
-        :class:`TransactionAbortedException` is raised. On success, a :class:`Commit` journal entry is written and
-        flushed, and the transaction's work-in-progress versions become visible by moving them from ``wip`` to the
-        ``committed`` list under the commit timestamp.
+        :class:`TransactionAbortedException` is raised. On success, and if the store has a log and the transaction
+        wrote something, its log record is appended to the log and forced to disk; from then on the transaction is
+        committed. If the log refuses the record (a value its format cannot write), nothing reached the disk: the
+        transaction is aborted and :class:`TransactionAbortedException` is raised, with the error of the log as its
+        cause. If forcing to disk fails, :class:`LogWriteFailedError` is raised and the store is stopped (see the
+        class docstring). Finally the transaction's work-in-progress versions become visible by moving them from
+        ``wip`` to the ``committed`` list under the commit timestamp, and, if the journal is kept, a
+        :class:`Commit` journal entry is written.
 
         This method must be executed serially in a concurrent environment, otherwise, write skew anomaly can go
         undetected.
@@ -900,6 +988,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
         To validate transactions in parallel, you need an extra mechanism that detects such cases.
         """
+        self._refuse_if_stopped()
 
         assert TA_id in self.TD, f"transaction {TA_id} not found in the system"
 
@@ -927,17 +1016,50 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # do not confuse the commit timestamp with the start timestamp of the transaction:
         assert commit_timestamp_for_this_TA > TA_id
 
-        # I. write to the journal:
+        # I. write to the log (write-ahead logging: the log record is on disk before the store changes):
 
-        # append Commit entry to the journal, also tracking the commit timestamp (needed for recovery):
-        self.journal.put(
-            TA_id, Commit(TA_id=TA_id, commit_timestamp=commit_timestamp_for_this_TA)
-        )
+        # a transaction that wrote something gets one log record; force it to disk before the store is touched:
+        log: ReadWriteQueue[dict[str, Any]] | None = self.log
+        if log is not None and len(self.TD[TA_id].write_set) > 0:
+            # from here until the versions are installed, the outcome of the commit is open: if anything fails or
+            # interrupts in between, the store stays stopped
+            self.stopped = True
 
-        # flush the journal for the given key for WAL:
-        self.journal.flush(TA_id)
+            try:
+                log.insert(self._log_record(TA_id, commit_timestamp_for_this_TA))
+            except ValueError as error:
+                # the log refused the record (a value its format cannot write), so nothing reached the disk: the
+                # transaction is aborted and the store goes on
+                self.stopped = False
+                self.abort_transaction(TA_id)
+                raise TransactionAbortedException(
+                    f"Transaction {TA_id} was aborted, as the log refused its record: {error}"
+                ) from error
 
-        # post: the transaction is now marked as committed in the journal (and flushed!)
+            except Exception as error:
+                # e.g. the log refuses every record since an earlier write failed
+                raise LogWriteFailedError(
+                    f"the log record of transaction {TA_id} could not be written; the store is stopped: {error}"
+                ) from error
+
+            try:
+                log.flush()
+            except Exception as error:
+                # the record may or may not be on disk, so the transaction is neither committed nor aborted for
+                # certain; only the log can tell, after a restart
+                raise LogWriteFailedError(
+                    f"the log record of transaction {TA_id} could not be forced to disk; the store is stopped, as it "
+                    f"is unknown whether the transaction committed: {error}"
+                ) from error
+
+        # post: the transaction is committed: after a crash, its log record tells so
+
+        # append Commit entry to the journal, if it is kept:
+        if self.record_journal:
+            self.journal.put(
+                TA_id,
+                Commit(TA_id=TA_id, commit_timestamp=commit_timestamp_for_this_TA),
+            )
 
         # II. update the store:
 
@@ -981,13 +1103,17 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # transactions that committed after a transaction began:
         self.committed_transactions_trace.append(TA_id)
 
+        # the commit is complete:
+        self.stopped = False
+
     def abort_transaction(self, TA_id: int) -> None:
         """See :meth:`ACIDStore.abort_transaction`.
 
         Raises RuntimeError if the transaction has committed already. Otherwise writes an :class:`Abort` journal
-        entry, removes every work-in-progress version created by the transaction, and deletes the transaction from
-        the transaction dictionary.
+        entry if the journal is kept, removes every work-in-progress version created by the transaction, and deletes
+        the transaction from the transaction dictionary.
         """
+        self._refuse_if_stopped()
 
         assert TA_id in self.TD, f"transaction {TA_id} not found in the system"
 
@@ -996,15 +1122,9 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         if self.TD[TA_id].committed_timestamp is not None:
             raise RuntimeError(f"transaction {TA_id} committed already")
 
-        # append Abort entry to the journal:
-        # note: actually, this entry is of no use: it does not matter whether a transaction has no Commit journal entry
-        # or an Abort journal entry, the transaction is still considered as aborted
-        # so, technically we could also remove all journal entries ever created for this TA_id from the journal
-        # and still be able to detect aborted transactions
-        # del self.journal[TA_id]
-        self.journal.put(TA_id, Abort(TA_id=TA_id))
-
-        # post: the transaction is now marked as Aborted in the journal (might not have been flushed though)
+        # append Abort entry to the journal, if it is kept:
+        if self.record_journal:
+            self.journal.put(TA_id, Abort(TA_id=TA_id))
 
         # and now for the store:
 
@@ -1057,8 +1177,9 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         commits it.
 
         If <operation> raises, the transaction is aborted (unless the store aborted it already) and the exception is
-        passed on; an interrupt during the commit is not handled. The commit cannot fail validation: the store runs
-        one call at a time, so no transaction commits between the begin and the commit of this one.
+        passed on. The commit cannot fail validation: the store runs one call at a time, so no transaction commits
+        between the begin and the commit of this one. It can fail in the log, as every commit can (see
+        :meth:`commit_transaction`).
 
         @param operation: the operation to run, called with the id of the new transaction
         @return: the result of <operation>

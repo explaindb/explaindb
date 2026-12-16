@@ -161,6 +161,10 @@ $table_rows
 </div>
 
 <h2>How fair is the comparison?</h2>
+<p><strong>To be measured again:</strong> these numbers were measured while the Python store wrote a journal
+entry for every operation. It now keeps this journal only on request (off by default), while the Rust port still
+writes it, so the comparison below is no longer like for like. New measurements follow together with the update
+of the Rust port.</p>
 <p>Both stores run the same algorithm on the same data, single-threaded, and both scan all objects for every
 <code>read_objects</code> and keep every version, so both pay for the algorithm itself. The comparison measures
 the two implementations, not the languages alone: Python also pays for its pydantic version and journal objects,

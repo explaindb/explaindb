@@ -25,15 +25,26 @@
 
 import contextlib
 import io
+import os
 import re
+import tempfile
 import unittest
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any
 
 from system.interfaces.indexing.Index import IndexProperties, KeyValueStore
 from system.query_processing.predicates import WHERE_Clause
+from system.query_processing.queues.durable_queues import (
+    DurableQueue,
+    JsonLinesFormat,
+    QueueUnusableError,
+)
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.stores.VersionedKeyValueStore import VersionedKeyValueStore
 from system.stores.MVCC import (
+    JournalEntry,
+    LogWriteFailedError,
     TransactionAbortedException,
     TransactionalKeyValueStore,
     Begin,
@@ -303,7 +314,7 @@ class StoreTestBasics(AbstractUnitTest):
                                             abort
         """
 
-        tkvs = TransactionalKeyValueStore()
+        tkvs = TransactionalKeyValueStore(record_journal=True)
         TA_ID: int = tkvs.begin_transaction()
 
         # check begin:
@@ -333,7 +344,7 @@ class StoreTestBasics(AbstractUnitTest):
         self.assertEqual(len(list(tkvs.journal.get(TA_ID_2))), 2)
         self.assertEqual(
             list(tkvs.journal.get(TA_ID_2))[1],
-            Update(object_id="a", nev_value="b", TA_id=TA_ID_2),
+            Update(object_id="a", new_value="b", TA_id=TA_ID_2),
         )
 
         tkvs.update_object("b", "c", TA_ID_2)
@@ -342,7 +353,7 @@ class StoreTestBasics(AbstractUnitTest):
         self.assertEqual(len(list(tkvs.journal.get(TA_ID_2))), 3)
         self.assertEqual(
             list(tkvs.journal.get(TA_ID_2))[2],
-            Update(object_id="b", nev_value="c", TA_id=TA_ID_2),
+            Update(object_id="b", new_value="c", TA_id=TA_ID_2),
         )
 
         tkvs.delete_object("b", TA_ID_2)
@@ -378,7 +389,7 @@ class StoreTestBasics(AbstractUnitTest):
         ]:
             with self.subTest(store_class=store_class.__name__):
                 # load one object, so the store is not empty, then begin T1:
-                store: TransactionalKeyValueStore = store_class()
+                store: TransactionalKeyValueStore = store_class(record_journal=True)
                 store.put("1", StoreTestBasics.Stuff(1, 1))
                 T1: int = store.begin_transaction()
 
@@ -455,7 +466,7 @@ class StoreTestBasics(AbstractUnitTest):
         ]:
             with self.subTest(store_class=store_class.__name__):
                 # create the store; the indexed store gets an index on attribute a, so its index maintenance runs:
-                store: TransactionalKeyValueStore = store_class()
+                store: TransactionalKeyValueStore = store_class(record_journal=True)
                 if isinstance(store, IndexedTransactionalKeyValueStore):
                     store.create_index("a_idx", "a", "=")
 
@@ -531,7 +542,7 @@ class StoreTestBasics(AbstractUnitTest):
             for writes in [False, True]:
                 with self.subTest(store_class=store_class.__name__, writes=writes):
                     # create the store; the indexed store gets an index on attribute a:
-                    store: TransactionalKeyValueStore = store_class()
+                    store: TransactionalKeyValueStore = store_class(record_journal=True)
                     if isinstance(store, IndexedTransactionalKeyValueStore):
                         store.create_index("a_idx", "a", "=")
 
@@ -581,7 +592,7 @@ class StoreTestBasics(AbstractUnitTest):
         ]:
             with self.subTest(store_class=store_class.__name__):
                 # create the store; the indexed store gets an index on attribute a:
-                store: TransactionalKeyValueStore = store_class()
+                store: TransactionalKeyValueStore = store_class(record_journal=True)
                 if isinstance(store, IndexedTransactionalKeyValueStore):
                     store.create_index("a_idx", "a", "=")
 
@@ -602,7 +613,7 @@ class StoreTestBasics(AbstractUnitTest):
                     if isinstance(entry, Update)
                 ]
                 self.assertEqual(len(updates), 1)
-                journaled: MutableStuff = updates[0].nev_value
+                journaled: MutableStuff = updates[0].new_value
                 self.assertEqual(journaled, MutableStuff(1, 1, [1]))
                 self.assertIsNot(journaled, stuff)
                 self.assertIsNot(journaled.c, stuff.c)
@@ -649,7 +660,7 @@ class StoreTestBasics(AbstractUnitTest):
             for existing in [False, True]:
                 with self.subTest(store_class=store_class.__name__, existing=existing):
                     # create the store; the indexed store gets an index on attribute a:
-                    store: TransactionalKeyValueStore = store_class()
+                    store: TransactionalKeyValueStore = store_class(record_journal=True)
                     if isinstance(store, IndexedTransactionalKeyValueStore):
                         store.create_index("a_idx", "a", "=")
 
@@ -1772,6 +1783,965 @@ class OperationsWithoutTransactionTest(AbstractUnitTest):
 
                     # a new transaction sees the write with autocommit, not the update of T1:
                     self.assertEqual(self._read_all_in_new_transaction(store), expected)
+
+
+class StandInLog(DurableQueue[dict[str, Any]]):
+    """A durable queue for tests whose insert and flush can be made to raise, and whose flush can call back when it
+    is done. Without any of these settings it behaves like a :class:`DurableQueue` without the full sync of macOS.
+    """
+
+    def __init__(self, path: str):
+        """Opens the queue on the given file.
+
+        @param path: the path of the file
+        """
+        super().__init__(path, full_sync=False)
+        self.path: str = path
+
+        # if set, insert and flush raise this instead of doing their work:
+        self.insert_error: BaseException | None = None
+        self.flush_error: BaseException | None = None
+
+        # if set, called at the end of every successful flush:
+        self.after_flush: Callable[[], None] | None = None
+
+    def insert(self, entry: dict[str, Any]) -> None:
+        """See :meth:`DurableQueue.insert`. Raises ``insert_error`` instead, if it is set."""
+        if self.insert_error is not None:
+            raise self.insert_error
+        super().insert(entry)
+
+    def flush(self) -> int:
+        """See :meth:`DurableQueue.flush`. Raises ``flush_error`` instead, if it is set; otherwise calls
+        ``after_flush``, if it is set, once the records are on disk."""
+        if self.flush_error is not None:
+            raise self.flush_error
+        records_written: int = super().flush()
+        if self.after_flush is not None:
+            self.after_flush()
+        return records_written
+
+
+class CommitLogTest(AbstractUnitTest):
+    """The log and the journal of the transactional stores: a store that is given a queue as its log writes one
+    record per committed transaction that wrote something, in commit order, and forces it to disk; the journal of
+    the operations of each transaction is kept only on request.
+    """
+
+    # the store classes the tests run on (the indexed store must write the same log as its base class):
+    STORE_CLASSES: list[type[TransactionalKeyValueStore]] = [
+        TransactionalKeyValueStore,
+        IndexedTransactionalKeyValueStore,
+    ]
+
+    def _create_log_path(self) -> str:
+        """Creates a temporary folder that is removed after the test.
+
+        @return: the path of a log file in that folder; the file does not exist yet
+        """
+        folder: tempfile.TemporaryDirectory[str] = (
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        )
+        self.addCleanup(folder.cleanup)
+        return os.path.join(folder.name, "log-000001.jsonl")
+
+    def _create_stand_in_log(self) -> StandInLog:
+        """Creates an empty stand-in log in a temporary folder; queue and folder are removed after the test.
+
+        @return: the queue, to be given to a store as its log
+        """
+        log: StandInLog = StandInLog(self._create_log_path())
+        self.addCleanup(log.close)
+        return log
+
+    def _create_log(self) -> tuple[DurableQueue[dict[str, Any]], str]:
+        """Creates an empty durable queue in a temporary folder; queue and folder are removed after the test.
+
+        @return: the queue, to be given to a store as its log, and the path of its file
+        """
+        path: str = self._create_log_path()
+
+        # without the full sync of macOS, which is slow and not what these tests are about:
+        log: DurableQueue[dict[str, Any]] = DurableQueue[dict[str, Any]](
+            path, full_sync=False
+        )
+        self.addCleanup(log.close)
+        return log, path
+
+    def _records_after_reopen(
+        self, log: DurableQueue[dict[str, Any]], path: str
+    ) -> list[dict[str, Any]]:
+        """Closes <log> and reads its file with a new queue. Closing does not flush, so this returns exactly the
+        records that the store forced to disk.
+
+        @param log: the log of the store; it must not be used afterwards
+        @param path: the path of the file of <log>
+        @return: the records in the file, in file order
+        """
+        log.close()
+        reopened: DurableQueue[dict[str, Any]] = DurableQueue[dict[str, Any]](
+            path, full_sync=False
+        )
+        self.addCleanup(reopened.close)
+        return list(reopened)
+
+    @dataclass
+    class Observation:
+        """What a stand-in log sees of its file, of object x in the store and of the journal of one transaction at
+        the end of a flush."""
+
+        # the records in the file of the log:
+        records_on_disk: list[dict[str, Any]]
+
+        # whether x has a work-in-progress version, and the number of its committed versions:
+        has_wip: bool
+        number_of_committed_versions: int
+
+        # whether the store counts as stopped:
+        stopped: bool
+
+        # the kinds of the journal entries of the transaction, in order:
+        journal_entry_types: list[type[JournalEntry]]
+
+    @staticmethod
+    def _observer_of_x(
+        log: StandInLog,
+        store: TransactionalKeyValueStore,
+        TA_id: int,
+        observations: list["CommitLogTest.Observation"],
+    ) -> Callable[[], None]:
+        """Creates the function to be called at the end of a flush of <log>: it appends to <observations> what is
+        in the file of <log>, the state of object x in <store> and the journal of TA <TA_id> at that moment.
+
+        @param log: the stand-in log, whose file is read without going through the queue
+        @param store: the store that writes to <log>; it keeps the journal
+        @param TA_id: the id of the transaction whose journal is noted
+        @param observations: the list the observations are appended to
+        @return: the function, to be set as ``after_flush`` of <log>
+        """
+
+        def observe() -> None:
+            """Notes the state of the file and of the store."""
+            with open(log.path, "rb") as file:
+                records: list[dict[str, Any]] = [
+                    record for record, _ in JsonLinesFormat[dict[str, Any]]().read(file)
+                ]
+            observations.append(
+                CommitLogTest.Observation(
+                    records_on_disk=records,
+                    has_wip=store.key_value_store["x"].wip is not None,
+                    number_of_committed_versions=len(
+                        store.key_value_store["x"].committed
+                    ),
+                    stopped=store.stopped,
+                    journal_entry_types=[
+                        type(entry) for entry in store.journal.get(TA_id)
+                    ],
+                )
+            )
+
+        return observe
+
+    def test_journal_stays_empty_by_default(self) -> None:
+        """A store created without record_journal writes no journal entry: the journal is empty after begin, update,
+        delete, commit and abort.
+
+        T1                          T2
+        begin
+        update x
+        commit
+                                    begin
+                                    update x
+                                    delete x
+                                    abort
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                store: TransactionalKeyValueStore = store_class()
+
+                # T1 inserts x and commits:
+                T1: int = store.begin_transaction()
+                store.update_object("x", self.Stuff(1, 1), T1)
+                store.commit_transaction(T1)
+
+                # T2 updates and deletes x and aborts:
+                T2: int = store.begin_transaction()
+                store.update_object("x", self.Stuff(2, 2), T2)
+                store.delete_object("x", T2)
+                store.abort_transaction(T2)
+
+                # none of the seven operations left an entry in the journal:
+                self.assertFalse(store.record_journal)
+                self.assertEqual(store.journal.size(), 0)
+
+    def test_store_without_log_commits_as_before(self) -> None:
+        """A store created without a log has none, commits a writing transaction, so that a later transaction
+        reads the committed value, and is stopped neither by a commit nor by an abort.
+
+        T1                          T2
+        begin
+        update x
+        commit
+                                    begin
+                                    read all -> sees x
+                                    update x
+                                    abort
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                store: TransactionalKeyValueStore = store_class()
+                self.assertIsNone(store.log)
+
+                # T1 inserts x and commits:
+                T1: int = store.begin_transaction()
+                store.update_object("x", self.Stuff(1, 1), T1)
+                store.commit_transaction(T1)
+                self.assertFalse(store.stopped)
+
+                # T2 sees the committed x, writes it and aborts:
+                T2: int = store.begin_transaction()
+                self.assertEqual(store.read_objects(T2), [("x", self.Stuff(1, 1))])
+                store.update_object("x", self.Stuff(2, 2), T2)
+                store.abort_transaction(T2)
+                self.assertFalse(store.stopped)
+
+    def test_commit_writes_one_record_with_the_final_state_and_forces_it_to_disk(
+        self,
+    ) -> None:
+        """Every committed transaction that wrote something adds exactly one record to the log, of the form
+        {"ta_id": begin timestamp, "commit_timestamp": ..., "updates": {object id: new value}, "deletes": [object
+        ids]}. The record is in the queue and, as the commit flushes the log, in its file.
+
+        T1                          T2
+        begin (1)
+        update x
+        update y
+        commit (2)
+                                    begin (3)
+                                    update x
+                                    delete y
+                                    commit (4)
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 inserts x and y and commits; the log now holds its record and nothing else:
+                T1: int = store.begin_transaction()
+                store.update_object("x", {"owner": "Ada", "balance": 100}, T1)
+                store.update_object("y", {"owner": "Bob", "balance": 50}, T1)
+                self.assertEqual(log.size(), 0)
+                store.commit_transaction(T1)
+                record_of_T1: dict[str, Any] = {
+                    "ta_id": 1,
+                    "commit_timestamp": 2,
+                    "updates": {
+                        "x": {"owner": "Ada", "balance": 100},
+                        "y": {"owner": "Bob", "balance": 50},
+                    },
+                    "deletes": [],
+                }
+                self.assertEqual(list(log), [record_of_T1])
+
+                # T2 updates x, deletes y and commits; its record follows the one of T1:
+                T2: int = store.begin_transaction()
+                store.update_object("x", {"owner": "Ada", "balance": 70}, T2)
+                store.delete_object("y", T2)
+                store.commit_transaction(T2)
+                record_of_T2: dict[str, Any] = {
+                    "ta_id": 3,
+                    "commit_timestamp": 4,
+                    "updates": {"x": {"owner": "Ada", "balance": 70}},
+                    "deletes": ["y"],
+                }
+                self.assertEqual(list(log), [record_of_T1, record_of_T2])
+
+                # the ids and timestamps of the records are those of the store:
+                self.assertEqual((T1, T2), (1, 3))
+                self.assertEqual(store.TD[T1].committed_timestamp, 2)
+                self.assertEqual(store.TD[T2].committed_timestamp, 4)
+
+                # both records were forced to disk by their commits: the file holds them without a further flush
+                self.assertEqual(
+                    self._records_after_reopen(log, path), [record_of_T1, record_of_T2]
+                )
+
+    def test_records_of_overlapping_transactions_are_in_commit_order(self) -> None:
+        """The records of two transactions that run at the same time appear in the order of their commits, not of
+        their begins.
+
+        T1                          T2
+        begin (1)
+                                    begin (2)
+        update a
+                                    update b
+                                    commit (3)
+        commit (4)
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 begins before T2; they write different objects, so both can commit:
+                T1: int = store.begin_transaction()
+                T2: int = store.begin_transaction()
+                store.update_object("a", 1, T1)
+                store.update_object("b", 2, T2)
+
+                # T2 commits first, then T1:
+                store.commit_transaction(T2)
+                store.commit_transaction(T1)
+
+                # the record of T2 comes first, although T2 began later:
+                expected: list[dict[str, Any]] = [
+                    {
+                        "ta_id": T2,
+                        "commit_timestamp": 3,
+                        "updates": {"b": 2},
+                        "deletes": [],
+                    },
+                    {
+                        "ta_id": T1,
+                        "commit_timestamp": 4,
+                        "updates": {"a": 1},
+                        "deletes": [],
+                    },
+                ]
+                self.assertEqual(list(log), expected)
+                self.assertEqual(self._records_after_reopen(log, path), expected)
+
+    def test_transactions_that_change_nothing_write_no_record(self) -> None:
+        """A transaction that only reads and commits, and a transaction that writes and aborts, add no record to
+        the log; neither does the initial load before the first transaction.
+
+        T1                          T2                          T3
+        begin
+        read all
+        commit
+                                    begin
+                                    update x
+                                    delete y
+                                    abort
+                                                                begin
+                                                                update z
+                                                                commit
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # load x and y outside of any transaction:
+                store.put("x", 1)
+                store.put("y", 2)
+
+                # T1 reads both objects and commits:
+                T1: int = store.begin_transaction()
+                self.assertEqual(store.read_objects(T1), [("x", 1), ("y", 2)])
+                store.commit_transaction(T1)
+
+                # T2 updates x, deletes y and aborts:
+                T2: int = store.begin_transaction()
+                store.update_object("x", 10, T2)
+                store.delete_object("y", T2)
+                store.abort_transaction(T2)
+
+                # the log is still empty:
+                self.assertEqual(list(log), [])
+
+                # T3 inserts z and commits; its record is the only one:
+                T3: int = store.begin_transaction()
+                store.update_object("z", 3, T3)
+                store.commit_transaction(T3)
+                expected: list[dict[str, Any]] = [
+                    {
+                        "ta_id": T3,
+                        "commit_timestamp": 5,
+                        "updates": {"z": 3},
+                        "deletes": [],
+                    }
+                ]
+                self.assertEqual(list(log), expected)
+                self.assertEqual(self._records_after_reopen(log, path), expected)
+
+    def test_transaction_that_fails_validation_writes_no_record(self) -> None:
+        """A transaction that is aborted by the validation at its commit adds no record to the log, and the store
+        is not stopped: the log holds the records of the transactions that committed before and after it.
+
+        T1                          T2                          T3
+        begin (1)
+                                    begin (2)
+        read all -> sees x
+        update y
+                                    update x
+                                    commit (3)
+        commit -> aborted
+                                                                begin (5)
+                                                                update y
+                                                                commit (6)
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+                store.put("x", 1)
+
+                # T1 reads x and writes y; T2 changes x, which T1 read, and commits:
+                T1: int = store.begin_transaction()
+                T2: int = store.begin_transaction()
+                self.assertEqual(store.read_objects(T1), [("x", 1)])
+                store.update_object("y", 2, T1)
+                store.update_object("x", 10, T2)
+                store.commit_transaction(T2)
+
+                # the commit of T1 fails the validation:
+                with self.assertRaises(TransactionAbortedException):
+                    store.commit_transaction(T1)
+
+                # the store is not stopped: T3 writes y, which the aborted T1 no longer holds, and commits
+                self.assertFalse(store.stopped)
+                T3: int = store.begin_transaction()
+                store.update_object("y", 3, T3)
+                store.commit_transaction(T3)
+
+                # the log holds the records of T2 and T3 and none of T1:
+                expected: list[dict[str, Any]] = [
+                    {
+                        "ta_id": T2,
+                        "commit_timestamp": 3,
+                        "updates": {"x": 10},
+                        "deletes": [],
+                    },
+                    {
+                        "ta_id": T3,
+                        "commit_timestamp": 6,
+                        "updates": {"y": 3},
+                        "deletes": [],
+                    },
+                ]
+                self.assertEqual(list(log), expected)
+                self.assertEqual(self._records_after_reopen(log, path), expected)
+
+    def test_record_holds_the_last_write_of_every_object(self) -> None:
+        """The record of a transaction holds, for every object it wrote, only its last write: the last value of
+        several updates, a delete after an update only under "deletes", an update after a delete only under
+        "updates", and the value None as an update, not as a delete. The object ids under "deletes" are sorted.
+
+        T0                          T1
+        begin (1)
+        update a, b, c, e
+        commit (2)
+                                    begin (3)
+                                    update a to 1
+                                    update a to 2
+                                    update c to 3
+                                    delete c
+                                    delete b
+                                    update d to None
+                                    delete e
+                                    update e to 5
+                                    commit (4)
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T0 inserts a, b, c and e and commits:
+                T0: int = store.begin_transaction()
+                object_id: str
+                for object_id in ["a", "b", "c", "e"]:
+                    store.update_object(object_id, 0, T0)
+                store.commit_transaction(T0)
+
+                # T1 updates a twice:
+                T1: int = store.begin_transaction()
+                store.update_object("a", 1, T1)
+                store.update_object("a", 2, T1)
+
+                # T1 updates and then deletes c, and deletes b:
+                store.update_object("c", 3, T1)
+                store.delete_object("c", T1)
+                store.delete_object("b", T1)
+
+                # T1 inserts d with the value None, and deletes and then updates e:
+                store.update_object("d", None, T1)
+                store.delete_object("e", T1)
+                store.update_object("e", 5, T1)
+                store.commit_transaction(T1)
+
+                # the second record is the one of T1, with the last write of each of the five objects:
+                record_of_T1: dict[str, Any] = {
+                    "ta_id": 3,
+                    "commit_timestamp": 4,
+                    "updates": {"a": 2, "d": None, "e": 5},
+                    "deletes": ["b", "c"],
+                }
+                self.assertEqual(list(log)[1], record_of_T1)
+                records: list[dict[str, Any]] = self._records_after_reopen(log, path)
+                self.assertEqual(len(records), 2)
+                self.assertEqual(records[1], record_of_T1)
+
+    def test_autocommit_write_adds_a_record(self) -> None:
+        """With autocommit, a put and a delete without a transaction id each add the record of their own
+        transaction to the log, and a get adds none."""
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: TransactionalKeyValueStore = store_class(
+                    autocommit=True, log=log
+                )
+
+                # the put runs as the transaction 1 and commits with timestamp 2:
+                store.put("x", 1)
+                record_of_put: dict[str, Any] = {
+                    "ta_id": 1,
+                    "commit_timestamp": 2,
+                    "updates": {"x": 1},
+                    "deletes": [],
+                }
+                self.assertEqual(list(log), [record_of_put])
+
+                # the get runs as the transaction 3 (commit timestamp 4) and writes no record:
+                self.assertEqual(list(store.get("x")), [1])
+                self.assertEqual(list(log), [record_of_put])
+
+                # the delete runs as the transaction 5 and commits with timestamp 6:
+                store.delete("x")
+                record_of_delete: dict[str, Any] = {
+                    "ta_id": 5,
+                    "commit_timestamp": 6,
+                    "updates": {},
+                    "deletes": ["x"],
+                }
+                self.assertEqual(list(log), [record_of_put, record_of_delete])
+                self.assertEqual(
+                    self._records_after_reopen(log, path),
+                    [record_of_put, record_of_delete],
+                )
+
+    def test_value_the_log_refuses_aborts_the_transaction_and_the_store_goes_on(
+        self,
+    ) -> None:
+        """If the log refuses the record of a transaction at its commit, as a value cannot be written as JSON, the
+        commit raises TransactionAbortedException with the ValueError of the log as its cause and the transaction is
+        aborted: it leaves the transaction dictionary, its object keeps no work-in-progress version, an index holds
+        no entry of it, and the log file is unchanged. The store is not stopped: the record of the next transaction
+        follows the last one before.
+
+        T0                          T1                          T2
+        begin (1)
+        update w
+        commit (2)
+                                    begin (3)
+                                    update x to a refused value
+                                    commit -> aborted
+                                                                begin (5)
+                                                                update x to 5
+                                                                commit (6)
+        """
+        # the JSON format of the log writes neither an object of a class of our own nor a tuple:
+        refused_values: dict[str, object] = {
+            "object of a class": self.Stuff(7, 7),
+            "tuple": (7, 7),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        case: str
+        refused_value: object
+        for store_class in CommitLogTest.STORE_CLASSES:
+            for case, refused_value in refused_values.items():
+                with self.subTest(store_class=store_class.__name__, value=case):
+                    log: DurableQueue[dict[str, Any]]
+                    path: str
+                    log, path = self._create_log()
+                    store: TransactionalKeyValueStore = store_class(log=log)
+
+                    # the indexed store gets an index on attribute a, which the Stuff object has:
+                    index: KeyValueStore[object, str] | None = None
+                    if isinstance(store, IndexedTransactionalKeyValueStore):
+                        store.create_index("a_idx", "a", "=")
+                        index = store.indexes_by_name["a_idx"].index
+
+                    # T0 inserts w and commits, so the log file holds one record:
+                    T0: int = store.begin_transaction()
+                    store.update_object("w", 1, T0)
+                    store.commit_transaction(T0)
+                    size_before: int = os.path.getsize(path)
+
+                    # T1 writes the value; the store accepts it, as only the commit builds the log record:
+                    T1: int = store.begin_transaction()
+                    store.update_object("x", refused_value, T1)
+
+                    # the commit of T1 is aborted, and the error of the log is its cause:
+                    with self.assertRaises(TransactionAbortedException) as context:
+                        store.commit_transaction(T1)
+                    self.assertIsInstance(context.exception.__cause__, ValueError)
+
+                    # T1 is gone and left nothing: no version of x, no index entry, no byte in the log file
+                    self.assertNotIn(T1, store.TD)
+                    self.assertIsNone(store.key_value_store["x"].wip)
+                    self.assertEqual(store.key_value_store["x"].committed, [])
+                    if index is not None:
+                        self.assertEqual(index.size(), 0)
+                    self.assertEqual(os.path.getsize(path), size_before)
+                    self.assertEqual(log.size(), 1)
+
+                    # the store is not stopped: T2 writes x with a value the log can write and commits
+                    self.assertFalse(store.stopped)
+                    T2: int = store.begin_transaction()
+                    store.update_object("x", 5, T2)
+                    store.commit_transaction(T2)
+
+                    # the record of T2 follows the one of T0, in the queue and in the file:
+                    record_of_T2: dict[str, Any] = {
+                        "ta_id": 5,
+                        "commit_timestamp": 6,
+                        "updates": {"x": 5},
+                        "deletes": [],
+                    }
+                    self.assertEqual(list(log)[1:], [record_of_T2])
+                    self.assertEqual(
+                        self._records_after_reopen(log, path)[1:], [record_of_T2]
+                    )
+
+    def test_journal_of_a_transaction_the_log_refuses_ends_with_abort(self) -> None:
+        """With the journal on, a transaction whose record the log refuses has the journal entries Begin, Update
+        and Abort, and no Commit: the Commit entry is written only after the log write.
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                log, _ = self._create_log()
+                store: TransactionalKeyValueStore = store_class(
+                    log=log, record_journal=True
+                )
+
+                # T1 writes a tuple, which the log refuses at the commit:
+                T1: int = store.begin_transaction()
+                store.update_object("x", (7, 7), T1)
+                with self.assertRaises(TransactionAbortedException):
+                    store.commit_transaction(T1)
+
+                # the journal of T1 tells the abort and no commit:
+                self.assertEqual(
+                    list(store.journal.get(T1)),
+                    [
+                        Begin(TA_id=T1),
+                        Update(TA_id=T1, object_id="x", new_value=(7, 7)),
+                        Abort(TA_id=T1),
+                    ],
+                )
+
+    def test_failed_flush_of_the_log_stops_the_store(self) -> None:
+        """If the log cannot force the record of a transaction to disk, the commit raises LogWriteFailedError with
+        the error of the log as its cause, not TransactionAbortedException, and the store is stopped: every
+        operation raises LogWriteFailedError from then on and changes nothing. The journal of the transaction
+        holds no Commit.
+
+        T1                          T2
+        begin (1)
+                                    begin (2)
+                                    update y
+        update x
+        commit -> LogWriteFailedError
+                                    every operation -> LogWriteFailedError
+        """
+        # each operation of a stopped store, by its name; those that need a transaction id get the one of T2:
+        refused_calls: dict[
+            str, Callable[[TransactionalKeyValueStore, int], object]
+        ] = {
+            "begin_transaction": lambda store, T2: store.begin_transaction(),
+            "read_objects": lambda store, T2: store.read_objects(T2),
+            "update_object": lambda store, T2: store.update_object(
+                "z", self.Stuff(9, 9), T2
+            ),
+            "delete_object": lambda store, T2: store.delete_object("y", T2),
+            "commit_transaction": lambda store, T2: store.commit_transaction(T2),
+            "abort_transaction": lambda store, T2: store.abort_transaction(T2),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        operation: str
+        refused_call: Callable[[TransactionalKeyValueStore, int], object]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                store: TransactionalKeyValueStore = store_class(
+                    log=log, record_journal=True
+                )
+                if isinstance(store, IndexedTransactionalKeyValueStore):
+                    store.create_index("a_idx", "a", "=")
+
+                # T1 and T2 begin and write different objects:
+                T1: int = store.begin_transaction()
+                T2: int = store.begin_transaction()
+                store.update_object("y", 2, T2)
+                store.update_object("x", 1, T1)
+
+                # the commit of T1 fails while forcing its record to disk:
+                disk_failed: OSError = OSError("disk failed")
+                log.flush_error = disk_failed
+                with self.assertRaises(LogWriteFailedError) as context:
+                    store.commit_transaction(T1)
+                self.assertIs(context.exception.__cause__, disk_failed)
+                self.assertNotIsInstance(context.exception, TransactionAbortedException)
+                self.assertTrue(store.stopped)
+
+                # the journal does not call T1 committed:
+                self.assertEqual(
+                    [type(entry) for entry in store.journal.get(T1)], [Begin, Update]
+                )
+
+                # the log works again, but the store stays stopped: each operation is refused
+                log.flush_error = None
+                counter_before: int = store.TA_id
+                for operation, refused_call in refused_calls.items():
+                    with self.subTest(operation=operation):
+                        with self.assertRaises(LogWriteFailedError):
+                            refused_call(store, T2)
+
+                # the refused operations changed nothing: no new id, T2 as it was, no z
+                self.assertEqual(store.TA_id, counter_before)
+                self.assertEqual(store.TD[T2].write_set, {"y"})
+                self.assertIsNone(store.TD[T2].committed_timestamp)
+                self.assertNotIn("z", store.key_value_store)
+                self.assertIsInstance(
+                    store.key_value_store["y"].wip, VersionedKeyValueStore.UpdateEntry
+                )
+
+                # the indexed store also refuses to create and to drop an index; its one index is still there and
+                # still empty:
+                if isinstance(store, IndexedTransactionalKeyValueStore):
+                    with self.subTest(operation="create_index"):
+                        with self.assertRaises(LogWriteFailedError):
+                            store.create_index("b_idx", "b", "=")
+                    with self.subTest(operation="drop_index"):
+                        with self.assertRaises(LogWriteFailedError):
+                            store.drop_index("a_idx")
+                    self.assertEqual(list(store.indexes_by_name), ["a_idx"])
+                    self.assertEqual(
+                        store.indexes_by_properties,
+                        {IndexProperties("a", "="): "a_idx"},
+                    )
+                    self.assertEqual(store.indexes_by_name["a_idx"].index.size(), 0)
+
+    def test_failed_insert_into_the_log_stops_the_store(self) -> None:
+        """If the log fails to take the record of a transaction for another reason than a value it cannot write,
+        the commit raises LogWriteFailedError with the error of the log as its cause, not
+        TransactionAbortedException, the transaction is not aborted, and the store is stopped. Checked for a log
+        whose insert raises OSError and for a durable queue that refuses every insert since one of its flushes
+        failed."""
+        store_class: type[TransactionalKeyValueStore]
+        case: str
+        for store_class in CommitLogTest.STORE_CLASSES:
+            for case in ["insert raises OSError", "queue is unusable"]:
+                with self.subTest(store_class=store_class.__name__, case=case):
+                    log: StandInLog = self._create_stand_in_log()
+                    store: TransactionalKeyValueStore = store_class(log=log)
+
+                    # T1 writes x, a value the log could write:
+                    T1: int = store.begin_transaction()
+                    store.update_object("x", 1, T1)
+
+                    # make the insert of the log fail: by an error of its own, or by putting the queue into the
+                    # state a failed flush leaves it in, in which its insert raises QueueUnusableError
+                    expected_cause: type[Exception]
+                    if case == "insert raises OSError":
+                        log.insert_error = OSError("disk failed")
+                        expected_cause = OSError
+                    else:
+                        log.unusable = True
+                        expected_cause = QueueUnusableError
+
+                    # the commit of T1 reports the failed log write, with the error of the log as its cause:
+                    with self.assertRaises(LogWriteFailedError) as context:
+                        store.commit_transaction(T1)
+                    self.assertIs(type(context.exception.__cause__), expected_cause)
+                    self.assertNotIsInstance(
+                        context.exception, TransactionAbortedException
+                    )
+
+                    # T1 is neither committed nor aborted, the log holds no record, and the store is stopped:
+                    self.assertIsNone(store.TD[T1].committed_timestamp)
+                    self.assertEqual(log.size(), 0)
+                    self.assertTrue(store.stopped)
+                    with self.assertRaises(LogWriteFailedError):
+                        store.begin_transaction()
+
+    def test_interrupt_during_the_log_write_stops_the_store(self) -> None:
+        """An interrupt raised while the log forces the record of a transaction to disk leaves commit_transaction
+        as it is, and the store is stopped afterwards."""
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 writes x; its commit is interrupted, as by Ctrl-C, while the log is flushed:
+                T1: int = store.begin_transaction()
+                store.update_object("x", 1, T1)
+                log.flush_error = KeyboardInterrupt()
+                with self.assertRaises(KeyboardInterrupt):
+                    store.commit_transaction(T1)
+
+                # nobody knows whether the record is on disk, so the store is stopped:
+                self.assertTrue(store.stopped)
+                with self.assertRaises(LogWriteFailedError):
+                    store.begin_transaction()
+
+    def test_record_is_on_disk_before_the_versions_become_committed(self) -> None:
+        """A commit forces its log record to disk before it touches the store: at the end of the flush the record is
+        in the file, while the object still has its work-in-progress version and no committed one, and the journal
+        of the transaction holds no Commit yet. During that time the store counts as stopped; after the commit the
+        version is committed, the journal ends with the Commit and the store is usable.
+        """
+
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                store: TransactionalKeyValueStore = store_class(
+                    log=log, record_journal=True
+                )
+
+                # at the end of every flush, note the file, object x and the journal of transaction 1:
+                observations: list[CommitLogTest.Observation] = []
+                log.after_flush = self._observer_of_x(log, store, 1, observations)
+
+                # T1 inserts x and commits with timestamp 2:
+                T1: int = store.begin_transaction()
+                store.update_object("x", 1, T1)
+                self.assertFalse(store.stopped)
+                store.commit_transaction(T1)
+
+                # the commit flushed once; then the record was in the file, x was not committed yet, the store
+                # counted as stopped, and the journal of T1 did not call it committed:
+                record_of_T1: dict[str, Any] = {
+                    "ta_id": 1,
+                    "commit_timestamp": 2,
+                    "updates": {"x": 1},
+                    "deletes": [],
+                }
+                self.assertEqual(
+                    observations,
+                    [
+                        CommitLogTest.Observation(
+                            records_on_disk=[record_of_T1],
+                            has_wip=True,
+                            number_of_committed_versions=0,
+                            stopped=True,
+                            journal_entry_types=[Begin, Update],
+                        )
+                    ],
+                )
+
+                # after the commit, x has its committed version and the store is usable:
+                self.assertEqual(
+                    store.key_value_store["x"].committed,
+                    [VersionedKeyValueStore.UpdateEntry(start_validity=2, value=1)],
+                )
+                self.assertIsNone(store.key_value_store["x"].wip)
+                self.assertFalse(store.stopped)
+                T2: int = store.begin_transaction()
+                self.assertEqual(store.read_objects(T2), [("x", 1)])
+
+                # the journal of T1 now ends with its Commit:
+                self.assertEqual(
+                    list(store.journal.get(T1)),
+                    [
+                        Begin(TA_id=T1),
+                        Update(TA_id=T1, object_id="x", new_value=1),
+                        Commit(TA_id=T1, commit_timestamp=2),
+                    ],
+                )
+
+    def test_autocommit_operations_are_refused_after_a_failed_flush(self) -> None:
+        """With autocommit, a put whose log record cannot be forced to disk raises LogWriteFailedError, and so does
+        every later operation without a transaction id, reads included."""
+        # each operation without a transaction id, by its name:
+        refused_calls: dict[str, Callable[[TransactionalKeyValueStore], object]] = {
+            "get": lambda store: store.get("x"),
+            "put": lambda store: store.put("z", 3),
+            "delete": lambda store: store.delete("x"),
+            "bulkload": lambda store: store.bulkload(iter([("z", 3)])),
+            "read_objects": lambda store: store.read_objects(None),
+            "update_object": lambda store: store.update_object("x", 4, None),
+            "delete_object": lambda store: store.delete_object("x", None),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        operation: str
+        refused_call: Callable[[TransactionalKeyValueStore], object]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                store: TransactionalKeyValueStore = store_class(
+                    autocommit=True, log=log
+                )
+
+                # a first put works; the second one fails while its record is forced to disk:
+                store.put("x", 1)
+                log.flush_error = OSError("disk failed")
+                with self.assertRaises(LogWriteFailedError):
+                    store.put("y", 2)
+                self.assertTrue(store.stopped)
+
+                # the log works again, but every operation without a transaction id is refused:
+                log.flush_error = None
+                for operation, refused_call in refused_calls.items():
+                    with self.subTest(operation=operation):
+                        with self.assertRaises(LogWriteFailedError):
+                            refused_call(store)
+
+    def test_transactions_that_change_nothing_do_not_touch_the_log(self) -> None:
+        """A transaction that only reads commits, and a transaction that writes aborts, without a call of the log:
+        both succeed with a log whose insert and flush would raise, and the store is not stopped.
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                log.insert_error = RuntimeError("the log was touched")
+                log.flush_error = RuntimeError("the log was touched")
+                store: TransactionalKeyValueStore = store_class(log=log)
+                store.put("x", 1)
+
+                # T1 reads x and commits with timestamp 2:
+                T1: int = store.begin_transaction()
+                self.assertEqual(store.read_objects(T1), [("x", 1)])
+                store.commit_transaction(T1)
+                self.assertEqual(store.TD[T1].committed_timestamp, 2)
+
+                # T2 writes x and aborts:
+                T2: int = store.begin_transaction()
+                store.update_object("x", 2, T2)
+                store.abort_transaction(T2)
+                self.assertNotIn(T2, store.TD)
+
+                # the store is not stopped and the log is empty:
+                self.assertFalse(store.stopped)
+                self.assertEqual(log.size(), 0)
 
 
 if __name__ == "__main__":

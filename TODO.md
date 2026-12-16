@@ -12,6 +12,12 @@ back to `.ipynb`.
 _None currently._ (`Bitmaps-and-Bloom-Filters.ipynb` was fixed — the WAH iterator no longer recurses
 per 0-fill word; see the regression test `test_iterating_sparse_wah_does_not_overflow_recursion`.)
 
+## Benchmarks
+
+- **Measure the store benchmarks again, together with the update of the Rust port.** The published numbers
+  (`benchmarks/index.html`) were measured while the Python store wrote a journal entry for every operation; it now
+  keeps the journal only on request. The report carries a note until then.
+
 ## CI / tooling debt
 
 - **Node.js of the type check lags behind its security releases.** pyright runs on Node.js from the package
