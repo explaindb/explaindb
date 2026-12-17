@@ -21,7 +21,7 @@
 # Test modules use self-documenting method/class names, so pylint's naming and
 # docstring checks are relaxed here.
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
-"""Tests that the interpreted, the compiled and the vectorized execution of a plan return exactly the same rows."""
+"""Tests that the interpreted, the compiled, the vectorized and the numpy execution of a plan return the same rows."""
 
 import keyword
 import os
@@ -45,6 +45,7 @@ from system.tests.query_processing.plan_descriptions import (
     run_code,
     run_compiled,
     run_interpreted,
+    run_numpy,
     run_vectorized,
     store_relations,
     typed_rows,
@@ -74,18 +75,36 @@ def vectorized_mode(batch_size: int) -> Mode:
     return run
 
 
+def numpy_mode(batch_size: int) -> Mode:
+    """Return the numpy execution mode with batches of up to ``batch_size`` rows.
+
+    :param batch_size: The maximum number of rows per batch.
+    :return: The mode.
+    """
+
+    def run(desc: PlanDesc, folder: str) -> list[Row]:
+        """Run ``desc`` with numpy for each relation, with the batch size of the enclosing mode."""
+        return run_numpy(desc, folder, batch_size)
+
+    return run
+
+
 # the batch sizes of the vectorized modes: one row per batch, batches that end inside the data, and one batch
 # larger than every input of the tests:
 VECTORIZED_BATCH_SIZES: tuple[int, ...] = (1, 7, 1024)
 
 # the execution modes compared with each other; the first one is the reference:
-MODES: dict[str, Mode] = {
-    "interpreted": run_interpreted,
-    "compiled": run_compiled,
-} | {
-    f"vectorized, batch size {size}": vectorized_mode(size)
-    for size in VECTORIZED_BATCH_SIZES
-}
+MODES: dict[str, Mode] = (
+    {
+        "interpreted": run_interpreted,
+        "compiled": run_compiled,
+    }
+    | {
+        f"vectorized, batch size {size}": vectorized_mode(size)
+        for size in VECTORIZED_BATCH_SIZES
+    }
+    | {f"numpy, batch size {size}": numpy_mode(size) for size in VECTORIZED_BATCH_SIZES}
+)
 
 
 class RandomData:
@@ -120,12 +139,13 @@ class RandomData:
                 self._used_names.add(candidate)
                 return candidate
 
-    def number(self) -> int | float:
+    def number(self, kind: str = "mixed") -> int | float:
         """Return an int or a float with two decimals between -50 and 50, never written in exponent notation.
 
+        :param kind: ``"int"`` for an int, ``"float"`` for a float, ``"mixed"`` for either, each with probability 1/2.
         :return: The number.
         """
-        if self.rng.random() < 0.5:
+        if kind == "int" or (kind == "mixed" and self.rng.random() < 0.5):
             return self.rng.randint(-50, 50)
         return round(self.rng.uniform(-50, 50), 2)
 
@@ -155,20 +175,25 @@ class RandomData:
         """Return tuples with the given columns, all in the same column order.
 
         :param key_attrs: Join columns; their values are ints between 0 and 5, so that tuples find several partners.
-        :param number_attrs: Filter columns; their values come from :meth:`number`.
+        :param number_attrs: Filter columns; their values come from :meth:`number`. Each column holds only ints,
+            only floats or both, chosen at random, so that the numpy scan stores it as an ``int64`` array, a
+            ``float64`` array or a Python list.
         :param payload_attrs: Columns no filter and no join reads; their values come from :meth:`payload`.
         :param size: The number of tuples; ``None`` picks a random number between 0 and 30.
         :return: The tuples, as dicts from column name to value.
         """
         if size is None:
             size = self.rng.randint(0, 30)
+        kinds: dict[str, str] = {
+            attr: self.rng.choice(["int", "float", "mixed"]) for attr in number_attrs
+        }
         tuples: list[dict[str, Any]] = []
         for _ in range(size):
             tup: dict[str, Any] = {}
             for attr in key_attrs:
                 tup[attr] = self.rng.randint(0, 5)
             for attr in number_attrs:
-                tup[attr] = self.number()
+                tup[attr] = self.number(kinds[attr])
             for attr in payload_attrs:
                 tup[attr] = self.payload()
             tuples.append(tup)
@@ -453,7 +478,7 @@ class ExecutionModesAgreeTest(unittest.TestCase):
                         )
                         row_counts.append(len(expected))
 
-                        # the vectorized filter returns exactly these rows for every batch size:
+                        # the vectorized and the numpy filter return exactly these rows for every batch size:
                         desc: FilterDesc = FilterDesc(ScanDesc("r"), attr, op, constant)
                         for batch_size in VECTORIZED_BATCH_SIZES:
                             with self.subTest(
@@ -463,6 +488,10 @@ class ExecutionModesAgreeTest(unittest.TestCase):
                                     typed_rows(
                                         run_vectorized(desc, folder, batch_size)
                                     ),
+                                    typed_rows(expected),
+                                )
+                                self.assertEqual(
+                                    typed_rows(run_numpy(desc, folder, batch_size)),
                                     typed_rows(expected),
                                 )
 

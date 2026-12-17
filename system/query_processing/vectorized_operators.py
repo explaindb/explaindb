@@ -36,7 +36,11 @@ import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    # for the type checker only: numpy_operators imports this module, so an import at run time would be circular
+    from system.query_processing.numpy_operators import NumpyBatch
 
 # a result row: one value per column, in the order of the columns:
 type Row = tuple[Any, ...]
@@ -50,6 +54,27 @@ _COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
     "==": operator.eq,
     "!=": operator.ne,
 }
+
+
+def comparison(op: str, constant: object) -> Callable[[Any, Any], bool]:
+    """Check the comparison and the constant of a filter, and return the comparison as a function.
+
+    :param op: One of ``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``.
+    :param constant: The value a column is compared with: an int, a float or a str.
+    :return: The Python operator of ``op``, e.g. ``operator.lt`` for ``<``.
+    :raises ValueError: If ``op`` is none of the six comparisons.
+    :raises TypeError: If ``constant`` is no int, float or str; a bool and ``None`` are refused.
+    """
+    if op not in _COMPARISONS:
+        raise ValueError(
+            f"unknown comparison {op!r}, expected one of {list(_COMPARISONS)}"
+        )
+    # a bool is an int in Python, so it is checked first:
+    if isinstance(constant, bool) or not isinstance(constant, (int, float, str)):
+        raise TypeError(
+            f"the constant must be an int, a float or a str, got {type(constant).__name__}"
+        )
+    return _COMPARISONS[op]
 
 
 @dataclass(frozen=True)
@@ -122,12 +147,21 @@ def rows_from_columns(
     return [tuple(values[i] for values in lists) for i in positions]
 
 
-class VectorizedOperator(ABC):
+# a batch of either kind: Python lists per column, or numpy arrays per column (see
+# :mod:`system.query_processing.numpy_operators`); the alias is evaluated lazily, so ``NumpyBatch`` is only needed by
+# the type checker:
+type Batch = PythonBatch | NumpyBatch
+
+
+class VectorizedOperator[B: Batch](ABC):
     """
     Abstract vectorized operator: the node of a QEP that pushes batches instead of single tuples.
 
     The vectorized operators form a hierarchy of their own next to
     :class:`~system.interfaces.query_processing.operators.Operator`, so that the two models stay apart in the code.
+    The type parameter ``B`` is the kind of batch the operator receives in :meth:`interpret_next`: a
+    :class:`PythonBatch` for the operators of this module, a ``NumpyBatch`` for those of
+    :mod:`system.query_processing.numpy_operators`.
     """
 
     def __init__(
@@ -158,7 +192,7 @@ class VectorizedOperator(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def interpret_next(self, batch: PythonBatch) -> None:
+    def interpret_next(self, batch: B) -> None:
         """
         `next()` method in the push-based model, i.e., processes the given batch and optionally pushes a batch to
         the parent operator.
@@ -191,7 +225,7 @@ class VectorizedOperator(ABC):
         return " " * n
 
 
-class VectorizedScan(VectorizedOperator):
+class VectorizedScan(VectorizedOperator[PythonBatch]):
     """
     Scan operator that reads the tuples of the underlying storage file and pushes them in batches.
     """
@@ -303,7 +337,7 @@ class VectorizedScan(VectorizedOperator):
         )
 
 
-class VectorizedFilter(VectorizedOperator):
+class VectorizedFilter(VectorizedOperator[PythonBatch]):
     """
     Filter operator that keeps the rows of each batch for which ``attribute op constant`` holds.
 
@@ -332,19 +366,10 @@ class VectorizedFilter(VectorizedOperator):
         :raises TypeError: If ``constant`` is no int, float or str; a bool and ``None`` are refused.
         """
         super().__init__(None, [child])
-        if op not in _COMPARISONS:
-            raise ValueError(
-                f"unknown comparison {op!r}, expected one of {list(_COMPARISONS)}"
-            )
-        # a bool is an int in Python, so it is checked first:
-        if isinstance(constant, bool) or not isinstance(constant, (int, float, str)):
-            raise TypeError(
-                f"the constant must be an int, a float or a str, got {type(constant).__name__}"
-            )
+        self._compare: Callable[[Any, Any], bool] = comparison(op, constant)
         self.attribute = attribute
         self.op = op
         self.constant = constant
-        self._compare: Callable[[Any, Any], bool] = _COMPARISONS[op]
         child.set_parent(self)
 
     def interpret_open(self) -> None:
@@ -395,7 +420,7 @@ class VectorizedFilter(VectorizedOperator):
         self.children[0].dump(indent + 2)
 
 
-class VectorizedCollect(VectorizedOperator):
+class VectorizedCollect(VectorizedOperator[PythonBatch]):
     """
     Collect operator that turns the alive rows of every batch into tuples, exactly as
     :class:`~system.query_processing.operators.Collect` does.
@@ -444,7 +469,7 @@ class VectorizedCollect(VectorizedOperator):
         self.children[0].dump(indent + 2)
 
 
-class VectorizedCount(VectorizedOperator):
+class VectorizedCount(VectorizedOperator[PythonBatch]):
     """
     Count operator that counts the alive rows of all batches.
     """
@@ -492,7 +517,7 @@ class VectorizedCount(VectorizedOperator):
         self.children[0].dump(indent + 2)
 
 
-class VectorizedSHJ(VectorizedOperator):
+class VectorizedSHJ(VectorizedOperator[PythonBatch]):
     """
     Simple-hash join operator that joins the batches of its two children, exactly as
     :class:`~system.query_processing.operators.SHJ` joins their tuples.

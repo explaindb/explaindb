@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
+from system.query_processing.numpy_operators import NumpyFilter, NumpyScan, ToPython
 from system.query_processing.operators import SHJ, Collect, Filter, Scan
 from system.query_processing.vectorized_operators import (
     VectorizedCollect,
@@ -213,6 +214,89 @@ def run_vectorized(desc: PlanDesc, folder: str, batch_size: int) -> list[Row]:
     plan: VectorizedCollect = VectorizedCollect(
         build_vectorized(desc, folder, batch_size)
     )
+    plan.interpret_open()
+    plan.interpret_close()
+    return plan.result
+
+
+def is_local(desc: PlanDesc) -> bool:
+    """Return whether ``desc`` reads one relation only: a scan, or filters over a scan.
+
+    :param desc: The plan to check.
+    :return: ``True`` for a scan and for a filter over a plan that reads one relation only.
+    """
+    match desc:
+        case ScanDesc():
+            return True
+        case FilterDesc(child):
+            return is_local(child)
+        case JoinDesc():
+            return False
+
+
+def build_numpy_local(
+    desc: ScanDesc | FilterDesc, folder: str, batch_size: int
+) -> VectorizedOperator:
+    """Build the numpy operators of a plan that reads one relation only; they push numpy batches.
+
+    :param desc: The plan to build; :func:`is_local` holds for it.
+    :param folder: The folder that holds the stored relations.
+    :param batch_size: The maximum number of rows per batch of the scan.
+    :return: The root operator of the built plan.
+    """
+    match desc:
+        case ScanDesc(relation, num_tuples):
+            # a scan without a bound reads all tuples, which the operator expresses as infinity:
+            bound: int | float = math.inf if num_tuples is None else num_tuples
+            return NumpyScan(os.path.join(folder, f"{relation}.pkl"), bound, batch_size)
+        case FilterDesc(child, attribute, op, constant):
+            # the child of a local filter is local, too, so a scan or a filter:
+            assert isinstance(child, (ScanDesc, FilterDesc))
+            return NumpyFilter(
+                build_numpy_local(child, folder, batch_size), attribute, op, constant
+            )
+
+
+def build_numpy(desc: PlanDesc, folder: str, batch_size: int) -> VectorizedOperator:
+    """Build the plan ``desc`` with numpy for each relation and the pure-Python vectorized operators above.
+
+    Every part that reads one relation only runs in numpy and gets a :class:`ToPython` on top; the joins, and the
+    filters above a join, are those of the pure-Python vectorized mode.
+
+    :param desc: The plan to build.
+    :param folder: The folder that holds the stored relations.
+    :param batch_size: The maximum number of rows per batch of every scan and every join.
+    :return: The root operator of the built plan; it pushes Python batches.
+    """
+    if is_local(desc):
+        assert isinstance(desc, (ScanDesc, FilterDesc))
+        return ToPython(build_numpy_local(desc, folder, batch_size))
+    match desc:
+        case FilterDesc(child, attribute, op, constant):
+            return VectorizedFilter(
+                build_numpy(child, folder, batch_size), attribute, op, constant
+            )
+        case JoinDesc(left, right, left_attr, right_attr):
+            return VectorizedSHJ(
+                build_numpy(left, folder, batch_size),
+                build_numpy(right, folder, batch_size),
+                left_attr,
+                right_attr,
+                batch_size,
+            )
+        case ScanDesc():
+            raise AssertionError("a scan is local, so it is built above")
+
+
+def run_numpy(desc: PlanDesc, folder: str, batch_size: int) -> list[Row]:
+    """Build the plan ``desc`` with :func:`build_numpy` and run it, one batch of up to ``batch_size`` rows at a time.
+
+    :param desc: The plan to run.
+    :param folder: The folder that holds the stored relations.
+    :param batch_size: The maximum number of rows per batch.
+    :return: The rows that the plan returns, in the order it returns them.
+    """
+    plan: VectorizedCollect = VectorizedCollect(build_numpy(desc, folder, batch_size))
     plan.interpret_open()
     plan.interpret_close()
     return plan.result
