@@ -138,7 +138,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
     - The log makes commits durable. Given a queue as ``log``, the store appends one record for every committed
       transaction that wrote something and forces it to disk before the commit takes effect (write-ahead logging);
-      see :meth:`commit_transaction` and :meth:`_log_record`. Nothing of an uncommitted transaction is ever written
+      see :meth:`commit_transaction` and :meth:`_log_record`; :meth:`commit_transactions` commits several
+      transactions with one forced write (group commit). Nothing of an uncommitted transaction is ever written
       to the log. Without autocommit, each put and bulkload of the initial state writes one record with transaction
       id 0 and commit timestamp 0 and forces it to disk before it loads its objects (see
       :meth:`_load_with_log_record`): a put costs one forced write, so bulkload is the path for loading much data.
@@ -152,11 +153,12 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
     If the log record of a commit cannot be forced to disk, or the commit is interrupted after that point, it is
     unknown whether the transaction committed: its record may be on disk although main memory does not hold its
-    versions. The store then stops: the commit raises :class:`LogWriteFailedError`, and so does every operation
-    afterwards that begins, commits or aborts a transaction, reads or writes objects, or creates or drops an index.
-    The calls of put, bulkload, get and delete that are refused without autocommit anyway (see above) raise
-    RuntimeError, also on a stopped store. Only the log can tell what holds; the store has to be rebuilt from it. The
-    same holds for the record of a put or bulkload of the initial state.
+    versions. For a group (:meth:`commit_transactions`) it is the other way round: main memory holds the versions,
+    but their records may not be on disk. The store then stops: the commit raises :class:`LogWriteFailedError`, and
+    so does every operation afterwards that begins, commits or aborts a transaction, reads or writes objects, or
+    creates or drops an index. The calls of put, bulkload, get and delete that are refused without autocommit anyway
+    (see above) raise RuntimeError, also on a stopped store. Only the log can tell what holds; the store has to be
+    rebuilt from it. The same holds for the record of a put or bulkload of the initial state.
     """
 
     @dataclass
@@ -1136,6 +1138,19 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # II. update the store:
 
         # 2. commit phase:
+        self._install_versions(TA_id, commit_timestamp_for_this_TA)
+
+        # the commit is complete:
+        self.stopped = False
+
+    def _install_versions(self, TA_id: int, commit_timestamp: int) -> None:
+        """Turns the work-in-progress versions of TA <TA_id> into committed versions under <commit_timestamp>, marks
+        the transaction as committed and appends it to the trace of committed transactions. Used by
+        :meth:`commit_transaction` and :meth:`commit_transactions`.
+
+        @param TA_id: the id of the transaction, which passed validation
+        @param commit_timestamp: the commit timestamp of the transaction
+        """
         # let all wip objects of TA <TA_id> become a new committed version:
         # i.e. we move all objects modified by this TA from wip to committed:
         for object_id in self.TD[TA_id].write_set:
@@ -1150,7 +1165,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
             assert wip_entry.start_validity == TA_id
 
             # start timestamp of the wip entry must be less than the commit timestamp:
-            assert wip_entry.start_validity < commit_timestamp_for_this_TA
+            assert wip_entry.start_validity < commit_timestamp
 
             # the wip entry is either a new value (UpdateEntry) or a delete marker (DeleteEntry):
             assert isinstance(
@@ -1158,7 +1173,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
             ) or isinstance(wip_entry, VersionedKeyValueStore.DeleteEntry)
 
             # change start_validity to become the commit timestamp:
-            wip_entry.start_validity = commit_timestamp_for_this_TA
+            wip_entry.start_validity = commit_timestamp
 
             # move the wip entry to the committed list:
             self.key_value_store[object_id].committed.append(wip_entry)
@@ -1169,14 +1184,159 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
             self.key_value_store[object_id].wip = None
 
         # mark TA <TA_Id> as committed by setting the committed timestamp:
-        self.TD[TA_id].committed_timestamp = commit_timestamp_for_this_TA
+        self.TD[TA_id].committed_timestamp = commit_timestamp
 
         # append TA <TA_id> to the trace of committed transactions; validation method 2 uses it to find the
         # transactions that committed after a transaction began:
         self.committed_transactions_trace.append(TA_id)
 
-        # the commit is complete:
+    def commit_transactions(
+        self, TA_ids: list[int]
+    ) -> dict[int, TransactionAbortedException | None]:
+        """Commits the transactions <TA_ids> in the given order with one forced write of the log (group commit).
+
+        For each transaction in order: it gets its commit timestamp and is validated; if the store has a log and the
+        transaction wrote something, its log record is handed to the log, which buffers it; then its versions are
+        installed, so that the next transaction of the group is validated against it. A transaction that fails
+        validation, or whose record the log refuses (a value its format cannot write), is aborted alone; the rest of
+        the group goes on. The same holds if the validation of a transaction or building its log record raises an
+        ordinary error (a subclass of Exception), e.g. when a where clause read by the transaction cannot be
+        evaluated on a version installed earlier in the group (an object without the attribute): nothing of the
+        transaction was handed to the log yet, so it is aborted alone, with the error as the cause of its outcome.
+        After the last transaction the log is forced to disk once, if a record was handed to it; then the
+        :class:`Commit` journal entries follow, if the journal is kept.
+
+        Within the call the versions are in place before their records are on disk. This is not observable: the
+        store runs one call at a time, and the call returns only after the forced write. If the forced write fails,
+        or the log fails to take a record for another reason than a refused value, or the call is interrupted after
+        the first record was handed to the log, the store stops as for :meth:`commit_transaction`
+        (:class:`LogWriteFailedError`, an interrupt is passed on) and no outcome is returned.
+
+        A :class:`~system.query_processing.queues.durable_queues.DurableQueue` also forces its records to disk by
+        itself once more than its ``memory_limit`` are buffered, so a larger group may cost more than one forced
+        write, all within the call.
+
+        The ids are not checked in advance: a duplicate, unknown or already committed id raises RuntimeError or fails
+        an assert in the middle of the loop. The same holds for an error raised while the versions of a transaction
+        are installed, i.e. after its record was handed to the log, and for anything that is not a subclass of
+        Exception (an interrupt). The transactions before it have their versions installed, but no :class:`Commit`
+        journal entry. If a record was handed to the log already, the store stays stopped, as the records were not
+        forced to disk; otherwise those transactions count as committed and the store goes on.
+
+        @param TA_ids: the ids of the transactions to commit, in commit order
+        @return: one entry per id in the given order: None if the transaction committed (and is durable), otherwise
+        the :class:`TransactionAbortedException` that tells why it was aborted, with the error as its cause for a
+        value the log refused or an error raised before the record was handed to the log
+        """
+        self._refuse_if_stopped()
+
+        outcomes: dict[int, TransactionAbortedException | None] = {}
+
+        # the committed transactions with their commit timestamps, for the journal after the forced write:
+        committed: list[tuple[int, int]] = []
+
+        # whether a record was handed to the log and still waits for the forced write:
+        records_pending: bool = False
+
+        log: ReadWriteQueue[dict[str, Any]] | None = self.log
+        TA_id: int
+        for TA_id in TA_ids:
+            assert TA_id in self.TD, f"transaction {TA_id} not found in the system"
+            if self.TD[TA_id].committed_timestamp is not None:
+                raise RuntimeError(f"transaction {TA_id} committed already")
+
+            # 1. validation phase, against the store including the transactions committed earlier in this call; the
+            # log record is built here as well, so that everything up to the hand-over to the log is in one place:
+            commit_timestamp: int = self._get_next_TA_id()
+            record: dict[str, Any] | None = None
+            try:
+                valid: bool = self._validate_transaction(
+                    TA_id, commit_timestamp_for_this_TA=commit_timestamp
+                )
+                if valid and log is not None and len(self.TD[TA_id].write_set) > 0:
+                    record = self._log_record(TA_id, commit_timestamp)
+            except Exception as error:
+                # nothing of this transaction was handed to the log yet, so the error concerns it alone: abort it
+                self._abort_in_group(TA_id, records_pending)
+                failed: TransactionAbortedException = TransactionAbortedException(
+                    f"Transaction {TA_id} was aborted, as committing it raised an error: {error}"
+                )
+                failed.__cause__ = error
+                outcomes[TA_id] = failed
+                continue
+
+            # validation returned a conflict with another transaction:
+            if not valid:
+                self._abort_in_group(TA_id, records_pending)
+                outcomes[TA_id] = TransactionAbortedException(
+                    f"validation failed, Transaction {TA_id} failed the validation phase and therefore was aborted "
+                    f"due to a conflict with another transaction"
+                )
+                continue
+
+            # I. hand the record to the log; it is forced to disk after the loop:
+            if log is not None and record is not None:
+                # from here until the forced write, the outcome of the group is open: if anything fails or
+                # interrupts in between, the store stays stopped
+                self.stopped = True
+                try:
+                    log.insert(record)
+                except ValueError as error:
+                    # the log refused the record, so it holds nothing of this transaction: abort it alone
+                    self._abort_in_group(TA_id, records_pending)
+                    aborted: TransactionAbortedException = TransactionAbortedException(
+                        f"Transaction {TA_id} was aborted, as the log refused its record: {error}"
+                    )
+                    aborted.__cause__ = error
+                    outcomes[TA_id] = aborted
+                    continue
+                except Exception as error:
+                    raise LogWriteFailedError(
+                        f"the log record of transaction {TA_id} could not be written; the store is stopped: {error}"
+                    ) from error
+                records_pending = True
+
+            # II. install the versions, so that the next transaction is validated against them:
+            self._install_versions(TA_id, commit_timestamp)
+            outcomes[TA_id] = None
+            committed.append((TA_id, commit_timestamp))
+
+        # one forced write for all records of the group:
+        if log is not None and records_pending:
+            try:
+                log.flush()
+            except Exception as error:
+                raise LogWriteFailedError(
+                    f"the log records of the group could not be forced to disk; the store is stopped, as it is "
+                    f"unknown whether its transactions that wrote something committed: {error}"
+                ) from error
+
+        # post: every transaction reported as committed is durable
         self.stopped = False
+
+        # append the Commit entries to the journal, if it is kept:
+        if self.record_journal:
+            commit_timestamp_of_TA: int
+            for TA_id, commit_timestamp_of_TA in committed:
+                self.journal.put(
+                    TA_id, Commit(TA_id=TA_id, commit_timestamp=commit_timestamp_of_TA)
+                )
+
+        return outcomes
+
+    def _abort_in_group(self, TA_id: int, records_pending: bool) -> None:
+        """Aborts TA <TA_id> inside :meth:`commit_transactions`. :meth:`abort_transaction` refuses to run while the
+        store is stopped, so the flag is cleared for the abort and set again afterwards (also if the abort is
+        interrupted) as long as records of the group wait for the forced write.
+
+        @param TA_id: the id of the transaction to abort
+        @param records_pending: whether records of earlier transactions of the group wait for the forced write
+        """
+        self.stopped = False
+        try:
+            self.abort_transaction(TA_id)
+        finally:
+            self.stopped = records_pending
 
     def abort_transaction(self, TA_id: int) -> None:
         """See :meth:`ACIDStore.abort_transaction`.

@@ -15,16 +15,17 @@ page describes what is written, when, why in this form, and how the store is rec
   [`system/query_processing/queues/durable_queues.py`](../../../system/query_processing/queues/durable_queues.py)
   (the log file: a queue whose flushed entries survive a crash) and
   [`system/stores/MVCC.py`](../../../system/stores/MVCC.py) (the MVCC store; see `commit_transaction`,
-  `_log_record` and `_replay_log`).
+  `commit_transactions`, `_log_record` and `_replay_log`).
 - **Tests:**
   [`system/tests/query_processing/queues/test_durable_queues.py`](../../../system/tests/query_processing/queues/test_durable_queues.py)
   (crash, torn tail, failed writes) and the class `CommitLogTest` in
   [`system/tests/stores/test_stores_basics.py`](../../../system/tests/stores/test_stores_basics.py) (one record per
-  commit, failure cases) and the class `RecoveryTest` in the same file (crash and recovery).
+  commit, failure cases, group commit) and the class `RecoveryTest` in the same file (crash and recovery).
 - **Design records:** [`docs/changes/durable-queue/DECISION.md`](../../changes/durable-queue/DECISION.md),
   [`docs/changes/mvcc-commit-log/DECISION.md`](../../changes/mvcc-commit-log/DECISION.md),
-  [`docs/changes/initial-load-log-record/DECISION.md`](../../changes/initial-load-log-record/DECISION.md) and
-  [`docs/changes/recovery/DECISION.md`](../../changes/recovery/DECISION.md).
+  [`docs/changes/initial-load-log-record/DECISION.md`](../../changes/initial-load-log-record/DECISION.md),
+  [`docs/changes/recovery/DECISION.md`](../../changes/recovery/DECISION.md) and
+  [`docs/changes/group-commit/DECISION.md`](../../changes/group-commit/DECISION.md).
 - **Notebook:** none yet.
 
 ## The ground rule: nothing uncommitted reaches the disk
@@ -224,18 +225,40 @@ Systems, 1992) has to do more, because it allows changes of uncommitted transact
 finds out after a crash which transactions did not commit, and undoes their changes.
 
 The price of the ground rule: everything a transaction changed stays in main memory until it commits, so a
-transaction cannot change more than fits there. And every commit forces the log to disk by itself, which costs
-milliseconds; real systems let several transactions share one forced write (**group commit**).
+transaction cannot change more than fits there. And each call of `commit_transaction` forces the log to disk by
+itself, which costs milliseconds. Real systems therefore let several transactions share one forced write (**group
+commit**).
+
+## Group commit
+
+`commit_transactions` commits several transactions in the given order and forces the log to disk once for all of
+them:
+
+```python
+outcomes = store.commit_transactions([t1, t2, t3])   # one forced write for the whole group
+# {t1: None, t2: None, t3: TransactionAbortedException(...)}: None means committed
+```
+
+For each transaction in turn, the store validates it, hands its record to the log without forcing it, and installs
+its versions, so that the next transaction of the group is validated against it. A transaction that fails
+validation, whose validation raises an error, or whose record the log refuses, is aborted alone; the others go on.
+After the last one, the log is forced to disk once. When the call returns, every transaction reported as committed
+is durable, as after `commit_transaction`. Within the call the versions are in place before their records are on
+disk; nobody can see this, as the store runs one call at a time and the call returns only after the forced write.
+If the forced write fails, the store stops, as for a single commit.
+
+This call is the shared forced write of group commit. Collecting transactions that arrive one after another and
+committing them together when a page of log records is full or a timeout has passed is a later component.
 
 ## Not implemented yet
 
-- Group commit.
+- Collecting commit requests into a group (page full, timeout).
 - A persistent store besides the log, and with it checkpoints that shorten the log: recovery replays the whole log
   each time.
 
 ## Try it
 
-Run the snippet above and open the log file in a text editor. Then read `CommitLogTest` in
+Run the snippet of the section "Using it" and open the log file in a text editor. Then read `CommitLogTest` in
 `test_stores_basics.py`: each test states one rule of this page (commit order, no record for a read-only
-transaction, the two failure cases) and checks it against the file. `RecoveryTest` in the same file simulates
-crashes and checks what a recovered store holds.
+transaction, the two failure cases, group commit) and checks it against the file. `RecoveryTest` in the same
+file simulates crashes and checks what a recovered store holds.
