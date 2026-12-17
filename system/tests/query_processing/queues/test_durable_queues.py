@@ -130,7 +130,7 @@ def _make_lines(record_parts: Iterable[bytes], previous: int = 0) -> list[bytes]
     for record_part in record_parts:
         checksum: int = zlib.crc32(record_part, previous)
         lines.append(
-            b'{"crc": %d, "prev": %d, "record": %b}\n'
+            b'{"crc": %d, "parent": %d, "record": %b}\n'
             % (checksum, previous, record_part)
         )
         previous = checksum
@@ -1019,9 +1019,9 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         self.assertEqual(_read_bytes(path), content)
 
     def test_file_has_one_json_line_per_entry(self) -> None:
-        """The file holds one line per flushed entry: a JSON object with the keys "crc", "prev" and "record", where
-        "record" is the entry itself, "prev" the "crc" of the line before, and "crc" the CRC32 of the bytes of the
-        record part, continued from "prev"."""
+        """The file holds one line per flushed entry: a JSON object with the keys "crc", "parent" and "record", where
+        "record" is the entry itself, "parent" the "crc" of the line before, and "crc" the CRC32 of the bytes of the
+        record part, continued from "parent"."""
         path: str = self._make_path()
 
         # insert and flush three entries of different kinds:
@@ -1036,7 +1036,7 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         # every line is valid JSON with exactly the three keys, and the record is the entry as inserted:
         parsed: list[dict[str, Any]] = [json.loads(line) for line in lines]
         self.assertEqual(
-            [list(line.keys()) for line in parsed], [["crc", "prev", "record"]] * 3
+            [list(line.keys()) for line in parsed], [["crc", "parent", "record"]] * 3
         )
         self.assertEqual(
             [line["record"] for line in parsed], [1, "zwölf", {"three": [3, None]}]
@@ -1048,14 +1048,14 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         previous: int = zlib.crc32(b"1")
         self.assertEqual(
             lines[1],
-            b'{"crc": %d, "prev": %d, "record": %b}\n'
+            b'{"crc": %d, "parent": %d, "record": %b}\n'
             % (zlib.crc32(record_part, previous), previous, record_part),
         )
 
     def test_queue_constructed_with_defaults_writes_json_lines_with_checksum(
         self,
     ) -> None:
-        """A queue constructed with a path only writes JSON lines with the keys "crc" and "prev" and has full_sync
+        """A queue constructed with a path only writes JSON lines with the keys "crc" and "parent" and has full_sync
         switched on."""
         path: str = self._make_path()
 
@@ -1070,7 +1070,7 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         first: int = zlib.crc32(b"1")
         self.assertEqual(
             _read_bytes(path),
-            b'{"crc": %d, "prev": 0, "record": 1}\n{"crc": %d, "prev": %d, "record": "two"}\n'
+            b'{"crc": %d, "parent": 0, "record": 1}\n{"crc": %d, "parent": %d, "record": "two"}\n'
             % (first, zlib.crc32(b'"two"', first), first),
         )
 
@@ -1091,7 +1091,7 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
 
     def test_file_without_checksum_has_neither_crc_nor_prev(self) -> None:
         """A queue whose format has checksum=False writes lines with the key "record" only, without "crc" and
-        "prev"."""
+        "parent"."""
         path: str = self._make_path()
 
         # insert and flush two entries without checksums:
@@ -1132,12 +1132,12 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         self.assertEqual(list(mixed), [0, 1, 2])
 
     def test_line_with_a_damaged_name_of_a_checksum_is_rejected(self) -> None:
-        """A line may hold nothing but "record" and, both together, "crc" and "prev": a line in which one of these
+        """A line may hold nothing but "record" and, both together, "crc" and "parent": a line in which one of these
         two keys was damaged into another name is invalid and does not count as a line without
         checksum."""
         name: bytes
         damaged_name: bytes
-        for name, damaged_name in ((b'"crc"', b'"crb"'), (b'"prev"', b'"prew"')):
+        for name, damaged_name in ((b'"crc"', b'"crb"'), (b'"parent"', b'"parend"')):
             with self.subTest(damaged_name=damaged_name):
                 path: str = self._create_closed_file([0, 1, 2])
 
@@ -1152,7 +1152,7 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
     def test_line_changed_by_hand_is_rejected_until_crc_and_prev_are_removed(
         self,
     ) -> None:
-        """A line whose record was changed while its "crc" and "prev" were kept is rejected, also by a format that
+        """A line whose record was changed while its "crc" and "parent" were kept is rejected, also by a format that
         writes no checksums; the same line without these two fields is accepted, and the line after it needs no
         change."""
         path: str = self._create_closed_file(["apple", "banana", "cherry"])
@@ -1170,7 +1170,7 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
                 with self.assertRaises(QueueCorruptedError):
                     self._open_queue(path, record_format=JsonLinesFormat[Any](checksum))
 
-        # remove the fields "crc" and "prev" of the changed line; the line after it still names the checksum that
+        # remove the fields "crc" and "parent" of the changed line; the line after it still names the checksum that
         # the line had before the change:
         lines[1] = b'{"record": "BANANA"}\n'
         _write_bytes(path, b"".join(lines))
@@ -1244,14 +1244,14 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
 
     def test_complete_last_line_that_is_no_record_counts_as_torn_tail(self) -> None:
         """After a crash, a last line that ends with a newline but is no valid record is cut off like an
-        incomplete one: valid JSON that is no object with "record", a record with "crc" but without "prev", and a
+        incomplete one: valid JSON that is no object with "record", a record with "crc" but without "parent", and a
         record whose checksum does not fit."""
         tails: list[bytes] = [
             b"[1, 2]\n",
             b"null\n",
             b'{"crc": 1}\n',
             b'{"crc": %d, "record": 5}\n' % zlib.crc32(b"5"),
-            b'{"crc": 1, "prev": 0, "record": 5}\n',
+            b'{"crc": 1, "parent": 0, "record": 5}\n',
         ]
         tail: bytes
         for tail in tails:
@@ -1366,7 +1366,7 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
 
     def test_last_line_that_breaks_the_chain_is_no_torn_tail(self) -> None:
         """After a crash, a last line that is valid by itself but does not name the checksum of the line before it
-        raises QueueCorruptedError and is not cut off. A last line whose "prev" was changed, so that its own
+        raises QueueCorruptedError and is not cut off. A last line whose "parent" was changed, so that its own
         checksum does not fit, is cut off as a torn tail."""
         path: str = self._make_path()
         self._create_file_with_four_records(path, crash=True)
@@ -1376,10 +1376,10 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         _write_bytes(path, four_lines + _make_lines([b"4"], previous=0)[0])
         self._assert_opening_is_refused(path)
 
-        # append the line that does follow the four lines instead, and change its "prev" to 0:
+        # append the line that does follow the four lines instead, and change its "parent" to 0:
         last_checksum: int = json.loads(four_lines.splitlines()[-1])["crc"]
         following: bytes = _make_lines([b"4"], previous=last_checksum)[0]
-        torn: bytes = following.replace(b'"prev": %d' % last_checksum, b'"prev": 0')
+        torn: bytes = following.replace(b'"parent": %d' % last_checksum, b'"parent": 0')
         _write_bytes(path, four_lines + torn)
 
         # this line is invalid by itself, so the queue cuts it off and keeps the four lines:
@@ -1415,29 +1415,29 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         self.assertEqual(list(self._open_queue(path)), [0, 1, 2, 3])
 
     def test_crc_and_prev_are_valid_only_together_and_in_range(self) -> None:
-        """A middle line with only one of "crc" and "prev", or with a "prev" larger than the largest CRC32 value
-        2^32 - 1, is refused, also behind a line without checksum, where any other "prev" is
+        """A middle line with only one of "crc" and "parent", or with a "parent" larger than the largest CRC32 value
+        2^32 - 1, is refused, also behind a line without checksum, where any other "parent" is
         accepted."""
         path: str = self._make_path()
         start: bytes = b'{"record": 0}\n'
 
-        # behind the line without checksum, the largest CRC32 value is accepted as "prev":
+        # behind the line without checksum, the largest CRC32 value is accepted as "parent":
         largest: list[bytes] = _make_lines([b"1", b"2"], previous=2**32 - 1)
         _write_bytes(path, start + b"".join(largest))
         queue: DurableQueue[Any] = self._open_queue(path)
         self.assertEqual(list(queue), [0, 1, 2])
         queue.close()
 
-        # zlib.crc32 takes its start value modulo 2^32, so the "crc" computed from 0 also fits a "prev" of 2^32:
+        # zlib.crc32 takes its start value modulo 2^32, so the "crc" computed from 0 also fits a "parent" of 2^32:
         checksum: int = zlib.crc32(b"1")
         self.assertEqual(zlib.crc32(b"1", 2**32), checksum)
 
         # the last line names the checksum of the middle one, so that only the middle line itself is wrong:
         last: bytes = _make_lines([b"2"], previous=checksum)[0]
         middle_lines: dict[str, bytes] = {
-            '"crc" without "prev"': b'{"crc": %d, "record": 1}\n' % checksum,
-            '"prev" without "crc"': b'{"prev": 0, "record": 1}\n',
-            '"prev" too large': b'{"crc": %d, "prev": %d, "record": 1}\n'
+            '"crc" without "parent"': b'{"crc": %d, "record": 1}\n' % checksum,
+            '"parent" without "crc"': b'{"parent": 0, "record": 1}\n',
+            '"parent" too large': b'{"crc": %d, "parent": %d, "record": 1}\n'
             % (checksum, 2**32),
         }
         description: str

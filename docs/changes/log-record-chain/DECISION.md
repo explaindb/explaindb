@@ -105,4 +105,12 @@ to follow. Older log files are refused.
   delta may only refer to an object in the same pack file, and git needs a tree naming the whole state for every
   commit, which costs work in the number of all objects and not of the changed ones.
 
+## Scope-shift 2026-12-17
+
+The field `prev` is now called `parent`, the name that git uses for the same thing: what a commit says about the commit
+before it (decision of the lecturer). Wherever this record says `prev`, read `parent`. Nothing else changes; the
+checksums stay the same as well, as they cover the record and the value of the field, not its name. As before, there is
+no compatibility with older files: a log file with `prev` in its lines is refused and has to be deleted by hand, and
+after a crash, such a line at the end of the file counts as a torn tail and is cut.
+
 <!-- notes below: skill never overwrites past this marker -->

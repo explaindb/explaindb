@@ -91,11 +91,11 @@ store, as a failed commit does (see below); an empty bulk load writes no record.
 ## The log file
 
 The log is a queue: entries are appended at the end and read from the start. Each record is one line of JSON,
-wrapped with its checksum (`crc`, for cyclic redundancy check) and the checksum of the line before (`prev`):
+wrapped with its checksum (`crc`, for cyclic redundancy check) and the checksum of the line before (`parent`):
 
 ```
-{"crc": 4181998041, "prev": 0, "record": {"ta_id": 1, "commit_timestamp": 2, "updates": {"a": 1, "b": 2}, "deletes": []}}
-{"crc": 2461952227, "prev": 4181998041, "record": {"ta_id": 3, "commit_timestamp": 4, "updates": {"a": 10}, "deletes": ["b"]}}
+{"crc": 4181998041, "parent": 0, "record": {"ta_id": 1, "commit_timestamp": 2, "updates": {"a": 1, "b": 2}, "deletes": []}}
+{"crc": 2461952227, "parent": 4181998041, "record": {"ta_id": 3, "commit_timestamp": 4, "updates": {"a": 10}, "deletes": ["b"]}}
 ```
 
 A crash while a record is being written leaves an incomplete last line. When the file is opened again, the
@@ -116,7 +116,7 @@ so the queue there uses the stronger and slower `F_FULLFSYNC` by default; the pa
 
 ### A chain of records
 
-The checksum of a line is computed over its record **and** `prev`, so it depends on all lines before it. Git does the
+The checksum of a line is computed over its record **and** `parent`, so it depends on all lines before it. Git does the
 same: a commit contains the hash of its parent. This matters because every line can be valid by itself while the file
 as a whole is wrong. Suppose the line of transaction 3 above is lost and a later line is still there: replaying the
 log would silently bring `b` back, although its delete was committed. With the chain, the later line names a
@@ -158,7 +158,7 @@ for record in log:
 log.close()
 ```
 
-This prints the two records shown above, without `crc` and `prev`. Run the snippet a second time and the store first
+This prints the two records shown above, without `crc` and `parent`. Run the snippet a second time and the store first
 recovers from the file (see [Recovery](#recovery)): it starts with `a` = 10 and `b` deleted, and its counter goes on
 after the timestamps in the file. The two transactions then get the ids 5 and 7 and the commit timestamps 6 and 8,
 and the snippet prints four records, the two from before and two new ones; remove the file to start anew. Without a

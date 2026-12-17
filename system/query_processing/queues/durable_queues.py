@@ -122,25 +122,25 @@ class RecordFormat[ObjectType](ABC):
 
 
 class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
-    """Writes one JSON object per line, readable in a text editor: ``{"crc": 456, "prev": 123, "record": ...}``.
+    """Writes one JSON object per line, readable in a text editor: ``{"crc": 456, "parent": 123, "record": ...}``.
 
     An entry is a plain JSON value: None, a bool, an int, a float, a str, or a list or a dictionary with str keys
     of such values.
 
-    ``"prev"`` is the checksum of the line before, 0 in the first line. ``"crc"`` is the CRC32 of exactly the bytes
-    of the record part as written, continued from ``"prev"``. It therefore depends on all lines before: a line that
+    ``"parent"`` is the checksum of the line before, 0 in the first line. ``"crc"`` is the CRC32 of exactly the bytes
+    of the record part as written, continued from ``"parent"``. It therefore depends on all lines before: a line that
     is missing, moved, repeated or from another file breaks the chain. Not noticed are lines missing at the end of
     the file, and changes made on purpose, as anyone can compute the checksums again.
 
     When reading, a checksum found in a line is verified and a line without one is accepted, so a file can be read
-    whatever the setting it was written with. To change a line by hand, remove its ``"crc"`` and ``"prev"`` fields.
+    whatever the setting it was written with. To change a line by hand, remove its ``"crc"`` and ``"parent"`` fields.
     Such a line interrupts the chain: the line after it is not checked against it.
     """
 
     # a line with checksum: the three groups are the checksum, the one of the line before and the bytes of the
     # record part
     _LINE_WITH_CHECKSUM: re.Pattern[bytes] = re.compile(
-        rb'\{"crc": (\d+), "prev": (\d+), "record": (.*)\}\n', re.DOTALL
+        rb'\{"crc": (\d+), "parent": (\d+), "record": (.*)\}\n', re.DOTALL
     )
 
     # the largest value a CRC32 can have
@@ -183,7 +183,7 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
         if self.checksum:
             # continue the checksum of the line before, so that this one depends on all lines before it:
             named_previous: int = previous if previous is not None else 0
-            line = b'{"crc": %d, "prev": %d, "record": %b}\n' % (
+            line = b'{"crc": %d, "parent": %d, "record": %b}\n' % (
                 zlib.crc32(record_part, named_previous),
                 named_previous,
                 record_part,
@@ -206,10 +206,10 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
             # nothing but a record, with both checksums or none: a damaged name must not switch the check off
             if not isinstance(line, dict) or line.keys() not in (
                 {"record"},
-                {"crc", "prev", "record"},
+                {"crc", "parent", "record"},
             ):
                 raise ValueError(
-                    'line is no JSON object with a "record" and either both or none of "crc" and "prev"'
+                    'line is no JSON object with a "record" and either both or none of "crc" and "parent"'
                 )
 
             # verify the checksum, if the line has one, against the exact bytes of its record part:
