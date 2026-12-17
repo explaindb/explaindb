@@ -6,24 +6,26 @@ its changes survive, also a crash or a power failure right after the commit. Mai
 small writes at scattered places. A **log** avoids that: a file to which the database system only appends, one
 record after another, and which it forces to disk when a transaction commits.
 
-The MVCC store of this repository writes such a log. Rebuilding the store from the log after a crash (recovery) is
-**not implemented yet**; this page describes what is written, when, and why in this form.
+The MVCC store of this repository writes such a log and rebuilds itself from it after a crash (**recovery**); this
+page describes what is written, when, why in this form, and how the store is recovered.
 
 ## In this repo
 
 - **Implementation:**
   [`system/query_processing/queues/durable_queues.py`](../../../system/query_processing/queues/durable_queues.py)
   (the log file: a queue whose flushed entries survive a crash) and
-  [`system/stores/MVCC.py`](../../../system/stores/MVCC.py) (the MVCC store; see `commit_transaction` and
-  `_log_record`).
+  [`system/stores/MVCC.py`](../../../system/stores/MVCC.py) (the MVCC store; see `commit_transaction`,
+  `_log_record` and `_replay_log`).
 - **Tests:**
   [`system/tests/query_processing/queues/test_durable_queues.py`](../../../system/tests/query_processing/queues/test_durable_queues.py)
   (crash, torn tail, failed writes) and the class `CommitLogTest` in
   [`system/tests/stores/test_stores_basics.py`](../../../system/tests/stores/test_stores_basics.py) (one record per
-  commit, failure cases).
-- **Design records:** [`docs/changes/durable-queue/DECISION.md`](../../changes/durable-queue/DECISION.md) and
-  [`docs/changes/mvcc-commit-log/DECISION.md`](../../changes/mvcc-commit-log/DECISION.md).
-- **Notebook:** none yet; it follows together with recovery.
+  commit, failure cases) and the class `RecoveryTest` in the same file (crash and recovery).
+- **Design records:** [`docs/changes/durable-queue/DECISION.md`](../../changes/durable-queue/DECISION.md),
+  [`docs/changes/mvcc-commit-log/DECISION.md`](../../changes/mvcc-commit-log/DECISION.md),
+  [`docs/changes/initial-load-log-record/DECISION.md`](../../changes/initial-load-log-record/DECISION.md) and
+  [`docs/changes/recovery/DECISION.md`](../../changes/recovery/DECISION.md).
+- **Notebook:** none yet.
 
 ## The ground rule: nothing uncommitted reaches the disk
 
@@ -136,9 +138,11 @@ for record in log:
 log.close()
 ```
 
-This prints the two records shown above, without the checksums. The queue appends to an existing file: run the
-snippet a second time and it prints four records, as the first two are still in the file; remove the file to start
-anew. Without a `log` the store keeps everything in main memory only, as before.
+This prints the two records shown above, without the checksums. Run the snippet a second time and the store first
+recovers from the file (see [Recovery](#recovery)): it starts with `a` = 10 and `b` deleted, and its counter goes on
+after the timestamps in the file. The two transactions then get the ids 5 and 7 and the commit timestamps 6 and 8,
+and the snippet prints four records, the two from before and two new ones; remove the file to start anew. Without a
+`log` the store keeps everything in main memory only, as before.
 
 The default format of the queue accepts the values JSON can represent: numbers, strings, booleans, `None`, lists,
 and dictionaries with string keys, also nested. Other values are refused when the transaction commits or when the
@@ -180,10 +184,41 @@ is off by default. It is a tool to follow what a transaction did, not a means of
 | Lives | in a file, forced to disk | in main memory |
 | Default | off (`log=None`) | off (`record_journal=False`) |
 
+## Recovery
+
+After a crash, main memory is lost and the log is all that is left. A store created on a log that holds records
+recovers from it in its constructor, before anything else can happen. It reads the records from the start, in file
+order, and applies each one:
+
+- every object under `updates` gets a committed version with the value of the record, every object under
+  `deletes` a committed delete marker; both get the commit timestamp of the record as start timestamp;
+- a record with commit timestamp 0 loads the initial state, as `put` and `bulkload` did.
+
+That is a single pass, with no undo: the log holds only the initial load and committed transactions, each as its
+final state, in commit order, so there is nothing to take back and nothing to sort. The field `ta_id` is not needed for the replay. The
+versions are written into main memory directly, not through `put` or the transactional operations, which would
+write the records again and give them new timestamps.
+
+Afterwards the counter for transaction ids and commit timestamps is the highest commit timestamp in the log plus
+one, so that new ids and timestamps are greater than all in the log. If the log holds only records of the initial
+load, the counter stays at 1 and the load phase is still open. No transaction runs across a crash: the transaction
+dictionary, the trace of committed transactions and the journal start empty. Indexes live in main memory only; create
+them again after recovery, and creating an index indexes every version already in the store.
+
+To recover, open the file again with a **new** queue and create a **new** store on it:
+
+```python
+log = DurableQueue("data/log/log-000001.jsonl")   # cuts off a torn tail left by the crash
+store = TransactionalKeyValueStore(log=log)        # replays the records of the file
+```
+
+The new queue matters: opening the file cuts off a torn tail (see [The log file](#the-log-file)), and a queue still in
+use would also return records it has not forced to disk yet. The store does not check this.
+
 ## What this buys, and what it costs
 
 Because the log holds only the initial load and committed transactions, each record as one final state, in commit
-order, recovery will be a single pass: read the records from the start and apply them. A textbook recovery algorithm
+order, recovery is a single pass: read the records from the start and apply them. A textbook recovery algorithm
 such as ARIES (Algorithms for Recovery and Isolation Exploiting Semantics; Mohan et al., ACM Transactions on Database
 Systems, 1992) has to do more, because it allows changes of uncommitted transactions on disk: it logs every operation,
 finds out after a crash which transactions did not commit, and undoes their changes.
@@ -194,12 +229,13 @@ milliseconds; real systems let several transactions share one forced write (**gr
 
 ## Not implemented yet
 
-- Recovery: rebuilding the store from the log after a crash.
 - Group commit.
-- A persistent store besides the log, and with it checkpoints that shorten the log.
+- A persistent store besides the log, and with it checkpoints that shorten the log: recovery replays the whole log
+  each time.
 
 ## Try it
 
 Run the snippet above and open the log file in a text editor. Then read `CommitLogTest` in
 `test_stores_basics.py`: each test states one rule of this page (commit order, no record for a read-only
-transaction, the two failure cases) and checks it against the file.
+transaction, the two failure cases) and checks it against the file. `RecoveryTest` in the same file simulates
+crashes and checks what a recovered store holds.

@@ -44,6 +44,7 @@ from system.query_processing.queues.list_queues import ListQueue
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.stores.VersionedKeyValueStore import VersionedKeyValueStore
 from system.stores.MVCC import (
+    IsolationLevel,
     JournalEntry,
     LogWriteFailedError,
     TransactionAbortedException,
@@ -3267,6 +3268,871 @@ class CommitLogTest(AbstractUnitTest):
                 self.assertEqual(list(store.get("y")), [2])
                 self.assertNotIn("z", store.key_value_store)
                 self.assertEqual(list(store.get("x")), [1])
+
+
+class RecoveryTest(AbstractUnitTest):
+    """Recovery of the transactional stores: a store created on a log that holds records replays them, so that
+    everything committed or loaded before a crash is back and new transactions go on from there.
+
+    A crash is simulated by closing the files of the log without a clean close, as a process that dies does; the
+    store is then recovered by opening the file again with a new queue and creating a new store on it.
+    """
+
+    # the store classes the tests run on (the indexed store must recover as its base class does):
+    STORE_CLASSES: list[type[TransactionalKeyValueStore]] = [
+        TransactionalKeyValueStore,
+        IndexedTransactionalKeyValueStore,
+    ]
+
+    # the isolation levels and validation methods the tests of validation after recovery run with:
+    VALIDATION_SETTINGS: list[tuple[IsolationLevel, bool]] = [
+        ("serializable", False),
+        ("serializable", True),
+        ("snapshot isolation", False),
+    ]
+
+    def _create_log_path(self) -> str:
+        """Creates a temporary folder that is removed after the test.
+
+        @return: the path of a log file in that folder; the file does not exist yet
+        """
+        folder: tempfile.TemporaryDirectory[str] = (
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        )
+        self.addCleanup(folder.cleanup)
+        return os.path.join(folder.name, "log-000001.jsonl")
+
+    def _open_log(self, path: str) -> DurableQueue[dict[str, Any]]:
+        """Opens a durable queue on the file <path>, without the full sync of macOS (slow and not what these tests
+        are about); the queue is closed after the test.
+
+        @param path: the path of the log file
+        @return: the queue
+        """
+        log: DurableQueue[dict[str, Any]] = DurableQueue[dict[str, Any]](
+            path, full_sync=False
+        )
+        self.addCleanup(log.close)
+        return log
+
+    @staticmethod
+    def _crash(log: DurableQueue[dict[str, Any]]) -> None:
+        """Simulates a crash of the process that has <log> open: the handles on the file are closed, the write
+        buffer is lost and the marker file stays. This calls the private _close_files(), as the public close() is a
+        clean close.
+
+        @param log: the log to crash; it must not be used afterwards
+        """
+        log._close_files()  # pylint: disable=protected-access
+
+    def _recover(
+        self,
+        store_class: type[TransactionalKeyValueStore],
+        path: str,
+        **settings: Any,
+    ) -> tuple[TransactionalKeyValueStore, DurableQueue[dict[str, Any]]]:
+        """Recovers a store after a crash: opens the log file again with a new queue and creates a new store on it.
+
+        @param store_class: the class of the new store
+        @param path: the path of the log file
+        @param settings: further arguments of the constructor of the store, e.g. the isolation level
+        @return: the recovered store and its log
+        """
+        log: DurableQueue[dict[str, Any]] = self._open_log(path)
+        return store_class(log=log, **settings), log
+
+    @staticmethod
+    def _read_all(store: TransactionalKeyValueStore) -> dict[str, object]:
+        """Reads all objects in a transaction of their own, which commits.
+
+        @param store: the store to read
+        @return: the visible objects, by their ids
+        """
+        TA_id: int = store.begin_transaction()
+        objects: dict[str, object] = dict(store.read_objects(TA_id))
+        store.commit_transaction(TA_id)
+        return objects
+
+    @staticmethod
+    def _committed_versions(
+        store: TransactionalKeyValueStore, object_id: str
+    ) -> list[tuple[int, object]]:
+        """Lists the committed versions of an object, read from the internal layout of the store.
+
+        @param store: the store
+        @param object_id: the id of the object
+        @return: (start timestamp, value) of every committed version, in list order; a delete marker has the value
+        "<deleted>"
+        """
+        return [
+            (
+                version.start_validity,
+                (
+                    version.value
+                    if isinstance(version, VersionedKeyValueStore.UpdateEntry)
+                    else "<deleted>"
+                ),
+            )
+            for version in store.key_value_store[object_id].committed
+        ]
+
+    @staticmethod
+    def _records_in_file(path: str) -> list[dict[str, Any]]:
+        """Reads the records in the log file without opening a queue on it, which would remove the marker file of
+        the queue that has it open.
+
+        @param path: the path of the log file
+        @return: the records in the file, in file order
+        """
+        with open(path, "rb") as file:
+            return [
+                record for record, _ in JsonLinesFormat[dict[str, Any]]().read(file)
+            ]
+
+    def test_committed_updates_and_deletes_come_back_and_uncommitted_writes_do_not(
+        self,
+    ) -> None:
+        """After a crash, a new store on the log holds the final state of every committed transaction: updated
+        objects have their last committed value, deleted objects are gone. The writes of a transaction that was
+        still running at the crash are lost.
+
+        T1                  T2                  T3
+        begin (1)
+        insert x, y
+        commit (2)
+                            begin (3)
+                            update x
+                            delete y
+                            commit (4)
+                                                begin (5)
+                                                update x
+                                                insert z
+        crash
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 inserts x and y, T2 updates x and deletes y; both commit:
+                T1: int = store.begin_transaction()
+                store.update_object("x", {"balance": 100}, T1)
+                store.update_object("y", {"balance": 50}, T1)
+                store.commit_transaction(T1)
+                T2: int = store.begin_transaction()
+                store.update_object("x", {"balance": 70}, T2)
+                store.delete_object("y", T2)
+                store.commit_transaction(T2)
+
+                # T3 writes x and z and is still running at the crash:
+                T3: int = store.begin_transaction()
+                store.update_object("x", {"balance": 0}, T3)
+                store.update_object("z", {"balance": 1}, T3)
+                self._crash(log)
+
+                # the marker file left by the crash makes the new queue see the crash:
+                recovered: TransactionalKeyValueStore
+                recovered_log: DurableQueue[dict[str, Any]]
+                recovered, recovered_log = self._recover(store_class, path)
+                self.assertTrue(recovered_log.opened_after_crash)
+
+                # the recovered store holds x as T2 left it; y is deleted, and the writes of T3 are lost:
+                self.assertEqual(self._read_all(recovered), {"x": {"balance": 70}})
+
+    def test_recovered_store_starts_without_transactions(self) -> None:
+        """A recovered store is not stopped, and its transaction dictionary, its trace of committed transactions and
+        its journal are empty, also if it keeps the journal: no transaction runs across a crash.
+
+        T1                  T2
+        begin (1)
+        insert x
+        commit (2)
+                            begin (3)
+                            update x
+        crash
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(
+                    log=log, record_journal=True
+                )
+
+                # T1 commits x, T2 is running at the crash:
+                T1: int = store.begin_transaction()
+                store.update_object("x", 1, T1)
+                store.commit_transaction(T1)
+                T2: int = store.begin_transaction()
+                store.update_object("x", 2, T2)
+                self._crash(log)
+
+                # the recovered store knows no transaction and is usable:
+                recovered: TransactionalKeyValueStore
+                recovered, _ = self._recover(store_class, path, record_journal=True)
+                self.assertFalse(recovered.stopped)
+                self.assertEqual(recovered.TD, {})
+                self.assertEqual(recovered.committed_transactions_trace, [])
+                self.assertEqual(recovered.journal.size(), 0)
+                self.assertEqual(self._read_all(recovered), {"x": 1})
+
+    def test_initial_load_comes_back_and_the_load_phase_stays_open(self) -> None:
+        """The objects of an initial load (put and bulkload) come back after a crash. If no transaction had
+        committed, the counter stays at 1 and the load phase is still open: a further put loads an object and
+        appends its record at the end of the log.
+
+        load phase
+        put x
+        bulkload y, z
+        crash
+        recovery
+        put w
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # load x with a put, y and z with a bulkload, and crash:
+                store.put("x", 1)
+                store.bulkload(iter([("y", 2), ("z", 3)]))
+                self._crash(log)
+
+                # the recovered store is still in the load phase and holds the loaded objects:
+                recovered: TransactionalKeyValueStore
+                recovered, _ = self._recover(store_class, path)
+                self.assertEqual(recovered.TA_id, 1)
+                self.assertEqual(list(recovered.get("x")), [1])
+                self.assertEqual(list(recovered.get("y")), [2])
+                self.assertEqual(list(recovered.get("z")), [3])
+
+                # a further put loads w; its record follows the two records of the load before the crash:
+                recovered.put("w", 4)
+                self.assertEqual(
+                    self._records_in_file(path),
+                    [
+                        {
+                            "ta_id": 0,
+                            "commit_timestamp": 0,
+                            "updates": updates,
+                            "deletes": [],
+                        }
+                        for updates in [{"x": 1}, {"y": 2, "z": 3}, {"w": 4}]
+                    ],
+                )
+
+                # the first transaction sees all four objects:
+                self.assertEqual(
+                    self._read_all(recovered), {"x": 1, "y": 2, "z": 3, "w": 4}
+                )
+
+    def test_after_commits_the_load_phase_is_over_and_the_counter_follows_the_log(
+        self,
+    ) -> None:
+        """If the log holds a commit, the recovered store is past the load phase (put without autocommit raises
+        RuntimeError), and its counter is the highest commit timestamp in the log plus one, so that new transaction
+        ids and commit timestamps are greater than every timestamp in the log. Ids that a transaction used up
+        without writing a record are not in the log and are given out again.
+
+        load phase          T1                  T2                  T3
+        put x
+                            begin (1)
+                                                begin (2)
+                                                insert y
+                                                commit (3)
+                            update x
+                            commit (4)
+                                                                    begin (5)
+                                                                    abort
+        crash
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # load x; T2 commits before T1, so the highest commit timestamp (4) is that of T1:
+                store.put("x", 1)
+                T1: int = store.begin_transaction()
+                T2: int = store.begin_transaction()
+                store.update_object("y", 2, T2)
+                store.commit_transaction(T2)
+                store.update_object("x", 10, T1)
+                store.commit_transaction(T1)
+
+                # T3 uses up the id 5 and aborts, so it writes no record:
+                T3: int = store.begin_transaction()
+                store.abort_transaction(T3)
+                self.assertEqual(T3, 5)
+                self._crash(log)
+
+                # the counter of the recovered store follows the highest commit timestamp in the log:
+                recovered: TransactionalKeyValueStore
+                recovered, _ = self._recover(store_class, path)
+                self.assertEqual(recovered.TA_id, 5)
+
+                # the load phase is over:
+                with self.assertRaises(RuntimeError):
+                    recovered.put("w", 3)
+
+                # a new transaction gets the next id and sees x and y as committed:
+                T4: int = recovered.begin_transaction()
+                self.assertEqual(T4, 5)
+                self.assertEqual(dict(recovered.read_objects(T4)), {"x": 10, "y": 2})
+
+    def test_commit_after_recovery_appends_its_record_and_a_second_recovery_gives_the_combined_state(
+        self,
+    ) -> None:
+        """A commit after recovery appends its record at the end of the log, after the records from before the
+        crash. A second crash and recovery give the state of the commits before and after the first recovery.
+
+        T1                  T2
+        begin (1)
+        insert x
+        commit (2)
+        crash
+        recovery
+                            begin (3)
+                            update x
+                            insert y
+                            commit (4)
+        crash
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 inserts x and commits; then the process crashes:
+                T1: int = store.begin_transaction()
+                store.update_object("x", 1, T1)
+                store.commit_transaction(T1)
+                self._crash(log)
+
+                # after recovery, T2 updates x, inserts y and commits:
+                recovered: TransactionalKeyValueStore
+                recovered_log: DurableQueue[dict[str, Any]]
+                recovered, recovered_log = self._recover(store_class, path)
+                T2: int = recovered.begin_transaction()
+                recovered.update_object("x", 2, T2)
+                recovered.update_object("y", 3, T2)
+                recovered.commit_transaction(T2)
+
+                # the record of T2 follows the one of T1 in the file:
+                self.assertEqual(
+                    self._records_in_file(path),
+                    [
+                        {
+                            "ta_id": 1,
+                            "commit_timestamp": 2,
+                            "updates": {"x": 1},
+                            "deletes": [],
+                        },
+                        {
+                            "ta_id": 3,
+                            "commit_timestamp": 4,
+                            "updates": {"x": 2, "y": 3},
+                            "deletes": [],
+                        },
+                    ],
+                )
+
+                # a second crash and recovery give the state after T2, and the counter goes on after it:
+                self._crash(recovered_log)
+                second: TransactionalKeyValueStore
+                second, _ = self._recover(store_class, path)
+                self.assertEqual(second.TA_id, 5)
+                self.assertEqual(self._read_all(second), {"x": 2, "y": 3})
+
+    def test_delete_of_an_object_without_committed_version_comes_back_as_a_delete(
+        self,
+    ) -> None:
+        """A committed delete of an object that has no committed version (its insert was aborted) writes a record
+        with only the delete. After recovery the object has a committed delete marker and is not visible: a read does
+        not return it, and get with autocommit raises KeyError.
+
+        T1                  T2
+        begin (1)
+        insert x
+        abort
+                            begin (2)
+                            delete x
+                            commit (3)
+        crash
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 inserts x and aborts, which leaves x without any version; T2 deletes x and commits:
+                T1: int = store.begin_transaction()
+                store.update_object("x", 1, T1)
+                store.abort_transaction(T1)
+                T2: int = store.begin_transaction()
+                store.delete_object("x", T2)
+                store.commit_transaction(T2)
+                self.assertEqual(
+                    self._records_in_file(path),
+                    [
+                        {
+                            "ta_id": 2,
+                            "commit_timestamp": 3,
+                            "updates": {},
+                            "deletes": ["x"],
+                        }
+                    ],
+                )
+                self._crash(log)
+
+                # after recovery, the delete of x is there, and x is neither read nor got:
+                recovered: TransactionalKeyValueStore
+                recovered, _ = self._recover(store_class, path, autocommit=True)
+                self.assertEqual(recovered.TA_id, 4)
+                self.assertEqual(
+                    self._committed_versions(recovered, "x"), [(3, "<deleted>")]
+                )
+                self.assertEqual(self._read_all(recovered), {})
+                with self.assertRaises(KeyError):
+                    recovered.get("x")
+
+    def test_torn_tail_is_cut_off_and_its_transaction_is_not_recovered(self) -> None:
+        """A half record at the end of the log file (a torn tail) is cut off when the log is opened again, and the
+        recovered store does not hold its writes; the counter follows the last complete record. The test appends
+        the first half of a record of T2 to the file by hand after the crash, as a crash in the middle of a write
+        would leave it.
+
+        T1                  T2
+        begin (1)
+        insert x
+        commit (2)
+        crash
+                            first half of its record appended to the file by hand
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 inserts x and commits; then the process crashes:
+                T1: int = store.begin_transaction()
+                store.update_object("x", 1, T1)
+                store.commit_transaction(T1)
+                self._crash(log)
+
+                # append the first half of a record of T2 to the file by hand:
+                record_of_T2: bytes = JsonLinesFormat[dict[str, Any]]().encode(
+                    {
+                        "ta_id": 3,
+                        "commit_timestamp": 4,
+                        "updates": {"x": 2},
+                        "deletes": [],
+                    }
+                )
+                half: bytes = record_of_T2[: len(record_of_T2) // 2]
+                with open(path, "ab") as file:
+                    file.write(half)
+
+                # opening the log again cuts off the half record; the store holds x as T1 left it:
+                recovered: TransactionalKeyValueStore
+                recovered_log: DurableQueue[dict[str, Any]]
+                recovered, recovered_log = self._recover(store_class, path)
+                self.assertEqual(recovered_log.discarded_bytes, len(half))
+                self.assertEqual(recovered.TA_id, 3)
+                self.assertEqual(self._read_all(recovered), {"x": 1})
+
+    def test_recovery_tells_whether_the_transaction_of_a_failed_commit_committed(
+        self,
+    ) -> None:
+        """If forcing the record of a transaction to disk fails, the store stops, as it is unknown whether the
+        transaction committed. Recovery answers this from the file alone: the transaction committed if its record is
+        there, and never happened otherwise. The recovered store is not stopped.
+
+        T1                  T2
+        begin (1)
+        insert x
+        commit (2)
+                            begin (3)
+                            update x
+                            commit -> LogWriteFailedError, the store stops
+        crash
+        recovery
+        """
+
+        def fail_after_writing() -> None:
+            """Raises the error of a forced write that fails once the record is in the file."""
+            raise OSError("disk failed")
+
+        store_class: type[TransactionalKeyValueStore]
+        record_in_file: bool
+        for store_class in RecoveryTest.STORE_CLASSES:
+            for record_in_file in (False, True):
+                with self.subTest(
+                    store_class=store_class.__name__, record_in_file=record_in_file
+                ):
+                    path: str = self._create_log_path()
+                    log: StandInLog = StandInLog(path)
+                    self.addCleanup(log.close)
+                    store: TransactionalKeyValueStore = store_class(log=log)
+
+                    # T1 inserts x and commits:
+                    T1: int = store.begin_transaction()
+                    store.update_object("x", 1, T1)
+                    store.commit_transaction(T1)
+
+                    # the commit of T2 fails, either before or after its record is in the file; the store stops:
+                    if record_in_file:
+                        log.after_flush = fail_after_writing
+                    else:
+                        log.flush_error = OSError("disk failed")
+                    T2: int = store.begin_transaction()
+                    store.update_object("x", 2, T2)
+                    with self.assertRaises(LogWriteFailedError):
+                        store.commit_transaction(T2)
+                    self.assertTrue(store.stopped)
+                    self._crash(log)
+
+                    # the recovered store holds the write of T2 exactly if its record is in the file:
+                    recovered: TransactionalKeyValueStore
+                    recovered, _ = self._recover(store_class, path)
+                    self.assertFalse(recovered.stopped)
+                    self.assertEqual(recovered.TA_id, 5 if record_in_file else 3)
+                    self.assertEqual(
+                        self._read_all(recovered), {"x": 2 if record_in_file else 1}
+                    )
+
+    def test_validation_after_recovery_detects_a_conflict_with_a_new_commit(
+        self,
+    ) -> None:
+        """After recovery, a transaction that read x is aborted if a newer transaction changed x and committed after
+        it began: under serializable (with either validation method) at its commit, under snapshot isolation at
+        once when it writes x.
+
+        T1                  Ta                  Tb
+        begin (1)
+        insert x, y
+        commit (2)
+        crash
+        recovery
+                            begin (3)
+                            read all
+                                                begin (4)
+                                                update x
+                                                commit (5)
+                            update x, y (snapshot isolation: aborted at the update of x)
+                            commit -> aborted (serializable)
+        """
+        isolation_level: IsolationLevel
+        use_brute_force_validation: bool
+        for (
+            isolation_level,
+            use_brute_force_validation,
+        ) in RecoveryTest.VALIDATION_SETTINGS:
+            store_class: type[TransactionalKeyValueStore]
+            for store_class in RecoveryTest.STORE_CLASSES:
+                with self.subTest(
+                    store_class=store_class.__name__,
+                    isolation_level=isolation_level,
+                    use_brute_force_validation=use_brute_force_validation,
+                ):
+                    settings: dict[str, Any] = {
+                        "isolation_level": isolation_level,
+                        "use_brute_force_validation": use_brute_force_validation,
+                    }
+                    path: str = self._create_log_path()
+                    log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                    store: TransactionalKeyValueStore = store_class(log=log, **settings)
+
+                    # T1 inserts x and y and commits; then the process crashes:
+                    T1: int = store.begin_transaction()
+                    store.update_object("x", 1, T1)
+                    store.update_object("y", 1, T1)
+                    store.commit_transaction(T1)
+                    self._crash(log)
+
+                    # after recovery, Ta reads x and y; Tb then updates x and commits:
+                    recovered: TransactionalKeyValueStore
+                    recovered, _ = self._recover(store_class, path, **settings)
+                    Ta: int = recovered.begin_transaction()
+                    self.assertEqual(dict(recovered.read_objects(Ta)), {"x": 1, "y": 1})
+                    Tb: int = recovered.begin_transaction()
+                    recovered.update_object("x", 2, Tb)
+                    recovered.commit_transaction(Tb)
+
+                    # Ta writes x and y: snapshot isolation aborts it at the write of x, serializable at its commit:
+                    if isolation_level == "snapshot isolation":
+                        with self.assertRaises(TransactionAbortedException):
+                            recovered.update_object("x", 3, Ta)
+                    else:
+                        recovered.update_object("x", 3, Ta)
+                        recovered.update_object("y", 3, Ta)
+                        with self.assertRaises(TransactionAbortedException):
+                            recovered.commit_transaction(Ta)
+
+                    # Ta is gone; x has the value of Tb:
+                    self.assertNotIn(Ta, recovered.TD)
+                    self.assertEqual(self._read_all(recovered), {"x": 2, "y": 1})
+
+    def test_replayed_versions_cause_no_conflict(self) -> None:
+        """After recovery, the replayed versions are older than every new transaction: a transaction that reads and
+        writes objects replayed from the log commits under serializable (with either validation method) and under
+        snapshot isolation.
+
+        T1                  T2                  Ta
+        begin (1)
+        insert x, y
+        commit (2)
+                            begin (3)
+                            update x
+                            commit (4)
+        crash
+        recovery
+                                                begin (5)
+                                                read all
+                                                update x, y
+                                                commit (6)
+        """
+        isolation_level: IsolationLevel
+        use_brute_force_validation: bool
+        for (
+            isolation_level,
+            use_brute_force_validation,
+        ) in RecoveryTest.VALIDATION_SETTINGS:
+            store_class: type[TransactionalKeyValueStore]
+            for store_class in RecoveryTest.STORE_CLASSES:
+                with self.subTest(
+                    store_class=store_class.__name__,
+                    isolation_level=isolation_level,
+                    use_brute_force_validation=use_brute_force_validation,
+                ):
+                    settings: dict[str, Any] = {
+                        "isolation_level": isolation_level,
+                        "use_brute_force_validation": use_brute_force_validation,
+                    }
+                    path: str = self._create_log_path()
+                    log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                    store: TransactionalKeyValueStore = store_class(log=log, **settings)
+
+                    # T1 inserts x and y, T2 updates x; both commit, then the process crashes:
+                    T1: int = store.begin_transaction()
+                    store.update_object("x", 1, T1)
+                    store.update_object("y", 1, T1)
+                    store.commit_transaction(T1)
+                    T2: int = store.begin_transaction()
+                    store.update_object("x", 2, T2)
+                    store.commit_transaction(T2)
+                    self._crash(log)
+
+                    # after recovery, Ta reads both objects, writes both and commits:
+                    recovered: TransactionalKeyValueStore
+                    recovered, _ = self._recover(store_class, path, **settings)
+                    Ta: int = recovered.begin_transaction()
+                    self.assertEqual(dict(recovered.read_objects(Ta)), {"x": 2, "y": 1})
+                    recovered.update_object("x", 3, Ta)
+                    recovered.update_object("y", 3, Ta)
+                    recovered.commit_transaction(Ta)
+
+                    # a new transaction sees the writes of Ta:
+                    self.assertEqual(self._read_all(recovered), {"x": 3, "y": 3})
+
+    def test_object_deleted_and_inserted_again_comes_back_with_the_new_value(
+        self,
+    ) -> None:
+        """An object that one transaction deleted and a later one inserted again comes back after a crash with the
+        value of the second insert; its committed versions are replayed in the order of their start timestamps:
+        insert, delete marker, insert.
+
+        T1                  T2                  T3
+        begin (1)
+        insert x
+        commit (2)
+                            begin (3)
+                            delete x
+                            commit (4)
+                                                begin (5)
+                                                insert x
+                                                commit (6)
+        crash
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 inserts x, T2 deletes it, T3 inserts it again with a new value; all commit:
+                T1: int = store.begin_transaction()
+                store.update_object("x", "old", T1)
+                store.commit_transaction(T1)
+                T2: int = store.begin_transaction()
+                store.delete_object("x", T2)
+                store.commit_transaction(T2)
+                T3: int = store.begin_transaction()
+                store.update_object("x", "new", T3)
+                store.commit_transaction(T3)
+                self._crash(log)
+
+                # the recovered store holds x with the value of T3:
+                recovered: TransactionalKeyValueStore
+                recovered, _ = self._recover(store_class, path)
+                self.assertEqual(self._read_all(recovered), {"x": "new"})
+
+                # the committed versions of x are insert, delete marker and insert, in the order of their start
+                # timestamps:
+                self.assertEqual(
+                    self._committed_versions(recovered, "x"),
+                    [(2, "old"), (4, "<deleted>"), (6, "new")],
+                )
+
+    def test_object_written_by_two_commits_comes_back_with_both_versions(
+        self,
+    ) -> None:
+        """An object written by two committed transactions comes back after a crash with the newer value and with
+        both committed versions, at the two commit timestamps. A reading transaction that began between the two
+        commits and was still running at the crash plays no part after recovery.
+
+        T1                  Tr                  T2
+        begin (1)
+        insert x
+        commit (2)
+                            begin (3)
+                            read all
+                                                begin (4)
+                                                update x
+                                                commit (5)
+        crash
+        recovery
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 inserts x and commits; Tr begins and reads x:
+                T1: int = store.begin_transaction()
+                store.update_object("x", 1, T1)
+                store.commit_transaction(T1)
+                Tr: int = store.begin_transaction()
+                self.assertEqual(dict(store.read_objects(Tr)), {"x": 1})
+
+                # T2 updates x and commits; Tr is still running at the crash:
+                T2: int = store.begin_transaction()
+                store.update_object("x", 2, T2)
+                store.commit_transaction(T2)
+                self._crash(log)
+
+                # the recovered store holds x with the value of T2 and knows no transaction:
+                recovered: TransactionalKeyValueStore
+                recovered, _ = self._recover(store_class, path)
+                self.assertEqual(recovered.TD, {})
+                self.assertEqual(self._read_all(recovered), {"x": 2})
+
+                # x has two committed versions, at the commit timestamps of T1 and T2:
+                self.assertEqual(
+                    self._committed_versions(recovered, "x"), [(2, 1), (5, 2)]
+                )
+
+    def test_store_on_an_empty_new_log_has_nothing_and_the_load_phase_is_open(
+        self,
+    ) -> None:
+        """A store created on a new, empty log file holds no object, its counter is 1, and the load phase is open:
+        a put loads an object, which the first transaction then sees.
+
+        load phase
+        put x
+                            T1
+                            begin (1)
+                            read all
+                            commit
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                store: TransactionalKeyValueStore = store_class(
+                    log=self._open_log(path)
+                )
+
+                # the store holds nothing and its counter is 1:
+                self.assertEqual(len(store.key_value_store), 0)
+                self.assertEqual(store.TA_id, 1)
+
+                # the load phase is open: a put loads x, and the first transaction sees it:
+                store.put("x", 1)
+                self.assertEqual(self._read_all(store), {"x": 1})
+
+    def test_indexed_store_creates_an_index_after_recovery(self) -> None:
+        """The indexed store recovers the same objects as its base class and has no index afterwards; an index
+        created after recovery indexes the replayed versions without error, and reads return the same objects as
+        before. (Values in the log are JSON values without attributes, so the index itself stays empty.)
+
+        T1                  T2
+        begin (1)
+        insert x, y
+        commit (2)
+                            begin (3)
+                            update x
+                            commit (4)
+        crash
+        recovery
+        create index
+        """
+        path: str = self._create_log_path()
+        log: DurableQueue[dict[str, Any]] = self._open_log(path)
+        store: IndexedTransactionalKeyValueStore = IndexedTransactionalKeyValueStore(
+            log=log
+        )
+
+        # T1 inserts x and y, T2 updates x; both commit, then the process crashes:
+        T1: int = store.begin_transaction()
+        store.update_object("x", {"owner": "Ada", "balance": 100}, T1)
+        store.update_object("y", {"owner": "Bob", "balance": 50}, T1)
+        store.commit_transaction(T1)
+        T2: int = store.begin_transaction()
+        store.update_object("x", {"owner": "Ada", "balance": 70}, T2)
+        store.commit_transaction(T2)
+        self._crash(log)
+
+        # the recovered indexed store has no index and holds the committed objects:
+        recovered: IndexedTransactionalKeyValueStore = (
+            IndexedTransactionalKeyValueStore(log=self._open_log(path))
+        )
+        self.assertEqual(recovered.indexes_by_name, {})
+        expected: dict[str, object] = {
+            "x": {"owner": "Ada", "balance": 70},
+            "y": {"owner": "Bob", "balance": 50},
+        }
+        self.assertEqual(self._read_all(recovered), expected)
+
+        # an index created now is registered, and reads return the same objects; the JSON log carries no objects
+        # with attributes, so the index stays empty, and this only checks that create_index works on replayed
+        # versions:
+        recovered.create_index("owner_index", "owner", "=")
+        self.assertIn("owner_index", recovered.indexes_by_name)
+        self.assertEqual(self._read_all(recovered), expected)
 
 
 if __name__ == "__main__":

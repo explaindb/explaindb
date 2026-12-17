@@ -142,7 +142,10 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
       to the log. Without autocommit, each put and bulkload of the initial state writes one record with transaction
       id 0 and commit timestamp 0 and forces it to disk before it loads its objects (see
       :meth:`_load_with_log_record`): a put costs one forced write, so bulkload is the path for loading much data.
-      Not implemented yet: rebuilding the store from the log after a crash.
+      Creating a store on a log that holds records recovers it (see :meth:`_replay_log`): the store replays the
+      records, so everything committed or loaded before is back. To recover after a crash, open the file again
+      with a new queue, which cuts off a torn tail, and create a new store on it; a queue still in use would also
+      return records not forced to disk yet. Indexes live in main memory and are created again afterwards.
     - The journal is the history of every transaction in main memory, for understanding and debugging: with
       ``record_journal``, each begin, update, delete, commit and abort adds a :class:`JournalEntry` to ``journal``
       under the id of its transaction. It is never written to disk.
@@ -200,8 +203,9 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         transaction begins (see the class docstring)
         @param log: the queue that receives one record for every committed transaction that wrote something and for
         every load of the initial state, e.g. a
-        :class:`~system.query_processing.queues.durable_queues.DurableQueue`; the caller creates and closes it. None
-        (the default) means the store keeps no log (see the class docstring)
+        :class:`~system.query_processing.queues.durable_queues.DurableQueue`; the caller creates and closes it. The
+        records it holds already are replayed, which recovers the store (see :meth:`_replay_log`). None (the
+        default) means the store keeps no log (see the class docstring)
         @param record_journal: if set to True, the store keeps the journal, i.e. the entries of every operation of
         every transaction in main memory; if False (the default), the journal stays empty (see the class docstring)
         """
@@ -245,6 +249,68 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
         # a trace of the committed transactions:
         self.committed_transactions_trace: list[int] = list[int]()
+
+        # a log that holds records is the state of a store before a crash: recover it (see _replay_log):
+        if log is not None:
+            self._replay_log(log)
+
+    def _replay_log(self, log: ReadWriteQueue[dict[str, Any]]) -> None:
+        """Recovers the store from <log>: replays every record in file order and sets the counter.
+
+        Each object under "updates" gets a committed version with its value, each object under "deletes" a committed
+        delete marker, both with the commit timestamp of the record as start timestamp; a record with commit
+        timestamp 0 loads the initial state. The versions are written into main memory directly, not through the
+        operations of the store, so no record is written again and nothing that a subclass overrides runs (the
+        indexed store creates its indexes only after this). Afterwards the counter is the highest commit timestamp
+        plus one if a record has a commit timestamp above 0; otherwise it stays at 1 and the load phase is still
+        open. The field "ta_id" is not needed.
+
+        No undo is needed, as the log holds only the initial load and committed transactions, each as its final state,
+        in commit order. Transaction dictionary, trace of committed transactions and journal stay empty: no
+        transaction runs across a crash. The values are not copied: a queue on a file reads each one as a new object.
+
+        @param log: the log of the store, read from its start; a new queue on the file, so that it holds exactly
+        the records forced to disk before the crash
+        """
+        highest_commit_timestamp: int = 0
+
+        record: dict[str, Any]
+        for record in log:
+            commit_timestamp: int = record["commit_timestamp"]
+            highest_commit_timestamp = max(highest_commit_timestamp, commit_timestamp)
+
+            # the final value of every object the record changed becomes a committed version:
+            object_id: str
+            value: object
+            for object_id, value in record["updates"].items():
+                self._replayed_entry(object_id).committed.append(
+                    VersionedKeyValueStore.UpdateEntry(
+                        start_validity=commit_timestamp, value=value
+                    )
+                )
+
+            # every object the record deleted gets a committed delete marker:
+            for object_id in record["deletes"]:
+                self._replayed_entry(object_id).committed.append(
+                    VersionedKeyValueStore.DeleteEntry(start_validity=commit_timestamp)
+                )
+
+        # new transaction ids and commit timestamps follow those in the log; after a log of initial loads only, the
+        # counter stays at 1, so the load phase goes on:
+        if highest_commit_timestamp > 0:
+            self.TA_id = highest_commit_timestamp + 1
+
+    def _replayed_entry(self, object_id: str) -> VersionedKeyValueStore.KVStoreEntry:
+        """Returns the entry of object <object_id> in main memory, creating an empty one if the object has none yet.
+
+        @param object_id: the object id of a replayed version
+        @return: the entry of the object
+        """
+        if object_id not in self.key_value_store:
+            self.key_value_store[object_id] = VersionedKeyValueStore.KVStoreEntry(
+                committed=list[VersionedKeyValueStore.VersionEntry]()
+            )
+        return self.key_value_store[object_id]
 
     def _get_visible_object_version(
         self, object_id: str, timestamp: int, ignore_wip=False
@@ -1170,8 +1236,9 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         if self.autocommit:
             return False
 
-        # the counter starts at 1 and only begin_transaction and commit_transaction advance it, so it is still 1
-        # as long as no transaction has begun:
+        # the counter starts at 1; begin_transaction and commit_transaction advance it, and recovery does if the log
+        # holds a commit. So it is still 1 as long as no transaction has begun since the store was created and the
+        # log it was recovered from, if any, holds only initial loads:
         if self.TA_id != 1:
             raise RuntimeError(
                 f"{operation} without a transaction id needs autocommit=True once a transaction has begun"
