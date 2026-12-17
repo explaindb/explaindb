@@ -27,6 +27,7 @@ import os
 import pickle
 import tempfile
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from system.data_classes import *
@@ -283,6 +284,145 @@ class OperatorTest(unittest.TestCase):
         self.assertCountEqual(query.result, expected)
         # the join opened its probe input, too, so the result is not empty:
         self.assertTrue(query.result)
+
+    def _run_both(
+        self,
+        make_plan: Callable[[str], Collect],
+        relations: dict[str, list[dict[str, Any]]],
+    ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+        """Run a plan once interpreted and once compiled over the same stored relations.
+
+        :param make_plan: Builds a fresh plan whose scans read from the given directory.
+        :param relations: The tuples of each relation, stored as ``<name>.pkl``.
+        :return: The interpreted result and the compiled result.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            # store each relation as a pickled list of dicts:
+            for name, tuples in relations.items():
+                with open(os.path.join(directory, f"{name}.pkl"), "wb") as f:
+                    pickle.dump(tuples, f)
+
+            # run a fresh plan with the interpreter:
+            interpreted_plan: Collect = make_plan(directory)
+            interpreted_plan.interpret_open()
+            interpreted: list[tuple[Any, ...]] = interpreted_plan.result
+
+            # compile another fresh plan and execute the generated code:
+            code: str = make_plan(directory).compile()
+            loc: dict[str, Any] = {"result": None}
+            exec(code, {}, loc)  # pylint: disable=exec-used
+            compiled: list[tuple[Any, ...]] = loc["result"]
+        return interpreted, compiled
+
+    def test_compiled_join_over_join_on_the_probe_side(self) -> None:
+        """The compiled code of a join whose probe input is another join returns the same rows
+        as the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"x": 1, "av": "a1"}, {"x": 2, "av": "a2"}],
+            "b": [{"y": 1, "bv": "b1"}, {"y": 2, "bv": "b2"}],
+            "c": [{"z": 1, "cv": "c1"}],
+        }
+
+        # C is the build side of the outer join, the join of A and B its probe side:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan C join (A join B) over the relations in ``directory``."""
+            inner: SHJ = SHJ(
+                Scan(os.path.join(directory, "a.pkl")),
+                Scan(os.path.join(directory, "b.pkl")),
+                "x",
+                "y",
+            )
+            return Collect(SHJ(Scan(os.path.join(directory, "c.pkl")), inner, "z", "x"))
+
+        # each row is the probe tuple B|A followed by the build tuple C:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [(1, "b1", 1, "a1", 1, "c1")]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertCountEqual(result, expected)
+
+    def test_compiled_join_over_join_on_the_build_side(self) -> None:
+        """The compiled code of a join whose build input is another join returns the same rows
+        as the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"x": 1, "av": "a1"}, {"x": 2, "av": "a2"}],
+            "b": [{"y": 1, "bv": "b1"}, {"y": 2, "bv": "b2"}],
+            "c": [{"k": 1}, {"k": 2}, {"k": "a1"}],
+        }
+
+        # the join of A and B is the build side of the outer join, C its probe side:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan (A join B) join C over the relations in ``directory``."""
+            inner: SHJ = SHJ(
+                Scan(os.path.join(directory, "a.pkl")),
+                Scan(os.path.join(directory, "b.pkl")),
+                "x",
+                "y",
+            )
+            return Collect(
+                SHJ(inner, Scan(os.path.join(directory, "c.pkl")), "av", "k")
+            )
+
+        # only k="a1" matches; each row is the probe tuple C followed by the build tuple B|A:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [("a1", 1, "b1", 1, "a1")]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertCountEqual(result, expected)
+
+    def test_compiled_nested_join_probes_with_its_own_tuple(self) -> None:
+        """The outer join probes with the ``w`` of the inner join's output for every match of
+        the inner join, in compiled code as in the interpreter.
+
+        B and C share the column ``w``; in the output of the outer join its value comes from C,
+        the build side. A has two rows that match B, so the inner join emits two tuples, and
+        each of them must probe the outer hash table with B's ``w=10``.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"x": 1, "av": "a1"}, {"x": 1, "av": "a2"}],
+            "b": [{"y": 1, "w": 10}],
+            "c": [{"z": 10, "w": 99}, {"z": 99, "w": 5}],
+        }
+
+        # C is the build side of the outer join, which probes with the column w:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan C join (A join B) on z = w over the relations in ``directory``."""
+            inner: SHJ = SHJ(
+                Scan(os.path.join(directory, "a.pkl")),
+                Scan(os.path.join(directory, "b.pkl")),
+                "x",
+                "y",
+            )
+            return Collect(SHJ(Scan(os.path.join(directory, "c.pkl")), inner, "z", "w"))
+
+        # both rows of B|A join with C's first row only; w=99 is taken from C:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            (1, 99, 1, "a1", 10),
+            (1, 99, 1, "a2", 10),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertCountEqual(result, expected)
+
+    def test_compiling_a_plan_twice_gives_the_same_code(self) -> None:
+        """Compiling a plan with nested joins gives the same code each time, for the same plan
+        object and for a fresh plan of the same shape."""
+
+        def make_plan() -> Collect:
+            """Build the plan C join (A join B); compiling does not read the files."""
+            inner: SHJ = SHJ(Scan("a.pkl"), Scan("b.pkl"), "x", "y")
+            return Collect(SHJ(Scan("c.pkl"), inner, "z", "x"))
+
+        # compile one plan object twice:
+        plan: Collect = make_plan()
+        first: str = plan.compile()
+        second: str = plan.compile()
+
+        # compile a fresh plan of the same shape once:
+        fresh: str = make_plan().compile()
+        self.assertEqual(second, first)
+        self.assertEqual(fresh, first)
 
 
 if __name__ == "__main__":

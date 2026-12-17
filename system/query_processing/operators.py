@@ -20,12 +20,43 @@
 
 """Concrete query-processing operators: scan, filter, simple hash join, semi-join, print, collect, count."""
 
+import itertools
 import math
 import os
 import pickle
 import re
+from collections.abc import Iterator
 
 from system.interfaces.query_processing.operators import Operator
+
+
+class _VariableNumbers:
+    """Numbers the variables that an operator owns in the generated code, e.g. the hash table of a join.
+
+    Nested operators of the same kind, e.g. a join over a join, would otherwise overwrite each other's
+    variables. Every sink restarts the numbering when it compiles a plan, so the same plan always compiles to the
+    same code, numbered from the root down. The numbering is shared by the whole module: compiling a part of a
+    plan without its sink, or two plans at the same time, gives other numbers.
+    """
+
+    def __init__(self) -> None:
+        """Start the numbering at 1."""
+        self._numbers: Iterator[int] = itertools.count(1)
+
+    def restart(self) -> None:
+        """Start the numbering at 1 again; every sink calls this before it compiles its plan."""
+        self._numbers = itertools.count(1)
+
+    def next(self) -> int:
+        """Return the next number, which no other operator of the plan being compiled gets.
+
+        :return: The next number, starting at 1.
+        """
+        return next(self._numbers)
+
+
+# the numbering of the variables of the generated code, shared by all operators of this module:
+_variable_numbers: _VariableNumbers = _VariableNumbers()
 
 
 class Relation(Operator):
@@ -305,18 +336,24 @@ class SHJ(Operator):
         """See :meth:`Operator.compile`.
 
         Emits the build loop over the left child followed by the probe loop over
-        the right child.
+        the right child. The hash table and the probe tuple get names of their own (``ht_1``, ``probe_1``,
+        ...), so that a join nested in this one does not overwrite them: the probe tuple stays as it is for
+        every match, and each match is merged into a new ``tup``.
         """
         # only a sink at the root of the QEP compiles without code to emit:
         assert emit is not None
+        # draw the number before compiling the children, so the joins are numbered from the root down:
+        number: int = _variable_numbers.next()
+        ht: str = f"ht_{number}"
+        probe: str = f"probe_{number}"
         return (
-            "ht = dict()\n"
+            f"{ht} = dict()\n"
             + self.children[0].compile(
-                f"ht.setdefault(tup['{self.left_attr}'], list()).append(tup)"
+                f"{ht}.setdefault(tup['{self.left_attr}'], list()).append(tup)"
             )
             + "\n"
             + self.children[1].compile(
-                f"for tup2 in ht.get(tup['{self.right_attr}'], list()):\n    tup = tup | tup2\n    {self.indent_emit_(emit)}"
+                f"{probe} = tup\nfor tup2 in {ht}.get({probe}['{self.right_attr}'], list()):\n    tup = {probe} | tup2\n    {self.indent_emit_(emit)}"
             )
         )
 
@@ -460,8 +497,10 @@ class Print(Operator):
         """See :meth:`Operator.compile`.
 
         Sink operator: emits the child's code with a leading ``import pickle`` and
-        a ``print`` of each tuple. Takes no ``emit`` argument.
+        a ``print`` of each tuple. Takes no ``emit`` argument; restarts the numbering of the variables of the generated code.
         """
+        # number the variables of the generated code from 1 again, so the same plan gives the same code:
+        _variable_numbers.restart()
         # import pickle module here s.t. it appears at the beginning of the compiled code
         return "import pickle\n\n" + self.children[0].compile(
             "print(tuple(tup.values()))"
@@ -526,8 +565,10 @@ class Collect(Operator):
         """See :meth:`Operator.compile`.
 
         Sink operator: emits the child's code collecting each tuple into a
-        ``result`` list. Takes no ``emit`` argument.
+        ``result`` list. Takes no ``emit`` argument; restarts the numbering of the variables of the generated code.
         """
+        # number the variables of the generated code from 1 again, so the same plan gives the same code:
+        _variable_numbers.restart()
         # import pickle module here s.t. it appears at the beginning of the compiled code
         return "import pickle\n\nresult = list()\n" + self.children[0].compile(
             "result.append(tuple(tup.values()))"
@@ -592,8 +633,10 @@ class Count(Operator):
         """See :meth:`Operator.compile`.
 
         Sink operator: emits the child's code incrementing a ``num_tuples``
-        counter. Takes no ``emit`` argument.
+        counter. Takes no ``emit`` argument; restarts the numbering of the variables of the generated code.
         """
+        # number the variables of the generated code from 1 again, so the same plan gives the same code:
+        _variable_numbers.restart()
         # import pickle module here s.t. it appears at the beginning of the compiled code
         return "import pickle\n\nnum_tuples = 0\n" + self.children[0].compile(
             "num_tuples += 1"
