@@ -23,6 +23,8 @@
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
 """Tests for query-plan code generation and operator execution."""
 
+import contextlib
+import io
 import os
 import pickle
 import tempfile
@@ -42,6 +44,9 @@ from system.query_processing.operators import (
     Collect,
     Relation,
     SemiJ,
+    Project,
+    Sort,
+    SortKey,
 )
 
 Faker.seed(42)
@@ -423,6 +428,398 @@ class OperatorTest(unittest.TestCase):
         fresh: str = make_plan().compile()
         self.assertEqual(second, first)
         self.assertEqual(fresh, first)
+
+    @staticmethod
+    def _books() -> list[dict[str, Any]]:
+        """Return a small hand-made relation of books with a tie on the author."""
+        return [
+            {"title": "Dune", "author": "Herbert", "price": 12},
+            {"title": "Emma", "author": "Austen", "price": 8},
+            {"title": "Persuasion", "author": "Austen", "price": 15},
+            {"title": "Ubik", "author": "Dick", "price": 10},
+        ]
+
+    @staticmethod
+    def _sort_plan(relation: str, keys: list[SortKey]) -> Callable[[str], Collect]:
+        """Return a builder for the plan sort(keys) over one stored relation.
+
+        :param relation: The name of the relation, stored as ``<relation>.pkl``.
+        :param keys: The keys to sort by, the most significant first.
+        :return: A function building the plan over the relation in a given directory.
+        """
+
+        def build(directory: str) -> Collect:
+            """Build the plan sort(keys) over the relation in ``directory``."""
+            return Collect(Sort(Scan(os.path.join(directory, f"{relation}.pkl")), keys))
+
+        return build
+
+    def test_project_keeps_the_given_attributes_in_the_given_order(self) -> None:
+        """Project pushes tuples with only the given attributes, in the given order, and keeps
+        duplicate output rows, in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "books": [
+                {"title": "Emma", "author": "Austen", "price": 8},
+                {"title": "Ubik", "author": "Dick", "price": 10},
+                {"title": "Emma", "author": "Austen", "price": 9},
+            ]
+        }
+
+        # keep author before title, drop price:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan project(author, title) over the books in ``directory``."""
+            return Collect(
+                Project(Scan(os.path.join(directory, "books.pkl")), ["author", "title"])
+            )
+
+        # the first and the last book differ only in price, so their projections are kept twice:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("Austen", "Emma"),
+            ("Dick", "Ubik"),
+            ("Austen", "Emma"),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_sort_by_one_key_ascending_and_descending(self) -> None:
+        """Sort orders the tuples by one key from the smallest to the largest value, or the other
+        way round with a descending key, in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # the expected titles from the cheapest to the most expensive book:
+        ascending: list[str] = ["Emma", "Ubik", "Dune", "Persuasion"]
+        for descending, titles in ((False, ascending), (True, ascending[::-1])):
+            interpreted, compiled = self._run_both(
+                self._sort_plan("books", [SortKey("price", descending=descending)]),
+                relations,
+            )
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(descending=descending, mode=mode):
+                    self.assertListEqual([row[0] for row in result], titles)
+
+    def test_sort_by_two_keys_with_mixed_directions(self) -> None:
+        """Sort orders by the first key and breaks its ties by the second key, each in its own
+        direction, in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # author ascending, and within the tie on Austen price descending:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan sort(author ASC, price DESC) over the books in ``directory``."""
+            return Collect(
+                Sort(
+                    Scan(os.path.join(directory, "books.pkl")),
+                    [SortKey("author"), SortKey("price", descending=True)],
+                )
+            )
+
+        # Persuasion (15) comes before Emma (8), both by Austen:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("Persuasion", "Austen", 15),
+            ("Emma", "Austen", 8),
+            ("Ubik", "Dick", 10),
+            ("Dune", "Herbert", 12),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_project_over_sort(self) -> None:
+        """A projection over a sort keeps the sorted order and only the projected attributes,
+        in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # sort by price descending, then keep only title and price:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan project(title, price)(sort(price DESC)) over the books in ``directory``."""
+            ordered: Sort = Sort(
+                Scan(os.path.join(directory, "books.pkl")),
+                [SortKey("price", descending=True)],
+            )
+            return Collect(Project(ordered, ["title", "price"]))
+
+        # the most expensive book first, without the author:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("Persuasion", 15),
+            ("Dune", 12),
+            ("Ubik", 10),
+            ("Emma", 8),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_sort_puts_none_last_ascending_and_first_descending(self) -> None:
+        """Sort treats ``None`` as larger than every value, as PostgreSQL does: it comes last when
+        sorting ascending and first when sorting descending, in compiled code as in the interpreter.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {
+            "books": [
+                {"title": "Dune", "price": 12},
+                {"title": "Draft", "price": None},
+                {"title": "Emma", "price": 8},
+            ]
+        }
+
+        # the book without a price is at the end ascending and at the front descending:
+        expected: dict[bool, list[str]] = {
+            False: ["Emma", "Dune", "Draft"],
+            True: ["Draft", "Dune", "Emma"],
+        }
+        for descending, titles in expected.items():
+            interpreted, compiled = self._run_both(
+                self._sort_plan("books", [SortKey("price", descending=descending)]),
+                relations,
+            )
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(descending=descending, mode=mode):
+                    self.assertListEqual([row[0] for row in result], titles)
+
+    def test_sort_keeps_the_input_order_of_tuples_with_equal_keys(self) -> None:
+        """Sort is stable: tuples with equal keys keep the order in which the child pushed them,
+        ascending and descending, in compiled code as in the interpreter."""
+        # three tuples with key 1 and two with key 2, interleaved; ``seq`` is their input order:
+        relations: dict[str, list[dict[str, Any]]] = {
+            "rows": [
+                {"key": 1, "seq": "a"},
+                {"key": 2, "seq": "b"},
+                {"key": 1, "seq": "c"},
+                {"key": 2, "seq": "d"},
+                {"key": 1, "seq": "e"},
+            ]
+        }
+
+        # within each key the rows stay in input order, in both directions:
+        expected: dict[bool, list[str]] = {
+            False: ["a", "c", "e", "b", "d"],
+            True: ["b", "d", "a", "c", "e"],
+        }
+        for descending, order in expected.items():
+            interpreted, compiled = self._run_both(
+                self._sort_plan("rows", [SortKey("key", descending=descending)]),
+                relations,
+            )
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(descending=descending, mode=mode):
+                    self.assertListEqual([row[1] for row in result], order)
+
+    def test_sort_and_project_over_an_empty_relation_give_no_rows(self) -> None:
+        """Sort and Project over an empty relation give an empty result, in compiled code as in
+        the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": []}
+
+        # one plan with a sort, one with a projection, each over the empty relation:
+        def make_sort(directory: str) -> Collect:
+            """Build the plan sort(price) over the books in ``directory``."""
+            return Collect(
+                Sort(Scan(os.path.join(directory, "books.pkl")), [SortKey("price")])
+            )
+
+        def make_project(directory: str) -> Collect:
+            """Build the plan project(title) over the books in ``directory``."""
+            return Collect(
+                Project(Scan(os.path.join(directory, "books.pkl")), ["title"])
+            )
+
+        # neither plan produces a row:
+        for name, make_plan in (("sort", make_sort), ("project", make_project)):
+            interpreted, compiled = self._run_both(make_plan, relations)
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(plan=name, mode=mode):
+                    self.assertListEqual(result, [])
+
+    def test_sort_over_sort(self) -> None:
+        """A sort over another sort orders by its own key and keeps the order of the inner sort
+        for its ties, in compiled code as in the interpreter, where each sort has its own buffer.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # the inner sort orders by price, the outer one by author:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan sort(author)(sort(price DESC)) over the books in ``directory``."""
+            inner: Sort = Sort(
+                Scan(os.path.join(directory, "books.pkl")),
+                [SortKey("price", descending=True)],
+            )
+            return Collect(Sort(inner, [SortKey("author")]))
+
+        # within the tie on Austen, Persuasion (15) stays before Emma (8) as in the inner sort:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("Persuasion", "Austen", 15),
+            ("Emma", "Austen", 8),
+            ("Ubik", "Dick", 10),
+            ("Dune", "Herbert", 12),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_sort_by_a_key_with_an_int_and_a_str_raises_type_error(self) -> None:
+        """Sort raises a ``TypeError`` when one key holds values of different types, an int and a
+        str, both when interpreting and when running the compiled code."""
+        books: list[dict[str, Any]] = [
+            {"title": "Dune", "price": 12},
+            {"title": "Emma", "price": "cheap"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            # store the books and build a plan sorting them by price:
+            path: str = os.path.join(directory, "books.pkl")
+            with open(path, "wb") as f:
+                pickle.dump(books, f)
+            plan: Collect = Collect(Sort(Scan(path), [SortKey("price")]))
+
+            # the interpreter raises while sorting its buffer:
+            with self.subTest(mode="interpreted"):
+                with self.assertRaises(TypeError):
+                    plan.interpret_open()
+
+            # the compiled code raises when it runs:
+            with self.subTest(mode="compiled"):
+                code: str = plan.compile()
+                with self.assertRaises(TypeError):
+                    exec(code, {}, {"result": None})  # pylint: disable=exec-used
+
+    def test_opening_an_interpreted_sort_twice_gives_the_same_result(self) -> None:
+        """Opening the same interpreted plan with a sort a second time gives the same rows again,
+        as the sort starts with an empty buffer on every open."""
+        plan: Collect = Collect(
+            Sort(Relation("books", self._books()), [SortKey("price")])
+        )
+        expected: list[str] = ["Emma", "Ubik", "Dune", "Persuasion"]
+
+        # open the plan twice; the second run must not see the tuples of the first:
+        for run in (1, 2):
+            plan.interpret_open()
+            with self.subTest(run=run):
+                self.assertListEqual([row[0] for row in plan.result], expected)
+
+    def test_interpret_close_of_sort_frees_its_buffer_and_closes_the_leaf(self) -> None:
+        """Closing an interpreted plan empties the buffer of the sort and closes the leaf below it
+        exactly once."""
+        leaf: Relation = Relation("books", self._books())
+        sort: Sort = Sort(leaf, [SortKey("price")])
+        plan: Collect = Collect(sort)
+        plan.interpret_open()
+        self.assertEqual(len(sort.buffer), 4)
+
+        # close the plan while recording the calls of the leaf's interpret_close:
+        with mock.patch.object(
+            leaf, "interpret_close", wraps=leaf.interpret_close
+        ) as leaf_close:
+            plan.interpret_close()
+        self.assertListEqual(sort.buffer, [])
+        leaf_close.assert_called_once()
+
+    def test_dump_of_project_and_sort(self) -> None:
+        """``dump`` prints Project with its attributes and Sort with its keys and directions,
+        each child indented by two more spaces."""
+        plan: Collect = Collect(
+            Project(
+                Sort(
+                    Scan("books.pkl"),
+                    [SortKey("author"), SortKey("price", descending=True)],
+                ),
+                ["author", "title"],
+            )
+        )
+
+        # capture what dump prints:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            plan.dump()
+        self.assertListEqual(
+            output.getvalue().splitlines(),
+            [
+                "Collect",
+                "  Project on `author, title`",
+                "    Sort on `author ASC, price DESC`",
+                "      Scan(books.pkl)",
+            ],
+        )
+
+    def test_project_over_filter(self) -> None:
+        """A projection over a filter keeps only the tuples the filter lets through and only the
+        projected attributes, in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # keep the books costing more than 10, then only their price and title:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan project(price, title)(filter(price > 10)) over the books in ``directory``."""
+            expensive: Filter = Filter(
+                Scan(os.path.join(directory, "books.pkl")), "price > 10"
+            )
+            return Collect(Project(expensive, ["price", "title"]))
+
+        # Emma (8) and Ubik (10) are filtered out; the input order is kept:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [(12, "Dune"), (15, "Persuasion")]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_project_of_a_missing_attribute_raises_key_error(self) -> None:
+        """Project raises a ``KeyError`` when the tuples lack one of the given attributes, both
+        when interpreting and when running the compiled code."""
+        with tempfile.TemporaryDirectory() as directory:
+            # store the books and build a plan projecting an attribute they do not have:
+            path: str = os.path.join(directory, "books.pkl")
+            with open(path, "wb") as f:
+                pickle.dump(self._books(), f)
+            plan: Collect = Collect(Project(Scan(path), ["title", "isbn"]))
+
+            # the interpreter raises on the first tuple it projects:
+            with self.subTest(mode="interpreted"):
+                with self.assertRaises(KeyError):
+                    plan.interpret_open()
+
+            # the compiled code raises when it runs:
+            with self.subTest(mode="compiled"):
+                code: str = plan.compile()
+                with self.assertRaises(KeyError):
+                    exec(code, {}, {"result": None})  # pylint: disable=exec-used
+
+    def test_sort_by_two_keys_with_none_and_ties(self) -> None:
+        """Sort with two keys puts ``None`` first in the descending first key and last in the
+        ascending second key, which breaks the ties of the first key, in compiled code as in the
+        interpreter."""
+        # the first key has a None group and a tie on 1; the second key has a None in both:
+        relations: dict[str, list[dict[str, Any]]] = {
+            "rows": [
+                {"seq": "a", "k1": 1, "k2": None},
+                {"seq": "b", "k1": None, "k2": 2},
+                {"seq": "c", "k1": 2, "k2": 1},
+                {"seq": "d", "k1": 1, "k2": 3},
+                {"seq": "e", "k1": None, "k2": None},
+                {"seq": "f", "k1": 1, "k2": 1},
+                {"seq": "g", "k1": None, "k2": 1},
+            ]
+        }
+        keys: list[SortKey] = [SortKey("k1", descending=True), SortKey("k2")]
+
+        # k1 descending: None (g, b, e), then 2 (c), then 1 (f, d, a); within each group
+        # k2 ascending with None last:
+        interpreted, compiled = self._run_both(self._sort_plan("rows", keys), relations)
+        expected: list[str] = ["g", "b", "e", "c", "f", "d", "a"]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual([row[0] for row in result], expected)
+
+    def test_interpret_close_of_project_closes_the_leaf(self) -> None:
+        """Closing an interpreted plan with a projection closes the leaf below it exactly once."""
+        leaf: Relation = Relation("books", self._books())
+        plan: Collect = Collect(Project(leaf, ["title"]))
+        plan.interpret_open()
+
+        # close the plan while recording the calls of the leaf's interpret_close:
+        with mock.patch.object(
+            leaf, "interpret_close", wraps=leaf.interpret_close
+        ) as leaf_close:
+            plan.interpret_close()
+        leaf_close.assert_called_once()
 
 
 if __name__ == "__main__":

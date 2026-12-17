@@ -25,6 +25,9 @@ beyond memory, so the algorithm can be written as if everything were in memory.
   queues in [`system/query_processing/queues/`](../../../system/query_processing/queues/) — `external_queues.py`
   (spill-to-disk), `list_queues.py` (in-memory), and `queue_factories.py`.
 - **Interface:** [`system/interfaces/queues.py`](../../../system/interfaces/queues.py).
+- **Operator:** the sort operator `Sort` in
+  [`system/query_processing/operators.py`](../../../system/query_processing/operators.py) sorts in memory only; a
+  plan that sorts more data than fits in memory would need it to use the external merge sort above.
 - **Tests:** [`system/tests/query_processing/test_sorting.py`](../../../system/tests/query_processing/test_sorting.py),
   [`system/tests/query_processing/queues/test_queues.py`](../../../system/tests/query_processing/queues/test_queues.py),
   [`system/tests/query_processing/queues/test_external_queues.py`](../../../system/tests/query_processing/queues/test_external_queues.py).

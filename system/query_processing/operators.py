@@ -18,7 +18,8 @@
 #
 #
 
-"""Concrete query-processing operators: scan, filter, simple hash join, semi-join, print, collect, count."""
+"""Concrete query-processing operators: scan, filter, simple hash join, semi-join, projection, sort, print, collect,
+count."""
 
 import itertools
 import math
@@ -26,6 +27,7 @@ import os
 import pickle
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 from system.interfaces.query_processing.operators import Operator
 
@@ -447,6 +449,167 @@ class SemiJ(Operator):
         print(self.indent_(indent) + f"SemiJ on `{self.left_attr}={self.right_attr}`")
         self.children[0].dump(indent + 2)
         self.children[1].dump(indent + 2)
+
+
+class Project(Operator):
+    """
+    Projection operator to keep only the given attributes of each tuple, in the given order.
+
+    Like SQL without ``DISTINCT``, it keeps duplicates. The order of the attributes is the order of the values in
+    the output of :class:`Collect`.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    def __init__(self, child: Operator, attributes: list[str]):
+        """Create a projection over a single child.
+
+        :param child: The child operator supplying the tuples to project.
+        :param attributes: The attributes to keep, in the order of the output tuple.
+        """
+        super().__init__(None, [child])
+        self.attributes = attributes
+        child.set_parent(self)
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Opens the single child operator.
+        """
+        self.children[0].interpret_open()
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        Pushes a new tuple with only the given attributes, in the given order.
+        """
+        # the operator pushes to its parent, so it cannot be the root of the QEP:
+        assert self.parent is not None
+        self.parent.interpret_next({a: tup[a] for a in self.attributes})
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Closes the single child operator.
+        """
+        self.children[0].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Rebinds ``tup`` to a dict literal with only the given attributes, then emits the parent's code.
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        projected: str = ", ".join(f"{a!r}: tup[{a!r}]" for a in self.attributes)
+        return self.children[0].compile(f"tup = {{{projected}}}\n{emit}")
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        print(self.indent_(indent) + f"Project on `{', '.join(self.attributes)}`")
+        self.children[0].dump(indent + 2)
+
+
+@dataclass(frozen=True)
+class SortKey:
+    """One key of a sort: an attribute and its direction."""
+
+    # the attribute to sort by:
+    attribute: str
+    # whether to sort from the largest to the smallest value:
+    descending: bool = False
+
+
+class Sort(Operator):
+    """
+    Sort operator to sort all tuples in memory by the given keys.
+
+    The sort is stable: tuples with equal keys keep the order in which the child pushed them. ``None`` counts as
+    larger than every value, as in PostgreSQL: it comes last when sorting ascending and first when sorting
+    descending. Values of different types in one key, e.g. an int and a str, raise a ``TypeError``. The sort
+    blocks: it pushes the first tuple only after the child has pushed its last one.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    def __init__(self, child: Operator, keys: list[SortKey]):
+        """Create a sort over a single child.
+
+        :param child: The child operator supplying the tuples to sort.
+        :param keys: The keys to sort by, the most significant first.
+        """
+        super().__init__(None, [child])
+        self.keys = keys
+        child.set_parent(self)
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Collects all tuples of the child in a buffer, sorts the buffer and pushes its tuples to the parent.
+        """
+        self.buffer: list[dict] = []
+        self.children[0].interpret_open()
+        # sort by the least significant key first; as Python's sort is stable, the later sorts keep the order
+        # of tuples with equal keys; `None` counts as larger than every value:
+        for key in reversed(self.keys):
+            self.buffer.sort(
+                key=lambda t, a=key.attribute: (t[a] is None, t[a]),
+                reverse=key.descending,
+            )
+        # the operator pushes to its parent, so it cannot be the root of the QEP:
+        assert self.parent is not None
+        for tup in self.buffer:
+            self.parent.interpret_next(tup)
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        Appends the tuple to the buffer; nothing is pushed before the child is done.
+        """
+        self.buffer.append(tup)
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Frees the buffer and closes the single child operator.
+        """
+        self.buffer = []
+        self.children[0].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits the child's code appending to a buffer of its own (``buffer_1``, ...), one sort of the buffer per
+        key and a loop over the buffer around the parent's code.
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # draw the number before compiling the child, so the operators are numbered from the root down:
+        buffer: str = f"buffer_{_variable_numbers.next()}"
+        # the sort key reads only its own parameter, as the generated code runs with separate globals and locals:
+        sorts: str = "".join(
+            f"{buffer}.sort(key=lambda t: (t[{key.attribute!r}] is None, t[{key.attribute!r}])"
+            f"{', reverse=True' if key.descending else ''})\n"
+            for key in reversed(self.keys)
+        )
+        return (
+            f"{buffer} = list()\n"
+            + self.children[0].compile(f"{buffer}.append(tup)")
+            + "\n"
+            + sorts
+            + f"for tup in {buffer}:\n    {self.indent_emit_(emit)}"
+        )
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        keys: str = ", ".join(
+            f"{key.attribute} {'DESC' if key.descending else 'ASC'}"
+            for key in self.keys
+        )
+        print(self.indent_(indent) + f"Sort on `{keys}`")
+        self.children[0].dump(indent + 2)
 
 
 class Print(Operator):

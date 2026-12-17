@@ -31,6 +31,11 @@ generate:   emit one specialized loop nest for this exact query:
                                                   straight-line, no per-tuple dispatch
 ```
 
+A blocking operator ends one loop nest and starts the next. A sort emits a loop that appends every tuple to a
+buffer, then sorts the buffer, then a new loop over the buffer that holds the code of the operators above it.
+Every variable an operator owns in the generated code gets a number of its own (`ht_1`, `buffer_2`, …), so a
+join over a join or a sort over a sort does not overwrite the variables of the other.
+
 ## Try it
 
 In `CodeGen.ipynb`, print the generated code for the join query and match each fragment to the operator
