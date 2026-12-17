@@ -29,6 +29,7 @@ import re
 import sys
 import zlib
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, BinaryIO, Iterator, Self, cast
 
 from system.interfaces.queues import ReadWriteQueue
@@ -55,56 +56,95 @@ class TornTailError(Exception):
         self.offset: int = offset
 
 
+@dataclass(frozen=True)
+class Record[ObjectType]:
+    """One record in the file of a durable queue. Its checksum covers its entry and the checksum of the record
+    before it, so the records form a chain, as the commits of git do by naming the hash of their parent.
+    """
+
+    # the entry, as it is read back from the file:
+    entry: ObjectType
+
+    # the bytes of the record, exactly as they are in the file:
+    data: bytes
+
+    # the checksum of the record and the one it names as that of its predecessor; both None without a checksum:
+    checksum: int | None
+    previous: int | None
+
+
 class RecordFormat[ObjectType](ABC):
-    """A strategy deciding how an entry of a durable queue is written to its file and read back."""
+    """A strategy deciding how an entry of a durable queue is written to its file and read back.
+
+    A format keeps no state: the caller carries the checksum of the last record on to the next one. That value is 0
+    before the first record of a file, and None if it is unknown, e.g. after a record without a checksum.
+    """
 
     @abstractmethod
-    def encode(self, entry: ObjectType) -> bytes:
+    def encode(self, entry: ObjectType, previous: int | None) -> Record[ObjectType]:
         """Turns an entry into one complete record, exactly as it is appended to the file.
 
         @param entry: the entry to encode
-        @return: the bytes of the record
+        @param previous: the checksum of the record before it; 0 for the first one, None if it is unknown
+        @return: the record, with the entry as it is read back
         @raise ValueError: if the format cannot write the entry so that it is read back unchanged
         """
 
     @abstractmethod
-    def decode(self, record: bytes) -> ObjectType:
-        """Turns one complete record back into its entry.
+    def decode(self, data: bytes) -> Record[ObjectType]:
+        """Turns the bytes of one complete record back into the record. Checks the record by itself, not whether it
+        fits the record before it.
 
-        @param record: the bytes of one record, as returned by :meth:`encode`
-        @return: the entry
+        @param data: the bytes of one record
+        @return: the record
         @raise QueueCorruptedError: if the bytes are not a valid record
         """
 
     @abstractmethod
-    def read(self, file: BinaryIO) -> Iterator[tuple[ObjectType, int]]:
-        """Reads the records of a file opened in binary mode, from its current position to its end. The format
-        may move the position of the file.
+    def read(
+        self, file: BinaryIO, previous: int | None
+    ) -> Iterator[Record[ObjectType]]:
+        """Reads the records of a file opened in binary mode, from its current position to its end, and checks that
+        every record names the checksum of the one before it. The format may move the position of the file.
 
         The iteration ends normally at a clean end of the file. As the two other ends are raised as exceptions,
         the caller wraps the iteration in a try block.
 
         @param file: the file to read from
-        @return: an iterator of pairs of an entry and the file offset directly after its record
-        @raise TornTailError: if the last record of the file is incomplete or invalid; its offset is the end of
-        the last valid record
-        @raise QueueCorruptedError: if an invalid record is followed by further bytes
+        @param previous: the checksum of the record before the current position; 0 at the start of the file, None
+        if it is unknown, in which case the first record read is not checked against it
+        @return: an iterator of the records
+        @raise TornTailError: if the last record of the file is incomplete or invalid by itself; its offset is the
+        end of the last valid record
+        @raise QueueCorruptedError: if an invalid record is followed by further bytes, or if a valid record, also
+        the last one, does not name the checksum of the one before it
         """
 
 
 class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
-    """Writes one JSON object per line, readable in a text editor: ``{"crc": 123, "record": ...}``.
+    """Writes one JSON object per line, readable in a text editor: ``{"crc": 456, "prev": 123, "record": ...}``.
 
     An entry is a plain JSON value: None, a bool, an int, a float, a str, or a list or a dictionary with str keys
-    of such values. The checksum is the CRC32 of exactly the bytes of the record part as written. When reading, a
-    checksum found in a line is verified and a line without one is accepted, so a file can be read whatever the
-    setting it was written with. To change a line by hand, remove its ``"crc"`` field.
+    of such values.
+
+    ``"prev"`` is the checksum of the line before, 0 in the first line. ``"crc"`` is the CRC32 of exactly the bytes
+    of the record part as written, continued from ``"prev"``. It therefore depends on all lines before: a line that
+    is missing, moved, repeated or from another file breaks the chain. Not noticed are lines missing at the end of
+    the file, and changes made on purpose, as anyone can compute the checksums again.
+
+    When reading, a checksum found in a line is verified and a line without one is accepted, so a file can be read
+    whatever the setting it was written with. To change a line by hand, remove its ``"crc"`` and ``"prev"`` fields.
+    Such a line interrupts the chain: the line after it is not checked against it.
     """
 
-    # a line with checksum: the two groups are the checksum and the bytes of the record part
+    # a line with checksum: the three groups are the checksum, the one of the line before and the bytes of the
+    # record part
     _LINE_WITH_CHECKSUM: re.Pattern[bytes] = re.compile(
-        rb'\{"crc": (\d+), "record": (.*)\}\n', re.DOTALL
+        rb'\{"crc": (\d+), "prev": (\d+), "record": (.*)\}\n', re.DOTALL
     )
+
+    # the largest value a CRC32 can have
+    _MAX_CHECKSUM: int = 2**32 - 1
 
     def __init__(self, checksum: bool = True):
         """Initializes the format.
@@ -122,8 +162,10 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
         """
         raise ValueError(f"{name} is no JSON value")
 
-    def encode(self, entry: ObjectType) -> bytes:
+    def encode(self, entry: ObjectType, previous: int | None) -> Record[ObjectType]:
         """See :meth:`RecordFormat.encode`.
+
+        If the checksum of the line before is unknown, the line names 0, as the first line of a file does.
 
         Refuses an entry that does not come back equal and of the same type after decoding, e.g. a tuple (JSON
         reads it back as a list) or a dictionary with int keys (JSON reads them back as str). A change of type
@@ -139,47 +181,61 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
 
         line: bytes
         if self.checksum:
-            line = b'{"crc": %d, "record": %b}\n' % (
-                zlib.crc32(record_part),
+            # continue the checksum of the line before, so that this one depends on all lines before it:
+            named_previous: int = previous if previous is not None else 0
+            line = b'{"crc": %d, "prev": %d, "record": %b}\n' % (
+                zlib.crc32(record_part, named_previous),
+                named_previous,
                 record_part,
             )
         else:
             line = b'{"record": %b}\n' % record_part
 
         # refuse an entry that would be read back as something else:
-        decoded: ObjectType = self.decode(line)
-        if type(decoded) is not type(entry) or decoded != entry:
+        record: Record[ObjectType] = self.decode(line)
+        if type(record.entry) is not type(entry) or record.entry != entry:
             raise ValueError("entry does not come back unchanged from JSON")
 
-        return line
+        return record
 
-    def decode(self, record: bytes) -> ObjectType:
+    def decode(self, data: bytes) -> Record[ObjectType]:
         """See :meth:`RecordFormat.decode`."""
         try:
             # NaN and infinity are no JSON; refuse them as encode does (json.loads would accept them):
-            line: Any = json.loads(record, parse_constant=self._refuse_constant)
-            # nothing but a record and its checksum: a damaged name of the checksum must not switch it off
-            if (
-                not isinstance(line, dict)
-                or "record" not in line
-                or not line.keys() <= {"crc", "record"}
+            line: Any = json.loads(data, parse_constant=self._refuse_constant)
+            # nothing but a record, with both checksums or none: a damaged name must not switch the check off
+            if not isinstance(line, dict) or line.keys() not in (
+                {"record"},
+                {"crc", "prev", "record"},
             ):
-                raise ValueError("line is no JSON object with a record")
+                raise ValueError(
+                    'line is no JSON object with a "record" and either both or none of "crc" and "prev"'
+                )
 
             # verify the checksum, if the line has one, against the exact bytes of its record part:
+            checksum: int | None = None
+            previous: int | None = None
             if "crc" in line:
-                match: re.Match[bytes] | None = self._LINE_WITH_CHECKSUM.fullmatch(
-                    record
-                )
-                if match is None or zlib.crc32(match.group(2)) != int(match.group(1)):
+                match: re.Match[bytes] | None = self._LINE_WITH_CHECKSUM.fullmatch(data)
+                if match is None:
+                    raise ValueError("line with a checksum is not written as expected")
+                checksum, previous = int(match.group(1)), int(match.group(2))
+                if (
+                    previous > self._MAX_CHECKSUM
+                    or zlib.crc32(match.group(3), previous) != checksum
+                ):
                     raise ValueError("checksum does not match")
 
-            return cast(ObjectType, line["record"])
+            return Record[ObjectType](
+                cast(ObjectType, line["record"]), data, checksum, previous
+            )
         except ValueError as error:
             # json.loads raises a subclass of ValueError, also for bytes that are not UTF-8
             raise QueueCorruptedError(f"invalid record: {error}") from error
 
-    def read(self, file: BinaryIO) -> Iterator[tuple[ObjectType, int]]:
+    def read(
+        self, file: BinaryIO, previous: int | None
+    ) -> Iterator[Record[ObjectType]]:
         """See :meth:`RecordFormat.read`.
 
         A record is incomplete if its line does not end with a newline.
@@ -197,14 +253,27 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
                 raise TornTailError(start)
 
             try:
-                entry: ObjectType = self.decode(line)
+                record: Record[ObjectType] = self.decode(line)
             except QueueCorruptedError:
                 # an invalid line at the very end is a torn tail, one followed by further bytes is corruption:
                 if len(file.read(1)) == 0:
                     raise TornTailError(start) from None
                 raise
 
-            yield entry, start + len(line)
+            # a valid line that names another predecessor is no torn tail, even as the last line: no interrupted
+            # write leaves it behind
+            if (
+                previous is not None
+                and record.previous is not None
+                and record.previous != previous
+            ):
+                raise QueueCorruptedError(
+                    f"the record at offset {start} does not follow the one before it: it names the checksum "
+                    f"{record.previous} instead of {previous}"
+                )
+
+            previous = record.checksum
+            yield record
 
 
 class DurableQueue[ObjectType](ReadWriteQueue[ObjectType]):
@@ -239,8 +308,9 @@ class DurableQueue[ObjectType](ReadWriteQueue[ObjectType]):
         @param full_sync: only matters on macOS, where the usual call to force a file to disk (fsync) leaves the
         data in the write cache of the drive, so that a power failure can still lose it. If True, a flush there
         also empties that cache (F_FULLFSYNC), which is much slower; if False, it uses fsync as on other systems.
-        @raise QueueCorruptedError: if the file holds an invalid record that is followed by further bytes, or
-        ends with a torn tail although the queue was closed the last time; the file is left unchanged
+        @raise QueueCorruptedError: if the file holds an invalid record that is followed by further bytes or a
+        record that does not name the checksum of the one before it, or ends with a torn tail although the queue
+        was closed the last time; the file is left unchanged
         """
         super().__init__(memory_limit)
 
@@ -258,6 +328,10 @@ class DurableQueue[ObjectType](ReadWriteQueue[ObjectType]):
         # number of records in the file and the offset at which they end:
         self.flushed_count: int = 0
         self.flushed_end: int = 0
+
+        # checksum of the last record, in the file or in the write buffer, which the next record names; 0 if there
+        # is none, None if it has no checksum. Without meaning after a failed flush, as no record follows:
+        self.last_checksum: int | None = 0
 
         # number of entries returned by next() since the last rewind, and the file offset of the next one:
         self.read_count: int = 0
@@ -299,15 +373,17 @@ class DurableQueue[ObjectType](ReadWriteQueue[ObjectType]):
             pass
 
     def _scan_file(self) -> None:
-        """Reads the file once from its start to count its records and find their end. A torn tail is cut off
-        after a crash and refused otherwise.
+        """Reads the file once from its start to check the chain of its records, count them, and find their end and
+        the checksum of the last one. A torn tail is cut off after a crash and refused otherwise.
 
         @raise QueueCorruptedError: see :meth:`__init__`
         """
         try:
-            for _, end in self.record_format.read(self.file):
+            record: Record[ObjectType]
+            for record in self.record_format.read(self.file, previous=0):
                 self.flushed_count += 1
-                self.flushed_end = end
+                self.flushed_end += len(record.data)
+                self.last_checksum = record.checksum
         except TornTailError as torn_tail:
             # only a crash explains a torn tail:
             if not self.opened_after_crash:
@@ -354,15 +430,17 @@ class DurableQueue[ObjectType](ReadWriteQueue[ObjectType]):
             raise QueueUnusableError("a flush of this queue failed")
 
         # encode first: everything that can fail happens before the queue changes
-        record: bytes = self.record_format.encode(entry)
-        stored_entry: ObjectType = self.record_format.decode(record)
+        record: Record[ObjectType] = self.record_format.encode(
+            entry, self.last_checksum
+        )
 
         # buffer full? flush it to disk:
         if len(self.buffer) >= self.memory_limit:
             self.flush()
 
-        self.buffer.append(record)
-        self.buffer_entries.append(stored_entry)
+        self.buffer.append(record.data)
+        self.buffer_entries.append(record.entry)
+        self.last_checksum = record.checksum
 
     def flush(self) -> int:
         """See :meth:`WriteQueue.flush`.
@@ -432,7 +510,8 @@ class DurableQueue[ObjectType](ReadWriteQueue[ObjectType]):
     def __next__(self) -> ObjectType:
         """See :meth:`ReadQueue.__next__`.
 
-        Returns the entries in the file first, then those still in the write buffer; reading does not flush.
+        Returns the entries in the file first, then those still in the write buffer; reading does not flush. A
+        record read from the file is checked by itself; the chain of the records was checked when the queue opened.
 
         @raise QueueCorruptedError: if the file no longer holds the records the queue wrote or found in it
         """
@@ -442,11 +521,15 @@ class DurableQueue[ObjectType](ReadWriteQueue[ObjectType]):
             # next entry is in the file: go to its record, as an earlier read may have moved the file position
             self.file.seek(self.read_offset)
             try:
-                entry, self.read_offset = next(self.record_format.read(self.file))
+                record: Record[ObjectType] = next(
+                    self.record_format.read(self.file, previous=None)
+                )
             except (StopIteration, TornTailError):
                 raise QueueCorruptedError(
                     f"the file ends before record {self.read_count + 1} of {self.flushed_count}"
                 ) from None
+            entry = record.entry
+            self.read_offset += len(record.data)
         elif self.read_count < self.size():
             # next entry is still in the write buffer:
             entry = self.buffer_entries[self.read_count - self.flushed_count]

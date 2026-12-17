@@ -1941,7 +1941,8 @@ class CommitLogTest(AbstractUnitTest):
             """Notes the state of the file and of the store."""
             with open(log.path, "rb") as file:
                 records: list[dict[str, Any]] = [
-                    record for record, _ in JsonLinesFormat[dict[str, Any]]().read(file)
+                    record.entry
+                    for record in JsonLinesFormat[dict[str, Any]]().read(file, 0)
                 ]
             observations.append(
                 CommitLogTest.Observation(
@@ -2815,9 +2816,9 @@ class CommitLogTest(AbstractUnitTest):
                     """Notes the state of the file and of the store."""
                     with open(log.path, "rb") as file:
                         records: list[dict[str, Any]] = [
-                            record
-                            for record, _ in JsonLinesFormat[dict[str, Any]]().read(
-                                file
+                            record.entry
+                            for record in JsonLinesFormat[dict[str, Any]]().read(
+                                file, 0
                             )
                         ]
                     observations.append(
@@ -4471,7 +4472,8 @@ class RecoveryTest(AbstractUnitTest):
         """
         with open(path, "rb") as file:
             return [
-                record for record, _ in JsonLinesFormat[dict[str, Any]]().read(file)
+                record.entry
+                for record in JsonLinesFormat[dict[str, Any]]().read(file, 0)
             ]
 
     def test_committed_updates_and_deletes_come_back_and_uncommitted_writes_do_not(
@@ -4825,13 +4827,18 @@ class RecoveryTest(AbstractUnitTest):
                 self._crash(log)
 
                 # append the first half of a record of T2 to the file by hand:
-                record_of_T2: bytes = JsonLinesFormat[dict[str, Any]]().encode(
-                    {
-                        "ta_id": 3,
-                        "commit_timestamp": 4,
-                        "updates": {"x": 2},
-                        "deletes": [],
-                    }
+                record_of_T2: bytes = (
+                    JsonLinesFormat[dict[str, Any]]()
+                    .encode(
+                        {
+                            "ta_id": 3,
+                            "commit_timestamp": 4,
+                            "updates": {"x": 2},
+                            "deletes": [],
+                        },
+                        log.last_checksum,
+                    )
+                    .data
                 )
                 half: bytes = record_of_T2[: len(record_of_T2) // 2]
                 with open(path, "ab") as file:

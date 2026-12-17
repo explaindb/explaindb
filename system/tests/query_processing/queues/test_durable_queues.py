@@ -21,7 +21,8 @@
 # Test modules use self-documenting method/class names and module-level
 # fixtures, so pylint's naming and docstring checks are relaxed here.
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
-"""Tests for the DurableQueue: what survives a close and a crash, failed flushes, and the JSON lines format."""
+"""Tests for the DurableQueue: what survives a close and a crash, failed flushes, and the JSON lines format with its
+chain of checksums."""
 
 import errno
 import importlib.util
@@ -116,6 +117,26 @@ def _damage_byte(path: str, offset: int) -> None:
         file.write(damaged)
 
 
+def _make_lines(record_parts: Iterable[bytes], previous: int = 0) -> list[bytes]:
+    """Builds consecutive lines of a JSON lines file with checksums, without the format under test: every line names
+    the checksum of the line before it.
+
+    @param record_parts: for each line, the bytes of its record part
+    @param previous: the checksum that the first of these lines names
+    @return: the lines, each with its newline
+    """
+    lines: list[bytes] = []
+    record_part: bytes
+    for record_part in record_parts:
+        checksum: int = zlib.crc32(record_part, previous)
+        lines.append(
+            b'{"crc": %d, "prev": %d, "record": %b}\n'
+            % (checksum, previous, record_part)
+        )
+        previous = checksum
+    return lines
+
+
 class DurableQueueTestMixin(_MixinBase):
     """The tests of a DurableQueue that hold for every record format. A concrete test class combines this mix-in
     with unittest.TestCase and says in _make_format() which format it tests."""
@@ -189,7 +210,7 @@ class DurableQueueTestMixin(_MixinBase):
         @return: the entries of the records in the file, in file order
         """
         with open(path, "rb") as file:
-            return [entry for entry, _ in self._make_format().read(file)]
+            return [record.entry for record in self._make_format().read(file, 0)]
 
     def _create_file_with_four_records(self, path: str, crash: bool) -> int:
         """Creates a queue file with the entries 0..3 and ends its queue.
@@ -984,10 +1005,23 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         queue.close()
         return path
 
+    def _assert_opening_is_refused(
+        self, path: str, record_format: RecordFormat[Any] | None = None
+    ) -> None:
+        """Checks that opening a queue on a file raises QueueCorruptedError and changes no byte of the file.
+
+        @param path: the path of the file
+        @param record_format: the format of the queue; None means the format under test
+        """
+        content: bytes = _read_bytes(path)
+        with self.assertRaises(QueueCorruptedError):
+            self._open_queue(path, record_format=record_format)
+        self.assertEqual(_read_bytes(path), content)
+
     def test_file_has_one_json_line_per_entry(self) -> None:
-        """The file holds one line per flushed entry: a JSON object with the keys "crc" and "record", where
-        "record" is the entry itself and "crc" the CRC32 of the bytes of the record
-        part."""
+        """The file holds one line per flushed entry: a JSON object with the keys "crc", "prev" and "record", where
+        "record" is the entry itself, "prev" the "crc" of the line before, and "crc" the CRC32 of the bytes of the
+        record part, continued from "prev"."""
         path: str = self._make_path()
 
         # insert and flush three entries of different kinds:
@@ -999,28 +1033,30 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         lines: list[bytes] = _read_bytes(path).splitlines(keepends=True)
         self.assertEqual(len(lines), 3)
 
-        # every line is valid JSON with exactly the two keys, and the record is the entry as inserted:
+        # every line is valid JSON with exactly the three keys, and the record is the entry as inserted:
         parsed: list[dict[str, Any]] = [json.loads(line) for line in lines]
         self.assertEqual(
-            [list(line.keys()) for line in parsed], [["crc", "record"]] * 3
+            [list(line.keys()) for line in parsed], [["crc", "prev", "record"]] * 3
         )
         self.assertEqual(
             [line["record"] for line in parsed], [1, "zwölf", {"three": [3, None]}]
         )
 
         # the line of a string, byte by byte: the text is written as UTF-8, not escaped, and the checksum is
-        # computed over exactly the bytes after "record":
+        # computed over exactly the bytes after "record", continued from the checksum of the line before:
         record_part: bytes = '"zwölf"'.encode("utf-8")
+        previous: int = zlib.crc32(b"1")
         self.assertEqual(
             lines[1],
-            b'{"crc": %d, "record": %b}\n' % (zlib.crc32(record_part), record_part),
+            b'{"crc": %d, "prev": %d, "record": %b}\n'
+            % (zlib.crc32(record_part, previous), previous, record_part),
         )
 
     def test_queue_constructed_with_defaults_writes_json_lines_with_checksum(
         self,
     ) -> None:
-        """A queue constructed with a path only writes JSON lines with a "crc" key and has full_sync switched
-        on."""
+        """A queue constructed with a path only writes JSON lines with the keys "crc" and "prev" and has full_sync
+        switched on."""
         path: str = self._make_path()
 
         # construct the queue without format, memory limit and full_sync; on macOS its flush does a full sync:
@@ -1030,11 +1066,12 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         _insert_all(queue, [1, "two"])
         self.assertEqual(queue.flush(), 2)
 
-        # the lines, byte by byte:
+        # the lines, byte by byte; the second one names the checksum of the first one:
+        first: int = zlib.crc32(b"1")
         self.assertEqual(
             _read_bytes(path),
-            b'{"crc": %d, "record": 1}\n{"crc": %d, "record": "two"}\n'
-            % (zlib.crc32(b"1"), zlib.crc32(b'"two"')),
+            b'{"crc": %d, "prev": 0, "record": 1}\n{"crc": %d, "prev": %d, "record": "two"}\n'
+            % (first, zlib.crc32(b'"two"', first), first),
         )
 
     def test_commit_record_comes_back_as_equal_dictionary(self) -> None:
@@ -1052,8 +1089,9 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         )
         self.assertEqual(list(reopened), commits)
 
-    def test_file_without_checksum_has_no_crc_key(self) -> None:
-        """A queue whose format has checksum=False writes lines with the key "record" only."""
+    def test_file_without_checksum_has_neither_crc_nor_prev(self) -> None:
+        """A queue whose format has checksum=False writes lines with the key "record" only, without "crc" and
+        "prev"."""
         path: str = self._make_path()
 
         # insert and flush two entries without checksums:
@@ -1093,29 +1131,30 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         )
         self.assertEqual(list(mixed), [0, 1, 2])
 
-    def test_line_with_a_damaged_name_of_the_checksum_is_rejected(self) -> None:
-        """A line may hold nothing but "crc" and "record": a line whose "crc" key was damaged into another name
-        is invalid and does not count as a line without checksum."""
-        path: str = self._make_path()
+    def test_line_with_a_damaged_name_of_a_checksum_is_rejected(self) -> None:
+        """A line may hold nothing but "record" and, both together, "crc" and "prev": a line in which one of these
+        two keys was damaged into another name is invalid and does not count as a line without
+        checksum."""
+        name: bytes
+        damaged_name: bytes
+        for name, damaged_name in ((b'"crc"', b'"crb"'), (b'"prev"', b'"prew"')):
+            with self.subTest(damaged_name=damaged_name):
+                path: str = self._create_closed_file([0, 1, 2])
 
-        # write three lines and damage the name of the checksum in the middle one:
-        queue: DurableQueue[Any] = self._open_queue(path)
-        _insert_all(queue, [0, 1, 2])
-        queue.flush()
-        queue.close()
-        with open(path, "rb") as file:
-            lines: list[bytes] = file.readlines()
-        lines[1] = lines[1].replace(b'"crc"', b'"crb"')
-        with open(path, "wb") as file:
-            file.writelines(lines)
+                # damage the name in the middle one of the three lines:
+                lines: list[bytes] = _read_bytes(path).splitlines(keepends=True)
+                lines[1] = lines[1].replace(name, damaged_name)
+                _write_bytes(path, b"".join(lines))
 
-        # the file is refused, as the damaged line is followed by another one:
-        with self.assertRaises(QueueCorruptedError):
-            DurableQueue[Any](path, self._make_format(), full_sync=False)
+                # the file is refused, as the damaged line is followed by another one:
+                self._assert_opening_is_refused(path)
 
-    def test_line_changed_by_hand_is_rejected_until_its_crc_is_removed(self) -> None:
-        """A line whose record was changed while its "crc" was kept is rejected, also by a format that writes no
-        checksums; the same line without the "crc" field is accepted."""
+    def test_line_changed_by_hand_is_rejected_until_crc_and_prev_are_removed(
+        self,
+    ) -> None:
+        """A line whose record was changed while its "crc" and "prev" were kept is rejected, also by a format that
+        writes no checksums; the same line without these two fields is accepted, and the line after it needs no
+        change."""
         path: str = self._create_closed_file(["apple", "banana", "cherry"])
 
         # change the record of the middle line and keep its checksum:
@@ -1131,7 +1170,8 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
                 with self.assertRaises(QueueCorruptedError):
                     self._open_queue(path, record_format=JsonLinesFormat[Any](checksum))
 
-        # remove the "crc" field of the changed line:
+        # remove the fields "crc" and "prev" of the changed line; the line after it still names the checksum that
+        # the line had before the change:
         lines[1] = b'{"record": "BANANA"}\n'
         _write_bytes(path, b"".join(lines))
 
@@ -1204,13 +1244,14 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
 
     def test_complete_last_line_that_is_no_record_counts_as_torn_tail(self) -> None:
         """After a crash, a last line that ends with a newline but is no valid record is cut off like an
-        incomplete one: valid JSON that is no object with "record", and a record whose
-        checksum does not fit."""
+        incomplete one: valid JSON that is no object with "record", a record with "crc" but without "prev", and a
+        record whose checksum does not fit."""
         tails: list[bytes] = [
             b"[1, 2]\n",
             b"null\n",
             b'{"crc": 1}\n',
-            b'{"crc": 1, "record": 5}\n',
+            b'{"crc": %d, "record": 5}\n' % zlib.crc32(b"5"),
+            b'{"crc": 1, "prev": 0, "record": 5}\n',
         ]
         tail: bytes
         for tail in tails:
@@ -1248,6 +1289,163 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
                 with self.assertRaises(QueueCorruptedError):
                     self._open_queue(path)
                 self.assertEqual(_read_bytes(path), content)
+
+    def test_every_line_names_the_checksum_of_the_line_before(self) -> None:
+        """The first line of a file names 0 and every further line the "crc" of the line before it, also across
+        flushes and after the queue was closed and opened again."""
+        path: str = self._make_path()
+
+        # with room for two entries, inserting the third one flushes the first two; then flush it as well:
+        queue: DurableQueue[Any] = self._open_queue(path, memory_limit=2)
+        _insert_all(queue, ["apple", "banana", "cherry"])
+        queue.flush()
+        queue.close()
+
+        # open the file again and append two more entries:
+        reopened: DurableQueue[Any] = self._open_queue(path)
+        _insert_all(reopened, [4, 5])
+        reopened.flush()
+
+        # all five lines form one chain that starts with 0:
+        self.assertEqual(
+            _read_bytes(path),
+            b"".join(_make_lines([b'"apple"', b'"banana"', b'"cherry"', b"4", b"5"])),
+        )
+
+    def test_refused_entry_leaves_no_gap_in_the_chain(self) -> None:
+        """If the format refuses an entry between two others, the line of the second one names the checksum of the
+        first one, and the file opens again."""
+        path: str = self._make_path()
+
+        # insert an entry that is refused between two that are not:
+        queue: DurableQueue[Any] = self._open_queue(path)
+        queue.insert(0)
+        with self.assertRaises(ValueError):
+            queue.insert(self._make_refused_entry())
+        queue.insert(1)
+        queue.flush()
+        queue.close()
+
+        # the two lines follow each other as if there had been no third entry:
+        self.assertEqual(_read_bytes(path), b"".join(_make_lines([b"0", b"1"])))
+        self.assertEqual(list(self._open_queue(path)), [0, 1])
+
+    def test_file_with_missing_moved_or_foreign_lines_is_refused(self) -> None:
+        """A file whose lines are all valid by themselves, but of which one is missing, moved, repeated or from
+        another file, raises QueueCorruptedError at opening and stays unchanged, also if the reading format writes
+        no checksums. Only lines missing at the end go unnoticed."""
+        path: str = self._create_closed_file(["apple", "banana", "cherry", "date"])
+        first, second, third, fourth = _read_bytes(path).splitlines(keepends=True)
+
+        # take the second line of another file:
+        other_path: str = self._create_closed_file(["x", "y", "z"])
+        foreign: bytes = _read_bytes(other_path).splitlines(keepends=True)[1]
+
+        # put the lines, each as it was written, together in a wrong way:
+        broken_files: dict[str, list[bytes]] = {
+            "first line missing": [second, third, fourth],
+            "line in the middle missing": [first, third, fourth],
+            "two lines swapped": [first, third, second, fourth],
+            "line repeated": [first, second, second, third, fourth],
+            "line of another file": [first, foreign, second, third, fourth],
+        }
+        description: str
+        lines: list[bytes]
+        checksum: bool
+        for description, lines in broken_files.items():
+            for checksum in (True, False):
+                with self.subTest(description, checksum=checksum):
+                    _write_bytes(path, b"".join(lines))
+                    self._assert_opening_is_refused(
+                        path, JsonLinesFormat[Any](checksum)
+                    )
+
+        # the limit of the chain, the file without its last line is a valid file:
+        _write_bytes(path, first + second + third)
+        self.assertEqual(list(self._open_queue(path)), ["apple", "banana", "cherry"])
+
+    def test_last_line_that_breaks_the_chain_is_no_torn_tail(self) -> None:
+        """After a crash, a last line that is valid by itself but does not name the checksum of the line before it
+        raises QueueCorruptedError and is not cut off. A last line whose "prev" was changed, so that its own
+        checksum does not fit, is cut off as a torn tail."""
+        path: str = self._make_path()
+        self._create_file_with_four_records(path, crash=True)
+        four_lines: bytes = _read_bytes(path)
+
+        # append a line whose own checksum fits, but which names 0 like the first line of a file:
+        _write_bytes(path, four_lines + _make_lines([b"4"], previous=0)[0])
+        self._assert_opening_is_refused(path)
+
+        # append the line that does follow the four lines instead, and change its "prev" to 0:
+        last_checksum: int = json.loads(four_lines.splitlines()[-1])["crc"]
+        following: bytes = _make_lines([b"4"], previous=last_checksum)[0]
+        torn: bytes = following.replace(b'"prev": %d' % last_checksum, b'"prev": 0')
+        _write_bytes(path, four_lines + torn)
+
+        # this line is invalid by itself, so the queue cuts it off and keeps the four lines:
+        reopened: DurableQueue[Any] = self._open_queue(path)
+        self.assertEqual(reopened.discarded_bytes, len(torn))
+        self.assertEqual(_read_bytes(path), four_lines)
+
+    def test_chain_starts_again_behind_a_line_without_checksum(self) -> None:
+        """A queue that writes checksums, opened on a file whose last line has none, names 0 in its next line, not
+        the checksum of an earlier line; the chain goes on from there."""
+        # the file starts with a line with a checksum, followed by one without:
+        path: str = self._create_closed_file([0])
+        without: DurableQueue[Any] = self._open_queue(
+            path, record_format=JsonLinesFormat[Any](checksum=False)
+        )
+        without.insert(1)
+        without.flush()
+        without.close()
+
+        # append two entries with checksums:
+        with_checksum: DurableQueue[Any] = self._open_queue(path)
+        _insert_all(with_checksum, [2, 3])
+        with_checksum.flush()
+        with_checksum.close()
+
+        # the line of 2 names 0 and the line of 3 the checksum of the line of 2:
+        self.assertEqual(
+            _read_bytes(path),
+            b"".join(_make_lines([b"0"]))
+            + b'{"record": 1}\n'
+            + b"".join(_make_lines([b"2", b"3"])),
+        )
+        self.assertEqual(list(self._open_queue(path)), [0, 1, 2, 3])
+
+    def test_crc_and_prev_are_valid_only_together_and_in_range(self) -> None:
+        """A middle line with only one of "crc" and "prev", or with a "prev" larger than the largest CRC32 value
+        2^32 - 1, is refused, also behind a line without checksum, where any other "prev" is
+        accepted."""
+        path: str = self._make_path()
+        start: bytes = b'{"record": 0}\n'
+
+        # behind the line without checksum, the largest CRC32 value is accepted as "prev":
+        largest: list[bytes] = _make_lines([b"1", b"2"], previous=2**32 - 1)
+        _write_bytes(path, start + b"".join(largest))
+        queue: DurableQueue[Any] = self._open_queue(path)
+        self.assertEqual(list(queue), [0, 1, 2])
+        queue.close()
+
+        # zlib.crc32 takes its start value modulo 2^32, so the "crc" computed from 0 also fits a "prev" of 2^32:
+        checksum: int = zlib.crc32(b"1")
+        self.assertEqual(zlib.crc32(b"1", 2**32), checksum)
+
+        # the last line names the checksum of the middle one, so that only the middle line itself is wrong:
+        last: bytes = _make_lines([b"2"], previous=checksum)[0]
+        middle_lines: dict[str, bytes] = {
+            '"crc" without "prev"': b'{"crc": %d, "record": 1}\n' % checksum,
+            '"prev" without "crc"': b'{"prev": 0, "record": 1}\n',
+            '"prev" too large': b'{"crc": %d, "prev": %d, "record": 1}\n'
+            % (checksum, 2**32),
+        }
+        description: str
+        middle: bytes
+        for description, middle in middle_lines.items():
+            with self.subTest(description):
+                _write_bytes(path, start + middle + last)
+                self._assert_opening_is_refused(path)
 
 
 if __name__ == "__main__":

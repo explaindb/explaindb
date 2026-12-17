@@ -24,8 +24,9 @@ page describes what is written, when, why in this form, and how the store is rec
 - **Design records:** [`docs/changes/durable-queue/DECISION.md`](../../changes/durable-queue/DECISION.md),
   [`docs/changes/mvcc-commit-log/DECISION.md`](../../changes/mvcc-commit-log/DECISION.md),
   [`docs/changes/initial-load-log-record/DECISION.md`](../../changes/initial-load-log-record/DECISION.md),
-  [`docs/changes/recovery/DECISION.md`](../../changes/recovery/DECISION.md) and
-  [`docs/changes/group-commit/DECISION.md`](../../changes/group-commit/DECISION.md).
+  [`docs/changes/recovery/DECISION.md`](../../changes/recovery/DECISION.md),
+  [`docs/changes/group-commit/DECISION.md`](../../changes/group-commit/DECISION.md) and
+  [`docs/changes/log-record-chain/DECISION.md`](../../changes/log-record-chain/DECISION.md).
 - **Notebook:** none yet.
 
 ## The ground rule: nothing uncommitted reaches the disk
@@ -90,11 +91,11 @@ store, as a failed commit does (see below); an empty bulk load writes no record.
 ## The log file
 
 The log is a queue: entries are appended at the end and read from the start. Each record is one line of JSON,
-wrapped with a checksum (cyclic redundancy check, CRC) of the record:
+wrapped with its checksum (`crc`, for cyclic redundancy check) and the checksum of the line before (`prev`):
 
 ```
-{"crc": 4181998041, "record": {"ta_id": 1, "commit_timestamp": 2, "updates": {"a": 1, "b": 2}, "deletes": []}}
-{"crc": 3202997023, "record": {"ta_id": 3, "commit_timestamp": 4, "updates": {"a": 10}, "deletes": ["b"]}}
+{"crc": 4181998041, "prev": 0, "record": {"ta_id": 1, "commit_timestamp": 2, "updates": {"a": 1, "b": 2}, "deletes": []}}
+{"crc": 2461952227, "prev": 4181998041, "record": {"ta_id": 3, "commit_timestamp": 4, "updates": {"a": 10}, "deletes": ["b"]}}
 ```
 
 A crash while a record is being written leaves an incomplete last line. When the file is opened again, the
@@ -112,6 +113,24 @@ Appending is not enough: the operating system first keeps written data in its ow
 forces it to disk with the system call `fsync`. On macOS, `fsync` leaves the data in the write cache of the drive,
 so the queue there uses the stronger and slower `F_FULLFSYNC` by default; the parameter `full_sync` of
 `DurableQueue` switches back to `fsync`.
+
+### A chain of records
+
+The checksum of a line is computed over its record **and** `prev`, so it depends on all lines before it. Git does the
+same: a commit contains the hash of its parent. This matters because every line can be valid by itself while the file
+as a whole is wrong. Suppose the line of transaction 3 above is lost and a later line is still there: replaying the
+log would silently bring `b` back, although its delete was committed. With the chain, the later line names a
+predecessor that is not there.
+
+When the file is opened, the queue checks that every line names the checksum of the line before, and 0 in the first
+line. If a line is missing, moved, repeated or comes from another log, opening fails and the file stays as it is, even
+after a crash: an interrupted write leaves half a line, never a complete line with the wrong predecessor.
+
+The chain has two limits:
+
+- Lines missing at the **end** are not noticed, as no later line names them. Git has the branch pointer for this,
+  which names the newest commit; the log has nothing like it.
+- It guards against accidents, not against intent: whoever changes the log on purpose can compute all checksums again.
 
 ## Using it
 
@@ -139,7 +158,7 @@ for record in log:
 log.close()
 ```
 
-This prints the two records shown above, without the checksums. Run the snippet a second time and the store first
+This prints the two records shown above, without `crc` and `prev`. Run the snippet a second time and the store first
 recovers from the file (see [Recovery](#recovery)): it starts with `a` = 10 and `b` deleted, and its counter goes on
 after the timestamps in the file. The two transactions then get the ids 5 and 7 and the commit timestamps 6 and 8,
 and the snippet prints four records, the two from before and two new ones; remove the file to start anew. Without a
@@ -213,8 +232,9 @@ log = DurableQueue("data/log/log-000001.jsonl")   # cuts off a torn tail left by
 store = TransactionalKeyValueStore(log=log)        # replays the records of the file
 ```
 
-The new queue matters: opening the file cuts off a torn tail (see [The log file](#the-log-file)), and a queue still in
-use would also return records it has not forced to disk yet. The store does not check this.
+The new queue matters: opening the file cuts off a torn tail (see [The log file](#the-log-file)) and checks
+[the chain of records](#a-chain-of-records), so that a log with a missing record is never replayed; and a queue still
+in use would also return records it has not forced to disk yet. The store does not check this.
 
 ## What this buys, and what it costs
 
