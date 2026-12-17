@@ -28,12 +28,17 @@ positions of the rows still alive.
 shows this idea in plain Python with `VectorizedScan`, `VectorizedFilter`, `VectorizedCollect` and `VectorizedCount`.
 Its hash join `VectorizedSHJ` works like `SHJ`: it builds a hash table from the alive rows of its left input, probes
 it with each batch of its right input and pushes the joined rows in batches of at most `batch_size` rows.
+[Vectorized Execution](<Vectorized Execution.md>) explains batches in detail, including the scan and filter on numpy
+columns.
 
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
   (`Relation`, `Scan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Sort`, `GroupBy`, `Print`, `Collect`, `Count`) and
-  [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py).
+  [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized
+  operators are in
+  [`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py) and
+  [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py).
 - **Interfaces:**
   [`system/interfaces/query_processing/operators.py`](../../../system/interfaces/query_processing/operators.py),
   [`system/interfaces/query_processing/query_processing.py`](../../../system/interfaces/query_processing/query_processing.py).

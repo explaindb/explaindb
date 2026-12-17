@@ -7,6 +7,8 @@ the execution engine, and a set of classic execution techniques for specific que
   flow through it (this engine *pushes* tuples from the leaves up).
 - [**Code Generation**](<Code Generation.md>) — compiling a plan into straight-line code instead of
   interpreting an operator tree.
+- [**Vectorized Execution**](<Vectorized Execution.md>) — pushing batches of rows, stored column by column,
+  instead of single tuples; scan and filter on numpy columns.
 - [**Shared Scan**](<Shared Scan.md>) — letting many concurrent queries share one pass over the data.
 - [**External Sorting & Queues**](<External Sorting & Queues.md>) — sorting data far larger than memory,
   built on external (spill-to-disk) queues.

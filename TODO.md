@@ -52,6 +52,15 @@ the pipenv caching limitation no longer applies because uv installs into the pro
   and a data format Rust can read (not pickle). In CI, the job `py_test` has no `rustc` and `rust_test` has no Python,
   so the tests would need either Rust in the Python image, a nightly job with both, or to be skipped when `rustc` is
   missing. Keep this separate from `generated/rust/`, which is a port of the Python classes.
+- **Notebook on vectorized execution.** Time the query of `CodeGen.ipynb` interpreted, vectorized (pure Python and
+  numpy) and compiled, add a series over batch sizes from 1 to 4096, link the notebook from
+  `docs/tutorial/03 Query Processing/Vectorized Execution.md` and add it to the notebook table of the README. Time the
+  scan's conversion from rows to columns on its own, or store relations column by column, so that it does not
+  dominate the comparison.
+- **The type checker should catch a plan that mixes up numpy and Python batches.** `VectorizedOperator` is generic
+  in the kind of batch it receives, but the constructors accept any child, so pyright accepts e.g.
+  `ToPython(VectorizedScan(...))` or `VectorizedFilter(NumpyScan(...), ...)`, which fail only at run time. Give each
+  operator a second type parameter for the kind of batch it pushes and type the `child` parameters with it.
 
 ## Follow-ups waiting for other changes
 
@@ -59,14 +68,3 @@ the pipenv caching limitation no longer applies because uv installs into the pro
   `KeyError`): once #53 is merged, revisit the error verdict of `run_to` in `system/playground/mvcc_playground.py`
   and its test, and the serial-replay oracle and schedule spaces of the serializability test, which replay a delete
   of an absent object as a no-op.
-- **Notebook and tutorial page on vectorized execution**, once the vectorized operators (branch
-  `feat/vectorized-operators` and its follow-ups) are merged: time the query of `CodeGen.ipynb`
-  interpreted, vectorized and compiled, add a series over batch sizes from 1 to 4096, write the tutorial page
-  `docs/tutorial/03 Query Processing/Vectorized Execution.md` with its entry in the index, and add the notebook to
-  the notebook table of the README. Time the scan's conversion from rows to columns on its own, or store relations
-  column by column, so that it does not dominate the comparison.
-- **The type checker should catch a plan that mixes up numpy and Python batches**, once the numpy operators (branch
-  `feat/vectorized-numpy`) are merged. `VectorizedOperator` is generic in the kind of batch it receives, but the
-  constructors accept any child, so pyright accepts e.g. `ToPython(VectorizedScan(...))` or
-  `VectorizedFilter(NumpyScan(...), ...)`, which fail only at run time. Give each operator a second type parameter
-  for the kind of batch it pushes and type the `child` parameters with it.

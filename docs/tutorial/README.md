@@ -49,6 +49,7 @@ How a query actually runs, operator by operator.
 
 - [Operators & the Push Model](<03 Query Processing/Operators & the Push Model.md>)
 - [Code Generation](<03 Query Processing/Code Generation.md>)
+- [Vectorized Execution](<03 Query Processing/Vectorized Execution.md>)
 - [Shared Scan](<03 Query Processing/Shared Scan.md>)
 - [External Sorting & Queues](<03 Query Processing/External Sorting & Queues.md>)
 - [Top-k & Online Aggregation](<03 Query Processing/Top-k & Online Aggregation.md>)

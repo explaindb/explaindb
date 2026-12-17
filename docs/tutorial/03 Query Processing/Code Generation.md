@@ -19,7 +19,9 @@ modern compiling query engines (the "produce/consume" model).
   [`system/query_processing/operators.py`](../../../system/query_processing/operators.py).
 - **Tests:**
   [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py) —
-  a differential test that asserts the interpreted and the compiled query return the same result.
+  a differential test that asserts the interpreted and the compiled query return the same result;
+  [`system/tests/query_processing/test_execution_modes.py`](../../../system/tests/query_processing/test_execution_modes.py)
+  runs random plans interpreted, compiled and vectorized and checks that all of them return the same rows.
 
 ## The idea in one picture
 
@@ -35,6 +37,26 @@ A blocking operator ends one loop nest and starts the next. A sort emits a loop 
 buffer, then sorts the buffer, then a new loop over the buffer that holds the code of the operators above it.
 Every variable an operator owns in the generated code gets a number of its own (`ht_1`, `buffer_2`, …), so a
 join over a join or a sort over a sort does not overwrite the variables of the other.
+
+A grouping blocks, too. Its generated code keeps one dict per group in `groups_1`, under the values of the grouping
+attributes, and names every intermediate value of an aggregate, so that the code reads like the aggregate it
+computes. For `GroupBy(Scan("books.pkl"), ["author"], [count(*) AS n, avg(price) AS avg_price])`:
+
+```python
+groups_1 = dict()
+with open('books.pkl', 'rb') as f:
+    for tup in pickle.load(f):
+        group_1 = groups_1.setdefault((tup['author'], ), {'n_count': 0, 'avg_price_value': None, 'avg_price_count': 0})
+        group_1['n_count'] += 1
+        if tup['price'] is not None:
+            group_1['avg_price_count'] += 1
+            group_1['avg_price_value'] = tup['price'] if group_1['avg_price_count'] == 1 else group_1['avg_price_value'] + tup['price']
+for key_1, group_1 in groups_1.items():
+    tup = {'author': key_1[0], 'n': group_1['n_count'], 'avg_price': group_1['avg_price_value'] / group_1['avg_price_count'] if group_1['avg_price_count'] else None}
+```
+
+`count(*)` counts every tuple, the other aggregates skip `None`, as in SQL; the second loop pushes one tuple per
+group to the operators above.
 
 ## Try it
 
