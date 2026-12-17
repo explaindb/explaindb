@@ -33,6 +33,12 @@ from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
 from system.query_processing.operators import SHJ, Collect, Filter, Scan
+from system.query_processing.vectorized_operators import (
+    VectorizedCollect,
+    VectorizedFilter,
+    VectorizedOperator,
+    VectorizedScan,
+)
 
 
 @dataclass(frozen=True)
@@ -48,12 +54,15 @@ class ScanDesc:
 
 @dataclass(frozen=True)
 class FilterDesc:
-    """A filter over ``child`` that keeps the tuples for which ``attribute op constant`` holds, e.g. ``price < 3.5``."""
+    """A filter over ``child`` that keeps the tuples for which ``attribute op constant`` holds, e.g. ``price < 3.5``.
+
+    A str constant only works in the interpreted and the vectorized mode; the compiled filter cannot handle it.
+    """
 
     child: "PlanDesc"
     attribute: str
     op: str
-    constant: int | float
+    constant: int | float | str
 
 
 @dataclass(frozen=True)
@@ -159,6 +168,65 @@ def run_compiled(desc: PlanDesc, folder: str) -> list[Row]:
     :return: The rows that the plan returns, in the order it returns them.
     """
     return run_code(Collect(build_operator(desc, folder)).compile())
+
+
+def contains_join(desc: PlanDesc) -> bool:
+    """Tell whether the plan ``desc`` contains a join anywhere.
+
+    :param desc: The plan to inspect.
+    :return: ``True`` if ``desc`` or one of its inputs is a join.
+    """
+    match desc:
+        case ScanDesc():
+            return False
+        case FilterDesc(child):
+            return contains_join(child)
+        case JoinDesc():
+            return True
+
+
+def build_vectorized(
+    desc: PlanDesc, folder: str, batch_size: int
+) -> VectorizedOperator:
+    """Build the vectorized operators described by ``desc``, without a sink at the root.
+
+    Vectorized joins do not exist yet (they follow with ``vectorized-join``), so ``desc`` must not contain a join.
+
+    :param desc: The plan to build.
+    :param folder: The folder that holds the stored relations.
+    :param batch_size: The maximum number of rows per batch of every scan.
+    :return: The root operator of the built plan.
+    :raises NotImplementedError: If ``desc`` contains a join.
+    """
+    match desc:
+        case ScanDesc(relation, num_tuples):
+            # a scan without a bound reads all tuples, which the operator expresses as infinity:
+            bound: int | float = math.inf if num_tuples is None else num_tuples
+            return VectorizedScan(
+                os.path.join(folder, f"{relation}.pkl"), bound, batch_size
+            )
+        case FilterDesc(child, attribute, op, constant):
+            return VectorizedFilter(
+                build_vectorized(child, folder, batch_size), attribute, op, constant
+            )
+        case JoinDesc():
+            raise NotImplementedError("vectorized joins follow with vectorized-join")
+
+
+def run_vectorized(desc: PlanDesc, folder: str, batch_size: int) -> list[Row]:
+    """Build the plan ``desc`` with vectorized operators and run it, one batch of up to ``batch_size`` rows at a time.
+
+    :param desc: The plan to run; it must not contain a join yet.
+    :param folder: The folder that holds the stored relations.
+    :param batch_size: The maximum number of rows per batch.
+    :return: The rows that the plan returns, in the order it returns them.
+    """
+    plan: VectorizedCollect = VectorizedCollect(
+        build_vectorized(desc, folder, batch_size)
+    )
+    plan.interpret_open()
+    plan.interpret_close()
+    return plan.result
 
 
 def typed_rows(rows: list[Row]) -> list[tuple[tuple[str, Any], ...]]:

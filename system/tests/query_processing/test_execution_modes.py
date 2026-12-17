@@ -21,9 +21,10 @@
 # Test modules use self-documenting method/class names, so pylint's naming and
 # docstring checks are relaxed here.
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
-"""Tests that the interpreted and the compiled execution of a plan return exactly the same rows."""
+"""Tests that the interpreted, the compiled and the vectorized execution of a plan return exactly the same rows."""
 
 import keyword
+import os
 import random
 import string
 import tempfile
@@ -31,7 +32,7 @@ import unittest
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from system.query_processing.operators import Collect
+from system.query_processing.operators import Collect, Filter, Scan
 from system.tests.query_processing.plan_descriptions import (
     FilterDesc,
     JoinDesc,
@@ -40,10 +41,12 @@ from system.tests.query_processing.plan_descriptions import (
     Row,
     ScanDesc,
     build_operator,
+    contains_join,
     interpret,
     run_code,
     run_compiled,
     run_interpreted,
+    run_vectorized,
     store_relations,
     typed_rows,
 )
@@ -57,8 +60,39 @@ FILTER_OPS: tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
 # an execution mode: runs a plan over the relations stored in a folder and returns its rows:
 type Mode = Callable[[PlanDesc, str], list[Row]]
 
+
+def vectorized_mode(batch_size: int) -> Mode:
+    """Return the vectorized execution mode with batches of up to ``batch_size`` rows.
+
+    :param batch_size: The maximum number of rows per batch.
+    :return: The mode.
+    """
+
+    def run(desc: PlanDesc, folder: str) -> list[Row]:
+        """Run ``desc`` vectorized with the batch size of the enclosing mode."""
+        return run_vectorized(desc, folder, batch_size)
+
+    return run
+
+
+# the batch sizes of the vectorized modes: one row per batch, batches that end inside the data, and one batch
+# larger than every input of the tests:
+VECTORIZED_BATCH_SIZES: tuple[int, ...] = (1, 7, 1024)
+
 # the execution modes compared with each other; the first one is the reference:
-MODES: dict[str, Mode] = {"interpreted": run_interpreted, "compiled": run_compiled}
+MODES: dict[str, Mode] = {
+    "interpreted": run_interpreted,
+    "compiled": run_compiled,
+} | {
+    f"vectorized, batch size {size}": vectorized_mode(size)
+    for size in VECTORIZED_BATCH_SIZES
+}
+
+# the modes that cannot run a join yet and skip every plan that contains one; vectorized joins follow with
+# vectorized-join:
+MODES_WITHOUT_JOINS: frozenset[str] = frozenset(
+    f"vectorized, batch size {size}" for size in VECTORIZED_BATCH_SIZES
+)
 
 
 class RandomData:
@@ -204,6 +238,8 @@ class ExecutionModesAgreeTest(unittest.TestCase):
     def assert_modes_agree(self, desc: PlanDesc, relations: Relations) -> list[Row]:
         """Assert that every execution mode returns the same rows as the first, with the same types and order.
 
+        A mode of :data:`MODES_WITHOUT_JOINS` is skipped if ``desc`` contains a join.
+
         :param desc: The plan to run.
         :param relations: The tuples of each relation the plan scans.
         :return: The rows of the first mode, so that a test can check that its case is not trivial.
@@ -211,7 +247,9 @@ class ExecutionModesAgreeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store_relations(relations, folder)
             results: dict[str, list[Row]] = {
-                name: run(desc, folder) for name, run in MODES.items()
+                name: run(desc, folder)
+                for name, run in MODES.items()
+                if not (name in MODES_WITHOUT_JOINS and contains_join(desc))
             }
         reference_name, *other_names = list(results)
         for name in other_names:
@@ -348,6 +386,99 @@ class ExecutionModesAgreeTest(unittest.TestCase):
                 # every value is at least -50, so none is below -51:
                 desc: FilterDesc = FilterDesc(ScanDesc("r"), number, "<", -51)
                 self.assertEqual(self.assert_modes_agree(desc, relations), [])
+
+    def test_vectorized_batch_sizes(self) -> None:
+        """A scan, a bounded scan and a filter return the rows of the interpreter for every batch size from 1 to 11.
+
+        With 10 tuples, these batch sizes cut the data into batches that end inside it, exactly at its end and
+        beyond it; the bound 6 ends inside a batch for most of them.
+        """
+        # ten tuples with a number column and a payload column:
+        data: RandomData = RandomData(0)
+        number: str = data.name()
+        relations: Relations = {
+            "r": data.relation([], [number], [data.name()], size=10)
+        }
+        descs: dict[str, PlanDesc] = {
+            "scan": ScanDesc("r"),
+            "bounded scan": ScanDesc("r", 6),
+            "filter": FilterDesc(ScanDesc("r"), number, ">=", 0),
+        }
+
+        with tempfile.TemporaryDirectory() as folder:
+            store_relations(relations, folder)
+            for case, desc in descs.items():
+                # the interpreter gives the reference rows; none of the cases is empty, so the comparison
+                # is not trivial:
+                expected: list[Row] = run_interpreted(desc, folder)
+                self.assertGreater(len(expected), 0)
+
+                # every batch size returns exactly these rows:
+                for batch_size in range(1, 12):
+                    with self.subTest(case=case, batch_size=batch_size):
+                        self.assertEqual(
+                            typed_rows(run_vectorized(desc, folder, batch_size)),
+                            typed_rows(expected),
+                        )
+
+    def test_strings_and_null_interpreted_and_vectorized(self) -> None:
+        """Filters on string columns and on columns with ``None`` return the same rows interpreted and vectorized.
+
+        The vectorized filter drops ``None`` for every comparison, as ``NULL`` in SQL; the tuple filter does not (it
+        keeps ``None`` for ``!=`` and crashes for ``<``), so the interpreter runs the guarded predicate
+        ``a is not None and a op c``. The compiled filter cannot handle strings and ``None``, so it is left out.
+        """
+        row_counts: list[int] = []
+        for seed in SEEDS:
+            # a string column and a number column, both ``None`` in about every fourth tuple:
+            data: RandomData = RandomData(seed)
+            word, number = data.name(), data.name()
+            tuples: list[dict[str, Any]] = [
+                {
+                    word: (
+                        None
+                        if data.rng.random() < 0.25
+                        else "".join(data.rng.choices("abc", k=2))
+                    ),
+                    number: None if data.rng.random() < 0.25 else data.number(),
+                }
+                for _ in range(20)
+            ]
+            constants: dict[str, int | float | str] = {
+                word: "".join(data.rng.choices("abc", k=2)),
+                number: data.number(),
+            }
+
+            with tempfile.TemporaryDirectory() as folder:
+                store_relations({"r": tuples}, folder)
+                for attr, constant in constants.items():
+                    for op in FILTER_OPS:
+                        # the interpreter skips None by the guard in its predicate:
+                        guarded: str = (
+                            f"{attr} is not None and {attr} {op} {constant!r}"
+                        )
+                        expected: list[Row] = interpret(
+                            Collect(
+                                Filter(Scan(os.path.join(folder, "r.pkl")), guarded)
+                            )
+                        )
+                        row_counts.append(len(expected))
+
+                        # the vectorized filter returns exactly these rows for every batch size:
+                        desc: FilterDesc = FilterDesc(ScanDesc("r"), attr, op, constant)
+                        for batch_size in VECTORIZED_BATCH_SIZES:
+                            with self.subTest(
+                                seed=seed, attr=attr, op=op, batch_size=batch_size
+                            ):
+                                self.assertEqual(
+                                    typed_rows(
+                                        run_vectorized(desc, folder, batch_size)
+                                    ),
+                                    typed_rows(expected),
+                                )
+
+        # most runs return rows, so that the comparison is not trivial:
+        self.assert_most_runs_give_rows(row_counts)
 
     def test_join(self) -> None:
         """A join of two relations returns the same rows in every mode."""

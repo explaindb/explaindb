@@ -20,6 +20,13 @@ pushes them on; a grouping (`GroupBy`) keeps the aggregates of every group in a 
 group at the end; the build side of a join must be complete before the first probe. Such an operator splits the
 plan into **pipelines**: one runs up to the blocking operator, a new one starts from it.
 
+**Vectorized execution.** Engines such as DuckDB push a whole *batch* of rows per call instead of a single
+tuple, so that the cost of a call is paid once per batch. A batch stores its rows column by column, one list per
+column; a filter does not copy the rows that pass, it pushes the same columns with a *selection vector*, the
+positions of the rows still alive.
+[`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py)
+shows this idea in plain Python with `VectorizedScan`, `VectorizedFilter`, `VectorizedCollect` and `VectorizedCount`.
+
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)

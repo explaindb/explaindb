@@ -63,7 +63,8 @@ the pipenv caching limitation no longer applies because uv installs into the pro
   `feat/vectorized-operators` and its follow-ups) are merged: time the query of `CodeGen.ipynb`
   interpreted, vectorized and compiled, add a series over batch sizes from 1 to 4096, write the tutorial page
   `docs/tutorial/03 Query Processing/Vectorized Execution.md` with its entry in the index, and add the notebook to
-  the notebook table of the README.
+  the notebook table of the README. Time the scan's conversion from rows to columns on its own, or store relations
+  column by column, so that it does not dominate the comparison.
 - **The type checker should catch a plan that mixes up numpy and Python batches**, once the numpy operators (branch
   `feat/vectorized-numpy`) are merged. `VectorizedOperator` is generic in the kind of batch it receives, but the
   constructors accept any child, so pyright accepts e.g. `ToPython(VectorizedScan(...))` or

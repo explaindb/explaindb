@@ -1,0 +1,492 @@
+#
+#    This is ExplainDB, educational database systems materials.
+#
+#    Copyright (C) 2026 Prof. Dr. Jens Dittrich, Saarland University
+#
+#    This program is free software: you can redistribute it and/or modify
+#    it under the terms of the GNU Affero General Public License as
+#    published by the Free Software Foundation, either version 3 of the
+#    License, or (at your option) any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU Affero General Public License for more details.
+#
+#    You should have received a copy of the GNU Affero General Public License
+#    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+#
+
+"""Vectorized query-processing operators in pure Python: they push batches of rows, stored column by column.
+
+The tuple-at-a-time operators of :mod:`system.query_processing.operators` push one tuple per call of
+``interpret_next``. The operators of this module push a whole *batch* of rows per call, as engines such as DuckDB
+do, so that the cost of a call is paid once per batch instead of once per row. A batch (:class:`PythonBatch`)
+stores its rows *column by column*: one Python list per column, where position ``i`` of every list belongs to row
+``i``. A filter does not copy the rows that qualify; it pushes the same columns together with a *selection
+vector*, the list of the positions of the rows that are still alive. The operators form a class hierarchy of
+their own, rooted at :class:`VectorizedOperator`, so that the two models stay apart in the code.
+"""
+
+import math
+import operator
+import os
+import pickle
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+# a result row: one value per column, in the order of the columns:
+type Row = tuple[Any, ...]
+
+# the comparisons a vectorized filter can apply, by their Python operator; no `eval` is needed:
+_COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "==": operator.eq,
+    "!=": operator.ne,
+}
+
+
+@dataclass(frozen=True)
+class PythonBatch:
+    """A batch of rows, stored column by column in Python lists.
+
+    ``columns`` maps every column name to the list of its values; all lists have the length ``length``, and position
+    ``i`` of every list belongs to row ``i`` of the batch. ``length`` is the number of rows stored in the batch; it
+    is kept on its own, so that rows without any column (tuples ``{}``) are counted, too. ``sel`` is the selection
+    vector: the positions of the rows that are still alive, in ascending order and relative to this batch. ``None``
+    means that all rows are alive.
+
+    An operator never changes a batch it receives; a filter, for example, pushes a new batch that shares the column
+    lists and carries a new selection vector.
+    """
+
+    columns: dict[str, list[Any]]
+    length: int
+    sel: list[int] | None = None
+
+    def num_rows(self) -> int:
+        """Return the number of rows stored in the batch, alive or not.
+
+        :return: ``length``.
+        """
+        return self.length
+
+    def selected(self) -> Iterable[int]:
+        """Return the positions of the rows that are alive.
+
+        :return: ``sel``, or all positions of the batch if ``sel`` is ``None``.
+        """
+        return range(self.num_rows()) if self.sel is None else self.sel
+
+    def num_selected(self) -> int:
+        """Return the number of rows that are alive.
+
+        :return: The length of ``sel``, or the number of rows if ``sel`` is ``None``.
+        """
+        return self.num_rows() if self.sel is None else len(self.sel)
+
+
+def _check_batch_size(batch_size: int) -> None:
+    """Check that a batch size is an int of at least 1.
+
+    :param batch_size: The maximum number of rows per batch.
+    :raises TypeError: If ``batch_size`` is no int; a bool is refused, although it is an int in Python.
+    :raises ValueError: If ``batch_size`` is 0 or less.
+    """
+    # the type first, so that neither a bool nor a float reaches the comparison:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+        raise TypeError(f"batch_size must be an int, got {type(batch_size).__name__}")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be at least 1, got {batch_size}")
+
+
+def rows_from_columns(
+    columns: dict[str, list[Any]], positions: Iterable[int]
+) -> list[Row]:
+    """Turn the rows at ``positions`` of column-wise stored data into tuples of values, in the order of the columns.
+
+    A row comes out exactly as :class:`~system.query_processing.operators.Collect` collects a tuple:
+    ``tuple(tup.values())``.
+
+    :param columns: The values of every column, by column name.
+    :param positions: The positions of the rows to turn into tuples, in the order in which they are returned.
+    :return: One tuple per position.
+    """
+    lists: list[list[Any]] = list(columns.values())
+    return [tuple(values[i] for values in lists) for i in positions]
+
+
+class VectorizedOperator(ABC):
+    """
+    Abstract vectorized operator: the node of a QEP that pushes batches instead of single tuples.
+
+    The vectorized operators form a hierarchy of their own next to
+    :class:`~system.interfaces.query_processing.operators.Operator`, so that the two models stay apart in the code.
+    """
+
+    def __init__(
+        self,
+        parent: "VectorizedOperator | None",
+        children: "list[VectorizedOperator] | None",
+    ) -> None:
+        """Initialize the operator as a node in a QEP operator tree.
+
+        :param parent: Parent operator that consumes the batches pushed by this operator, or ``None`` for the root.
+        :param children: Child operators that feed batches into this operator, or ``None`` for a leaf.
+        """
+        self.parent = parent
+        self.children = children
+
+    def set_parent(self, parent: "VectorizedOperator") -> None:
+        """Set the parent operator that this operator pushes its output batches to.
+
+        :param parent: The parent operator to attach.
+        """
+        self.parent = parent
+
+    @abstractmethod
+    def interpret_open(self) -> None:
+        """
+        `open()` method in the push-based model, i.e., initializes the operator; a source pushes all its batches.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """
+        `next()` method in the push-based model, i.e., processes the given batch and optionally pushes a batch to
+        the parent operator.
+        :param batch: Pushed batch to process; the operator does not change it.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def interpret_close(self) -> None:
+        """
+        `close()` method in the push-based model, i.e., closes the operator and its children.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def dump(self, indent: int = 0) -> None:
+        """
+        Prints the QEP rooted at `self`.
+        :param indent: Indentation level.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def indent_(n: int = 1) -> str:
+        """
+        Creates an indentation.
+        :param n: Indentation level.
+        :return: Indentation.
+        """
+        return " " * n
+
+
+class VectorizedScan(VectorizedOperator):
+    """
+    Scan operator that reads the tuples of the underlying storage file and pushes them in batches.
+    """
+
+    def __init__(
+        self,
+        file: str | os.PathLike[str],
+        num_tuples: int | float = math.inf,
+        batch_size: int = 1024,
+    ) -> None:
+        """Create a vectorized scan over a pickled storage file.
+
+        :param file: Path to the storage file holding the pickled tuples.
+        :param num_tuples: Maximum number of tuples to read; unbounded by default.
+        :param batch_size: Maximum number of rows per batch.
+        :raises TypeError: If ``batch_size`` is no int, e.g. a bool or a float.
+        :raises ValueError: If ``batch_size`` is 0 or less.
+        """
+        super().__init__(None, None)
+        _check_batch_size(batch_size)
+        self.file = file
+        self.num_tuples = num_tuples
+        self.batch_size = batch_size
+
+    def interpret_open(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_open`.
+
+        Source operator: reads the pickled tuples, cuts the first ``num_tuples`` of them into batches of
+        ``batch_size`` rows (the last one may be smaller) and pushes each batch to the parent. Empty input pushes no
+        batch at all.
+
+        :raises ValueError: If a tuple read has other columns, or the same columns in another order, than the first
+            one; the check runs over all tuples read before the first batch is pushed, so it does not depend on
+            ``batch_size``.
+        """
+        # unpickling can run code, so callers must only pass files that this program wrote itself:
+        with open(self.file, "rb") as f:
+            # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle
+            tuples: list[dict[str, Any]] = list(pickle.load(f))
+        limit: int = self._limit(len(tuples))
+        names: list[str] = self._column_names(tuples[:limit])
+        for start in range(0, limit, self.batch_size):
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            # the tuples of this batch; the last batch may hold fewer than batch_size of them:
+            chunk: list[dict[str, Any]] = tuples[
+                start : min(start + self.batch_size, limit)
+            ]
+            columns: dict[str, list[Any]] = {
+                name: [tup[name] for tup in chunk] for name in names
+            }
+            self.parent.interpret_next(PythonBatch(columns, len(chunk)))
+
+    def _limit(self, available: int) -> int:
+        """Return how many tuples the scan reads: exactly as many as the tuple-at-a-time scan.
+
+        The tuple scan reads a tuple while its counter ``i`` (0, 1, 2, ...) is below ``num_tuples``. So a bound of
+        2.5 reads 3 tuples, and a bound of 0 or less, ``-inf`` and ``nan`` (no comparison with ``nan`` holds) read
+        none.
+
+        :param available: The number of tuples in the file.
+        :return: The number of tuples to read, between 0 and ``available``.
+        """
+        # `not ... > 0` is also true for nan, which is neither greater nor smaller than any number:
+        if not self.num_tuples > 0:
+            return 0
+        if self.num_tuples == math.inf:
+            return available
+        return min(available, math.ceil(self.num_tuples))
+
+    @staticmethod
+    def _column_names(tuples: list[dict[str, Any]]) -> list[str]:
+        """Return the column names of the tuples, in the order of the first tuple, and check that all agree.
+
+        :param tuples: All tuples that the scan reads.
+        :return: The column names of the first tuple, or an empty list if there is no tuple.
+        :raises ValueError: If a tuple has other columns, or the same columns in another order, than the first one.
+        """
+        if not tuples:
+            return []
+        names: list[str] = list(tuples[0])
+        for tup in tuples:
+            if list(tup) != names:
+                raise ValueError(
+                    f"all tuples must have the columns {names} in this order, got {list(tup)}"
+                )
+        return names
+
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """See :meth:`VectorizedOperator.interpret_next`.
+
+        Unreachable: a source operator has no child that could push to it.
+        """
+        raise AssertionError("Expected to be unreachable")
+
+    def interpret_close(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_close`.
+
+        Leaf/source operator: no child to close.
+        """
+        # leaf/source operator: no child operator to close
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`VectorizedOperator.dump`."""
+        bound: str = "" if self.num_tuples == math.inf else f", {self.num_tuples}"
+        print(
+            self.indent_(indent)
+            + f"VectorizedScan({self.file}{bound}, batch_size={self.batch_size})"
+        )
+
+
+class VectorizedFilter(VectorizedOperator):
+    """
+    Filter operator that keeps the rows of each batch for which ``attribute op constant`` holds.
+
+    A value ``None`` in the column never qualifies, for all six comparisons, as ``NULL`` in SQL. The tuple-at-a-time
+    :class:`~system.query_processing.operators.Filter` differs: it evaluates the comparison in Python, so it keeps a
+    ``None`` for ``!=``, drops it for ``==`` and crashes with a ``TypeError`` for ``<``, ``<=``, ``>`` and ``>=``.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[VectorizedOperator]
+
+    def __init__(
+        self,
+        child: VectorizedOperator,
+        attribute: str,
+        op: str,
+        constant: int | float | str,
+    ) -> None:
+        """Create a vectorized filter over a single child.
+
+        :param child: The child operator supplying the batches to filter.
+        :param attribute: The column compared with the constant.
+        :param op: One of ``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``.
+        :param constant: The value the column is compared with: an int, a float or a str.
+        :raises ValueError: If ``op`` is none of the six comparisons.
+        :raises TypeError: If ``constant`` is no int, float or str; a bool and ``None`` are refused.
+        """
+        super().__init__(None, [child])
+        if op not in _COMPARISONS:
+            raise ValueError(
+                f"unknown comparison {op!r}, expected one of {list(_COMPARISONS)}"
+            )
+        # a bool is an int in Python, so it is checked first:
+        if isinstance(constant, bool) or not isinstance(constant, (int, float, str)):
+            raise TypeError(
+                f"the constant must be an int, a float or a str, got {type(constant).__name__}"
+            )
+        self.attribute = attribute
+        self.op = op
+        self.constant = constant
+        self._compare: Callable[[Any, Any], bool] = _COMPARISONS[op]
+        child.set_parent(self)
+
+    def interpret_open(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_open`.
+
+        Opens the single child operator.
+        """
+        # open child operator
+        self.children[0].interpret_open()
+
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """See :meth:`VectorizedOperator.interpret_next`.
+
+        Builds a new selection vector with the alive rows that qualify and pushes a new batch with the same columns
+        and that vector; a value ``None`` never qualifies, as ``NULL`` in SQL. A batch in which no row qualifies is
+        not pushed.
+        """
+        values: list[Any] = batch.columns[self.attribute]
+        compare: Callable[[Any, Any], bool] = self._compare
+        constant: int | float | str = self.constant
+        # the semantics of `sel[mask]`: keep the alive positions whose value passes the comparison; the positions
+        # that are not alive any more are not even looked at:
+        sel: list[int] = [
+            i
+            for i in batch.selected()
+            if values[i] is not None and compare(values[i], constant)
+        ]
+        if sel:
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            # the columns are shared, not copied: no operator changes them
+            self.parent.interpret_next(PythonBatch(batch.columns, batch.length, sel))
+
+    def interpret_close(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_close`.
+
+        Closes the single child operator.
+        """
+        # close child operator
+        self.children[0].interpret_close()
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`VectorizedOperator.dump`."""
+        print(
+            self.indent_(indent)
+            + f"VectorizedFilter on `{self.attribute} {self.op} {self.constant!r}`"
+        )
+        self.children[0].dump(indent + 2)
+
+
+class VectorizedCollect(VectorizedOperator):
+    """
+    Collect operator that turns the alive rows of every batch into tuples, exactly as
+    :class:`~system.query_processing.operators.Collect` does.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[VectorizedOperator]
+
+    def __init__(self, child: VectorizedOperator) -> None:
+        """Create a collect operator over a single child.
+
+        :param child: The child operator supplying the batches to collect.
+        """
+        super().__init__(None, [child])
+        self.result: list[Row] = []
+        child.set_parent(self)
+
+    def interpret_open(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_open`.
+
+        Resets the result list and opens the single child operator.
+        """
+        # create fresh result list
+        self.result = []
+        # open child operator
+        self.children[0].interpret_open()
+
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """See :meth:`VectorizedOperator.interpret_next`.
+
+        Appends the alive rows of the batch to the result list; this is a sink, so nothing is pushed.
+        """
+        self.result.extend(rows_from_columns(batch.columns, batch.selected()))
+
+    def interpret_close(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_close`.
+
+        Closes the single child operator.
+        """
+        # close child operator
+        self.children[0].interpret_close()
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`VectorizedOperator.dump`."""
+        print(self.indent_(indent) + "VectorizedCollect")
+        self.children[0].dump(indent + 2)
+
+
+class VectorizedCount(VectorizedOperator):
+    """
+    Count operator that counts the alive rows of all batches.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[VectorizedOperator]
+
+    def __init__(self, child: VectorizedOperator) -> None:
+        """Create a count operator over a single child.
+
+        :param child: The child operator whose rows are counted.
+        """
+        super().__init__(None, [child])
+        self.num_tuples: int = 0
+        child.set_parent(self)
+
+    def interpret_open(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_open`.
+
+        Resets the row counter and opens the single child operator.
+        """
+        # reset number of tuples
+        self.num_tuples = 0
+        # open child operator
+        self.children[0].interpret_open()
+
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """See :meth:`VectorizedOperator.interpret_next`.
+
+        Adds the number of alive rows of the batch to the counter; this is a sink, so nothing is pushed.
+        """
+        self.num_tuples += batch.num_selected()
+
+    def interpret_close(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_close`.
+
+        Closes the single child operator.
+        """
+        # close child operator
+        self.children[0].interpret_close()
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`VectorizedOperator.dump`."""
+        print(self.indent_(indent) + "VectorizedCount")
+        self.children[0].dump(indent + 2)
