@@ -31,9 +31,41 @@ Resolved earlier: the static type check is now the CI job `type_check` (see `CON
 check); with the migration to uv, black is pinned via `pyproject.toml` / `uv.lock` and run with `uv run black`, and
 the pipenv caching limitation no longer applies because uv installs into the project's own `.venv/`.
 
+## Query processing and code generation
+
+- **The tuple-at-a-time operators do not handle NULL.** In `system/query_processing/operators.py` the compiled and
+  the interpreted `Filter` crash with a `TypeError` on a predicate such as `price < 10` when `price` is `None`, and
+  the simple hash join (`SHJ`) joins a `None` key with a `None` key, whereas in SQL NULL never equals NULL. To be
+  fixed with `/fix-bug`.
+- **Predicates should be an expression tree instead of strings.** `Filter` evaluates a predicate string with `eval`,
+  and `Filter.compile` turns every run of letters into `tup['…']`, so a compiled predicate cannot contain string
+  constants, `True`/`False`/`None`, `and`/`or`/`not`/`is`, names with digits or underscores, or numbers in exponent
+  notation (`1e5`). An expression tree (attribute, comparison, constant, AND/OR) used by the interpreter, the compiler
+  and later by vectorized operators would remove `eval` and these limits, and could be unified with
+  `system/query_processing/predicates.py`.
+- **The timing in `notebooks/CodeGen.ipynb` favours the interpreted plan.** `measure_compiler` writes the generated
+  code to a file, compiles it with `py_compile` and runs it in a new `python3` process, so its time includes starting
+  an interpreter, while the interpreted plan runs in the notebook's own process. Running the generated code in the
+  same process (`compile()` and `exec`) and reporting the compile time separately would compare both fairly.
+- **Later: generate Rust code for a plan.** Generate Rust instead of Python source for a query plan. This needs typed
+  schemas for the operators (today a tuple is a dict without a schema), predicates as an expression tree (see above)
+  and a data format Rust can read (not pickle). In CI, the job `py_test` has no `rustc` and `rust_test` has no Python,
+  so the tests would need either Rust in the Python image, a nightly job with both, or to be skipped when `rustc` is
+  missing. Keep this separate from `generated/rust/`, which is a port of the Python classes.
+
 ## Follow-ups waiting for other changes
 
 - **MVCC playground and issue #53** (a delete of an object that is not visible to the transaction raises
   `KeyError`): once #53 is merged, revisit the error verdict of `run_to` in `system/playground/mvcc_playground.py`
   and its test, and the serial-replay oracle and schedule spaces of the serializability test, which replay a delete
   of an absent object as a no-op.
+- **Notebook and tutorial page on vectorized execution**, once the vectorized operators (branch
+  `feat/vectorized-operators` and its follow-ups) are merged: time the query of `CodeGen.ipynb`
+  interpreted, vectorized and compiled, add a series over batch sizes from 1 to 4096, write the tutorial page
+  `docs/tutorial/03 Query Processing/Vectorized Execution.md` with its entry in the index, and add the notebook to
+  the notebook table of the README.
+- **The type checker should catch a plan that mixes up numpy and Python batches**, once the numpy operators (branch
+  `feat/vectorized-numpy`) are merged. `VectorizedOperator` is generic in the kind of batch it receives, but the
+  constructors accept any child, so pyright accepts e.g. `ToPython(VectorizedScan(...))` or
+  `VectorizedFilter(NumpyScan(...), ...)`, which fail only at run time. Give each operator a second type parameter
+  for the kind of batch it pushes and type the `child` parameters with it.
