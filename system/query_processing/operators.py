@@ -18,8 +18,8 @@
 #
 #
 
-"""Concrete query-processing operators: scan, filter, simple hash join, semi-join, projection, sort, print, collect,
-count."""
+"""Concrete query-processing operators: scan, filter, simple hash join, semi-join, projection, sort, grouping,
+print, collect, count."""
 
 import itertools
 import math
@@ -28,6 +28,7 @@ import pickle
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any, Literal, get_args
 
 from system.interfaces.query_processing.operators import Operator
 
@@ -609,6 +610,235 @@ class Sort(Operator):
             for key in self.keys
         )
         print(self.indent_(indent) + f"Sort on `{keys}`")
+        self.children[0].dump(indent + 2)
+
+
+# the aggregate functions that GroupBy computes:
+AggregateFunction = Literal["count", "sum", "min", "max", "avg"]
+
+
+@dataclass(frozen=True)
+class Aggregate:
+    """One aggregate of a grouping: a function over an attribute, written to an output attribute.
+
+    As in SQL, every function but ``count(*)`` skips ``None`` values; an aggregate over no value other than
+    ``None`` is ``None``, a count is 0.
+    """
+
+    # the function to compute:
+    function: AggregateFunction
+    # the attribute to aggregate, or None for count(*), which counts rows:
+    attribute: str | None
+    # the name of the output attribute:
+    name: str
+
+    def __post_init__(self) -> None:
+        """Reject an unknown function, and a missing attribute for any function but ``count``.
+
+        :raises ValueError: If ``function`` is not one of :data:`AggregateFunction`, or if ``attribute`` is
+            ``None`` and ``function`` is not ``count``.
+        """
+        # a Literal type is not checked at runtime, so check the function here:
+        if self.function not in get_args(AggregateFunction):
+            raise ValueError(f"unknown aggregate function: {self.function!r}")
+        if self.attribute is None and self.function != "count":
+            raise ValueError(f"{self.function} needs an attribute")
+
+    def state(self) -> dict[str, Any]:
+        """Return the initial intermediate values of this aggregate for one group.
+
+        Every aggregate counts the values it has seen in ``<name>_count``; all but ``count`` also keep the value so
+        far in ``<name>_value``, ``None`` before the first value (for ``avg`` the sum so far).
+
+        :return: The intermediate values by name.
+        """
+        if self.function == "count":
+            return {f"{self.name}_count": 0}
+        return {f"{self.name}_value": None, f"{self.name}_count": 0}
+
+
+class GroupBy(Operator):
+    """
+    Grouping operator to compute aggregates per group of tuples with equal grouping attributes, in a hash table.
+
+    It pushes one tuple per group: the grouping attributes, then one attribute per aggregate. Groups come out in the
+    order in which they first appear in the input. Without grouping attributes it pushes exactly one tuple, also
+    for empty input, as ``SELECT count(*) FROM t`` does; with grouping attributes, empty input gives no tuple.
+    ``None`` in a grouping attribute forms a group of its own. The grouping blocks like :class:`Sort`.
+
+    Each group keeps a dict of intermediate values by name, see :meth:`Aggregate.state`.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    def __init__(
+        self, child: Operator, group_attributes: list[str], aggregates: list[Aggregate]
+    ):
+        """Create a grouping over a single child.
+
+        :param child: The child operator supplying the tuples to group.
+        :param group_attributes: The attributes whose equal values form a group.
+        :param aggregates: The aggregates to compute per group.
+        :raises ValueError: If an output name equals a grouping attribute or appears twice.
+        """
+        names: list[str] = group_attributes + [a.name for a in aggregates]
+        if len(set(names)) != len(names):
+            raise ValueError(f"output attributes must be unique: {names}")
+        super().__init__(None, [child])
+        self.group_attributes = group_attributes
+        self.aggregates = aggregates
+        child.set_parent(self)
+
+    def _initial_state(self) -> dict[str, Any]:
+        """Return the initial intermediate values of all aggregates for one group.
+
+        :return: The intermediate values by name.
+        """
+        state: dict[str, Any] = {}
+        for aggregate in self.aggregates:
+            state |= aggregate.state()
+        return state
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Collects the intermediate values of every group from the child's tuples, then pushes one tuple per group.
+        """
+        self.groups: dict[tuple, dict[str, Any]] = {}
+        self.children[0].interpret_open()
+        # without grouping attributes, the whole input is one group, even if it is empty:
+        if not self.group_attributes and not self.groups:
+            self.groups[()] = self._initial_state()
+        # the operator pushes to its parent, so it cannot be the root of the QEP:
+        assert self.parent is not None
+        for key, state in self.groups.items():
+            tup: dict = dict(zip(self.group_attributes, key))
+            for aggregate in self.aggregates:
+                count: int = state[f"{aggregate.name}_count"]
+                if aggregate.function == "count":
+                    tup[aggregate.name] = count
+                elif aggregate.function == "avg":
+                    value = state[f"{aggregate.name}_value"]
+                    tup[aggregate.name] = value / count if count else None
+                else:
+                    tup[aggregate.name] = state[f"{aggregate.name}_value"]
+            self.parent.interpret_next(tup)
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        Updates the intermediate values of the tuple's group; nothing is pushed before the child is done.
+        """
+        key: tuple = tuple(tup[a] for a in self.group_attributes)
+        state: dict[str, Any] = self.groups.setdefault(key, self._initial_state())
+        for aggregate in self.aggregates:
+            count, value = f"{aggregate.name}_count", f"{aggregate.name}_value"
+            if aggregate.attribute is None:
+                # count(*) counts every row:
+                state[count] += 1
+                continue
+            new = tup[aggregate.attribute]
+            # every function but count(*) skips None:
+            if new is None:
+                continue
+            state[count] += 1
+            if aggregate.function == "count":
+                continue
+            if state[count] == 1:
+                state[value] = new
+            elif aggregate.function in ("sum", "avg"):
+                state[value] += new
+            elif aggregate.function == "min":
+                state[value] = min(state[value], new)
+            else:
+                state[value] = max(state[value], new)
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Frees the groups and closes the single child operator.
+        """
+        self.groups = {}
+        self.children[0].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits the child's code updating the groups in a dict of its own (``groups_1``, ...) in plain statements, and
+        a loop over the groups that builds the output tuple and runs the parent's code.
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # draw the number before compiling the child, so the operators are numbered from the root down:
+        number: int = _variable_numbers.next()
+        groups: str = f"groups_{number}"
+        group: str = f"group_{number}"
+        key: str = f"key_{number}"
+        initial: str = repr(self._initial_state())
+        key_tuple: str = "".join(f"tup[{a!r}], " for a in self.group_attributes)
+
+        # the update of the group's intermediate values per tuple:
+        update: str = f"{group} = {groups}.setdefault(({key_tuple}), {initial})\n"
+        for aggregate in self.aggregates:
+            count: str = f"{group}[{aggregate.name + '_count'!r}]"
+            value: str = f"{group}[{aggregate.name + '_value'!r}]"
+            if aggregate.attribute is None:
+                update += f"{count} += 1\n"
+                continue
+            attribute: str = f"tup[{aggregate.attribute!r}]"
+            update += f"if {attribute} is not None:\n    {count} += 1\n"
+            if aggregate.function == "count":
+                continue
+            combine: str = {
+                "sum": f"{value} + {attribute}",
+                "avg": f"{value} + {attribute}",
+                "min": f"min({value}, {attribute})",
+                "max": f"max({value}, {attribute})",
+            }[aggregate.function]
+            update += f"    {value} = {attribute} if {count} == 1 else {combine}\n"
+
+        # the output tuple per group:
+        fields: list[str] = [
+            f"{a!r}: {key}[{j}]" for j, a in enumerate(self.group_attributes)
+        ]
+        for aggregate in self.aggregates:
+            count = f"{group}[{aggregate.name + '_count'!r}]"
+            value = f"{group}[{aggregate.name + '_value'!r}]"
+            if aggregate.function == "count":
+                fields.append(f"{aggregate.name!r}: {count}")
+            elif aggregate.function == "avg":
+                fields.append(
+                    f"{aggregate.name!r}: {value} / {count} if {count} else None"
+                )
+            else:
+                fields.append(f"{aggregate.name!r}: {value}")
+        # without grouping attributes, the whole input is one group, even if it is empty:
+        empty_input: str = (
+            ""
+            if self.group_attributes
+            else f"if not {groups}:\n    {groups}[()] = {initial}\n"
+        )
+        return (
+            f"{groups} = dict()\n"
+            + self.children[0].compile(update.rstrip("\n"))
+            + "\n"
+            + empty_input
+            + f"for {key}, {group} in {groups}.items():\n"
+            + f"    tup = {{{', '.join(fields)}}}\n"
+            + f"    {self.indent_emit_(emit)}"
+        )
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        aggregates: str = ", ".join(
+            f"{a.function}({a.attribute or '*'}) AS {a.name}" for a in self.aggregates
+        )
+        # without grouping attributes, the whole input is one group, and no attributes are named:
+        grouping: str = (
+            f" `{', '.join(self.group_attributes)}`" if self.group_attributes else ""
+        )
+        print(self.indent_(indent) + f"GroupBy{grouping} computing `{aggregates}`")
         self.children[0].dump(indent + 2)
 
 

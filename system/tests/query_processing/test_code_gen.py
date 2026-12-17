@@ -47,6 +47,8 @@ from system.query_processing.operators import (
     Project,
     Sort,
     SortKey,
+    GroupBy,
+    Aggregate,
 )
 
 Faker.seed(42)
@@ -820,6 +822,479 @@ class OperatorTest(unittest.TestCase):
         ) as leaf_close:
             plan.interpret_close()
         leaf_close.assert_called_once()
+
+    def test_group_by_one_attribute_computes_every_aggregate_function(self) -> None:
+        """GroupBy pushes one tuple per author, in the order the authors first appear, with the
+        author followed by count(*), sum, min, max and avg of the price, in compiled code as in the
+        interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # group the books by author and aggregate their prices:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan group by author with all aggregate functions over ``directory``."""
+            return Collect(
+                GroupBy(
+                    Scan(os.path.join(directory, "books.pkl")),
+                    ["author"],
+                    [
+                        Aggregate("count", None, "books"),
+                        Aggregate("sum", "price", "total"),
+                        Aggregate("min", "price", "cheapest"),
+                        Aggregate("max", "price", "dearest"),
+                        Aggregate("avg", "price", "mean"),
+                    ],
+                )
+            )
+
+        # Herbert comes first, Austen has the two books priced 8 and 15:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("Herbert", 1, 12, 12, 12, 12.0),
+            ("Austen", 2, 23, 8, 15, 11.5),
+            ("Dick", 1, 10, 10, 10, 10.0),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_group_by_two_attributes(self) -> None:
+        """GroupBy with two grouping attributes forms one group per distinct pair of values,
+        in the order the pairs first appear, in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "sales": [
+                {"region": "north", "product": "tea", "amount": 3},
+                {"region": "south", "product": "tea", "amount": 5},
+                {"region": "north", "product": "coffee", "amount": 2},
+                {"region": "north", "product": "tea", "amount": 4},
+                {"region": "south", "product": "tea", "amount": 1},
+            ]
+        }
+
+        # group the sales by region and product, count them and sum their amounts:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan group by region, product over the sales in ``directory``."""
+            return Collect(
+                GroupBy(
+                    Scan(os.path.join(directory, "sales.pkl")),
+                    ["region", "product"],
+                    [
+                        Aggregate("count", None, "sales"),
+                        Aggregate("sum", "amount", "total"),
+                    ],
+                )
+            )
+
+        # north/tea and south/tea occur twice, north/coffee once:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("north", "tea", 2, 7),
+            ("south", "tea", 2, 6),
+            ("north", "coffee", 1, 2),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_group_by_without_grouping_attributes_gives_one_row(self) -> None:
+        """GroupBy without grouping attributes pushes exactly one tuple with the aggregates over
+        the whole input, in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # aggregate the prices of all books:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan of aggregates over all books in ``directory``."""
+            return Collect(
+                GroupBy(
+                    Scan(os.path.join(directory, "books.pkl")),
+                    [],
+                    [
+                        Aggregate("count", None, "books"),
+                        Aggregate("sum", "price", "total"),
+                        Aggregate("min", "price", "cheapest"),
+                        Aggregate("max", "price", "dearest"),
+                        Aggregate("avg", "price", "mean"),
+                    ],
+                )
+            )
+
+        # the four prices are 12, 8, 15 and 10:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [(4, 45, 8, 15, 11.25)]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_sort_over_group_by(self) -> None:
+        """A sort over a grouping orders the groups by an aggregate, in compiled code as in the
+        interpreter, so the generated code of both operators works together."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # count the books per author, then order by the count descending and the author:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan sort(books DESC, author)(group by author) over ``directory``."""
+            grouped: GroupBy = GroupBy(
+                Scan(os.path.join(directory, "books.pkl")),
+                ["author"],
+                [
+                    Aggregate("count", None, "books"),
+                    Aggregate("sum", "price", "total"),
+                ],
+            )
+            return Collect(
+                Sort(grouped, [SortKey("books", descending=True), SortKey("author")])
+            )
+
+        # Austen has two books; Dick and Herbert, one each, are ordered by name:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("Austen", 2, 23),
+            ("Dick", 1, 10),
+            ("Herbert", 1, 12),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_group_by_skips_none_in_an_aggregated_attribute(self) -> None:
+        """Every aggregate over an attribute skips ``None``, while count(*) counts the row.
+
+        A group whose values are all ``None`` gives ``None`` for sum, min, max and avg and 0 for the
+        count of the attribute, in compiled code as in the interpreter.
+        """
+        # group a has the values 4 and 2 besides a None; group b has only None:
+        relations: dict[str, list[dict[str, Any]]] = {
+            "rows": [
+                {"g": "a", "v": 4},
+                {"g": "a", "v": None},
+                {"g": "b", "v": None},
+                {"g": "a", "v": 2},
+                {"g": "b", "v": None},
+            ]
+        }
+
+        # group by g and compute every aggregate function over v:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan group by g with all aggregate functions over the rows in
+            ``directory``."""
+            return Collect(
+                GroupBy(
+                    Scan(os.path.join(directory, "rows.pkl")),
+                    ["g"],
+                    [
+                        Aggregate("count", None, "rows"),
+                        Aggregate("count", "v", "values"),
+                        Aggregate("sum", "v", "total"),
+                        Aggregate("min", "v", "least"),
+                        Aggregate("max", "v", "most"),
+                        Aggregate("avg", "v", "mean"),
+                    ],
+                )
+            )
+
+        # a: three rows, two values; b: two rows, no value:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("a", 3, 2, 6, 2, 4, 3.0),
+            ("b", 2, 0, None, None, None, None),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_group_by_forms_a_group_for_none_in_a_grouping_attribute(self) -> None:
+        """``None`` in a grouping attribute forms a group of its own, which comes out in the order
+        in which it first appears, in compiled code as in the interpreter."""
+        # None appears first, then x, then y:
+        relations: dict[str, list[dict[str, Any]]] = {
+            "rows": [
+                {"k": None, "v": 1},
+                {"k": "x", "v": 2},
+                {"k": None, "v": 3},
+                {"k": "y", "v": 4},
+                {"k": "x", "v": 5},
+            ]
+        }
+
+        # group by k, count the rows and sum v:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan group by k over the rows in ``directory``."""
+            return Collect(
+                GroupBy(
+                    Scan(os.path.join(directory, "rows.pkl")),
+                    ["k"],
+                    [Aggregate("count", None, "rows"), Aggregate("sum", "v", "total")],
+                )
+            )
+
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [(None, 2, 4), ("x", 2, 7), ("y", 1, 4)]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_group_by_over_an_empty_relation(self) -> None:
+        """Over an empty relation, GroupBy with grouping attributes gives no row and GroupBy
+        without grouping attributes gives exactly one row with count 0 and ``None`` for the other
+        aggregates, in compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": []}
+        aggregates: list[Aggregate] = [
+            Aggregate("count", None, "books"),
+            Aggregate("count", "price", "prices"),
+            Aggregate("sum", "price", "total"),
+            Aggregate("min", "price", "cheapest"),
+            Aggregate("max", "price", "dearest"),
+            Aggregate("avg", "price", "mean"),
+        ]
+
+        # one plan grouping by author, one without grouping attributes:
+        def make_grouped(directory: str) -> Collect:
+            """Build the plan group by author over the books in ``directory``."""
+            return Collect(
+                GroupBy(
+                    Scan(os.path.join(directory, "books.pkl")), ["author"], aggregates
+                )
+            )
+
+        def make_whole(directory: str) -> Collect:
+            """Build the plan of aggregates over all books in ``directory``."""
+            return Collect(
+                GroupBy(Scan(os.path.join(directory, "books.pkl")), [], aggregates)
+            )
+
+        # only the plan without grouping attributes produces a row:
+        for name, make_plan, expected in (
+            ("grouped", make_grouped, []),
+            ("whole", make_whole, [(0, 0, None, None, None, None)]),
+        ):
+            interpreted, compiled = self._run_both(make_plan, relations)
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(plan=name, mode=mode):
+                    self.assertListEqual(result, expected)
+
+    def test_group_by_avg_of_ints_is_a_float(self) -> None:
+        """avg over int values gives a float, also when the average is a whole number, in
+        compiled code as in the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # average the int prices per author:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan group by author with avg(price) over the books in ``directory``."""
+            return Collect(
+                GroupBy(
+                    Scan(os.path.join(directory, "books.pkl")),
+                    ["author"],
+                    [Aggregate("avg", "price", "mean")],
+                )
+            )
+
+        # Herbert and Dick average to a whole number, Austen to 11.5; all are floats:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[str, float, type]] = [
+            ("Herbert", 12.0, float),
+            ("Austen", 11.5, float),
+            ("Dick", 10.0, float),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(
+                    [(author, mean, type(mean)) for author, mean in result], expected
+                )
+
+    def test_group_by_over_group_by(self) -> None:
+        """A grouping over another grouping aggregates the groups of the inner one, in compiled
+        code as in the interpreter, where each grouping has its own dict of groups."""
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # count the books per author, then count the authors per number of books:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan group by books(group by author) over the books in ``directory``."""
+            inner: GroupBy = GroupBy(
+                Scan(os.path.join(directory, "books.pkl")),
+                ["author"],
+                [Aggregate("count", None, "books"), Aggregate("sum", "price", "total")],
+            )
+            return Collect(
+                GroupBy(
+                    inner,
+                    ["books"],
+                    [
+                        Aggregate("count", None, "authors"),
+                        Aggregate("max", "total", "dearest"),
+                    ],
+                )
+            )
+
+        # Herbert (12) and Dick (10) have one book each, Austen (23) has two:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [(1, 2, 12), (2, 1, 23)]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertListEqual(result, expected)
+
+    def test_aggregate_and_group_by_reject_invalid_arguments(self) -> None:
+        """Aggregate rejects an unknown function and a missing attribute for a function other than
+        count; GroupBy rejects an output name equal to a grouping attribute or used twice, each with
+        a message naming the reason."""
+        # each case builds the invalid object and gives the expected message as a regex:
+        cases: list[tuple[str, Callable[[], object], str]] = [
+            (
+                "unknown function",
+                lambda: Aggregate(
+                    "median", "price", "m"  # pyright: ignore[reportArgumentType]
+                ),
+                r"^unknown aggregate function: 'median'$",
+            ),
+            (
+                "sum without attribute",
+                lambda: Aggregate("sum", None, "s"),
+                r"^sum needs an attribute$",
+            ),
+            (
+                "name equals grouping attribute",
+                lambda: GroupBy(
+                    Relation("books", []),
+                    ["author"],
+                    [Aggregate("count", None, "author")],
+                ),
+                r"^output attributes must be unique: \['author', 'author'\]$",
+            ),
+            (
+                "duplicated name",
+                lambda: GroupBy(
+                    Relation("books", []),
+                    ["author"],
+                    [Aggregate("count", None, "n"), Aggregate("sum", "price", "n")],
+                ),
+                r"^output attributes must be unique: \['author', 'n', 'n'\]$",
+            ),
+        ]
+
+        # every case raises a ValueError with its own reason:
+        for case, build, message in cases:
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(ValueError, message):
+                    build()
+
+    def test_aggregate_state_holds_the_initial_intermediate_values(self) -> None:
+        """``Aggregate.state`` gives only a count of 0 for count, and for every other function a
+        count of 0 and the value ``None``, both named after the aggregate's output name.
+        """
+        # count keeps only its count, also when it counts the values of an attribute:
+        self.assertDictEqual(
+            Aggregate("count", None, "books").state(), {"books_count": 0}
+        )
+        self.assertDictEqual(
+            Aggregate("count", "price", "prices").state(), {"prices_count": 0}
+        )
+
+        # every other function keeps a value besides its count:
+        for function in ("sum", "min", "max", "avg"):
+            with self.subTest(function=function):
+                self.assertDictEqual(
+                    Aggregate(function, "price", "total").state(),
+                    {"total_value": None, "total_count": 0},
+                )
+
+    def test_compiled_join_of_two_group_bys(self) -> None:
+        """A join of two groupings in separate subtrees joins the groups of both, in compiled code
+        as in the interpreter, where the two groupings keep their groups in dicts of their own.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {"books": self._books()}
+
+        # count the books per author on the build side, sum the prices per author on the probe side:
+        def make_plan(directory: str) -> Collect:
+            """Build the plan (group by author: count) join (group by author: sum) over
+            ``directory``."""
+            counts: GroupBy = GroupBy(
+                Scan(os.path.join(directory, "books.pkl")),
+                ["author"],
+                [Aggregate("count", None, "books")],
+            )
+            totals: GroupBy = GroupBy(
+                Scan(os.path.join(directory, "books.pkl")),
+                ["author"],
+                [Aggregate("sum", "price", "total")],
+            )
+            return Collect(SHJ(counts, totals, "author", "author"))
+
+        # the join merges the probe tuple with the build tuple, so a row is (author, total, books):
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            ("Herbert", 12, 1),
+            ("Austen", 23, 2),
+            ("Dick", 10, 1),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                # a hash join does not guarantee output order, so compare order-insensitively:
+                self.assertCountEqual(result, expected)
+
+    def test_opening_an_interpreted_group_by_twice_gives_the_same_result(self) -> None:
+        """Opening the same interpreted plan with a grouping a second time gives the same rows
+        again, as the grouping starts with no groups on every open."""
+        plan: Collect = Collect(
+            GroupBy(
+                Relation("books", self._books()),
+                ["author"],
+                [Aggregate("count", None, "books"), Aggregate("sum", "price", "total")],
+            )
+        )
+        expected: list[tuple[Any, ...]] = [
+            ("Herbert", 1, 12),
+            ("Austen", 2, 23),
+            ("Dick", 1, 10),
+        ]
+
+        # open the plan twice; the second run must not add to the groups of the first:
+        for run in (1, 2):
+            plan.interpret_open()
+            with self.subTest(run=run):
+                self.assertListEqual(plan.result, expected)
+
+    def test_interpret_close_of_group_by_frees_its_groups_and_closes_the_leaf(
+        self,
+    ) -> None:
+        """Closing an interpreted plan empties the groups of the grouping and closes the leaf
+        below it exactly once."""
+        leaf: Relation = Relation("books", self._books())
+        group_by: GroupBy = GroupBy(
+            leaf, ["author"], [Aggregate("count", None, "books")]
+        )
+        plan: Collect = Collect(group_by)
+        plan.interpret_open()
+        self.assertEqual(len(group_by.groups), 3)
+
+        # close the plan while recording the calls of the leaf's interpret_close:
+        with mock.patch.object(
+            leaf, "interpret_close", wraps=leaf.interpret_close
+        ) as leaf_close:
+            plan.interpret_close()
+        self.assertDictEqual(group_by.groups, {})
+        leaf_close.assert_called_once()
+
+    def test_dump_of_group_by(self) -> None:
+        """``dump`` prints GroupBy with its grouping attributes and its aggregates, count(*) with
+        a star, and the child indented by two more spaces."""
+        plan: Collect = Collect(
+            GroupBy(
+                Scan("books.pkl"),
+                ["author"],
+                [Aggregate("count", None, "books"), Aggregate("avg", "price", "mean")],
+            )
+        )
+
+        # capture what dump prints:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            plan.dump()
+        self.assertListEqual(
+            output.getvalue().splitlines(),
+            [
+                "Collect",
+                "  GroupBy `author` computing `count(*) AS books, avg(price) AS mean`",
+                "    Scan(books.pkl)",
+            ],
+        )
 
 
 if __name__ == "__main__":

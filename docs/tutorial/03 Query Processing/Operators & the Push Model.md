@@ -16,13 +16,14 @@ other.
 Most operators push each tuple on as soon as it arrives: a filter, a projection (`Project`, which keeps only
 some attributes), the probe side of a join. Some operators **block** the stream: they must see all of their
 input before they push the first tuple. A sort (`Sort`) collects every tuple in memory, sorts them, and only then
-pushes them on; the build side of a join must be complete before the first probe. Such an operator splits the
+pushes them on; a grouping (`GroupBy`) keeps the aggregates of every group in a hash table and pushes one tuple per
+group at the end; the build side of a join must be complete before the first probe. Such an operator splits the
 plan into **pipelines**: one runs up to the blocking operator, a new one starts from it.
 
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
-  (`Relation`, `Scan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Sort`, `Print`, `Collect`, `Count`) and
+  (`Relation`, `Scan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Sort`, `GroupBy`, `Print`, `Collect`, `Count`) and
   [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py).
 - **Interfaces:**
   [`system/interfaces/query_processing/operators.py`](../../../system/interfaces/query_processing/operators.py),
