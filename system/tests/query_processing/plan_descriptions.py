@@ -38,6 +38,7 @@ from system.query_processing.vectorized_operators import (
     VectorizedFilter,
     VectorizedOperator,
     VectorizedScan,
+    VectorizedSHJ,
 )
 
 
@@ -170,33 +171,15 @@ def run_compiled(desc: PlanDesc, folder: str) -> list[Row]:
     return run_code(Collect(build_operator(desc, folder)).compile())
 
 
-def contains_join(desc: PlanDesc) -> bool:
-    """Tell whether the plan ``desc`` contains a join anywhere.
-
-    :param desc: The plan to inspect.
-    :return: ``True`` if ``desc`` or one of its inputs is a join.
-    """
-    match desc:
-        case ScanDesc():
-            return False
-        case FilterDesc(child):
-            return contains_join(child)
-        case JoinDesc():
-            return True
-
-
 def build_vectorized(
     desc: PlanDesc, folder: str, batch_size: int
 ) -> VectorizedOperator:
     """Build the vectorized operators described by ``desc``, without a sink at the root.
 
-    Vectorized joins do not exist yet (they follow with ``vectorized-join``), so ``desc`` must not contain a join.
-
     :param desc: The plan to build.
     :param folder: The folder that holds the stored relations.
-    :param batch_size: The maximum number of rows per batch of every scan.
+    :param batch_size: The maximum number of rows per batch of every scan and every join.
     :return: The root operator of the built plan.
-    :raises NotImplementedError: If ``desc`` contains a join.
     """
     match desc:
         case ScanDesc(relation, num_tuples):
@@ -209,14 +192,20 @@ def build_vectorized(
             return VectorizedFilter(
                 build_vectorized(child, folder, batch_size), attribute, op, constant
             )
-        case JoinDesc():
-            raise NotImplementedError("vectorized joins follow with vectorized-join")
+        case JoinDesc(left, right, left_attr, right_attr):
+            return VectorizedSHJ(
+                build_vectorized(left, folder, batch_size),
+                build_vectorized(right, folder, batch_size),
+                left_attr,
+                right_attr,
+                batch_size,
+            )
 
 
 def run_vectorized(desc: PlanDesc, folder: str, batch_size: int) -> list[Row]:
     """Build the plan ``desc`` with vectorized operators and run it, one batch of up to ``batch_size`` rows at a time.
 
-    :param desc: The plan to run; it must not contain a join yet.
+    :param desc: The plan to run.
     :param folder: The folder that holds the stored relations.
     :param batch_size: The maximum number of rows per batch.
     :return: The rows that the plan returns, in the order it returns them.

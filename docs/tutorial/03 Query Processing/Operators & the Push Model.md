@@ -26,6 +26,8 @@ column; a filter does not copy the rows that pass, it pushes the same columns wi
 positions of the rows still alive.
 [`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py)
 shows this idea in plain Python with `VectorizedScan`, `VectorizedFilter`, `VectorizedCollect` and `VectorizedCount`.
+Its hash join `VectorizedSHJ` works like `SHJ`: it builds a hash table from the alive rows of its left input, probes
+it with each batch of its right input and pushes the joined rows in batches of at most `batch_size` rows.
 
 ## In this repo
 

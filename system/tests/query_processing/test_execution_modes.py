@@ -41,7 +41,6 @@ from system.tests.query_processing.plan_descriptions import (
     Row,
     ScanDesc,
     build_operator,
-    contains_join,
     interpret,
     run_code,
     run_compiled,
@@ -87,12 +86,6 @@ MODES: dict[str, Mode] = {
     f"vectorized, batch size {size}": vectorized_mode(size)
     for size in VECTORIZED_BATCH_SIZES
 }
-
-# the modes that cannot run a join yet and skip every plan that contains one; vectorized joins follow with
-# vectorized-join:
-MODES_WITHOUT_JOINS: frozenset[str] = frozenset(
-    f"vectorized, batch size {size}" for size in VECTORIZED_BATCH_SIZES
-)
 
 
 class RandomData:
@@ -238,8 +231,6 @@ class ExecutionModesAgreeTest(unittest.TestCase):
     def assert_modes_agree(self, desc: PlanDesc, relations: Relations) -> list[Row]:
         """Assert that every execution mode returns the same rows as the first, with the same types and order.
 
-        A mode of :data:`MODES_WITHOUT_JOINS` is skipped if ``desc`` contains a join.
-
         :param desc: The plan to run.
         :param relations: The tuples of each relation the plan scans.
         :return: The rows of the first mode, so that a test can check that its case is not trivial.
@@ -247,9 +238,7 @@ class ExecutionModesAgreeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store_relations(relations, folder)
             results: dict[str, list[Row]] = {
-                name: run(desc, folder)
-                for name, run in MODES.items()
-                if not (name in MODES_WITHOUT_JOINS and contains_join(desc))
+                name: run(desc, folder) for name, run in MODES.items()
             }
         reference_name, *other_names = list(results)
         for name in other_names:
@@ -527,6 +516,82 @@ class ExecutionModesAgreeTest(unittest.TestCase):
 
         # most runs return rows, so that the comparison is not trivial:
         self.assert_most_runs_give_rows(row_counts)
+
+    def test_filter_over_join(self) -> None:
+        """A filter over a join returns the same rows in every mode."""
+        row_counts: list[int] = []
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                # A carries a number column for the filter, B only its join column and payload:
+                data: RandomData = RandomData(seed)
+                left_key, number, right_key = data.name(), data.name(), data.name()
+                relations: Relations = {
+                    "a": data.relation([left_key], [number], [data.name()]),
+                    "b": data.relation([right_key], [], [data.name()]),
+                }
+
+                # filter the joined rows on the number column of A; without ``==``, which random floats hardly
+                # ever meet, so that rows usually pass:
+                ops: list[str] = [op for op in FILTER_OPS if op != "=="]
+                desc: FilterDesc = data.filter(
+                    JoinDesc(ScanDesc("a"), ScanDesc("b"), left_key, right_key),
+                    [number],
+                    ops,
+                )
+                row_counts.append(len(self.assert_modes_agree(desc, relations)))
+
+        # most runs return rows, so that the comparison is not trivial:
+        self.assert_most_runs_give_rows(row_counts)
+
+    def test_probe_rows_of_one_key_in_two_batches(self) -> None:
+        """Probe tuples with the same key in two different probe batches each find all their matches in every mode.
+
+        The probe tuples with key 1 sit at positions 0 and 9, so batches of 7 rows put them into two batches.
+        """
+        # two build tuples with key 1; ten probe tuples, of which the first and the last have key 1:
+        relations: Relations = {
+            "a": [
+                {"key": 1, "a": "aone"},
+                {"key": 2, "a": "atwo"},
+                {"key": 1, "a": "athree"},
+            ],
+            "b": [{"key": 1 if i in (0, 9) else 3, "b": i} for i in range(10)],
+        }
+
+        # with batches of 7 rows, positions 0 and 9 land in the first and the second batch:
+        self.assertIn(7, VECTORIZED_BATCH_SIZES)
+        self.assertNotEqual(0 // 7, 9 // 7)
+
+        # each probe tuple with key 1 meets both build tuples with key 1, in build order:
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), "key", "key"), relations
+        )
+        self.assertEqual(
+            rows,
+            [(1, 0, "aone"), (1, 0, "athree"), (1, 9, "aone"), (1, 9, "athree")],
+        )
+
+    def test_probe_batch_with_more_rows_than_batch_size(self) -> None:
+        """A probe batch that matches more rows than the batch size returns the same rows in every mode.
+
+        Every one of the 30 probe tuples meets all 40 build tuples, so every probe batch of every vectorized mode
+        produces more rows than its batch size, also the single batch of the largest batch size.
+        """
+        # 40 build tuples and 30 probe tuples, all with key 0:
+        relations: Relations = {
+            "a": [{"key": 0, "a": i} for i in range(40)],
+            "b": [{"key": 0, "b": i} for i in range(30)],
+        }
+
+        # a probe batch holds min(size, 30) tuples, each with 40 matches, which is more than the batch size:
+        for size in VECTORIZED_BATCH_SIZES:
+            self.assertGreater(min(size, 30) * 40, size)
+
+        # all 1200 pairs come back, in probe order and within one probe tuple in build order:
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), "key", "key"), relations
+        )
+        self.assertEqual(rows, [(0, b, a) for b in range(30) for a in range(40)])
 
     def test_join_with_shared_column_names(self) -> None:
         """A join whose sides share the name of the join column and of a payload column agrees in every mode."""

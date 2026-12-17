@@ -21,7 +21,7 @@
 # Test modules use self-documenting method/class names, so pylint's naming and
 # docstring checks are relaxed here.
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
-"""Tests for the vectorized operators: batches, selection vectors, filters and sinks."""
+"""Tests for the vectorized operators: batches, selection vectors, filters, joins and sinks."""
 
 import contextlib
 import io
@@ -32,7 +32,7 @@ import tempfile
 import unittest
 from typing import Any
 
-from system.query_processing.operators import Collect, Count, Scan
+from system.query_processing.operators import SHJ, Collect, Count, Scan
 from system.query_processing.vectorized_operators import (
     PythonBatch,
     VectorizedCollect,
@@ -40,6 +40,7 @@ from system.query_processing.vectorized_operators import (
     VectorizedFilter,
     VectorizedOperator,
     VectorizedScan,
+    VectorizedSHJ,
 )
 
 
@@ -99,6 +100,40 @@ class CloseSpy(VectorizedOperator):
     def dump(self, indent: int = 0) -> None:
         """See :meth:`VectorizedOperator.dump`."""
         print(self.indent_(indent) + "CloseSpy")
+
+
+class BatchSource(VectorizedOperator):
+    """A source that pushes given batches, as they are, and counts how often it was closed.
+
+    A test uses it to push batches with a selection vector into a join, which a scan never pushes.
+    """
+
+    def __init__(self, batches: list[PythonBatch]) -> None:
+        """Create the source, not closed yet.
+
+        :param batches: The batches to push on every open, in this order.
+        """
+        super().__init__(None, None)
+        self.batches: list[PythonBatch] = batches
+        self.closes: int = 0
+
+    def interpret_open(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_open`; pushes the given batches to the parent."""
+        assert self.parent is not None
+        for batch in self.batches:
+            self.parent.interpret_next(batch)
+
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """See :meth:`VectorizedOperator.interpret_next`; unreachable for a source."""
+        raise AssertionError("Expected to be unreachable")
+
+    def interpret_close(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_close`; counts the call."""
+        self.closes += 1
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`VectorizedOperator.dump`."""
+        print(self.indent_(indent) + "BatchSource")
 
 
 def store(tuples: list[dict[str, Any]], folder: str, name: str) -> str:
@@ -475,6 +510,275 @@ class VectorizedOperatorsTest(unittest.TestCase):
         self.assertEqual([b.sel for b in sink.batches], [[3]])
         self.assertEqual(received.sel, [1, 3])
         self.assertEqual(received.columns, {"id": [1, 2, 3, 4]})
+
+    def test_join_matches_rows_on_the_join_columns(self) -> None:
+        """A join pushes one row per pair of matching rows, in probe order, with the probe columns first."""
+        # three orders, two of them for apple (id 1), one for a fruit that does not exist (id 9):
+        orders: str = store(
+            [
+                {"order": 10, "fruit": 1},
+                {"order": 11, "fruit": 9},
+                {"order": 12, "fruit": 1},
+            ],
+            self._folder.name,
+            "orders.pkl",
+        )
+
+        # build on the fruit, probe with the orders:
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(
+                VectorizedScan(self.file, batch_size=2),
+                VectorizedScan(orders, batch_size=2),
+                "id",
+                "fruit",
+            )
+        )
+        self.run_plan(plan)
+
+        # the columns of the order come first, then those of the fruit; order 11 finds no fruit:
+        self.assertEqual(
+            plan.result,
+            [(10, 1, 1, "apple", 1.5), (12, 1, 1, "apple", 1.5)],
+        )
+
+    def test_join_with_a_shared_column_name(self) -> None:
+        """A column on both sides keeps its position from the probe side and takes its value from the build side.
+
+        This is what ``probe | build`` gives in ``SHJ``. Within one key, the rows come in build order.
+        """
+        # both sides have the columns ``key`` and ``name``; the build side has two rows with key 1:
+        build: str = store(
+            [
+                {"key": 1, "name": "bone", "size": 5},
+                {"key": 2, "name": "btwo", "size": 6},
+                {"key": 1, "name": "bthree", "size": 7},
+            ],
+            self._folder.name,
+            "build.pkl",
+        )
+        probe: str = store(
+            [{"name": "pone", "key": 1}, {"name": "ptwo", "key": 2}],
+            self._folder.name,
+            "probe.pkl",
+        )
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(VectorizedScan(build), VectorizedScan(probe), "key", "key")
+        )
+        self.run_plan(plan)
+
+        # columns (name, key, size): the probe order of name and key, then size; name comes from the build side:
+        self.assertEqual(
+            plan.result,
+            [("bone", 1, 5), ("bthree", 1, 7), ("btwo", 2, 6)],
+        )
+
+    def test_join_pushes_batches_of_at_most_batch_size_rows(self) -> None:
+        """A probe batch with more matches than ``batch_size`` pushes them in several batches, in order."""
+        # five build rows with the same key, one probe row that matches all of them:
+        build: str = store(
+            [{"key": 0, "n": n} for n in range(5)], self._folder.name, "build.pkl"
+        )
+        probe: str = store([{"key": 0}], self._folder.name, "probe.pkl")
+        plan: RecordBatches = RecordBatches(
+            VectorizedSHJ(VectorizedScan(build), VectorizedScan(probe), "key", "key", 2)
+        )
+        self.run_plan(plan)
+
+        # five joined rows in batches of 2, 2 and 1 rows:
+        self.assertEqual([b.columns["n"] for b in plan.batches], [[0, 1], [2, 3], [4]])
+
+    def test_join_with_exactly_full_batches_pushes_no_empty_batch(self) -> None:
+        """A probe batch whose matches fill whole batches pushes just these, without an empty batch at the end."""
+        # four build rows with the same key, one probe row that matches all of them:
+        build: str = store(
+            [{"key": 0, "n": n} for n in range(4)], self._folder.name, "build.pkl"
+        )
+        probe: str = store([{"key": 0}], self._folder.name, "probe.pkl")
+        plan: RecordBatches = RecordBatches(
+            VectorizedSHJ(VectorizedScan(build), VectorizedScan(probe), "key", "key", 2)
+        )
+        self.run_plan(plan)
+
+        # four joined rows in exactly two full batches of 2 rows:
+        self.assertEqual([b.columns["n"] for b in plan.batches], [[0, 1], [2, 3]])
+
+    def test_dump_of_join(self) -> None:
+        """Dump shows a join with its join columns and batch size, the build side above the probe side."""
+        plan: VectorizedSHJ = VectorizedSHJ(
+            VectorizedScan("a.pkl"), VectorizedScan("b.pkl"), "x", "y"
+        )
+        out: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            plan.dump()
+        self.assertEqual(
+            out.getvalue().splitlines(),
+            [
+                "VectorizedSHJ on `x=y`, batch_size=1024",
+                "  VectorizedScan(a.pkl, batch_size=1024)",
+                "  VectorizedScan(b.pkl, batch_size=1024)",
+            ],
+        )
+
+    def test_join_batch_size_must_be_positive(self) -> None:
+        """A join with a batch size of 0 or less raises a ``ValueError``."""
+        for batch_size in (0, -1):
+            with self.subTest(batch_size=batch_size):
+                with self.assertRaises(ValueError):
+                    VectorizedSHJ(
+                        VectorizedScan(self.file),
+                        VectorizedScan(self.file),
+                        "id",
+                        "id",
+                        batch_size,
+                    )
+
+    def test_join_batch_size_must_be_an_int(self) -> None:
+        """A join with a batch size that is no int, also a bool, raises a ``TypeError``."""
+        for batch_size in (True, False, 1.5):
+            with self.subTest(batch_size=batch_size):
+                with self.assertRaises(TypeError):
+                    VectorizedSHJ(
+                        VectorizedScan(self.file),
+                        VectorizedScan(self.file),
+                        "id",
+                        "id",
+                        batch_size,  # type: ignore[arg-type]
+                    )
+
+    def test_join_probes_only_alive_rows(self) -> None:
+        """Only the alive rows of a probe batch join, even if a dead row has a matching key."""
+        # the build side has the keys 1, 2 and 3; of the probe rows with keys 1, 2 and 3 only 1 and 3 are alive:
+        build: BatchSource = BatchSource(
+            [PythonBatch({"k": [1, 2, 3], "b": ["x", "y", "z"]}, 3)]
+        )
+        probe: BatchSource = BatchSource(
+            [PythonBatch({"k": [1, 2, 3], "p": [10, 20, 30]}, 3, [0, 2])]
+        )
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(build, probe, "k", "k")
+        )
+        self.run_plan(plan)
+
+        # the dead probe row with key 2 finds no partner:
+        self.assertEqual(plan.result, [(1, 10, "x"), (3, 30, "z")])
+
+    def test_join_builds_only_alive_rows(self) -> None:
+        """Only the alive rows of a build batch go into the hash table, even if a dead row has a matching key."""
+        # the build rows with keys 1, 2 and 3, of which only 2 is alive; the probe side has all three keys:
+        build: BatchSource = BatchSource(
+            [PythonBatch({"k": [1, 2, 3], "b": ["x", "y", "z"]}, 3, [1])]
+        )
+        probe: BatchSource = BatchSource(
+            [PythonBatch({"k": [1, 2, 3], "p": [10, 20, 30]}, 3)]
+        )
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(build, probe, "k", "k")
+        )
+        self.run_plan(plan)
+
+        # only key 2 is in the hash table:
+        self.assertEqual(plan.result, [(2, 20, "y")])
+
+    def test_join_builds_all_columns_of_the_alive_rows(self) -> None:
+        """Each alive row of a build batch joins with the values of all its build columns at its own position."""
+        # four build rows with three build-only columns, of which rows 1 and 3 are alive:
+        build: BatchSource = BatchSource(
+            [
+                PythonBatch(
+                    {
+                        "k": [1, 2, 3, 4],
+                        "a": ["w", "x", "y", "z"],
+                        "b": [10, 20, 30, 40],
+                        "c": [0.1, 0.2, 0.3, 0.4],
+                    },
+                    4,
+                    [1, 3],
+                )
+            ]
+        )
+        # the probe side has all four keys:
+        probe: BatchSource = BatchSource([PythonBatch({"k": [1, 2, 3, 4]}, 4)])
+        plan: RecordBatches = RecordBatches(VectorizedSHJ(build, probe, "k", "k"))
+        self.run_plan(plan)
+
+        # one batch with the rows of keys 2 and 4, each with the values of its own build row:
+        self.assertEqual(len(plan.batches), 1)
+        self.assertEqual(
+            plan.batches[0].columns,
+            {"k": [2, 4], "a": ["x", "z"], "b": [20, 40], "c": [0.2, 0.4]},
+        )
+
+    def test_join_matches_none_with_none(self) -> None:
+        """``None`` joins ``None``, as in ``SHJ``; this differs from SQL, where ``NULL`` joins nothing."""
+        # one build and one probe row with the key None, and a build row with key 1 that finds no partner:
+        build: str = store(
+            [{"k": None, "b": "x"}, {"k": 1, "b": "y"}], self._folder.name, "build.pkl"
+        )
+        probe: str = store([{"k": None, "p": 10}], self._folder.name, "probe.pkl")
+
+        # the tuple join gives the reference rows:
+        tuple_plan: Collect = Collect(SHJ(Scan(build), Scan(probe), "k", "k"))
+        tuple_plan.interpret_open()
+        tuple_plan.interpret_close()
+
+        # the vectorized join returns the same single row:
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(VectorizedScan(build), VectorizedScan(probe), "k", "k")
+        )
+        self.run_plan(plan)
+        self.assertEqual(plan.result, [(None, 10, "x")])
+        self.assertEqual(plan.result, tuple_plan.result)
+
+    def test_join_with_an_empty_side_pushes_nothing(self) -> None:
+        """A join whose build or probe side is empty pushes no batch at all, not even an empty one."""
+        empty: str = store([], self._folder.name, "empty.pkl")
+        cases: dict[str, tuple[str, str]] = {
+            "empty build side": (empty, self.file),
+            "empty probe side": (self.file, empty),
+        }
+        for case, (build, probe) in cases.items():
+            with self.subTest(case=case):
+                plan: RecordBatches = RecordBatches(
+                    VectorizedSHJ(
+                        VectorizedScan(build), VectorizedScan(probe), "id", "id"
+                    )
+                )
+                self.run_plan(plan)
+                self.assertEqual(plan.batches, [])
+
+    def test_join_closes_both_children_once(self) -> None:
+        """Closing a join closes its build child and its probe child exactly once each."""
+        # two sources without batches, so that only the calls of open and close matter:
+        build: BatchSource = BatchSource([])
+        probe: BatchSource = BatchSource([])
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(build, probe, "k", "k")
+        )
+        plan.interpret_open()
+        self.assertEqual((build.closes, probe.closes), (0, 0))
+
+        # the close reaches each child once:
+        plan.interpret_close()
+        self.assertEqual((build.closes, probe.closes), (1, 1))
+
+    def test_join_opened_twice(self) -> None:
+        """A join that is opened twice returns the same rows both times, as it builds a fresh hash table."""
+        # the fruit joined with itself on the id: one row per fruit:
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(
+                VectorizedScan(self.file, batch_size=2),
+                VectorizedScan(self.file, batch_size=2),
+                "id",
+                "id",
+            )
+        )
+        self.run_plan(plan)
+        first: list[tuple[Any, ...]] = list(plan.result)
+        self.assertEqual([row[0] for row in first], [1, 2, 3, 4, 5])
+
+        # the second run returns the same five rows, not each of them twice:
+        self.run_plan(plan)
+        self.assertEqual(plan.result, first)
 
 
 if __name__ == "__main__":

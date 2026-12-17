@@ -490,3 +490,176 @@ class VectorizedCount(VectorizedOperator):
         """See :meth:`VectorizedOperator.dump`."""
         print(self.indent_(indent) + "VectorizedCount")
         self.children[0].dump(indent + 2)
+
+
+class VectorizedSHJ(VectorizedOperator):
+    """
+    Simple-hash join operator that joins the batches of its two children, exactly as
+    :class:`~system.query_processing.operators.SHJ` joins their tuples.
+
+    The left child is the build side: its alive rows go into a hash table, keyed by ``left_attr``. The right child
+    is the probe side: for every alive row of a probe batch, the join looks up its ``right_attr`` in the hash table.
+
+    The result agrees with ``SHJ``, which merges a probe tuple ``tup`` with a build tuple ``tup2`` into
+    ``tup | tup2``:
+
+    - **Columns.** First the columns of the probe side in their order, then the columns that only the build side
+      has, in their order. A column that both sides have keeps its position from the probe side and takes its value
+      from the build side.
+    - **Order.** The rows come in probe order, and the rows of one probe row in the order in which the build side
+      pushed its matches.
+    - **NULL.** ``None`` joins ``None``, as in ``SHJ``; in SQL, ``NULL`` joins nothing. This is a known difference
+      to SQL, kept so that the vectorized mode agrees with the tuple modes.
+
+    The join collects the joined rows of one probe batch and pushes them in chunks of at most ``batch_size`` rows,
+    with all rows alive (no selection vector). One probe batch can match many more rows than it has, so it may push
+    several batches; a probe batch without any match pushes none.
+
+    The join assumes that all batches of one child have the same columns in the same order: it takes the column
+    names of the build rows from the build batches and the column names of each output batch from its probe batch.
+    It does not check this itself, as :class:`VectorizedScan` already guarantees it over its whole input, and a
+    filter or a join over scans keeps it.
+
+    Like ``SHJ``, the join tells its two children apart by the phase it is in: ``interpret_open`` first opens the
+    build child, which pushes all its batches while the build phase is on, and only then the probe child. So a
+    batch that arrives in the build phase comes from the left child, every other one from the right child.
+    """
+
+    # the list with the left and the right child operator, never None as __init__ always sets it:
+    children: list[VectorizedOperator]
+
+    def __init__(
+        self,
+        left_child: VectorizedOperator,
+        right_child: VectorizedOperator,
+        left_attr: str,
+        right_attr: str,
+        batch_size: int = 1024,
+    ) -> None:
+        """Create a vectorized simple-hash join over a left (build) and a right (probe) child.
+
+        :param left_child: Build-side child operator.
+        :param right_child: Probe-side child operator.
+        :param left_attr: Join attribute on the build side.
+        :param right_attr: Join attribute on the probe side.
+        :param batch_size: Maximum number of rows per pushed batch.
+        :raises TypeError: If ``batch_size`` is no int, e.g. a bool or a float.
+        :raises ValueError: If ``batch_size`` is 0 or less.
+        """
+        super().__init__(None, [left_child, right_child])
+        _check_batch_size(batch_size)
+        self.left_attr = left_attr
+        self.right_attr = right_attr
+        self.batch_size = batch_size
+        # the hash table: every key maps to the build rows with this key, in build order:
+        self._hash_table: dict[Any, list[Row]] = {}
+        # the column names of the build rows, in the order of their values:
+        self._build_names: list[str] = []
+        # True while the build child pushes its batches:
+        self._is_build_phase: bool = False
+        left_child.set_parent(self)
+        right_child.set_parent(self)
+
+    def interpret_open(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_open`.
+
+        Builds the hash table from the left child, then probes it with the right child. All joined rows are pushed
+        by the time this method returns.
+        """
+        # create a fresh hash table:
+        self._hash_table = {}
+        self._build_names = []
+        # build phase: every batch pushed now comes from the left child:
+        self._is_build_phase = True
+        self.children[0].interpret_open()
+        # probe phase: every batch pushed now comes from the right child:
+        self._is_build_phase = False
+        self.children[1].interpret_open()
+
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """See :meth:`VectorizedOperator.interpret_next`.
+
+        In the build phase inserts the alive rows of the batch into the hash table; in the probe phase joins the
+        alive rows of the batch with their matching build rows and pushes the joined rows in batches of at most
+        ``batch_size`` rows. A probe batch without any match pushes nothing.
+        """
+        if self._is_build_phase:
+            self._build(batch)
+        else:
+            self._probe(batch)
+
+    def _build(self, batch: PythonBatch) -> None:
+        """Insert the alive rows of a build batch into the hash table, as tuples of values in column order.
+
+        :param batch: A batch pushed by the left child.
+        """
+        # all batches of one child have the same columns (see the class docstring), so the names of any batch will do:
+        self._build_names = list(batch.columns)
+        keys: list[Any] = batch.columns[self.left_attr]
+        positions: list[int] = list(batch.selected())
+        rows: list[Row] = rows_from_columns(batch.columns, positions)
+        for i, row in zip(positions, rows):
+            self._hash_table.setdefault(keys[i], []).append(row)
+
+    def _probe(self, batch: PythonBatch) -> None:
+        """Join the alive rows of a probe batch with their build rows and push the joined rows in chunks.
+
+        :param batch: A batch pushed by the right child.
+        """
+        keys: list[Any] = batch.columns[self.right_attr]
+        # the matches found so far and not yet pushed: pairs (position of the probe row, build row):
+        matches: list[tuple[int, Row]] = []
+        for i in batch.selected():
+            for build_row in self._hash_table.get(keys[i], []):
+                matches.append((i, build_row))
+                # push a full chunk at once, so that no batch has more than batch_size rows:
+                if len(matches) == self.batch_size:
+                    self._push(batch, matches)
+                    matches = []
+        if matches:
+            self._push(batch, matches)
+
+    def _push(self, probe: PythonBatch, matches: list[tuple[int, Row]]) -> None:
+        """Push one batch with the joined rows of ``matches``, with the columns of ``probe | build``.
+
+        :param probe: The probe batch the matches come from.
+        :param matches: Pairs (position of the probe row in ``probe``, build row), in output order.
+        """
+        # the position of each build column in a build row:
+        build_index: dict[str, int] = {
+            name: j for j, name in enumerate(self._build_names)
+        }
+        # the columns of `tup | tup2`: the probe columns in their order, then the build-only columns:
+        names: list[str] = list(probe.columns) + [
+            name for name in self._build_names if name not in probe.columns
+        ]
+        columns: dict[str, list[Any]] = {}
+        for name in names:
+            if name in build_index:
+                # a build column, and a shared column, takes its value from the build row:
+                j: int = build_index[name]
+                columns[name] = [build_row[j] for _, build_row in matches]
+            else:
+                values: list[Any] = probe.columns[name]
+                columns[name] = [values[i] for i, _ in matches]
+        # the operator pushes to its parent, so it cannot be the root of the QEP:
+        assert self.parent is not None
+        self.parent.interpret_next(PythonBatch(columns, len(matches)))
+
+    def interpret_close(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_close`.
+
+        Closes both child operators.
+        """
+        # close children operators
+        self.children[0].interpret_close()
+        self.children[1].interpret_close()
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`VectorizedOperator.dump`."""
+        print(
+            self.indent_(indent)
+            + f"VectorizedSHJ on `{self.left_attr}={self.right_attr}`, batch_size={self.batch_size}"
+        )
+        self.children[0].dump(indent + 2)
+        self.children[1].dump(indent + 2)
