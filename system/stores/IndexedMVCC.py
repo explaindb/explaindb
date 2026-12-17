@@ -83,8 +83,8 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         :param autocommit: if True, put, bulkload, get and delete without a transaction id, and read_objects,
             update_object and delete_object with the transaction id None, each run as a transaction of their own (see
             :class:`~system.stores.MVCC.TransactionalKeyValueStore`).
-        :param log: the queue that receives one record for every committed transaction that wrote something (see
-            :class:`~system.stores.MVCC.TransactionalKeyValueStore`).
+        :param log: the queue that receives one record for every committed transaction that wrote something and for
+            every load of the initial state (see :class:`~system.stores.MVCC.TransactionalKeyValueStore`).
         :param record_journal: if True, the underlying store keeps the journal of the operations of every
             transaction (see :class:`~system.stores.MVCC.TransactionalKeyValueStore`).
         """

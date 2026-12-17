@@ -49,8 +49,9 @@ class TransactionAbortedException(Exception):
 
 
 class LogWriteFailedError(Exception):
-    """An exception that is raised when the log record of a committing transaction could not be forced to disk, so
-    that it is unknown whether the transaction committed, and by every operation of the store from then on.
+    """An exception that is raised when the log record of a committing transaction or of a load of the initial state
+    could not be forced to disk, so that it is unknown whether the transaction committed or the objects were loaded,
+    and by the operations of the store from then on (see :class:`TransactionalKeyValueStore`).
     """
 
 
@@ -138,8 +139,10 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
     - The log makes commits durable. Given a queue as ``log``, the store appends one record for every committed
       transaction that wrote something and forces it to disk before the commit takes effect (write-ahead logging);
       see :meth:`commit_transaction` and :meth:`_log_record`. Nothing of an uncommitted transaction is ever written
-      to the log. Not logged yet: the initial state loaded before the first transaction. Not implemented yet:
-      rebuilding the store from the log after a crash.
+      to the log. Without autocommit, each put and bulkload of the initial state writes one record with transaction
+      id 0 and commit timestamp 0 and forces it to disk before it loads its objects (see
+      :meth:`_load_with_log_record`): a put costs one forced write, so bulkload is the path for loading much data.
+      Not implemented yet: rebuilding the store from the log after a crash.
     - The journal is the history of every transaction in main memory, for understanding and debugging: with
       ``record_journal``, each begin, update, delete, commit and abort adds a :class:`JournalEntry` to ``journal``
       under the id of its transaction. It is never written to disk.
@@ -148,7 +151,9 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
     unknown whether the transaction committed: its record may be on disk although main memory does not hold its
     versions. The store then stops: the commit raises :class:`LogWriteFailedError`, and so does every operation
     afterwards that begins, commits or aborts a transaction, reads or writes objects, or creates or drops an index.
-    Only the log can tell what holds; the store has to be rebuilt from it.
+    The calls of put, bulkload, get and delete that are refused without autocommit anyway (see above) raise
+    RuntimeError, also on a stopped store. Only the log can tell what holds; the store has to be rebuilt from it. The
+    same holds for the record of a put or bulkload of the initial state.
     """
 
     @dataclass
@@ -193,7 +198,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         update_object and delete_object with the transaction id None, each run as a transaction of their own; if False
         (the default), only put, bulkload and get are allowed without a transaction id, and only before the first
         transaction begins (see the class docstring)
-        @param log: the queue that receives one record for every committed transaction that wrote something, e.g. a
+        @param log: the queue that receives one record for every committed transaction that wrote something and for
+        every load of the initial state, e.g. a
         :class:`~system.query_processing.queues.durable_queues.DurableQueue`; the caller creates and closes it. None
         (the default) means the store keeps no log (see the class docstring)
         @param record_journal: if set to True, the store keeps the journal, i.e. the entries of every operation of
@@ -218,8 +224,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         self.log: ReadWriteQueue[dict[str, Any]] | None = log
         self.record_journal: bool = record_journal
 
-        # set while a commit writes to the log and installs its versions, and left set if that is interrupted or
-        # fails: the store then refuses every operation (see _refuse_if_stopped)
+        # set while a commit or a load of the initial state writes to the log and installs its versions, and left set
+        # if that is interrupted or fails: the store then refuses every operation (see _refuse_if_stopped)
         self.stopped: bool = False
 
         self.journal: KeyValueStore[int, JournalEntry] = PythonDictionaryIndex[
@@ -899,16 +905,16 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         return True
 
     def _refuse_if_stopped(self) -> None:
-        """Raises LogWriteFailedError if the store is stopped, i.e. if a commit failed or was interrupted while it
-        wrote to the log or installed its versions. Main memory and log may then disagree, so the store is of no
-        use until it is rebuilt from the log.
+        """Raises LogWriteFailedError if the store is stopped, i.e. if a commit or a load of the initial state failed
+        or was interrupted while it wrote to the log or installed its versions. Main memory and log may then
+        disagree, so the store is of no use until it is rebuilt from the log.
 
         @raise LogWriteFailedError: if the store is stopped
         """
         if self.stopped:
             raise LogWriteFailedError(
-                "the store is stopped: a commit failed while writing to the log, so it is unknown whether its "
-                "transaction committed"
+                "the store is stopped: a commit or a load failed while writing to the log, so it is unknown "
+                "whether its changes are on disk"
             )
 
     def _log_record(self, TA_id: int, commit_timestamp: int) -> dict[str, Any]:
@@ -1241,16 +1247,98 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         """
         super().put(object_id, _object)
 
+    def _load_with_log_record(
+        self, log: ReadWriteQueue[dict[str, Any]], objects: list[tuple[str, object]]
+    ) -> None:
+        """Loads <objects> as part of the initial state and writes one log record for all of them first, in the same
+        form as the record of a commit (see :meth:`_log_record`), with transaction id 0 and commit timestamp 0; its
+        updates hold the objects in the order of <objects>. Example::
+
+            {"ta_id": 0, "commit_timestamp": 0, "updates": {"a": 1, "b": 2}, "deletes": []}
+
+        The order is the one of a commit: every object id is checked, every value is copied, the record is built
+        from the copies, handed to the log and forced to disk, and only then are the copies installed. If the log
+        refuses the record (a value its format cannot write), nothing is loaded and the store goes on. Any other
+        failure from handing over the record until all copies are installed leaves the store stopped, as a failed
+        commit does.
+
+        @param log: the log of the store
+        @param objects: the (object id, object) pairs to load
+        @raise KeyError: if an object id exists in the store or occurs twice in <objects>; nothing is written
+        @raise ValueError: if the log refuses the record; nothing is loaded
+        @raise LogWriteFailedError: if the record could not be written or forced to disk; the store is stopped
+        """
+        # check every object id before anything is written:
+        seen: set[str] = set()
+        object_id: str
+        for object_id, _ in objects:
+            if object_id in self.key_value_store or object_id in seen:
+                raise KeyError(f"object {object_id} already exists in the store")
+            seen.add(object_id)
+
+        # copy every value, as the base class does, so that a caller that changes it later changes neither the
+        # record nor the store:
+        copies: list[tuple[str, object]] = [
+            (object_id, copy.deepcopy(_object)) for object_id, _object in objects
+        ]
+        record: dict[str, Any] = {
+            "ta_id": 0,
+            "commit_timestamp": 0,
+            "updates": dict(copies),
+            "deletes": [],
+        }
+
+        # from here until all copies are installed, the outcome of the load is open: if anything fails or
+        # interrupts in between, the store stays stopped
+        self.stopped = True
+
+        try:
+            log.insert(record)
+        except ValueError:
+            # the log refused the record (a value its format cannot write), so nothing reached the disk: nothing is
+            # loaded and the store goes on
+            self.stopped = False
+            raise
+        except Exception as error:
+            # e.g. the log refuses every record since an earlier write failed
+            raise LogWriteFailedError(
+                f"the log record of the initial load could not be written; the store is stopped: {error}"
+            ) from error
+
+        try:
+            log.flush()
+        except Exception as error:
+            # the record may or may not be on disk; only the log can tell, after a restart
+            raise LogWriteFailedError(
+                f"the log record of the initial load could not be forced to disk; the store is stopped, as it is "
+                f"unknown whether the objects were loaded: {error}"
+            ) from error
+
+        # post: the record is on disk; install the copies (the base class copies each one once more):
+        _object: object
+        for object_id, _object in copies:
+            self._load(object_id, _object)
+
+        # the load is complete:
+        self.stopped = False
+
     def put(self, object_id: str, _object: object) -> None:
         """See :meth:`VersionedKeyValueStore.put`.
 
         Without autocommit, only allowed before the first transaction begins (it then loads the initial state as in
-        the base class); raises RuntimeError afterwards. With autocommit, inserts the object in a transaction of its
-        own; raises KeyError if the object exists (a deleted object can be inserted again), and
+        the base class, or raises LogWriteFailedError if the store is stopped); raises RuntimeError afterwards, also
+        if the store is stopped. With a log, it first writes one log record with the object and forces it to disk (see
+        :meth:`_load_with_log_record`): each put costs one forced write, so :meth:`bulkload` is the path for loading
+        much data; ValueError if the log refuses the value (nothing is loaded). With autocommit, inserts the object in
+        a transaction of its own; raises KeyError if the object exists (a deleted object can be inserted again), and
         :class:`TransactionAbortedException` if an open transaction is writing it.
         """
         if self._check_load_phase("put"):
-            self._load(object_id, _object)
+            self._refuse_if_stopped()
+            if self.log is not None:
+                self._load_with_log_record(self.log, [(object_id, _object)])
+            else:
+                self._load(object_id, _object)
             return
         self._run_as_own_transaction(
             lambda TA_id: self._insert(object_id, _object, TA_id)
@@ -1259,13 +1347,26 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
     def bulkload(self, input_data: Iterator[tuple[str, object]]) -> None:
         """See :meth:`Index.bulkload`.
 
-        Without autocommit, only allowed before the first transaction begins (one put per object, as in the base
-        class); raises RuntimeError afterwards. With autocommit, inserts all objects in one transaction, all or none:
-        raises KeyError if an object exists or occurs twice in <input_data>, and :class:`TransactionAbortedException`
-        if an open transaction is writing one of them; an empty <input_data> still runs an (empty) transaction.
+        Without autocommit, only allowed before the first transaction begins (it then raises LogWriteFailedError if the
+        store is stopped); raises RuntimeError afterwards, also if the store is stopped. Without a log, one put per
+        object, as in the base class: an error ends the load and keeps the objects loaded before. With a log, all or
+        none: it writes one log record with all objects and forces it to disk before any of them is loaded (one forced
+        write for the whole load, see :meth:`_load_with_log_record`); raises KeyError if an object exists or occurs
+        twice in <input_data>, and ValueError if the log refuses a value; an empty <input_data> writes no record. With
+        autocommit, inserts all objects in one transaction, all or none: raises KeyError if an object exists or occurs
+        twice in <input_data>, and :class:`TransactionAbortedException` if an open transaction is writing one of them;
+        an empty <input_data> still runs an (empty) transaction.
         """
         if self._check_load_phase("bulkload"):
-            super().bulkload(input_data)
+            self._refuse_if_stopped()
+            if self.log is None:
+                super().bulkload(input_data)
+                return
+
+            # read the whole input first, as the one record holds all objects; an empty load writes no record:
+            objects: list[tuple[str, object]] = list(input_data)
+            if len(objects) > 0:
+                self._load_with_log_record(self.log, objects)
             return
 
         def insert_all(TA_id: int) -> None:
@@ -1280,11 +1381,13 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
         Reads at the call, not when the returned iterator is advanced, and raises at the call. Returns a deep copy of
         the object, as the base class does. Without autocommit, only allowed before the first transaction begins (it
-        then reads as the base class does, KeyError if the object does not exist); raises RuntimeError afterwards. With
-        autocommit, reads the newest committed version in a transaction of its own; raises KeyError if the object does
-        not exist or is deleted.
+        then reads as the base class does, KeyError if the object does not exist, or raises LogWriteFailedError if the
+        store is stopped); raises RuntimeError afterwards, also if the store is stopped. With autocommit, reads the
+        newest committed version in a transaction of its own; raises KeyError if the object does not exist or is
+        deleted.
         """
         if self._check_load_phase("get"):
+            self._refuse_if_stopped()
             # read now, so that the iterator returns the initial state even if it is advanced after transactions ran:
             return iter(list(super().get(object_id)))
         _object: object = self._run_as_own_transaction(

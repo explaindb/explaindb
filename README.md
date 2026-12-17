@@ -36,7 +36,8 @@ A small DBMS written for reading, not for speed. Interfaces in
   sequences used by the bitmap indexes.
 - **Transactional stores** ([`stores/`](system/stores)): a versioned key-value store and MVCC
   (multi-version concurrency control), also with an index. On request the MVCC store writes a durable log, one
-  record per committed transaction, and keeps a journal of the operations of each transaction in main memory.
+  record per committed transaction and per load of the initial state, and keeps a journal of the operations of
+  each transaction in main memory.
 - **Query processing** ([`query_processing/`](system/query_processing)): operators such as scan,
   filter, hash join, semi-join and count, plus WHERE-clause predicates.
 - **Sorting and queues** ([`query_processing/sorting.py`](system/query_processing/sorting.py),

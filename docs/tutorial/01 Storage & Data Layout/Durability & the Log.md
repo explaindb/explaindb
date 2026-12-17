@@ -32,7 +32,7 @@ the committed versions (see [MVCC & Versioned Stores](<MVCC & Versioned Stores.m
 the store can follow a simple rule: only what is committed is ever written to disk.
 
 Two things follow. There is nothing on disk that would have to be taken back after a crash, so no undo is needed.
-And the log only has to say which transactions committed and what they changed.
+And the log only has to say what was loaded at the start, which transactions committed and what they changed.
 
 ## One log record per commit
 
@@ -51,8 +51,9 @@ delete marker. From these it builds **one record**:
 - `deletes` lists the objects it deleted. They are kept apart from the updates, so that a value `null` is not
   taken for a delete.
 
-A transaction that only read writes no record, and neither does one that was aborted. The log therefore holds
-exactly the committed transactions that changed something, in the order of their commits.
+A transaction that only read writes no record, and neither does one that was aborted. Apart from the records of the
+initial load (see below), the log therefore holds exactly the committed transactions that changed something, in the
+order of their commits.
 
 ## The commit, step by step
 
@@ -66,6 +67,22 @@ exactly the committed transactions that changed something, in the order of their
 
 The order of steps 2 and 3 is **write-ahead logging (WAL)** in its simplest form: the log record is on disk before
 the store changes. If the system crashes between the two steps, the record tells that the transaction committed.
+
+## The initial load
+
+Without autocommit, `put` and `bulkload` load the initial state before the first transaction begins; no transaction
+is involved. With a log, each such call writes one record of the same form, with transaction id 0 and commit
+timestamp 0, and forces it to disk before the objects are loaded:
+
+```json
+{"ta_id": 0, "commit_timestamp": 0, "updates": {"a": 1, "b": 2}, "deletes": []}
+```
+
+A `put` writes a record with its one object, a `bulkload` one record with all its objects. Each record costs one
+forced write, so `bulkload` is the path for loading much data. With a log, a bulk load loads all objects or none:
+an object id that exists already or occurs twice, or a value the log refuses, loads nothing and writes no record.
+Without a log, an error ends the load and keeps the objects loaded before. A failed write of the record stops the
+store, as a failed commit does (see below); an empty bulk load writes no record.
 
 ## The log file
 
@@ -124,15 +141,18 @@ snippet a second time and it prints four records, as the first two are still in 
 anew. Without a `log` the store keeps everything in main memory only, as before.
 
 The default format of the queue accepts the values JSON can represent: numbers, strings, booleans, `None`, lists,
-and dictionaries with string keys, also nested. Other values are refused when the transaction commits: an object
-of a class of its own, a tuple, a dictionary with other keys than strings, and the numbers NaN and infinity. A value
-whose class extends one of the accepted types, e.g. a member of an integer enumeration or an `OrderedDict`, is
-accepted and logged as the plain value, so its class is lost in the log.
+and dictionaries with string keys, also nested. Other values are refused when the transaction commits or when the
+initial state is loaded: an object of a class of its own, a tuple, a dictionary with other keys than strings, and the
+numbers NaN and infinity. A value whose class extends one of the accepted types, e.g. a member of an integer
+enumeration or an `OrderedDict`, is accepted and logged as the plain value, so its class is lost in the log.
 
 ## When the log cannot be written
 
-Two cases are told apart. They only arise in a commit that writes a record, i.e. in a store with a log and for a
-transaction that changed something.
+Two cases are told apart. They only arise when a record is written, i.e. in a store with a log, at the commit of a
+transaction that changed something or at a load of the initial state. They are described here for a commit. A load
+follows the same rules with two differences: a refused record raises the `ValueError` of the log, as there is no
+transaction to abort; and a load fills the indexes after its record is on disk, so an index that cannot store a value
+also stops the store, and the error of the index is passed on.
 
 - **The log refuses the record** (a value its format cannot write). Nothing reached the disk. The transaction is
   aborted, `commit_transaction` raises `TransactionAbortedException`, and the store goes on.
@@ -143,8 +163,8 @@ transaction that changed something.
 
 In the second case the record may be on disk although the commit did not finish, so reporting an abort could be
 wrong: after a restart the log might show the transaction as committed. The store does not try to find out. It
-**stops**: every later operation on transactions, objects or indexes raises `LogWriteFailedError`. Only the log can
-tell what holds.
+**stops**: from then on it refuses every operation on transactions, objects and indexes, with a
+`LogWriteFailedError` wherever the operation would otherwise be allowed. Only the log can tell what holds.
 
 ## Log and journal
 
@@ -155,17 +175,17 @@ is off by default. It is a tool to follow what a transaction did, not a means of
 | | Log | Journal |
 |---|---|---|
 | Purpose | durability | following the history of a transaction |
-| Written | once, at commit | at every begin, update, delete, commit and abort |
-| Holds | committed transactions that changed something | every transaction, also aborted ones |
+| Written | once, at commit or at a load of the initial state | at every begin, update, delete, commit and abort |
+| Holds | the initial load and committed transactions that changed something | every transaction, also aborted ones |
 | Lives | in a file, forced to disk | in main memory |
 | Default | off (`log=None`) | off (`record_journal=False`) |
 
 ## What this buys, and what it costs
 
-Because the log holds only committed transactions, each as one final state, in commit order, recovery will be a
-single pass: read the records from the start and apply them. A textbook recovery algorithm such as ARIES
-(Algorithms for Recovery and Isolation Exploiting Semantics; Mohan et al., ACM Transactions on Database Systems,
-1992) has to do more, because it allows changes of uncommitted transactions on disk: it logs every operation,
+Because the log holds only the initial load and committed transactions, each record as one final state, in commit
+order, recovery will be a single pass: read the records from the start and apply them. A textbook recovery algorithm
+such as ARIES (Algorithms for Recovery and Isolation Exploiting Semantics; Mohan et al., ACM Transactions on Database
+Systems, 1992) has to do more, because it allows changes of uncommitted transactions on disk: it logs every operation,
 finds out after a crash which transactions did not commit, and undoes their changes.
 
 The price of the ground rule: everything a transaction changed stays in main memory until it commits, so a
@@ -175,7 +195,6 @@ milliseconds; real systems let several transactions share one forced write (**gr
 ## Not implemented yet
 
 - Recovery: rebuilding the store from the log after a crash.
-- A log record for the initial state loaded before the first transaction.
 - Group commit.
 - A persistent store besides the log, and with it checkpoints that shorten the log.
 

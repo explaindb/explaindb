@@ -40,6 +40,7 @@ from system.query_processing.queues.durable_queues import (
     JsonLinesFormat,
     QueueUnusableError,
 )
+from system.query_processing.queues.list_queues import ListQueue
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.stores.VersionedKeyValueStore import VersionedKeyValueStore
 from system.stores.MVCC import (
@@ -1822,10 +1823,24 @@ class StandInLog(DurableQueue[dict[str, Any]]):
         return records_written
 
 
+class DictWithAttribute(dict[str, Any]):
+    """A dictionary that also has an attribute a: the JSON format of the log accepts it and writes its entries, but
+    not the attribute, while the stores can index the attribute."""
+
+    def __init__(self, entries: dict[str, Any], a: object):
+        """Creates the dictionary.
+
+        @param entries: the entries of the dictionary
+        @param a: the value of the attribute a
+        """
+        super().__init__(entries)
+        self.a: object = a
+
+
 class CommitLogTest(AbstractUnitTest):
     """The log and the journal of the transactional stores: a store that is given a queue as its log writes one
-    record per committed transaction that wrote something, in commit order, and forces it to disk; the journal of
-    the operations of each transaction is kept only on request.
+    record per committed transaction that wrote something, in commit order, and one per load of the initial state,
+    and forces each to disk; the journal of the operations of each transaction is kept only on request.
     """
 
     # the store classes the tests run on (the indexed store must write the same log as its base class):
@@ -2122,7 +2137,8 @@ class CommitLogTest(AbstractUnitTest):
 
     def test_transactions_that_change_nothing_write_no_record(self) -> None:
         """A transaction that only reads and commits, and a transaction that writes and aborts, add no record to
-        the log; neither does the initial load before the first transaction.
+        the log: after the records of the initial load, the next record is the one of the next transaction that
+        writes and commits.
 
         T1                          T2                          T3
         begin
@@ -2144,9 +2160,19 @@ class CommitLogTest(AbstractUnitTest):
                 log, path = self._create_log()
                 store: TransactionalKeyValueStore = store_class(log=log)
 
-                # load x and y outside of any transaction:
+                # load x and y outside of any transaction; each put writes the record of its load:
                 store.put("x", 1)
                 store.put("y", 2)
+                records_of_the_load: list[dict[str, Any]] = [
+                    {
+                        "ta_id": 0,
+                        "commit_timestamp": 0,
+                        "updates": {object_id: value},
+                        "deletes": [],
+                    }
+                    for object_id, value in [("x", 1), ("y", 2)]
+                ]
+                self.assertEqual(list(log), records_of_the_load)
 
                 # T1 reads both objects and commits:
                 T1: int = store.begin_transaction()
@@ -2159,14 +2185,14 @@ class CommitLogTest(AbstractUnitTest):
                 store.delete_object("y", T2)
                 store.abort_transaction(T2)
 
-                # the log is still empty:
-                self.assertEqual(list(log), [])
+                # the log still holds only the records of the load:
+                self.assertEqual(list(log), records_of_the_load)
 
-                # T3 inserts z and commits; its record is the only one:
+                # T3 inserts z and commits; its record follows the ones of the load:
                 T3: int = store.begin_transaction()
                 store.update_object("z", 3, T3)
                 store.commit_transaction(T3)
-                expected: list[dict[str, Any]] = [
+                expected: list[dict[str, Any]] = records_of_the_load + [
                     {
                         "ta_id": T3,
                         "commit_timestamp": 5,
@@ -2179,7 +2205,8 @@ class CommitLogTest(AbstractUnitTest):
 
     def test_transaction_that_fails_validation_writes_no_record(self) -> None:
         """A transaction that is aborted by the validation at its commit adds no record to the log, and the store
-        is not stopped: the log holds the records of the transactions that committed before and after it.
+        is not stopped: the log holds the record of the initial load of x and those of the transactions that
+        committed before and after it.
 
         T1                          T2                          T3
         begin (1)
@@ -2220,8 +2247,14 @@ class CommitLogTest(AbstractUnitTest):
                 store.update_object("y", 3, T3)
                 store.commit_transaction(T3)
 
-                # the log holds the records of T2 and T3 and none of T1:
+                # the log holds the records of the load of x, of T2 and of T3, and none of T1:
                 expected: list[dict[str, Any]] = [
+                    {
+                        "ta_id": 0,
+                        "commit_timestamp": 0,
+                        "updates": {"x": 1},
+                        "deletes": [],
+                    },
                     {
                         "ta_id": T2,
                         "commit_timestamp": 3,
@@ -2721,11 +2754,12 @@ class CommitLogTest(AbstractUnitTest):
         store_class: type[TransactionalKeyValueStore]
         for store_class in CommitLogTest.STORE_CLASSES:
             with self.subTest(store_class=store_class.__name__):
+                # load x, which writes the record of the load; from then on, a call of the log raises:
                 log: StandInLog = self._create_stand_in_log()
-                log.insert_error = RuntimeError("the log was touched")
-                log.flush_error = RuntimeError("the log was touched")
                 store: TransactionalKeyValueStore = store_class(log=log)
                 store.put("x", 1)
+                log.insert_error = RuntimeError("the log was touched")
+                log.flush_error = RuntimeError("the log was touched")
 
                 # T1 reads x and commits with timestamp 2:
                 T1: int = store.begin_transaction()
@@ -2739,9 +2773,500 @@ class CommitLogTest(AbstractUnitTest):
                 store.abort_transaction(T2)
                 self.assertNotIn(T2, store.TD)
 
-                # the store is not stopped and the log is empty:
+                # the store is not stopped and the log holds only the record of the load:
                 self.assertFalse(store.stopped)
+                self.assertEqual(log.size(), 1)
+
+    @staticmethod
+    def _load_record(updates: dict[str, Any]) -> dict[str, Any]:
+        """Returns the log record of a load of the initial state.
+
+        @param updates: the loaded objects, by their ids
+        @return: the record, with transaction id 0 and commit timestamp 0
+        """
+        return {"ta_id": 0, "commit_timestamp": 0, "updates": updates, "deletes": []}
+
+    def test_load_put_forces_its_record_to_disk_before_the_object_is_loaded(
+        self,
+    ) -> None:
+        """Without autocommit, a put before the first transaction writes one record with transaction id 0 and commit
+        timestamp 0 and forces it to disk before the object is loaded: at the end of the flush the record is in the
+        file, the object is not in the store yet and the store counts as stopped. Afterwards the object has one
+        committed version with start timestamp 0 and the store is usable.
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # at the end of every flush, note the file, whether x is in the store and whether the store is
+                # stopped:
+                observations: list[tuple[list[dict[str, Any]], bool, bool]] = []
+
+                def observe() -> None:
+                    """Notes the state of the file and of the store."""
+                    with open(log.path, "rb") as file:
+                        records: list[dict[str, Any]] = [
+                            record
+                            for record, _ in JsonLinesFormat[dict[str, Any]]().read(
+                                file
+                            )
+                        ]
+                    observations.append(
+                        (records, "x" in store.key_value_store, store.stopped)
+                    )
+
+                log.after_flush = observe
+
+                # load x with a put:
+                store.put("x", {"owner": "Ada", "balance": 100})
+
+                # the put flushed once; then its record was in the file, x was not loaded and the store was stopped:
+                record: dict[str, Any] = self._load_record(
+                    {"x": {"owner": "Ada", "balance": 100}}
+                )
+                self.assertEqual(observations, [([record], False, True)])
+
+                # afterwards x has one committed version with start timestamp 0, and the store is usable:
+                self.assertEqual(
+                    store.key_value_store["x"].committed,
+                    [
+                        VersionedKeyValueStore.UpdateEntry(
+                            start_validity=0, value={"owner": "Ada", "balance": 100}
+                        )
+                    ],
+                )
+                self.assertFalse(store.stopped)
+                self.assertEqual(
+                    list(store.get("x")), [{"owner": "Ada", "balance": 100}]
+                )
+                self.assertEqual(self._records_after_reopen(log, log.path), [record])
+
+    def test_load_bulkload_writes_one_record_with_all_objects(self) -> None:
+        """Without autocommit, a bulkload before the first transaction writes one record with all its objects, in
+        the order of the input, and forces it to disk once, before any object is loaded; then all objects are loaded
+        with start timestamp 0.
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # at the end of every flush, note the ids of the objects in the store:
+                loaded_ids_at_flush: list[list[str]] = []
+                log.after_flush = lambda: loaded_ids_at_flush.append(
+                    list(store.key_value_store.keys())
+                )
+
+                # bulkload three objects, not in the order of their ids:
+                loaded: dict[str, Any] = {
+                    "c": {"owner": "Cy"},
+                    "a": {"owner": "Ada"},
+                    "b": {"owner": "Bob"},
+                }
+                store.bulkload(iter(loaded.items()))
+
+                # the bulkload flushed once, and no object was loaded at that time:
+                self.assertEqual(loaded_ids_at_flush, [[]])
+
+                # the file holds one record, which lists the objects in the order of the input:
+                records: list[dict[str, Any]] = self._records_after_reopen(
+                    log, log.path
+                )
+                self.assertEqual(records, [self._load_record(loaded)])
+                self.assertEqual(list(records[0]["updates"]), ["c", "a", "b"])
+
+                # every object has one committed version with start timestamp 0:
+                object_id: str
+                for object_id in loaded:
+                    self.assertEqual(
+                        store.key_value_store[object_id].committed,
+                        [
+                            VersionedKeyValueStore.UpdateEntry(
+                                start_validity=0, value=loaded[object_id]
+                            )
+                        ],
+                    )
+
+    def test_commit_after_the_load_appends_its_record_after_the_load_records(
+        self,
+    ) -> None:
+        """The record of the first transaction follows the records of the load, and the transaction reads the loaded
+        values.
+
+        load phase                  T1
+        put x
+        bulkload y, z
+                                    begin (1)
+                                    read all -> x, y, z
+                                    update x
+                                    commit (2)
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # load x with a put, y and z with a bulkload:
+                store.put("x", 1)
+                store.bulkload(iter([("y", 2), ("z", 3)]))
+
+                # T1 reads the loaded values, updates x and commits:
+                T1: int = store.begin_transaction()
+                self.assertEqual(dict(store.read_objects(T1)), {"x": 1, "y": 2, "z": 3})
+                store.update_object("x", 10, T1)
+                store.commit_transaction(T1)
+
+                # the file holds the two records of the load and then the one of T1:
+                self.assertEqual(
+                    self._records_after_reopen(log, path),
+                    [
+                        self._load_record({"x": 1}),
+                        self._load_record({"y": 2, "z": 3}),
+                        {
+                            "ta_id": 1,
+                            "commit_timestamp": 2,
+                            "updates": {"x": 10},
+                            "deletes": [],
+                        },
+                    ],
+                )
+
+    def test_load_of_an_id_that_exists_or_repeats_writes_nothing(self) -> None:
+        """With a log, a put of an object id that exists, and a bulkload with an object id that exists or occurs
+        twice, raise KeyError, write no record and load nothing; the store is not stopped.
+        """
+        # each refused load, by its name:
+        refused_loads: dict[str, Callable[[TransactionalKeyValueStore], None]] = {
+            "put of an existing id": lambda store: store.put("x", 2),
+            "bulkload with an existing id": lambda store: store.bulkload(
+                iter([("y", 2), ("x", 2)])
+            ),
+            "bulkload with an id twice": lambda store: store.bulkload(
+                iter([("y", 2), ("y", 3)])
+            ),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        case: str
+        refused_load: Callable[[TransactionalKeyValueStore], None]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            for case, refused_load in refused_loads.items():
+                with self.subTest(store_class=store_class.__name__, case=case):
+                    log: DurableQueue[dict[str, Any]]
+                    path: str
+                    log, path = self._create_log()
+                    store: TransactionalKeyValueStore = store_class(log=log)
+                    store.put("x", 1)
+
+                    # the load is refused:
+                    with self.assertRaisesRegex(KeyError, "already exists"):
+                        refused_load(store)
+
+                    # x is unchanged, y is not loaded and the store is not stopped:
+                    self.assertEqual(list(store.get("x")), [1])
+                    self.assertNotIn("y", store.key_value_store)
+                    self.assertFalse(store.stopped)
+
+                    # the log holds only the record of the load of x, in its file and in its write buffer, which
+                    # the next flush would write:
+                    self.assertEqual(log.size(), 1)
+                    self.assertEqual(
+                        self._records_after_reopen(log, path),
+                        [self._load_record({"x": 1})],
+                    )
+
+    def test_load_of_a_value_the_log_refuses_loads_nothing(self) -> None:
+        """With a log, a put or a bulkload with a value the log cannot write (a tuple) raises the ValueError of the
+        log, writes no record and loads nothing, also not the objects before it in the bulkload; the store is not
+        stopped, and a later put loads its object."""
+        # each refused load, by its name:
+        refused_loads: dict[str, Callable[[TransactionalKeyValueStore], None]] = {
+            "put": lambda store: store.put("x", (7, 7)),
+            "bulkload": lambda store: store.bulkload(iter([("y", 2), ("x", (7, 7))])),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        case: str
+        refused_load: Callable[[TransactionalKeyValueStore], None]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            for case, refused_load in refused_loads.items():
+                with self.subTest(store_class=store_class.__name__, case=case):
+                    log: DurableQueue[dict[str, Any]]
+                    path: str
+                    log, path = self._create_log()
+                    store: TransactionalKeyValueStore = store_class(log=log)
+
+                    # the log refuses the record:
+                    with self.assertRaises(ValueError):
+                        refused_load(store)
+
+                    # nothing is loaded and the store is not stopped:
+                    self.assertEqual(len(store.key_value_store), 0)
+                    self.assertFalse(store.stopped)
+
+                    # a put with a value the log can write loads its object; its record is the only one:
+                    store.put("w", 1)
+                    self.assertEqual(
+                        self._records_after_reopen(log, path),
+                        [self._load_record({"w": 1})],
+                    )
+
+    def test_failed_write_of_a_load_record_stops_the_store(self) -> None:
+        """If the record of a put or bulkload cannot be written or forced to disk, the load raises
+        LogWriteFailedError with the error of the log as its cause, loads nothing, and the store is stopped:
+        put, bulkload (also of an empty input) and get of the load phase raise LogWriteFailedError from then on.
+        """
+        # each failing load: the load, and whether the insert (else the flush) of the log fails:
+        failing_loads: dict[
+            str, tuple[Callable[[TransactionalKeyValueStore], None], bool]
+        ] = {
+            "put, flush fails": (lambda store: store.put("x", 1), False),
+            "bulkload, flush fails": (
+                lambda store: store.bulkload(iter([("x", 1), ("y", 2)])),
+                False,
+            ),
+            "put, insert fails": (lambda store: store.put("x", 1), True),
+            "bulkload, insert fails": (
+                lambda store: store.bulkload(iter([("x", 1), ("y", 2)])),
+                True,
+            ),
+        }
+        # each operation of the load phase, by its name:
+        refused_calls: dict[str, Callable[[TransactionalKeyValueStore], object]] = {
+            "put": lambda store: store.put("z", 3),
+            "bulkload": lambda store: store.bulkload(iter([("z", 3)])),
+            "empty bulkload": lambda store: store.bulkload(iter([])),
+            "get": lambda store: store.get("w"),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        case: str
+        failing_load: Callable[[TransactionalKeyValueStore], None]
+        insert_fails: bool
+        operation: str
+        refused_call: Callable[[TransactionalKeyValueStore], object]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            for case, (failing_load, insert_fails) in failing_loads.items():
+                with self.subTest(store_class=store_class.__name__, case=case):
+                    log: StandInLog = self._create_stand_in_log()
+                    store: TransactionalKeyValueStore = store_class(log=log)
+                    store.put("w", 0)
+
+                    # make the insert or the flush of the log fail:
+                    disk_failed: OSError = OSError("disk failed")
+                    if insert_fails:
+                        log.insert_error = disk_failed
+                    else:
+                        log.flush_error = disk_failed
+
+                    # the load reports the failed log write, with the error of the log as its cause:
+                    with self.assertRaises(LogWriteFailedError) as context:
+                        failing_load(store)
+                    self.assertIs(context.exception.__cause__, disk_failed)
+
+                    # nothing is loaded and the store is stopped:
+                    self.assertNotIn("x", store.key_value_store)
+                    self.assertNotIn("y", store.key_value_store)
+                    self.assertTrue(store.stopped)
+
+                    # the log works again, but put, bulkload and get are refused and load nothing:
+                    log.insert_error = None
+                    log.flush_error = None
+                    for operation, refused_call in refused_calls.items():
+                        with self.subTest(operation=operation):
+                            with self.assertRaises(LogWriteFailedError):
+                                refused_call(store)
+                    self.assertNotIn("z", store.key_value_store)
+
+    def test_interrupt_during_the_log_write_of_a_load_stops_the_store(self) -> None:
+        """An interrupt raised while the log takes the record of a put or bulkload or forces it to disk leaves the
+        load as it is; nothing is loaded, and the store is stopped afterwards."""
+        # each interrupted load, by its name:
+        loads: dict[str, Callable[[TransactionalKeyValueStore], None]] = {
+            "put": lambda store: store.put("x", 1),
+            "bulkload": lambda store: store.bulkload(iter([("x", 1), ("y", 2)])),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        case: str
+        load: Callable[[TransactionalKeyValueStore], None]
+        interrupted_call: str
+        for store_class in CommitLogTest.STORE_CLASSES:
+            for case, load in loads.items():
+                for interrupted_call in ["insert", "flush"]:
+                    with self.subTest(
+                        store_class=store_class.__name__,
+                        case=case,
+                        interrupted_call=interrupted_call,
+                    ):
+                        log: StandInLog = self._create_stand_in_log()
+                        store: TransactionalKeyValueStore = store_class(log=log)
+
+                        # the load is interrupted, as by Ctrl-C, in the insert or the flush of the log:
+                        if interrupted_call == "insert":
+                            log.insert_error = KeyboardInterrupt()
+                        else:
+                            log.flush_error = KeyboardInterrupt()
+                        with self.assertRaises(KeyboardInterrupt):
+                            load(store)
+
+                        # nothing is loaded; nobody knows whether the record is on disk, so the store is stopped:
+                        self.assertEqual(len(store.key_value_store), 0)
+                        self.assertTrue(store.stopped)
+                        with self.assertRaises(LogWriteFailedError):
+                            store.begin_transaction()
+
+    def test_error_while_indexing_a_logged_load_stops_the_store(self) -> None:
+        """If indexing a loaded object fails after the record of the load was forced to disk, the error is passed on
+        and the store is stopped, as its file holds a record of objects that are not all loaded and indexed. Checked
+        with an object the log accepts, but whose indexed attribute is a list, which cannot be hashed.
+        """
+        not_indexable: DictWithAttribute = DictWithAttribute({"owner": "Ada"}, a=[1])
+
+        # each failing load, by its name, and the objects of its record:
+        failing_loads: dict[
+            str,
+            tuple[Callable[[TransactionalKeyValueStore], None], dict[str, Any]],
+        ] = {
+            "put": (
+                lambda store: store.put("x", not_indexable),
+                {"x": {"owner": "Ada"}},
+            ),
+            "bulkload": (
+                lambda store: store.bulkload(iter([("w", 1), ("x", not_indexable)])),
+                {"w": 1, "x": {"owner": "Ada"}},
+            ),
+        }
+        case: str
+        failing_load: Callable[[TransactionalKeyValueStore], None]
+        logged: dict[str, Any]
+        for case, (failing_load, logged) in failing_loads.items():
+            with self.subTest(case=case):
+                log: DurableQueue[dict[str, Any]]
+                path: str
+                log, path = self._create_log()
+                store: IndexedTransactionalKeyValueStore = (
+                    IndexedTransactionalKeyValueStore(log=log)
+                )
+                store.create_index("a_idx", "a", "=")
+
+                # the log takes the record, but the index cannot take the list:
+                with self.assertRaisesRegex(TypeError, "unhashable"):
+                    failing_load(store)
+
+                # the store is stopped and refuses the next operation:
+                self.assertTrue(store.stopped)
+                with self.assertRaises(LogWriteFailedError):
+                    store.begin_transaction()
+
+                # the record was forced to disk before the error:
+                self.assertEqual(
+                    self._records_after_reopen(log, path), [self._load_record(logged)]
+                )
+
+    def test_logged_load_fills_the_indexes(self) -> None:
+        """In an indexed store with a log, a put and a bulkload before the first transaction add their objects to an
+        existing index: a lookup in the index and a read through it find them."""
+        log: DurableQueue[dict[str, Any]]
+        log, _ = self._create_log()
+        store: IndexedTransactionalKeyValueStore = IndexedTransactionalKeyValueStore(
+            log=log
+        )
+        store.create_index("a_idx", "a", "=")
+
+        # load x with a put, y and z with a bulkload; x and z have the same value of attribute a:
+        store.put("x", DictWithAttribute({"owner": "Ada"}, a=1))
+        store.bulkload(
+            iter(
+                [
+                    ("y", DictWithAttribute({"owner": "Bob"}, a=2)),
+                    ("z", DictWithAttribute({"owner": "Cy"}, a=1)),
+                ]
+            )
+        )
+
+        # the index lists every object under its value:
+        index: KeyValueStore[object, str] = store.indexes_by_name["a_idx"].index
+        self.assertEqual(list(index.get(1)), ["x", "z"])
+        self.assertEqual(list(index.get(2)), ["y"])
+
+        # a transaction that reads through the index finds the loaded objects:
+        T1: int = store.begin_transaction()
+        self.assertEqual(
+            store.read_objects(T1, WHERE_Clause("a", "==", 1)),
+            [("x", {"owner": "Ada"}), ("z", {"owner": "Cy"})],
+        )
+
+    def test_changing_a_value_after_a_logged_load_changes_neither_store_nor_log(
+        self,
+    ) -> None:
+        """A caller that changes a value after it was loaded with a put or a bulkload changes neither the object in
+        the store nor the record in the log. The log is a queue in main memory, which keeps the record it is given
+        (a durable queue keeps only its encoded form)."""
+        # each load of a given value as object x, by its name:
+        loads: dict[str, Callable[[TransactionalKeyValueStore, object], None]] = {
+            "put": lambda store, value: store.put("x", value),
+            "bulkload": lambda store, value: store.bulkload(iter([("x", value)])),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        case: str
+        load: Callable[[TransactionalKeyValueStore, object], None]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            for case, load in loads.items():
+                with self.subTest(store_class=store_class.__name__, case=case):
+                    log: ListQueue[dict[str, Any]] = ListQueue[dict[str, Any]]()
+                    store: TransactionalKeyValueStore = store_class(log=log)
+
+                    # load x and then change the value in place, also inside its list:
+                    value: dict[str, Any] = {"owner": "Ada", "balances": [100]}
+                    load(store, value)
+                    value["owner"] = "Bob"
+                    value["balances"].append(50)
+
+                    # store and log still hold the value as it was loaded:
+                    loaded: dict[str, Any] = {"owner": "Ada", "balances": [100]}
+                    self.assertEqual(list(store.get("x")), [loaded])
+                    self.assertEqual(list(log), [self._load_record({"x": loaded})])
+
+    def test_empty_load_bulkload_writes_no_record(self) -> None:
+        """With a log, a bulkload of an empty input before the first transaction does not call the log: it succeeds
+        with a log whose insert and flush would raise, and the store is not stopped."""
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                log: StandInLog = self._create_stand_in_log()
+                log.insert_error = RuntimeError("the log was touched")
+                log.flush_error = RuntimeError("the log was touched")
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # the empty bulkload loads nothing and leaves log and store as they were:
+                store.bulkload(iter([]))
+                self.assertEqual(len(store.key_value_store), 0)
                 self.assertEqual(log.size(), 0)
+                self.assertFalse(store.stopped)
+
+    def test_load_bulkload_without_log_keeps_the_objects_before_an_error(
+        self,
+    ) -> None:
+        """Without a log, a bulkload before the first transaction loads one object after the other: if an object id
+        exists, it raises KeyError and keeps the objects loaded before it, and does not load those after it.
+        """
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in CommitLogTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                store: TransactionalKeyValueStore = store_class()
+                store.put("x", 1)
+
+                # the bulkload stops at the existing x:
+                with self.assertRaisesRegex(KeyError, "already exists"):
+                    store.bulkload(iter([("y", 2), ("x", 10), ("z", 3)]))
+
+                # y, loaded before x, stays; z, after x, is not loaded; x is unchanged:
+                self.assertEqual(list(store.get("y")), [2])
+                self.assertNotIn("z", store.key_value_store)
+                self.assertEqual(list(store.get("x")), [1])
 
 
 if __name__ == "__main__":
