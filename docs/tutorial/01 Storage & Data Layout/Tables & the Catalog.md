@@ -17,12 +17,13 @@ schema itself becomes data.
   `TableSchema`), [`system/catalog/records.py`](../../../system/catalog/records.py) (reading catalog records back),
   [`system/stores/keys.py`](../../../system/stores/keys.py) (the ids of rows and the prefixes of tables),
   [`system/catalog/schema_checking_store.py`](../../../system/catalog/schema_checking_store.py) (the store that
-  checks every change) and [`system/catalog/catalog.py`](../../../system/catalog/catalog.py) (creating and listing
-  namespaces and tables).
+  checks every change), [`system/catalog/catalog.py`](../../../system/catalog/catalog.py) (creating and listing
+  namespaces and tables) and [`system/datasets/tpch.py`](../../../system/datasets/tpch.py) (loading TPC-H).
 - **Tests:** [`system/tests/catalog/`](../../../system/tests/catalog) — every value a type accepts or refuses, every
   malformed schema, row and record.
 - **Design records:** [`docs/changes/catalog-schema/DECISION.md`](../../changes/catalog-schema/DECISION.md),
-  [`docs/changes/schema-checking-store/DECISION.md`](../../changes/schema-checking-store/DECISION.md) and
+  [`docs/changes/schema-checking-store/DECISION.md`](../../changes/schema-checking-store/DECISION.md),
+  [`docs/changes/tpch-loader/DECISION.md`](../../changes/tpch-loader/DECISION.md) and
   [`docs/changes/table-reads/DECISION.md`](../../changes/table-reads/DECISION.md).
 
 ## Column types
@@ -194,3 +195,52 @@ A refused change writes nothing, and the transaction goes on. The schema of a ta
 and kept until it ends, so loading many rows reads the catalog once per table. The decorated store is the one a
 database system uses. Whoever uses the undecorated store directly, as the store's own tests do, can still write
 anything: the check is a layer on top of the store, not a part of it.
+
+## Loading TPC-H
+
+[TPC-H](https://www.tpc.org/tpch/) is the standard benchmark of analytical queries: eight tables about parts,
+suppliers, customers, orders and their line items, and 22 queries over them. ExplainDB loads it into the
+schema-checking store with [`system/datasets/tpch.py`](../../../system/datasets/tpch.py), so that later steps can run
+its queries and compare their results with those of DuckDB.
+
+DuckDB generates the data in memory with its extension `tpch` (`CALL dbgen(sf = 0.01)`, under 0.1 s for scale
+factor 0.01, which gives 60,175 line items). DuckDB's `DESCRIBE` gives the columns and their types, which
+`column_type_of` maps to the catalog's types (`INTEGER` and `BIGINT` to `INT`, `DECIMAL(p,s)`, `DATE`, `VARCHAR`;
+any other type is refused). DuckDB's tables carry no keys, so the primary and foreign keys are written down in
+`TPCH_TABLES`, in an order in which every referenced table comes first:
+
+| table | primary key | foreign keys |
+|---|---|---|
+| region | `r_regionkey` | |
+| nation | `n_nationkey` | `n_regionkey` → region |
+| supplier | `s_suppkey` | `s_nationkey` → nation |
+| customer | `c_custkey` | `c_nationkey` → nation |
+| part | `p_partkey` | |
+| partsupp | `ps_partkey, ps_suppkey` | `ps_partkey` → part, `ps_suppkey` → supplier |
+| orders | `o_orderkey` | `o_custkey` → customer |
+| lineitem | `l_orderkey, l_linenumber` | `l_orderkey` → orders, `(l_partkey, l_suppkey)` → partsupp, `l_partkey` → part, `l_suppkey` → supplier |
+
+`load_tpch(store, TA_id)` first does everything that can fail outside the store (checking its arguments, `dbgen`,
+`DESCRIBE`, mapping the types), then creates the namespace `tpch`, the eight tables and all rows through the
+schema-checking store, in the caller's transaction. It neither begins, commits nor aborts it: on an error the
+caller aborts, so the whole database appears with the caller's commit or not at all. Every row is checked against
+its schema on the way in:
+
+```python
+store = SchemaCheckingStore(IndexedTransactionalKeyValueStore())
+t = store.begin_transaction()
+load_tpch(store, t)  # about 1.3 s
+store.commit_transaction(t)
+
+t = store.begin_transaction()
+catalog.tables(store, "tpch", t)
+# ['customer', 'lineitem', 'nation', 'orders', 'part', 'partsupp', 'region', 'supplier']
+catalog.table(store, "tpch", "lineitem", t).foreign_keys[1]
+# ForeignKey(columns=('l_partkey', 'l_suppkey'), target_namespace='tpch', target_table='partsupp',
+#            target_columns=('ps_partkey', 'ps_suppkey'))
+store.read_object(t, "tpch/partsupp/1/2/")
+# {'ps_partkey': 1, 'ps_suppkey': 2, 'ps_availqty': 3325, 'ps_supplycost': Decimal('771.64'), 'ps_comment': '…'}
+```
+
+A second namespace can hold another copy, e.g. `load_tpch(store, t, namespace="bench")`; its foreign keys then
+point into `bench`.
