@@ -26,8 +26,9 @@ use std::fmt;
 /// An error of a store operation. Each variant carries what it is about: an object id, a transaction id, a message
 /// or the key (and value) of an index.
 ///
-/// The Python stores raise an exception in these cases (`KeyError`, `RuntimeError`, `ValueError` or
-/// `TransactionAbortedException`). Rust panics on the programming errors that Python checks with `assert`.
+/// The Python stores raise an exception in these cases (`KeyError`, `RuntimeError`, `ValueError`,
+/// `TransactionAbortedException` or `LogWriteFailedError`). Rust panics on the programming errors that Python checks
+/// with `assert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// The object id is already in the store (Python: `KeyError` in `put`).
@@ -44,14 +45,25 @@ pub enum StoreError {
     /// in Python.
     NotVisible(String),
     /// The transaction id is not in the transaction dictionary (Python: `KeyError` in `read_objects` and
-    /// `update_object`, and in validation method 2 for a transaction that committed meanwhile and was aborted
-    /// afterwards).
+    /// `update_object`, and in validation method 2 for a transaction in the trace of committed transactions that is
+    /// no longer in the dictionary). The store keeps every committed transaction in the dictionary and refuses to
+    /// abort it, so validation method 2 returns it only for a state changed directly.
     TransactionNotFound(u64),
-    /// The transaction has committed already and cannot read or write any more (Python: `RuntimeError`).
+    /// The transaction has committed already and cannot read, write, commit or abort any more (Python:
+    /// `RuntimeError`).
     AlreadyCommitted(u64),
-    /// The store aborted the transaction because of a conflict with another transaction; the message says why
-    /// (Python: `TransactionAbortedException`).
+    /// The store aborted the transaction, because of a conflict with another transaction or because the log refused
+    /// its record; the message says why (Python: `TransactionAbortedException`).
     TransactionAborted(String),
+    /// The log record of a committing transaction or of a load of the initial state could not be written or forced
+    /// to disk, so it is unknown whether the transaction committed or the objects were loaded; also returned by every
+    /// operation of the store from then on (Python: `LogWriteFailedError`, see `TransactionalStore`). The message says
+    /// why.
+    LogWriteFailed(String),
+    /// The log refused the record of a load of the initial state, as its format cannot write a value of it; nothing
+    /// was loaded and the store goes on (Python: the `ValueError` of the log, which `put` and `bulkload` pass on). The
+    /// message is the one of the log.
+    LogRefused(String),
     /// The settings of a new store do not fit together; the message says why (Python: `ValueError` in
     /// `TransactionalKeyValueStore.__init__`).
     InvalidConfiguration(String),
@@ -102,6 +114,8 @@ impl fmt::Display for StoreError {
                 write!(f, "transaction {ta_id} committed already")
             }
             StoreError::TransactionAborted(message) => write!(f, "{message}"),
+            StoreError::LogWriteFailed(message) => write!(f, "{message}"),
+            StoreError::LogRefused(message) => write!(f, "{message}"),
             StoreError::InvalidConfiguration(message) => write!(f, "{message}"),
             StoreError::VersionsNotOrdered(object_id) => write!(
                 f,

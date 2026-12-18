@@ -73,7 +73,7 @@ where
 {
     let mut store: S = S::default();
     store.bulkload(create_fake_data(100)).unwrap();
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction().unwrap();
 
     // modify each object multiple times: this tests if the write set is correctly updated
     let object_ids_to_test: [&str; 5] = ["42", "11", "0", "7", "99"];
@@ -160,7 +160,7 @@ where
     let object_id: &str = "4242";
     store.put(object_id, Stuff { a: 4243, b: 0 }).unwrap();
 
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 4243));
     let result_initial: Vec<(String, Stuff)> = store
         .read_objects(ta_id, Some(Rc::clone(&where_clause)), true)
@@ -361,8 +361,8 @@ where
     store.put(object_id, Stuff { a: 7, b: 0 }).unwrap();
 
     // start two transactions:
-    let ta_id_1: u64 = store.begin_transaction();
-    let ta_id_2: u64 = store.begin_transaction();
+    let ta_id_1: u64 = store.begin_transaction().unwrap();
+    let ta_id_2: u64 = store.begin_transaction().unwrap();
 
     // t_1 reads the object from the store:
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 7));
@@ -421,7 +421,7 @@ where
     assert_aborted(store.commit_transaction(ta_id_1));
 
     // a new transaction t_3 sees the value committed by t_2:
-    let ta_id_3: u64 = store.begin_transaction();
+    let ta_id_3: u64 = store.begin_transaction().unwrap();
     let result_ta_3: Vec<(String, Stuff)> = store
         .read_objects(ta_id_3, Some(where_clause), true)
         .unwrap();
@@ -466,8 +466,8 @@ where
     store.put("Y", Stuff { a: 2, b: 0 }).unwrap();
 
     // start two transactions:
-    let ta_id_1: u64 = store.begin_transaction();
-    let ta_id_2: u64 = store.begin_transaction();
+    let ta_id_1: u64 = store.begin_transaction().unwrap();
+    let ta_id_2: u64 = store.begin_transaction().unwrap();
     assert_ne!(ta_id_1, ta_id_2);
 
     let where_x: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
@@ -548,7 +548,7 @@ where
     store.put(object_id, Stuff { a: 4243, b: 0 }).unwrap();
 
     // begin a transaction and read the object:
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 4243));
     let result_initial: Vec<(String, Stuff)> = store
         .read_objects(ta_id, Some(Rc::clone(&where_clause)), true)
@@ -602,7 +602,7 @@ where
     );
 
     // a new transaction must not see the object any more:
-    let ta_id_2: u64 = store.begin_transaction();
+    let ta_id_2: u64 = store.begin_transaction().unwrap();
     let result_ta_2: Vec<(String, Stuff)> = store
         .read_objects(ta_id_2, Some(where_clause), true)
         .unwrap();
@@ -633,8 +633,8 @@ where
     let object_id: &str = "4242";
     store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
 
-    let ta_id_1: u64 = store.begin_transaction();
-    let ta_id_2: u64 = store.begin_transaction();
+    let ta_id_1: u64 = store.begin_transaction().unwrap();
+    let ta_id_2: u64 = store.begin_transaction().unwrap();
 
     store
         .update_object(object_id, Stuff { a: 1, b: 1 }, ta_id_1)
@@ -669,12 +669,14 @@ where
     S: TransactionalStore<Value = Stuff> + Default,
 {
     for first_write_deletes in [false, true] {
+        // the store keeps the journal, which this test reads:
         let mut store: S = S::default();
+        store.state_mut().record_journal = true;
         let object_id: &str = "4242";
         store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
 
-        let ta_id_1: u64 = store.begin_transaction();
-        let ta_id_2: u64 = store.begin_transaction();
+        let ta_id_1: u64 = store.begin_transaction().unwrap();
+        let ta_id_2: u64 = store.begin_transaction().unwrap();
 
         // t_1 becomes the single writer of the object:
         let wip_of_ta_1: Version<Stuff> = if first_write_deletes {
@@ -750,7 +752,7 @@ where
     let object_id: &str = "4242";
     store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
 
-    let ta_id_1: u64 = store.begin_transaction();
+    let ta_id_1: u64 = store.begin_transaction().unwrap();
 
     // where clause to read the object:
     let where_a: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
@@ -808,7 +810,7 @@ where
     store.state_mut().validation = Validation::BruteForce;
     store.put("1", Stuff { a: 1, b: 1 }).unwrap();
 
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
 
     // read the object:
     let ret1: Vec<(String, Stuff)> = store
@@ -876,8 +878,8 @@ where
         store.put("1", Stuff { a: 1, b: 1 }).unwrap();
         store.put("2", Stuff { a: 2, b: 2 }).unwrap();
 
-        let t1: u64 = store.begin_transaction();
-        let t2: u64 = store.begin_transaction();
+        let t1: u64 = store.begin_transaction().unwrap();
+        let t2: u64 = store.begin_transaction().unwrap();
 
         // t2 modifies something after t1 started ...
         store
@@ -947,8 +949,8 @@ where
     let mut store: S = S::default();
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_j inserts a brand-new object and commits:
     store
@@ -989,8 +991,8 @@ where
     let mut store: S = S::default();
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_j inserts a brand-new object, but does not commit:
     store
@@ -1027,7 +1029,7 @@ where
     let mut store: S = S::default();
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
 
-    let t: u64 = store.begin_transaction();
+    let t: u64 = store.begin_transaction().unwrap();
     store.update_object("C", Stuff { a: 2, b: 0 }, t).unwrap();
 
     let result: Vec<(String, Stuff)> = store
@@ -1072,24 +1074,24 @@ where
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
 
     // insert C and abort:
-    let t: u64 = store.begin_transaction();
+    let t: u64 = store.begin_transaction().unwrap();
     store.update_object("C", Stuff { a: 2, b: 0 }, t).unwrap();
-    store.abort_transaction(t);
+    store.abort_transaction(t).unwrap();
 
     // the aborted insert must not be visible:
-    let t2: u64 = store.begin_transaction();
+    let t2: u64 = store.begin_transaction().unwrap();
     let result_t2: Vec<(String, Stuff)> = store
         .read_objects(t2, Some(Rc::new(TrueClause)), true)
         .unwrap();
     assert_eq!(result_t2, [("A".to_string(), Stuff { a: 1, b: 0 })]);
 
     // insert C again and commit:
-    let t3: u64 = store.begin_transaction();
+    let t3: u64 = store.begin_transaction().unwrap();
     store.update_object("C", Stuff { a: 3, b: 0 }, t3).unwrap();
     store.commit_transaction(t3).unwrap();
 
     // a later transaction sees the value inserted again:
-    let t4: u64 = store.begin_transaction();
+    let t4: u64 = store.begin_transaction().unwrap();
     let result_t4: Vec<(String, Stuff)> = store
         .read_objects(t4, Some(Rc::new(TrueClause)), true)
         .unwrap();
@@ -1178,8 +1180,8 @@ where
     store.state_mut().validation = validation;
     store.put("A", Stuff { a: 42, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
@@ -1238,8 +1240,8 @@ where
     store.state_mut().validation = validation;
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads and finds nothing:
     let result: Vec<(String, Stuff)> = store
@@ -1301,8 +1303,8 @@ where
     store.put("A", Stuff { a: 42, b: 0 }).unwrap();
     store.put("B", Stuff { a: 0, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
@@ -1363,8 +1365,8 @@ where
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
     store.put("B", Stuff { a: 1, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads everything, i.e. without a where clause:
     let result: Vec<(String, Stuff)> = store.read_objects(t_i, None, true).unwrap();
@@ -1428,8 +1430,8 @@ where
     store.put("A", Stuff { a: 42, b: 0 }).unwrap();
     store.put("X", Stuff { a: 1, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
@@ -1497,8 +1499,8 @@ fn check_validation_ignores_concurrent_write_that_leaves_read_object_unchanged<S
     store.state_mut().validation = validation;
     store.put("A", Stuff { a: 42, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
@@ -1566,8 +1568,8 @@ fn check_read_only_transaction_commits_despite_concurrent_change_of_read_object<
     store.state_mut().validation = validation;
     store.put("A", Stuff { a: 42, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
@@ -1638,8 +1640,8 @@ where
     store.put("A", Stuff { a: -1, b: 0 }).unwrap();
     store.put("B", Stuff { a: 0, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result_i: Vec<(String, Stuff)> = store
@@ -1714,8 +1716,8 @@ where
     store.put("x", Stuff { a: 1, b: 0 }).unwrap();
     store.put("z", Stuff { a: 0, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads everything, i.e. without a where clause:
     let result: Vec<(String, Stuff)> = store.read_objects(t_i, None, true).unwrap();
@@ -1777,7 +1779,7 @@ where
     store.state_mut().validation = validation;
     store.put("A", Account { a: 1, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result: Vec<(String, Account)> = store
@@ -1840,8 +1842,8 @@ where
     store.put("A", Account { a: 1, b: 0 }).unwrap();
     store.put("B", Account { a: 2, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads A:
     let result: Vec<(String, Account)> = store
@@ -1980,7 +1982,7 @@ where
     for (event, name) in schedule {
         if event == "begin" {
             // begin, then read, then write; each write sets b to the writer's transaction id:
-            let ta_id: u64 = store.begin_transaction();
+            let ta_id: u64 = store.begin_transaction().unwrap();
             ta_ids.insert(name, ta_id);
             let read: Vec<(String, Stuff)> = read_all(&mut store, name, ta_id, true);
             reads.insert(name, read);
@@ -2139,7 +2141,7 @@ where
     // B does not match the where clause, it is evaluated nevertheless:
     store.put("B", Stuff { a: 7, b: 0 }).unwrap();
 
-    let t_i: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
     // t_i changes A such that it still matches the where clause:
     store
         .update_object("A", Stuff { a: 42, b: 1 }, t_i)
@@ -2271,19 +2273,21 @@ fn test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin() 
 
     for (write_j, write_i) in variants {
         let case: String = format!("write_j = {write_j:?}, write_i = {write_i:?}");
+        // the store keeps the journal, which this test reads:
         let mut store: TransactionalKeyValueStore<Stuff> =
             TransactionalKeyValueStore::with_isolation_level(
                 Validation::WriteSets,
                 IsolationLevel::SnapshotIsolation,
             )
-            .unwrap();
+            .unwrap()
+            .with_journal(true);
         let object_id: &str = "x";
         if write_j != WriteKind::Insert {
             store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
         }
 
-        let t_i: u64 = store.begin_transaction();
-        let t_j: u64 = store.begin_transaction();
+        let t_i: u64 = store.begin_transaction().unwrap();
+        let t_j: u64 = store.begin_transaction().unwrap();
 
         // t_j writes x and commits after t_i began:
         write(write_j, &mut store, object_id, t_j).unwrap();
@@ -2352,13 +2356,13 @@ fn test_snapshot_isolation_level_reports_wip_writer_before_commit_after_begin() 
         store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
 
         // t_i begins, then t_j updates A and commits after t_i began:
-        let t_i: u64 = store.begin_transaction();
-        let t_j: u64 = store.begin_transaction();
+        let t_i: u64 = store.begin_transaction().unwrap();
+        let t_j: u64 = store.begin_transaction().unwrap();
         write(WriteKind::Update, &mut store, object_id, t_j).unwrap();
         store.commit_transaction(t_j).unwrap();
 
         // t_k begins after t_j's commit, so it may update A and holds a wip version of A:
-        let t_k: u64 = store.begin_transaction();
+        let t_k: u64 = store.begin_transaction().unwrap();
         write(WriteKind::Update, &mut store, object_id, t_k).unwrap();
 
         // t_i writes A: both rules apply, the uncommitted writer t_k is reported:
@@ -2415,8 +2419,8 @@ fn test_serializable_level_commits_blind_write_after_concurrent_commit() {
             let object_id: &str = "x";
             store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
 
-            let t_i: u64 = store.begin_transaction();
-            let t_j: u64 = store.begin_transaction();
+            let t_i: u64 = store.begin_transaction().unwrap();
+            let t_j: u64 = store.begin_transaction().unwrap();
 
             // t_j writes x and commits after t_i began:
             write(write_j, &mut store, object_id, t_j).unwrap();
@@ -2482,8 +2486,8 @@ fn test_snapshot_isolation_level_allows_write_skew() {
         ("t".to_string(), Stuff { a: 2, b: 0 }),
     ];
 
-    let t_i: u64 = store.begin_transaction();
-    let t_j: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
+    let t_j: u64 = store.begin_transaction().unwrap();
 
     // both transactions read s and t:
     let result_i: Vec<(String, Stuff)> = store.read_objects(t_i, None, true).unwrap();
@@ -2502,7 +2506,7 @@ fn test_snapshot_isolation_level_allows_write_skew() {
     assert_eq!(trace[trace.len() - 2..], [t_i, t_j]);
 
     // a later transaction sees both changes:
-    let t_k: u64 = store.begin_transaction();
+    let t_k: u64 = store.begin_transaction().unwrap();
     let result_k: Vec<(String, Stuff)> = store.read_objects(t_k, None, true).unwrap();
     assert_eq!(
         sorted(result_k),
@@ -2539,12 +2543,12 @@ fn test_snapshot_isolation_level_allows_write_to_object_committed_before_begin()
     store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
 
     // t_j updates x and commits before t_i begins:
-    let t_j: u64 = store.begin_transaction();
+    let t_j: u64 = store.begin_transaction().unwrap();
     write(WriteKind::Update, &mut store, object_id, t_j).unwrap();
     store.commit_transaction(t_j).unwrap();
 
     // t_i updates x and commits:
-    let t_i: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
     assert_eq!(write(WriteKind::Update, &mut store, object_id, t_i), Ok(()));
     assert_eq!(store.commit_transaction(t_i), Ok(()));
     assert_eq!(
@@ -2606,13 +2610,13 @@ fn test_snapshot_isolation_level_allows_reinsert_after_aborted_insert() {
     let object_id: &str = "x";
 
     // t_j inserts x and aborts:
-    let t_j: u64 = store.begin_transaction();
+    let t_j: u64 = store.begin_transaction().unwrap();
     write(WriteKind::Insert, &mut store, object_id, t_j).unwrap();
-    store.abort_transaction(t_j);
+    store.abort_transaction(t_j).unwrap();
     assert_eq!(store.key_value_store()[object_id].committed, []);
 
     // t_i inserts x again and commits:
-    let t_i: u64 = store.begin_transaction();
+    let t_i: u64 = store.begin_transaction().unwrap();
     assert_eq!(write(WriteKind::Insert, &mut store, object_id, t_i), Ok(()));
     assert_eq!(store.commit_transaction(t_i), Ok(()));
     assert_eq!(

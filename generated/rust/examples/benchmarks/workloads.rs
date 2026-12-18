@@ -203,7 +203,9 @@ fn get(number_of_objects: u64, validation: Validation, _operations: u64) -> Pass
 fn read(number_of_objects: u64, validation: Validation, reads: u64) -> Pass {
     let mut store: Store = filled_store(number_of_objects, validation);
     let where_clause: Option<Rc<dyn Clause<Stuff>>> = clause("a", "==", 42);
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store
+        .begin_transaction()
+        .expect("the store has no log, so it is never stopped");
     let mut objects_read: u64 = 0;
     let start: Instant = Instant::now();
     for _ in 0..reads {
@@ -239,7 +241,9 @@ fn update_commit(number_of_objects: u64, validation: Validation, transactions: u
     let start: Instant = Instant::now();
     for i in 0..transactions {
         let index: usize = (i % number_of_objects) as usize;
-        let ta_id: u64 = store.begin_transaction();
+        let ta_id: u64 = store
+            .begin_transaction()
+            .expect("the store has no log, so it is never stopped");
         let updated: Stuff = Stuff {
             a: current[index].a,
             b: current[index].b + 1,
@@ -271,7 +275,9 @@ fn read_only(number_of_objects: u64, validation: Validation, transactions: u64) 
     let mut objects_read: u64 = 0;
     let start: Instant = Instant::now();
     for _ in 0..transactions {
-        let ta_id: u64 = store.begin_transaction();
+        let ta_id: u64 = store
+            .begin_transaction()
+            .expect("the store has no log, so it is never stopped");
         let result: Vec<(String, Stuff)> = store
             .read_objects(ta_id, clause("a", "<", 100), true) // true: keep the read for validation
             .expect("the transaction is running");
@@ -303,7 +309,9 @@ fn read_write_disjoint(number_of_objects: u64, validation: Validation, transacti
     let start: Instant = Instant::now();
     for i in 0..transactions {
         let index: usize = (i % number_of_objects) as usize;
-        let ta_id: u64 = store.begin_transaction();
+        let ta_id: u64 = store
+            .begin_transaction()
+            .expect("the store has no log, so it is never stopped");
         let result: Vec<(String, Stuff)> = store
             .read_objects(ta_id, clause("a", "==", data[index].1.a), true) // true: keep the read for validation
             .expect("the transaction is running");
@@ -393,8 +401,12 @@ fn read_write_contention(
     let mut objects_read: u64 = 0;
     let start: Instant = Instant::now();
     for j in 0..(transactions / 2) as usize {
-        let t1: u64 = store.begin_transaction();
-        let t2: u64 = store.begin_transaction();
+        let t1: u64 = store
+            .begin_transaction()
+            .expect("the store has no log, so it is never stopped");
+        let t2: u64 = store
+            .begin_transaction()
+            .expect("the store has no log, so it is never stopped");
         objects_read += read_and_increment_b(&mut store, t1, &hot[(2 * j) % hot.len()]);
         objects_read += read_and_increment_b(&mut store, t2, &hot[(2 * j + 1) % hot.len()]);
         for ta_id in [t1, t2] {

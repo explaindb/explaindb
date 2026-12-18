@@ -34,11 +34,12 @@ pub use query_processing::predicates::{
     WhereClause,
 };
 pub use stores::mvcc::{
-    IsolationLevel, JournalEntry, MvccState, ReadClause, Snapshot, TdEntry,
-    TransactionalKeyValueStore, TransactionalStore, Validation, abort_transaction_default,
+    IsolationLevel, JournalEntry, Log, LogError, LogRecord, MvccState, ReadClause, Snapshot,
+    TdEntry, TransactionalKeyValueStore, TransactionalStore, Validation, abort_transaction_default,
     begin_transaction_default, bulkload_transactional, checksum, commit_transaction_default,
-    delete_object_default, delete_transactional, get_transactional, load_default,
-    put_transactional, read_objects_default, update_object_default, validate_transaction_default,
+    commit_transactions_default, delete_object_default, delete_transactional, get_transactional,
+    load_default, put_transactional, read_objects_default, update_object_default,
+    validate_transaction_default,
 };
 pub use stores::versioned_key_value_store::{
     KvStoreEntry, Version, VersionEntry, VersionedKeyValueStore, VersionedStore, bulkload_default,

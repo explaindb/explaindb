@@ -21,18 +21,23 @@
 
 //! Rust-specific tests of the transactional (MVCC) store: the exact errors and panics of each operation, the
 //! deduplication of the read set, stores that override `abort_transaction`, `validate_transaction`, `load` or the
-//! transactional operations (also with autocommit) and forward `put`, `bulkload`, `get` and `delete`, the differences
-//! between the two validation methods, the behaviour of validation method 1 and the settings of the isolation level
-//! and of autocommit. They have no Python counterpart; the ported Python tests are in `test_store_anomalies.rs` and
-//! `test_stores_basics.rs`. Tests that check the committed state after a transaction began read it with
-//! `get_default`, the `get` of the versioned store, as the transactional `get` refuses once a transaction has begun.
+//! transactional operations (also with autocommit or a log) and forward `put`, `bulkload`, `get` and `delete`, the
+//! differences between the two validation methods, the behaviour of validation method 1 and the settings of the
+//! isolation level and of autocommit. They have no Python counterpart; the ported Python tests are in
+//! `test_store_anomalies.rs` and `test_stores_basics.rs`. Tests that check the committed state after a transaction
+//! began read it with `get_default`, the `get` of the versioned store, as the transactional `get` refuses once a
+//! transaction has begun.
 
 use std::cell::Cell;
+use std::cell::RefCell;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::rc::Rc;
 
 use crate::common::{CountingWhereClause, Stuff, delete_marker, update};
+use crate::test_stores_basics::TestLog;
 use explaindb::{
-    Clause, IsolationLevel, JournalEntry, KvStoreEntry, MvccState, ReadClause, Snapshot,
+    Clause, IsolationLevel, JournalEntry, KvStoreEntry, LogRecord, MvccState, ReadClause, Snapshot,
     StoreError, TransactionalKeyValueStore, TransactionalStore, Validation, VersionedStore,
     WhereClause, abort_transaction_default, bulkload_transactional, checksum,
     delete_object_default, delete_transactional, get_default, get_transactional, load_default,
@@ -40,12 +45,14 @@ use explaindb::{
 };
 use indexmap::IndexMap;
 
-/// Returns a store of type `S` with the objects A = (1, 0) and B = (2, 0), both committed with start of validity 0.
+/// Returns a store of type `S` that keeps the journal, with the objects A = (1, 0) and B = (2, 0), both committed with
+/// start of validity 0.
 fn store_with_a_and_b<S>() -> S
 where
     S: TransactionalStore<Value = Stuff> + Default,
 {
     let mut store: S = S::default();
+    store.state_mut().record_journal = true;
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
     store.put("B", Stuff { a: 2, b: 0 }).unwrap();
     store
@@ -98,9 +105,9 @@ where
     S: TransactionalStore<Value = Stuff> + Default,
 {
     let mut store: S = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.commit_transaction(t_1).unwrap();
-    let t_2: u64 = store.begin_transaction();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
 
     assert_eq!(
@@ -158,15 +165,17 @@ fn committed_transaction_is_reported_before_other_errors() {
 /// ```
 #[test]
 fn committed_transaction_is_reported_before_snapshot_isolation_abort() {
+    // the store keeps the journal, which this test reads:
     let mut store: TransactionalKeyValueStore<Stuff> =
         TransactionalKeyValueStore::with_isolation_level(
             Validation::WriteSets,
             IsolationLevel::SnapshotIsolation,
         )
-        .unwrap();
+        .unwrap()
+        .with_journal(true);
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
     store.commit_transaction(t_2).unwrap();
     store.commit_transaction(t_1).unwrap();
@@ -199,7 +208,7 @@ where
     S: TransactionalStore<Value = Stuff> + Default,
 {
     let mut store: S = store_with_a_and_b();
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction().unwrap();
 
     assert_eq!(
         store.delete_object("Z", ta_id),
@@ -256,7 +265,7 @@ where
         update(5, Stuff { a: 5, b: 0 }),
         update(4, Stuff { a: 4, b: 0 }),
     ]);
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction().unwrap();
 
     assert_eq!(
         store.read_objects(ta_id, None, true),
@@ -295,8 +304,8 @@ where
     S: TransactionalStore<Value = Stuff> + Default,
 {
     let mut store: S = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     assert_eq!(store.read_objects(t_1, None, true).unwrap().len(), 2);
     store.update_object("B", Stuff { a: 2, b: 1 }, t_1).unwrap();
     store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
@@ -342,9 +351,12 @@ fn commit_with_unordered_versions_fails_without_abort() {
 }
 
 /// Checks that `commit_transaction` of the store `S` returns [`StoreError::TransactionNotFound`] naming a
-/// transaction that committed while the committing transaction ran and was aborted afterwards: validation method 2
-/// (the default) needs its write set, which left the store with the abort (Python raises a `KeyError`). The
-/// committing transaction is not aborted.
+/// transaction that committed while the committing transaction ran and is no longer in the transaction dictionary:
+/// validation method 2 (the default) needs its write set (Python raises a `KeyError`). The committing transaction is
+/// not aborted.
+///
+/// The store keeps every committed transaction in the dictionary and refuses to abort it, so the test removes t_2
+/// from the dictionary directly.
 ///
 /// ```text
 /// t_1                                 t_2
@@ -353,7 +365,7 @@ fn commit_with_unordered_versions_fails_without_abort() {
 /// update A
 ///                                     update B
 ///                                     commit
-///                                     abort
+///                                     (removed from the dictionary)
 /// commit -> TransactionNotFound(t_2)
 /// ```
 fn check_validation_against_aborted_committed_transaction_fails<S>()
@@ -361,12 +373,12 @@ where
     S: TransactionalStore<Value = Stuff> + Default,
 {
     let mut store: S = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
     store.update_object("B", Stuff { a: 2, b: 2 }, t_2).unwrap();
     store.commit_transaction(t_2).unwrap();
-    store.abort_transaction(t_2);
+    store.state_mut().td.remove(&t_2);
 
     assert_eq!(
         store.commit_transaction(t_1),
@@ -381,8 +393,8 @@ where
     );
 }
 
-/// A [`TransactionalKeyValueStore`] reports a committed and then aborted transaction during validation, see
-/// [`check_validation_against_aborted_committed_transaction_fails`].
+/// A [`TransactionalKeyValueStore`] reports a committed transaction that is no longer in the transaction dictionary
+/// during validation, see [`check_validation_against_aborted_committed_transaction_fails`].
 #[test]
 fn validation_against_aborted_committed_transaction_fails() {
     check_validation_against_aborted_committed_transaction_fails::<TransactionalKeyValueStore<Stuff>>(
@@ -454,7 +466,7 @@ fn commit_of_unknown_transaction_panics() {
 #[should_panic(expected = "transaction 42 not found in the system")]
 fn abort_of_unknown_transaction_panics() {
     let mut store: TransactionalKeyValueStore<Stuff> = store_with_a_and_b();
-    store.abort_transaction(42);
+    let _ = store.abort_transaction(42);
 }
 
 /// `validate_transaction` of a serializable [`TransactionalKeyValueStore`] stops the program for an unknown
@@ -479,118 +491,6 @@ fn validation_of_unknown_transaction_passes_under_snapshot_isolation() {
     assert_eq!(store.validate_transaction(42, 43), Ok(true));
 }
 
-/// Committing a transaction that wrote an object a second time stops the program (Python crashes, too): the second
-/// commit validates the transaction again, which passes, as it read nothing; but its work-in-progress version of A
-/// became a committed version at the first commit.
-///
-/// ```text
-/// t_1
-/// begin
-/// update A
-/// commit
-/// commit -> panic
-/// ```
-#[test]
-#[should_panic(expected = "transaction 1 has no work-in-progress version of object A")]
-fn second_commit_of_writing_transaction_panics() {
-    let mut store: TransactionalKeyValueStore<Stuff> = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    assert_eq!(t_1, 1);
-    store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
-    store.commit_transaction(t_1).unwrap();
-    let _ = store.commit_transaction(t_1);
-}
-
-/// Checks that the store `S` commits a transaction that wrote nothing a second time, as Python does: it passes
-/// validation again, gets a new commit timestamp and a second `Commit` journal entry, and enters the trace of
-/// committed transactions a second time.
-fn check_second_commit_of_read_only_transaction_succeeds<S>()
-where
-    S: TransactionalStore<Value = Stuff> + Default,
-{
-    let mut store: S = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    assert_eq!(store.read_objects(t_1, None, true).unwrap().len(), 2);
-
-    assert_eq!(store.commit_transaction(t_1), Ok(()));
-    assert_eq!(store.commit_transaction(t_1), Ok(()));
-
-    assert_eq!(store.state().committed_transactions_trace, [t_1, t_1]);
-    assert_eq!(store.state().td[&t_1].committed_timestamp, Some(3));
-    assert_eq!(
-        store.state().journal.get(&t_1).unwrap(),
-        [
-            JournalEntry::Begin { ta_id: t_1 },
-            JournalEntry::Commit {
-                ta_id: t_1,
-                commit_timestamp: 2
-            },
-            JournalEntry::Commit {
-                ta_id: t_1,
-                commit_timestamp: 3
-            },
-        ]
-    );
-}
-
-/// A [`TransactionalKeyValueStore`] commits a read-only transaction twice, see
-/// [`check_second_commit_of_read_only_transaction_succeeds`].
-#[test]
-fn second_commit_of_read_only_transaction_succeeds() {
-    check_second_commit_of_read_only_transaction_succeeds::<TransactionalKeyValueStore<Stuff>>();
-}
-
-/// Checks that the store `S` allows to abort a committed transaction, as Python does: the abort removes the
-/// transaction from the transaction dictionary and writes `Abort` to its journal, but keeps its committed version
-/// and its place in the trace. It also removes the work-in-progress version of A, although that belongs to t_2 now,
-/// so the change of t_2 is lost while t_2 keeps running.
-///
-/// ```text
-/// t_1                                 t_2
-/// begin
-/// update A to (1, 1)
-/// commit
-///                                     begin
-///                                     update A to (1, 2)
-/// abort
-/// ```
-fn check_abort_of_committed_transaction_removes_wip_of_other_transaction<S>()
-where
-    S: TransactionalStore<Value = Stuff> + Default,
-{
-    let mut store: S = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
-    store.commit_transaction(t_1).unwrap();
-    let t_2: u64 = store.begin_transaction();
-    store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
-
-    store.abort_transaction(t_1);
-
-    // the work-in-progress version of t_2 is gone, the committed version of t_1 stays (`get_default` reads the newest
-    // committed version without the rules of the transactional `get`, which refuses once a transaction has begun):
-    assert_eq!(store.key_value_store()["A"].wip, None);
-    assert_eq!(get_default(&store, "A"), Ok(&Stuff { a: 1, b: 1 }));
-    // t_1 left the transaction dictionary, but not the trace:
-    assert!(!store.state().td.contains_key(&t_1));
-    assert_eq!(store.state().committed_transactions_trace, [t_1]);
-    assert_eq!(
-        store.state().journal.get(&t_1).unwrap().last(),
-        Some(&JournalEntry::Abort { ta_id: t_1 })
-    );
-    // t_2 is still running and still lists A in its write set:
-    assert!(store.state().td[&t_2].write_set.contains("A"));
-}
-
-/// A [`TransactionalKeyValueStore`] aborts a committed transaction, see
-/// [`check_abort_of_committed_transaction_removes_wip_of_other_transaction`].
-#[test]
-fn abort_of_committed_transaction_removes_wip_of_other_transaction() {
-    check_abort_of_committed_transaction_removes_wip_of_other_transaction::<
-        TransactionalKeyValueStore<Stuff>,
-    >();
-}
-
 /// Checks that `read_objects` of the store `S` keeps each read once in the reads of the transaction, as Python's set
 /// of reads, whose clauses compare by identity: the same clause object read twice is kept once, two equal but
 /// distinct clause objects are kept both, a read without a where clause twice is kept once, and a read with
@@ -604,7 +504,7 @@ where
     let equal_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
 
     // the same clause object twice:
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     for _ in 0..2 {
         store
             .read_objects(t_1, Some(Rc::clone(&where_clause)), true)
@@ -613,7 +513,7 @@ where
     assert_eq!(store.state().td[&t_1].read_clauses.len(), 1);
 
     // two equal, but distinct clause objects:
-    let t_2: u64 = store.begin_transaction();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store
         .read_objects(t_2, Some(Rc::clone(&where_clause)), true)
         .unwrap();
@@ -623,14 +523,14 @@ where
     assert_eq!(store.state().td[&t_2].read_clauses.len(), 2);
 
     // no where clause twice:
-    let t_3: u64 = store.begin_transaction();
+    let t_3: u64 = store.begin_transaction().unwrap();
     for _ in 0..2 {
         store.read_objects(t_3, None, true).unwrap();
     }
     assert_eq!(store.state().td[&t_3].read_clauses.len(), 1);
 
     // reads that are not collected:
-    let t_4: u64 = store.begin_transaction();
+    let t_4: u64 = store.begin_transaction().unwrap();
     store
         .read_objects(t_4, Some(Rc::clone(&where_clause)), false)
         .unwrap();
@@ -676,14 +576,18 @@ struct CountingAbortStore<V> {
     store: TransactionalKeyValueStore<V>,
     /// The number of calls of `abort_transaction` so far.
     aborts: usize,
+    /// If set, `abort_transaction` panics after counting the call, before it aborts anything (Python: an interrupt
+    /// such as Ctrl-C during the abort).
+    panic_in_abort: bool,
 }
 
 impl<V> Default for CountingAbortStore<V> {
-    /// Creates an empty store that has not aborted anything yet.
+    /// Creates an empty store that has not aborted anything yet and whose aborts do not panic.
     fn default() -> Self {
         CountingAbortStore {
             store: TransactionalKeyValueStore::new(),
             aborts: 0,
+            panic_in_abort: false,
         }
     }
 }
@@ -737,10 +641,14 @@ impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for CountingAbor
         self.store.state_mut()
     }
 
-    /// See [`TransactionalStore::abort_transaction`]. Also increments the abort counter.
-    fn abort_transaction(&mut self, ta_id: u64) {
+    /// See [`TransactionalStore::abort_transaction`]. Also increments the abort counter, and panics instead of
+    /// aborting if `panic_in_abort` is set.
+    fn abort_transaction(&mut self, ta_id: u64) -> Result<(), StoreError> {
         self.aborts += 1;
-        abort_transaction_default(self, ta_id);
+        if self.panic_in_abort {
+            panic!("interrupted while transaction {ta_id} is aborted");
+        }
+        abort_transaction_default(self, ta_id)
     }
 }
 
@@ -758,8 +666,8 @@ impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for CountingAbor
 #[test]
 fn conflicting_update_calls_overridden_abort() {
     let mut store: CountingAbortStore<Stuff> = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
 
     assert_eq!(
@@ -790,8 +698,8 @@ fn conflicting_update_calls_overridden_abort() {
 #[test]
 fn conflicting_delete_calls_overridden_abort() {
     let mut store: CountingAbortStore<Stuff> = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
 
     assert_eq!(
@@ -823,11 +731,12 @@ fn snapshot_isolation_store_after_commit_of_a() -> (CountingAbortStore<Stuff>, u
         )
         .unwrap(),
         aborts: 0,
+        panic_in_abort: false,
     };
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
     store.put("B", Stuff { a: 2, b: 0 }).unwrap();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
     store.commit_transaction(t_2).unwrap();
     (store, t_1, t_2)
@@ -917,8 +826,8 @@ fn snapshot_isolation_delete_calls_overridden_abort() {
 #[test]
 fn failed_validation_calls_overridden_abort() {
     let mut store: CountingAbortStore<Stuff> = store_with_a_and_b();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     assert_eq!(
         store.read_objects(t_1, Some(where_clause), true).unwrap(),
@@ -980,7 +889,7 @@ fn autocommit_conflict_calls_overridden_abort_once() {
         // with autocommit, t_1 updates A, inserts C and stays open:
         let mut store: CountingAbortStore<Stuff> = store_with_a_and_b();
         store.state_mut().autocommit = true;
-        let t_1: u64 = store.begin_transaction();
+        let t_1: u64 = store.begin_transaction().unwrap();
         store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
         store.update_object("C", Stuff { a: 3, b: 0 }, t_1).unwrap();
 
@@ -1046,6 +955,222 @@ fn autocommit_error_calls_overridden_abort_once() {
         assert_eq!(store.aborts, 1, "{case}");
         assert!(store.state().td.is_empty(), "{case}");
     }
+}
+
+/// Returns `true` if `record` holds an object whose attribute `a` is negative, which a [`TestLog`] with this function
+/// as `refuse` refuses (Python: a value the JSON format of the log cannot write).
+fn refuses_negative_a(record: &LogRecord<Stuff>) -> bool {
+    record.updates.values().any(|value| value.a < 0)
+}
+
+/// Returns a [`CountingAbortStore`] whose log refuses the records of [`refuses_negative_a`], with the objects
+/// A = (1, 0) and B = (2, 0) loaded with one log record each, and that log, shared with the store, for the test to
+/// inspect.
+fn counting_abort_store_with_refusing_log()
+-> (CountingAbortStore<Stuff>, Rc<RefCell<TestLog<Stuff>>>) {
+    let log: Rc<RefCell<TestLog<Stuff>>> = Rc::new(RefCell::new(TestLog::new()));
+    log.borrow_mut().refuse = Some(refuses_negative_a);
+    let mut store: CountingAbortStore<Stuff> = CountingAbortStore {
+        store: TransactionalKeyValueStore::new().with_log(log.clone()),
+        ..CountingAbortStore::default()
+    };
+    store.put("A", Stuff { a: 1, b: 0 }).unwrap();
+    store.put("B", Stuff { a: 2, b: 0 }).unwrap();
+    (store, log)
+}
+
+/// Asserts that `result` is [`StoreError::TransactionAborted`] of transaction `ta_id` because the log refused its
+/// record.
+fn assert_aborted_by_refusal(result: &Result<(), StoreError>, ta_id: u64) {
+    let reason: String =
+        format!("Transaction {ta_id} was aborted, as the log refused its record: ");
+    assert!(
+        matches!(result, Err(StoreError::TransactionAborted(message)) if message.starts_with(&reason)),
+        "transaction {ta_id} must be aborted because of the refusal of the log, got {result:?}"
+    );
+}
+
+/// A commit whose log record the log refuses calls the overridden `abort_transaction` once, which aborts the
+/// transaction; the store goes on: the next transaction commits without another abort, and its record follows the
+/// two load records on disk.
+///
+/// ```text
+/// t_1                                 t_2
+/// begin (1)
+/// update A to a refused value
+/// commit (2) -> aborted
+///                                     begin (3)
+///                                     update A
+///                                     commit (4)
+/// ```
+#[test]
+fn refused_log_record_calls_overridden_abort() {
+    let (mut store, log): (CountingAbortStore<Stuff>, Rc<RefCell<TestLog<Stuff>>>) =
+        counting_abort_store_with_refusing_log();
+
+    // the log refuses the record of t_1, so its commit is aborted through the override:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store
+        .update_object("A", Stuff { a: -1, b: 0 }, t_1)
+        .unwrap();
+    assert_aborted_by_refusal(&store.commit_transaction(t_1), t_1);
+    assert_eq!(store.aborts, 1);
+
+    // the abort removed t_1 and its work-in-progress version:
+    assert!(!store.state().td.contains_key(&t_1));
+    assert_eq!(store.key_value_store()["A"].wip, None);
+
+    // the store goes on: t_2 updates A and commits, without another abort:
+    assert!(!store.state().stopped);
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("A", Stuff { a: 1, b: 1 }, t_2).unwrap();
+    assert_eq!(store.commit_transaction(t_2), Ok(()));
+    assert_eq!(store.aborts, 1);
+
+    // the disk holds the two load records and the record of t_2:
+    let on_disk: Vec<LogRecord<Stuff>> = log.borrow().on_disk.clone();
+    assert_eq!(on_disk.len(), 3);
+    assert_eq!(
+        on_disk[2],
+        LogRecord {
+            ta_id: t_2,
+            commit_timestamp: 4,
+            updates: IndexMap::from([("A".to_string(), Stuff { a: 1, b: 1 })]),
+            deletes: Vec::new(),
+        }
+    );
+}
+
+/// Inside a group, both aborts call the overridden `abort_transaction`: the one of a transaction that fails
+/// validation and the one of a transaction whose record the log refuses, once each. The transaction before them
+/// commits.
+///
+/// ```text
+/// t_1                         t_2                         t_3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// read a == 1 -> sees A
+///                             update A
+/// update B
+///                                                         insert C with a refused value
+/// ------------------- commit_transactions([t_2, t_1, t_3]) -------------------
+///                             commit (4)
+/// validation (5) -> aborted
+///                                                         record refused (6) -> aborted
+/// ```
+#[test]
+fn abort_in_a_group_calls_overridden_abort() {
+    let (mut store, _log): (CountingAbortStore<Stuff>, Rc<RefCell<TestLog<Stuff>>>) =
+        counting_abort_store_with_refusing_log();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    let t_3: u64 = store.begin_transaction().unwrap();
+
+    // t_1 reads A, which t_2 updates; t_3 inserts a value the log refuses:
+    let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
+    store.read_objects(t_1, Some(where_clause), true).unwrap();
+    store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
+    store.update_object("B", Stuff { a: 2, b: 1 }, t_1).unwrap();
+    store
+        .update_object("C", Stuff { a: -1, b: 0 }, t_3)
+        .unwrap();
+
+    // t_2 commits; t_1 fails validation against t_2, and the log refuses the record of t_3:
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_2, t_1, t_3]).unwrap();
+    assert_eq!(outcomes[&t_2], Ok(()));
+    assert_eq!(
+        outcomes[&t_1],
+        Err(StoreError::TransactionAborted(
+            "validation failed, Transaction 1 failed the validation phase and therefore was aborted due to a \
+             conflict with another transaction"
+                .to_string()
+        ))
+    );
+    assert_aborted_by_refusal(&outcomes[&t_3], t_3);
+
+    // the override aborted both, once each, and removed their work-in-progress versions:
+    assert_eq!(store.aborts, 2);
+    assert_eq!(
+        store.state().td.keys().copied().collect::<Vec<u64>>(),
+        [t_2]
+    );
+    assert_eq!(store.key_value_store()["B"].wip, None);
+    assert_eq!(store.key_value_store()["C"].wip, None);
+    assert!(!store.state().stopped);
+}
+
+/// An overridden `abort_transaction` that panics inside a group leaves the store stopped while a record of an earlier
+/// transaction of the group waits for the forced write: the panic passes through `commit_transactions`, and the store
+/// refuses to begin a transaction. In the same group in the other order, the abort comes before any record was handed
+/// to the log, and the store goes on after the panic.
+///
+/// ```text
+/// t_1                                 t_2
+/// begin (1)
+///                                     begin (2)
+/// update A
+///                                     update B to a refused value
+/// ---------- commit_transactions([t_1, t_2]) ----------
+/// commit (3), record handed
+/// to the log
+///                                     record refused (4) -> abort panics
+///                                     -> store stopped
+/// ---------- or: commit_transactions([t_2, t_1]) ----------
+///                                     record refused (3) -> abort panics
+///                                     -> store goes on
+/// ```
+#[test]
+fn panicking_abort_in_a_group_keeps_the_store_stopped_while_records_wait() {
+    // the override panics; the group's commit of t_1 hands its record to the log before the abort of t_2:
+    let (mut store, log): (CountingAbortStore<Stuff>, Rc<RefCell<TestLog<Stuff>>>) =
+        counting_abort_store_with_refusing_log();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    store
+        .update_object("B", Stuff { a: -1, b: 0 }, t_2)
+        .unwrap();
+    store.panic_in_abort = true;
+
+    // the panic of the override passes through the group (AssertUnwindSafe: the test looks at the store after the
+    // panic on purpose):
+    assert!(catch_unwind(AssertUnwindSafe(|| store.commit_transactions(&[t_1, t_2]))).is_err());
+    assert_eq!(store.aborts, 1);
+
+    // the record of t_1 is not on disk, so the store is stopped:
+    assert_eq!(log.borrow().buffered.len(), 1);
+    assert_eq!(log.borrow().buffered[0].ta_id, t_1);
+    assert!(store.state().stopped);
+    assert!(matches!(
+        store.begin_transaction(),
+        Err(StoreError::LogWriteFailed(_))
+    ));
+
+    // the same transactions with t_2 first: its abort panics before any record was handed to the log:
+    let (mut store, log): (CountingAbortStore<Stuff>, Rc<RefCell<TestLog<Stuff>>>) =
+        counting_abort_store_with_refusing_log();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    store
+        .update_object("B", Stuff { a: -1, b: 0 }, t_2)
+        .unwrap();
+    store.panic_in_abort = true;
+
+    // the panic of the override passes through the group again:
+    assert!(catch_unwind(AssertUnwindSafe(|| store.commit_transactions(&[t_2, t_1]))).is_err());
+    assert_eq!(store.aborts, 1);
+
+    // nothing waits for the forced write, so the store goes on: t_1, which the group did not reach, commits:
+    assert!(log.borrow().buffered.is_empty());
+    assert!(!store.state().stopped);
+    assert_eq!(store.commit_transaction(t_1), Ok(()));
+    assert_eq!(
+        log.borrow().on_disk.last().map(|record| record.ta_id),
+        Some(t_1)
+    );
 }
 
 /// A store that never validates, so anomalies such as write skew happen (Python: `StoreWithoutValidation` in
@@ -1164,8 +1289,8 @@ fn commit_uses_overridden_validation() {
     let mut store: StoreWithoutValidation<Stuff> = StoreWithoutValidation::default();
     store.put("X", Stuff { a: 1, b: 0 }).unwrap();
     store.put("Y", Stuff { a: 2, b: 0 }).unwrap();
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     let where_x: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     let where_y: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 2));
     for ta_id in [t_1, t_2] {
@@ -1334,7 +1459,9 @@ impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for RecordingSto
 /// ```
 #[test]
 fn autocommit_calls_overridden_operations_again_with_own_transaction_id() {
+    // the store keeps the journal, which this test reads:
     let mut store: RecordingStore<Stuff> = RecordingStore::default();
+    store.state_mut().record_journal = true;
 
     // update_object inserts A once, in transaction 1, which commits at 2:
     store
@@ -1517,6 +1644,152 @@ fn put_and_bulkload_call_overridden_load_only_in_load_phase() {
     );
 }
 
+/// A store whose overridden `load` returns an error for one object and otherwise behaves like a
+/// [`TransactionalKeyValueStore`] (Python: the indexed store whose index cannot take a loaded object, in
+/// `test_error_while_indexing_a_logged_load_stops_the_store`). With a log, the error comes after the record of the
+/// load was forced to disk, as `load` installs the objects only then.
+#[derive(Debug)]
+struct FailingLoadStore<V> {
+    /// The store that does the actual work.
+    store: TransactionalKeyValueStore<V>,
+    /// The id of the object whose load fails.
+    failing_object_id: &'static str,
+}
+
+impl<V: Clone + PartialEq + std::fmt::Debug> VersionedStore for FailingLoadStore<V> {
+    type Value = V;
+
+    /// See [`VersionedStore::key_value_store`].
+    fn key_value_store(&self) -> &IndexMap<String, KvStoreEntry<V>> {
+        self.store.key_value_store()
+    }
+
+    /// See [`VersionedStore::key_value_store_mut`].
+    fn key_value_store_mut(&mut self) -> &mut IndexMap<String, KvStoreEntry<V>> {
+        self.store.key_value_store_mut()
+    }
+
+    /// See [`VersionedStore::put`]; runs [`put_transactional`].
+    fn put(&mut self, object_id: impl Into<String>, object: V) -> Result<(), StoreError> {
+        put_transactional(self, object_id, object)
+    }
+
+    /// See [`VersionedStore::get`]; runs [`get_transactional`].
+    fn get(&mut self, object_id: &str) -> Result<&V, StoreError> {
+        get_transactional(self, object_id)
+    }
+
+    /// See [`VersionedStore::delete`]; runs [`delete_transactional`].
+    fn delete(&mut self, object_id: &str) -> Result<(), StoreError> {
+        delete_transactional(self, object_id)
+    }
+
+    /// See [`VersionedStore::bulkload`]; runs [`bulkload_transactional`].
+    fn bulkload<K, I>(&mut self, input_data: I) -> Result<(), StoreError>
+    where
+        K: Into<String>,
+        I: IntoIterator<Item = (K, V)>,
+    {
+        bulkload_transactional(self, input_data)
+    }
+}
+
+impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for FailingLoadStore<V> {
+    /// See [`TransactionalStore::state`].
+    fn state(&self) -> &MvccState<V> {
+        self.store.state()
+    }
+
+    /// See [`TransactionalStore::state_mut`].
+    fn state_mut(&mut self) -> &mut MvccState<V> {
+        self.store.state_mut()
+    }
+
+    /// See [`TransactionalStore::load`]. Returns [`StoreError::IndexKeyNotFound`] for the object `failing_object_id`
+    /// instead, an error such as an index that the store fills while loading might return.
+    fn load(&mut self, object_id: String, object: V) -> Result<(), StoreError> {
+        if object_id == self.failing_object_id {
+            return Err(StoreError::IndexKeyNotFound(object_id));
+        }
+        load_default(self, object_id, object)
+    }
+}
+
+/// An operation of a [`FailingLoadStore`] in the load phase that a test runs and whose result it checks.
+type FailingLoadOperation = fn(&mut FailingLoadStore<Stuff>) -> Result<(), StoreError>;
+
+/// The objects of the log record of a load, with their ids, in the order of the load.
+type LoadedObjects = Vec<(&'static str, Stuff)>;
+
+/// If the overridden `load` returns an error after the record of a `put` or `bulkload` in the load phase was forced to
+/// disk, `put` and `bulkload` return that error, and the store is stopped, as the disk holds a record of objects that
+/// are not all loaded: it refuses to begin a transaction. A bulkload keeps the objects loaded before the failing one.
+#[test]
+fn failing_overridden_load_after_the_forced_write_stops_the_store() {
+    // each failing load, by its name, and the objects of its record, which end with x:
+    let cases: [(&str, FailingLoadOperation, LoadedObjects); 2] = [
+        (
+            "put",
+            |store| store.put("x", Stuff { a: 1, b: 0 }),
+            vec![("x", Stuff { a: 1, b: 0 })],
+        ),
+        (
+            "bulkload",
+            |store| store.bulkload([("w", Stuff { a: 2, b: 0 }), ("x", Stuff { a: 1, b: 0 })]),
+            vec![("w", Stuff { a: 2, b: 0 }), ("x", Stuff { a: 1, b: 0 })],
+        ),
+    ];
+    for (case, failing_load, logged) in cases {
+        // a new store with a log, whose override fails to load x:
+        let log: Rc<RefCell<TestLog<Stuff>>> = Rc::new(RefCell::new(TestLog::new()));
+        let mut store: FailingLoadStore<Stuff> = FailingLoadStore {
+            store: TransactionalKeyValueStore::new().with_log(log.clone()),
+            failing_object_id: "x",
+        };
+
+        // the log takes the record, but the override cannot load x; its error is passed on:
+        assert_eq!(
+            failing_load(&mut store),
+            Err(StoreError::IndexKeyNotFound("x".to_string())),
+            "{case}"
+        );
+
+        // the record with all objects was forced to disk before the error:
+        let record: LogRecord<Stuff> = LogRecord {
+            ta_id: 0,
+            commit_timestamp: 0,
+            updates: logged
+                .iter()
+                .map(|(object_id, object)| (object_id.to_string(), object.clone()))
+                .collect(),
+            deletes: Vec::new(),
+        };
+        assert_eq!(log.borrow().on_disk, [record], "{case}");
+        assert!(log.borrow().buffered.is_empty(), "{case}");
+
+        // main memory holds only the objects of the record before x:
+        let loaded: Vec<&str> = logged[..logged.len() - 1]
+            .iter()
+            .map(|(object_id, _)| *object_id)
+            .collect();
+        assert_eq!(
+            store.key_value_store().keys().collect::<Vec<&String>>(),
+            loaded,
+            "{case}"
+        );
+
+        // the store is stopped and refuses to begin a transaction:
+        assert!(store.state().stopped, "{case}");
+        assert!(
+            matches!(
+                store.begin_transaction(),
+                Err(StoreError::LogWriteFailed(_))
+            ),
+            "{case}"
+        );
+    }
+}
+
 /// Checks that the implementation of [`VersionedStore`] of the store `S` forwards `put`, `bulkload`, `get` and
 /// `delete` to [`put_transactional`], [`bulkload_transactional`], [`get_transactional`] and
 /// [`delete_transactional`]: without autocommit, once a transaction has begun, they return
@@ -1536,7 +1809,7 @@ where
     let mut store: S = S::default();
     store.state_mut().autocommit = false;
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
-    store.begin_transaction();
+    store.begin_transaction().unwrap();
 
     // each operation without a transaction id is refused:
     assert_eq!(
@@ -1589,7 +1862,7 @@ where
         clause: WhereClause::new("a", "==", 1),
         evaluations: Cell::new(0),
     });
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
         store
             .read_objects(t_1, Some(counting.clone()), true)
@@ -1654,7 +1927,7 @@ where
         evaluations: Cell::new(0),
     });
 
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
         store
             .read_objects(t_1, Some(counting.clone()), true)
@@ -1662,7 +1935,7 @@ where
         [("A".to_string(), Stuff { a: 42, b: 0 })]
     );
 
-    let t_2: u64 = store.begin_transaction();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store
         .update_object("A", Stuff { a: 43, b: 0 }, t_2)
         .unwrap();
@@ -1703,7 +1976,7 @@ fn read_only_transaction_skips_validation_with_method_1() {
 fn validation_checks_every_read_with_method_1() {
     let mut store: TransactionalKeyValueStore<Stuff> = store_with_a_and_b();
     store.state_mut().validation = Validation::BruteForce;
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
         store
             .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 1))), true)
@@ -1723,7 +1996,7 @@ fn validation_checks_every_read_with_method_1() {
         []
     );
 
-    let t_2: u64 = store.begin_transaction();
+    let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("B", Stuff { a: 2, b: 2 }, t_2).unwrap();
     store.commit_transaction(t_2).unwrap();
 
@@ -1737,10 +2010,13 @@ fn validation_checks_every_read_with_method_1() {
 }
 
 /// Checks the commit of a transaction t_1 of the store `S` that read A and wrote, while a transaction t_2 that
-/// changed B committed and was aborted afterwards. With validation method 2, the commit returns
-/// [`StoreError::TransactionNotFound`] naming t_2, as it needs the write set of t_2, which left the store with the
-/// abort; t_1 is neither committed nor aborted. Method 1 does not look at the write sets of other transactions: it
-/// runs the read of t_1 again, which still sees only A = (1, 0), so t_1 commits.
+/// changed B committed and is no longer in the transaction dictionary afterwards. With validation method 2, the
+/// commit returns [`StoreError::TransactionNotFound`] naming t_2, as it needs the write set of t_2; t_1 is neither
+/// committed nor aborted. Method 1 does not look at the write sets of other transactions: it runs the read of t_1
+/// again, which still sees only A = (1, 0), so t_1 commits.
+///
+/// The store keeps every committed transaction in the dictionary and refuses to abort it, so the test removes t_2
+/// from the dictionary directly.
 ///
 /// ```text
 /// t_1                                 t_2
@@ -1750,7 +2026,7 @@ fn validation_checks_every_read_with_method_1() {
 /// update A
 ///                                     update B
 ///                                     commit
-///                                     abort
+///                                     (removed from the dictionary)
 /// commit -> succeeds (method 1)
 ///           TransactionNotFound(t_2) (method 2)
 /// ```
@@ -1760,8 +2036,8 @@ where
 {
     let mut store: S = store_with_a_and_b();
     store.state_mut().validation = validation;
-    let t_1: u64 = store.begin_transaction();
-    let t_2: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     assert_eq!(
         store.read_objects(t_1, Some(where_clause), true).unwrap(),
@@ -1770,7 +2046,7 @@ where
     store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
     store.update_object("B", Stuff { a: 2, b: 2 }, t_2).unwrap();
     store.commit_transaction(t_2).unwrap();
-    store.abort_transaction(t_2);
+    store.state_mut().td.remove(&t_2);
 
     match validation {
         Validation::BruteForce => {
@@ -1793,7 +2069,8 @@ where
 }
 
 /// A [`TransactionalKeyValueStore`] with validation method 1 commits a transaction although a transaction that
-/// committed meanwhile was aborted, see [`check_validation_against_aborted_committed_transaction_by_method`].
+/// committed meanwhile is no longer in the transaction dictionary, see
+/// [`check_validation_against_aborted_committed_transaction_by_method`].
 #[test]
 fn validation_against_aborted_committed_transaction_by_method_with_method_1() {
     check_validation_against_aborted_committed_transaction_by_method::<
@@ -1801,8 +2078,8 @@ fn validation_against_aborted_committed_transaction_by_method_with_method_1() {
     >(Validation::BruteForce);
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 2 reports a transaction that committed meanwhile and was
-/// aborted, see [`check_validation_against_aborted_committed_transaction_by_method`].
+/// A [`TransactionalKeyValueStore`] with validation method 2 reports a transaction that committed meanwhile and is no
+/// longer in the transaction dictionary, see [`check_validation_against_aborted_committed_transaction_by_method`].
 #[test]
 fn validation_against_aborted_committed_transaction_by_method_with_method_2() {
     check_validation_against_aborted_committed_transaction_by_method::<
@@ -1835,7 +2112,7 @@ where
     store.state_mut().validation = validation;
 
     // t_1 reads a == 1 and updates B:
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     assert_eq!(
         store.read_objects(t_1, Some(where_clause), true).unwrap(),
@@ -1907,7 +2184,7 @@ fn autocommit_get_and_delete_do_not_see_an_uncommitted_insert() {
         TransactionalKeyValueStore::new().with_autocommit(true);
 
     // t_1 inserts C and stays open:
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.update_object("C", Stuff { a: 3, b: 0 }, t_1).unwrap();
 
     // get and delete with autocommit do not see C:
@@ -2010,7 +2287,7 @@ fn read_set_keeps_same_clause_with_other_checksum_with_method_1() {
     let mut store: TransactionalKeyValueStore<Stuff> = store_with_a_and_b();
     store.state_mut().validation = Validation::BruteForce;
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
 
     // the same clause object twice on the same objects:
     for _ in 0..2 {

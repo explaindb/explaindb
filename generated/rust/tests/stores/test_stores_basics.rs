@@ -21,14 +21,18 @@
 
 //! Tests for the versioned and the transactional key-value store (Python: `system/tests/stores/test_stores_basics.py`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::rc::Rc;
 
-use crate::common::{Stuff, create_fake_data, delete_marker, update};
+use crate::common::{Named, Stuff, create_fake_data, delete_marker, update};
 use explaindb::{
-    Clause, IsolationLevel, JournalEntry, KvStoreEntry, StoreError, TdEntry,
-    TransactionalKeyValueStore, TransactionalStore, Validation, Version, VersionEntry,
-    VersionedKeyValueStore, VersionedStore, WhereClause,
+    Clause, IsolationLevel, JournalEntry, KvStoreEntry, Log, LogError, LogRecord, MvccState,
+    StoreError, TdEntry, TransactionalKeyValueStore, TransactionalStore, Validation, Version,
+    VersionEntry, VersionedKeyValueStore, VersionedStore, WhereClause, bulkload_transactional,
+    delete_transactional, get_transactional, put_transactional, validate_transaction_default,
 };
 use indexmap::IndexMap;
 
@@ -251,7 +255,7 @@ fn test_transactional_key_value_store() {
 #[test]
 fn test_begin_transaction() {
     let mut store: TransactionalKeyValueStore<Stuff> = TransactionalKeyValueStore::new();
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction().unwrap();
 
     // check store:
     assert_eq!(store.key_value_store().len(), 0);
@@ -262,14 +266,14 @@ fn test_begin_transaction() {
     assert_eq!(td_entry.committed_transactions_at_begin, 0);
 
     // start a second TA, then commit TA 1 while TA 2 is still running:
-    store.begin_transaction();
+    store.begin_transaction().unwrap();
     store.commit_transaction(ta_id).unwrap();
 
     // TA 1's own commit does not change the number it stored at its begin:
     assert_eq!(store.state.td[&ta_id].committed_transactions_at_begin, 0);
 
     // a transaction that begins after one commit sees a trace of length 1 (Python: index 0):
-    let later_ta_id: u64 = store.begin_transaction();
+    let later_ta_id: u64 = store.begin_transaction().unwrap();
     assert_eq!(
         store.state.td[&later_ta_id].committed_transactions_at_begin,
         1
@@ -292,8 +296,10 @@ fn test_begin_transaction() {
 /// ```
 #[test]
 fn test_journaling() {
-    let mut store: TransactionalKeyValueStore<String> = TransactionalKeyValueStore::new();
-    let ta_id: u64 = store.begin_transaction();
+    // the store keeps the journal, which this test reads:
+    let mut store: TransactionalKeyValueStore<String> =
+        TransactionalKeyValueStore::new().with_journal(true);
+    let ta_id: u64 = store.begin_transaction().unwrap();
 
     // check begin:
     assert_eq!(store.state.journal.size(), 1);
@@ -302,7 +308,7 @@ fn test_journaling() {
         [JournalEntry::Begin { ta_id }]
     );
 
-    let ta_id_2: u64 = store.begin_transaction();
+    let ta_id_2: u64 = store.begin_transaction().unwrap();
     // check second begin:
     assert_eq!(store.state.journal.size(), 2);
     assert_eq!(store.state.journal.get(&ta_id).unwrap().len(), 1);
@@ -364,7 +370,7 @@ fn test_journaling() {
         }
     );
 
-    store.abort_transaction(ta_id_2);
+    store.abort_transaction(ta_id_2).unwrap();
     // check abort:
     assert_eq!(store.state.journal.size(), 2);
     assert_eq!(store.state.journal.get(&ta_id_2).unwrap().len(), 5);
@@ -388,10 +394,11 @@ fn check_delete_object_of_an_unknown_object_id_raises_key_error_naming_it<S>()
 where
     S: TransactionalStore<Value = Stuff> + Default,
 {
-    // load one object, so the store is not empty, then begin T1:
+    // load one object into a store that keeps the journal, so the store is not empty, then begin T1:
     let mut store: S = S::default();
+    store.state_mut().record_journal = true;
     store.put("1", Stuff { a: 1, b: 1 }).unwrap();
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
 
     // deleting the unknown "missing" returns KeyNotFound, whose message names it:
     let result: Result<(), StoreError> = store.delete_object("missing", t_1);
@@ -453,7 +460,7 @@ where
     // load one object, then begin and commit T1:
     let mut store: S = S::default();
     store.put("1", Stuff { a: 1, b: 1 }).unwrap();
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.commit_transaction(t_1).unwrap();
 
     // deleting the unknown "missing" in the committed T1 returns AlreadyCommitted:
@@ -473,6 +480,174 @@ where
 fn test_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_an_unknown_object_id()
  {
     check_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_an_unknown_object_id::<
+        TransactionalKeyValueStore<Stuff>,
+    >();
+}
+
+/// Checks that `abort_transaction` of the store `S` for a committed transaction returns `AlreadyCommitted` (Python:
+/// RuntimeError "committed already") and changes nothing: the journal of the transaction still ends with its
+/// `Commit`, the transaction stays in the transaction dictionary, and the work-in-progress version another
+/// transaction wrote to the same object afterwards stays.
+///
+/// ```text
+/// T1                          T2
+/// begin
+/// update x
+/// commit
+///                             begin
+///                             update x
+/// abort -> AlreadyCommitted
+///                             commit
+/// ```
+fn check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing<S>()
+where
+    S: TransactionalStore<Value = Stuff> + Default,
+{
+    // create a store that keeps the journal:
+    let mut store: S = S::default();
+    store.state_mut().record_journal = true;
+
+    // T1 inserts x and commits with timestamp 2:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // T2 begins afterwards and writes a work-in-progress version of x:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", Stuff { a: 2, b: 2 }, t_2).unwrap();
+    let wip_of_t_2: Option<VersionEntry<Stuff>> = store.key_value_store()["x"].wip.clone();
+    assert_eq!(wip_of_t_2, Some(update(t_2, Stuff { a: 2, b: 2 })));
+
+    // aborting the committed T1 returns AlreadyCommitted:
+    let result: Result<(), StoreError> = store.abort_transaction(t_1);
+    assert_eq!(result, Err(StoreError::AlreadyCommitted(t_1)));
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("transaction {t_1} committed already")
+    );
+
+    // the journal of T1 still ends with its Commit and holds no Abort, and T1 is still known:
+    let journal_of_t_1: &[JournalEntry<Stuff>] = store.state().journal.get(&t_1).unwrap();
+    assert_eq!(
+        journal_of_t_1.last(),
+        Some(&JournalEntry::Commit {
+            ta_id: t_1,
+            commit_timestamp: 2
+        })
+    );
+    assert!(!journal_of_t_1.contains(&JournalEntry::Abort { ta_id: t_1 }));
+    assert!(store.state().td.contains_key(&t_1));
+
+    // the work-in-progress version of x is still the one T2 wrote:
+    assert_eq!(store.key_value_store()["x"].wip, wip_of_t_2);
+
+    // T2 commits with the next counter value, so x has the two committed versions of T1 and T2:
+    store.commit_transaction(t_2).unwrap();
+    let start_validities: Vec<u64> = store.key_value_store()["x"]
+        .committed
+        .iter()
+        .map(|version| version.start_validity)
+        .collect();
+    assert_eq!(start_validities, [2, 4]);
+
+    // a new transaction finds the version of T2 by a == 2:
+    let t_3: u64 = store.begin_transaction().unwrap();
+    let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 2));
+    assert_eq!(
+        store.read_objects(t_3, Some(where_clause), true),
+        Ok(vec![("x".to_string(), Stuff { a: 2, b: 2 })])
+    );
+    store.commit_transaction(t_3).unwrap();
+}
+
+/// `abort_transaction` of a [`TransactionalKeyValueStore`] for a committed transaction returns `AlreadyCommitted` and
+/// changes nothing, see
+/// [`check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing`]; the indexed store,
+/// whose read of T3 uses an index, follows in step 2 of the port.
+#[test]
+fn test_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing() {
+    check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing::<
+        TransactionalKeyValueStore<Stuff>,
+    >();
+}
+
+/// Checks that `commit_transaction` of the store `S` for a committed transaction returns `AlreadyCommitted` (Python:
+/// RuntimeError "committed already") and changes nothing: the journal of the transaction holds one `Commit`, the
+/// trace of committed transactions lists the transaction once, and no value of the counter for transaction ids and
+/// commit timestamps is used. This holds for a transaction that only began and for one that also wrote an object
+/// (`update x` after `begin`).
+///
+/// ```text
+/// T1
+/// begin
+/// commit
+/// commit -> AlreadyCommitted
+/// ```
+fn check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing<S>()
+where
+    S: TransactionalStore<Value = Stuff> + Default,
+{
+    for writes in [false, true] {
+        // create a store that keeps the journal:
+        let mut store: S = S::default();
+        store.state_mut().record_journal = true;
+
+        // T1 begins, writes x in the writing case, and commits:
+        let t_1: u64 = store.begin_transaction().unwrap();
+        if writes {
+            store.update_object("x", Stuff { a: 1, b: 1 }, t_1).unwrap();
+        }
+        store.commit_transaction(t_1).unwrap();
+        let counter_before: u64 = store.state().ta_id;
+
+        // committing T1 a second time returns AlreadyCommitted:
+        let result: Result<(), StoreError> = store.commit_transaction(t_1);
+        assert_eq!(
+            result,
+            Err(StoreError::AlreadyCommitted(t_1)),
+            "writes = {writes}"
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("transaction {t_1} committed already"),
+            "writes = {writes}"
+        );
+
+        // the journal of T1 holds exactly one Commit, and the trace lists T1 exactly once:
+        let commits: Vec<&JournalEntry<Stuff>> = store
+            .state()
+            .journal
+            .get(&t_1)
+            .unwrap()
+            .iter()
+            .filter(|entry| matches!(entry, JournalEntry::Commit { .. }))
+            .collect();
+        assert_eq!(
+            commits,
+            [&JournalEntry::Commit {
+                ta_id: t_1,
+                commit_timestamp: 2
+            }],
+            "writes = {writes}"
+        );
+        assert_eq!(
+            store.state().committed_transactions_trace,
+            [t_1],
+            "writes = {writes}"
+        );
+
+        // the refused commit used no counter value:
+        assert_eq!(store.state().ta_id, counter_before, "writes = {writes}");
+    }
+}
+
+/// `commit_transaction` of a [`TransactionalKeyValueStore`] for a committed transaction returns `AlreadyCommitted`
+/// and changes nothing, see
+/// [`check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing`]; the indexed store
+/// follows in step 2 of the port.
+#[test]
+fn test_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing() {
+    check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing::<
         TransactionalKeyValueStore<Stuff>,
     >();
 }
@@ -761,7 +936,7 @@ fn open_transactions<S: TransactionalStore>(store: &S) -> BTreeSet<u64> {
 fn read_all_in_new_transaction<S: TransactionalStore<Value = Stuff>>(
     store: &mut S,
 ) -> BTreeMap<String, Stuff> {
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction().unwrap();
     let visible: BTreeMap<String, Stuff> = store
         .read_objects(ta_id, None, true)
         .unwrap()
@@ -857,7 +1032,7 @@ where
     assert_eq!(store.get("2"), Ok(&Stuff { a: 2, b: 2 }));
 
     // the first transaction gets id 1 and sees all three objects:
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(t_1, 1);
     let visible: BTreeMap<String, Stuff> = store
         .read_objects(t_1, None, true)
@@ -914,7 +1089,7 @@ where
     assert_eq!(store.get("2"), Ok(&Stuff { a: 2, b: 2 }));
 
     // T1 deletes "2" and commits; a new transaction no longer sees "2":
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.delete_object("2", t_1).unwrap();
     store.commit_transaction(t_1).unwrap();
     assert_eq!(read_all_in_new_transaction(&mut store), BTreeMap::new());
@@ -956,11 +1131,11 @@ where
         store.put("1", Stuff { a: 1, b: 1 }).unwrap();
 
         // T1 inserts "2" and then stays open, commits or aborts:
-        let t_1: u64 = store.begin_transaction();
+        let t_1: u64 = store.begin_transaction().unwrap();
         store.update_object("2", Stuff { a: 2, b: 2 }, t_1).unwrap();
         match situation {
             "committed" => store.commit_transaction(t_1).unwrap(),
-            "aborted" => store.abort_transaction(t_1),
+            "aborted" => store.abort_transaction(t_1).unwrap(),
             _ => {}
         }
         let counter: u64 = store.state().ta_id;
@@ -1172,7 +1347,7 @@ where
 
     // put "1", update it in T1, and delete it:
     store.put("1", Stuff { a: 1, b: 1 }).unwrap();
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.update_object("1", Stuff { a: 2, b: 2 }, t_1).unwrap();
     store.commit_transaction(t_1).unwrap();
     store.delete("1").unwrap();
@@ -1247,7 +1422,7 @@ where
 
     // while T1 holds a work-in-progress version of "1", get returns the committed one; its own transaction uses up
     // two values of the counter, one at the begin and one at the commit:
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.update_object("1", Stuff { a: 2, b: 2 }, t_1).unwrap();
     let counter: u64 = store.state().ta_id;
     assert_eq!(store.get("1"), Ok(&Stuff { a: 1, b: 1 }));
@@ -1383,7 +1558,7 @@ where
     store
         .bulkload([("1", Stuff { a: 1, b: 1 }), ("5", Stuff { a: 5, b: 5 })])
         .unwrap();
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.update_object("1", Stuff { a: 5, b: 1 }, t_1).unwrap();
     store.update_object("3", Stuff { a: 5, b: 3 }, t_1).unwrap();
 
@@ -1580,7 +1755,7 @@ where
     store.put("1", Stuff { a: 1, b: 1 }).unwrap();
 
     // T1 updates the committed "1" and inserts the new "2":
-    let t_1: u64 = store.begin_transaction();
+    let t_1: u64 = store.begin_transaction().unwrap();
     store.update_object("1", Stuff { a: 1, b: 2 }, t_1).unwrap();
     store.update_object("2", Stuff { a: 2, b: 2 }, t_1).unwrap();
 
@@ -1659,7 +1834,7 @@ fn check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_
             .unwrap();
 
         // T1 reads a == 5:
-        let t_1: u64 = store.begin_transaction();
+        let t_1: u64 = store.begin_transaction().unwrap();
         assert_eq!(
             store.read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 5))), true),
             Ok(vec![("5".to_string(), Stuff { a: 5, b: 5 })]),
@@ -1752,7 +1927,7 @@ fn check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_
             .unwrap();
 
         // T1 reads a == 5:
-        let t_1: u64 = store.begin_transaction();
+        let t_1: u64 = store.begin_transaction().unwrap();
         assert_eq!(
             store.read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 5))), true),
             Ok(vec![("5".to_string(), Stuff { a: 5, b: 5 })]),
@@ -1839,7 +2014,7 @@ where
         store.put("1", Stuff { a: 1, b: 1 }).unwrap();
 
         // T1 begins, then "1" is written with autocommit; T1 still sees (1, 1) in its snapshot:
-        let t_1: u64 = store.begin_transaction();
+        let t_1: u64 = store.begin_transaction().unwrap();
         let expected: BTreeMap<String, Stuff> = match write {
             "delete" => {
                 store.delete("1").unwrap();
@@ -1878,4 +2053,3437 @@ fn test_autocommit_write_aborts_a_later_update_under_snapshot_isolation() {
     check_autocommit_write_aborts_a_later_update_under_snapshot_isolation::<
         TransactionalKeyValueStore<Stuff>,
     >();
+}
+
+// the log and the journal of the transactional store (Python: the class `CommitLogTest`): a store that is given a log
+// writes one record per committed transaction that wrote something, in commit order, and one per load of the initial
+// state, and forces it to disk, for a group of transactions all records at once; the journal of the operations of
+// each transaction is kept only on request. Python runs these tests on both transactional stores, with a durable
+// queue as the log; here they run on [`TransactionalKeyValueStore`] with a [`TestLog`] in main memory, and the indexed
+// store follows in step 2 of the port.
+
+/// A log in main memory for the tests (Python: a `DurableQueue` on a temporary file, or the `StandInLog` of the tests,
+/// whose insert and flush can be made to fail). Records handed over by `insert` wait in `buffered` until `flush` moves
+/// them to `on_disk`, which stands for the file: [`TestLog::reopen`] keeps only these, as a log opened again after a
+/// crash does. The other fields make the log fail or panic; without them it always works.
+#[derive(Debug)]
+pub(crate) struct TestLog<V> {
+    /// The records forced to disk, oldest first.
+    pub(crate) on_disk: Vec<LogRecord<V>>,
+    /// The records inserted since the last flush, oldest first.
+    pub(crate) buffered: Vec<LogRecord<V>>,
+    /// The number of flushes that moved the records to disk so far.
+    pub(crate) flushes: usize,
+    /// If set, `insert` returns this error and keeps nothing.
+    pub(crate) insert_error: Option<LogError>,
+    /// If set, `flush` returns this error and moves nothing to disk.
+    pub(crate) flush_error: Option<LogError>,
+    /// If set, `flush` moves the records to disk and then returns [`LogError::Failed`] (Python: an `after_flush` that
+    /// raises), so the state of the store at the end of the flush stays visible.
+    pub(crate) fail_after_write: bool,
+    /// If set, `insert` returns [`LogError::Refused`] for a record this function returns `true` for (Python: the JSON
+    /// format of the log refusing a value).
+    pub(crate) refuse: Option<fn(&LogRecord<V>) -> bool>,
+    /// If set, `insert` panics (Python: an interrupt such as Ctrl-C while the record is written).
+    pub(crate) panic_in_insert: bool,
+    /// If set, `flush` panics (Python: an interrupt such as Ctrl-C while the records are forced to disk).
+    pub(crate) panic_in_flush: bool,
+}
+
+impl<V> TestLog<V> {
+    /// Creates an empty log that always works.
+    pub(crate) fn new() -> TestLog<V> {
+        TestLog {
+            on_disk: Vec::new(),
+            buffered: Vec::new(),
+            flushes: 0,
+            insert_error: None,
+            flush_error: None,
+            fail_after_write: false,
+            refuse: None,
+            panic_in_insert: false,
+            panic_in_flush: false,
+        }
+    }
+}
+
+impl<V: Clone> TestLog<V> {
+    /// Returns a new log that holds the records on disk of this one and always works: the log opened again after a
+    /// crash of the process that used this one, which loses the records not forced to disk.
+    pub(crate) fn reopen(&self) -> Rc<RefCell<TestLog<V>>> {
+        let mut reopened: TestLog<V> = TestLog::new();
+        reopened.on_disk = self.on_disk.clone();
+        Rc::new(RefCell::new(reopened))
+    }
+}
+
+impl<V: Clone + std::fmt::Debug> Log<V> for TestLog<V> {
+    /// See [`Log::insert`]. Returns `insert_error` or, for a record `refuse` matches, [`LogError::Refused`] instead,
+    /// and panics if `panic_in_insert` is set.
+    fn insert(&mut self, record: LogRecord<V>) -> Result<(), LogError> {
+        if self.panic_in_insert {
+            panic!("interrupted while the record is written");
+        }
+        if let Some(error) = &self.insert_error {
+            return Err(error.clone());
+        }
+        if let Some(refuse) = self.refuse
+            && refuse(&record)
+        {
+            return Err(LogError::Refused(REFUSAL.to_string()));
+        }
+        self.buffered.push(record);
+        Ok(())
+    }
+
+    /// See [`Log::flush`]. Returns `flush_error` instead, panics if `panic_in_flush` is set, and returns
+    /// [`LogError::Failed`] after the records are on disk if `fail_after_write` is set.
+    fn flush(&mut self) -> Result<(), LogError> {
+        if self.panic_in_flush {
+            panic!("interrupted while the records are forced to disk");
+        }
+        if let Some(error) = &self.flush_error {
+            return Err(error.clone());
+        }
+
+        // the records reach the disk:
+        self.on_disk.append(&mut self.buffered);
+        self.flushes += 1;
+
+        if self.fail_after_write {
+            return Err(LogError::Failed(
+                "the log failed after the records were written".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// See [`Log::records`].
+    fn records(&self) -> Vec<LogRecord<V>> {
+        self.on_disk.iter().chain(&self.buffered).cloned().collect()
+    }
+}
+
+/// Returns a new empty [`TestLog`], to be shared between a store and the test (Python: `_create_log` and
+/// `_create_stand_in_log`).
+fn new_log<V>() -> Rc<RefCell<TestLog<V>>> {
+    Rc::new(RefCell::new(TestLog::new()))
+}
+
+/// Returns the records of `log` that a log opened again would hold, i.e. those forced to disk (Python:
+/// `_records_after_reopen`).
+fn records_after_reopen<V: Clone>(log: &Rc<RefCell<TestLog<V>>>) -> Vec<LogRecord<V>> {
+    log.borrow().reopen().borrow().on_disk.clone()
+}
+
+/// Returns the log record of transaction `ta_id`, which committed at `commit_timestamp`, with the final values
+/// `updates` and the deleted object ids `deletes` (Python writes the dictionary of the record in place).
+fn record<V>(
+    ta_id: u64,
+    commit_timestamp: u64,
+    updates: Vec<(&str, V)>,
+    deletes: &[&str],
+) -> LogRecord<V> {
+    LogRecord {
+        ta_id,
+        commit_timestamp,
+        updates: updates
+            .into_iter()
+            .map(|(object_id, value)| (object_id.to_string(), value))
+            .collect(),
+        deletes: deletes
+            .iter()
+            .map(|object_id| object_id.to_string())
+            .collect(),
+    }
+}
+
+/// Returns the log record of a load of the initial state, with transaction id 0 and commit timestamp 0 (Python:
+/// `_load_record`); `updates` are the loaded objects with their ids, in the order of the load.
+fn load_record<V>(updates: Vec<(&str, V)>) -> LogRecord<V> {
+    record(0, 0, updates, &[])
+}
+
+/// Returns an account with the owner `owner` and the balance `balance` (Python: a dictionary with the keys `owner`
+/// and `balance`); the owner is the attribute `a` of [`Named`], the balance the attribute `b`.
+fn account(owner: &str, balance: i64) -> Named {
+    Named {
+        a: owner.to_string(),
+        b: balance,
+    }
+}
+
+/// The message of the [`LogError::Refused`] that a [`TestLog`] returns for a record it refuses.
+const REFUSAL: &str = "the format of the log cannot write a value of the record";
+
+/// Returns `true` if `record` holds a negative value, which a [`TestLog`] with this function as `refuse` refuses
+/// (Python: a value the JSON format of the log cannot write, such as a tuple or an object of a class of its own).
+fn refuses_negative(record: &LogRecord<i64>) -> bool {
+    record.updates.values().any(|value| *value < 0)
+}
+
+/// Runs `operation` and returns whether it panicked (Python: an interrupt such as Ctrl-C, which a test catches with
+/// `assertRaises(KeyboardInterrupt)`). The panic is caught, so the test goes on with what the operation left behind.
+fn panics<T>(operation: impl FnOnce() -> T) -> bool {
+    // AssertUnwindSafe: the test looks at the store after the panic on purpose, as Python's test does after the
+    // interrupt:
+    catch_unwind(AssertUnwindSafe(operation)).is_err()
+}
+
+/// Asserts that `result` is [`StoreError::TransactionAborted`] whose message ends with `cause`, the message of the
+/// error that made the store abort the transaction (Python: the `__cause__` of the `TransactionAbortedException`).
+fn assert_aborted_by<T: std::fmt::Debug>(result: &Result<T, StoreError>, cause: &str) {
+    assert!(
+        matches!(result, Err(StoreError::TransactionAborted(message)) if message.ends_with(cause)),
+        "the transaction must be aborted because of {cause:?}, got {result:?}"
+    );
+}
+
+/// Asserts that `result` is [`StoreError::LogWriteFailed`] whose message ends with `cause`, the message of the error of
+/// the log (Python: the `__cause__` of the `LogWriteFailedError`).
+fn assert_log_write_failed_by<T: std::fmt::Debug>(result: &Result<T, StoreError>, cause: &str) {
+    assert!(
+        matches!(result, Err(StoreError::LogWriteFailed(message)) if message.ends_with(cause)),
+        "the log write must fail because of {cause:?}, got {result:?}"
+    );
+}
+
+/// Asserts that `result` is [`StoreError::LogWriteFailed`], the error of a failed log write and of every operation of
+/// a stopped store; on failure, the message names the case `case` and shows what was returned.
+fn assert_log_write_failed<T: std::fmt::Debug>(result: Result<T, StoreError>, case: &str) {
+    assert!(
+        matches!(result, Err(StoreError::LogWriteFailed(_))),
+        "{case}: expected LogWriteFailed, got {result:?}"
+    );
+}
+
+/// Returns the kinds of the journal entries of transaction `ta_id` of `store`, in order, e.g. `["Begin", "Update"]`
+/// (Python: `[type(entry) for entry in store.journal.get(TA_id)]`).
+fn journal_kinds<S: TransactionalStore>(store: &S, ta_id: u64) -> Vec<&'static str> {
+    store
+        .state()
+        .journal
+        .get(&ta_id)
+        .unwrap()
+        .iter()
+        .map(|entry| match entry {
+            JournalEntry::Begin { .. } => "Begin",
+            JournalEntry::Commit { .. } => "Commit",
+            JournalEntry::Abort { .. } => "Abort",
+            JournalEntry::Update { .. } => "Update",
+            JournalEntry::Delete { .. } => "Delete",
+        })
+        .collect()
+}
+
+/// Returns the version entry with the value `value` that starts at `start_validity` (Python: an `UpdateEntry`); the
+/// generic form of `update` of `tests/common`, which takes a `Stuff`.
+fn update_entry<V>(start_validity: u64, value: V) -> VersionEntry<V> {
+    VersionEntry {
+        start_validity,
+        version: Version::Update(value),
+    }
+}
+
+/// A store created without `record_journal` writes no journal entry: the journal is empty after begin, update,
+/// delete, commit and abort.
+///
+/// ```text
+/// T1                          T2
+/// begin
+/// update x
+/// commit
+///                             begin
+///                             update x
+///                             delete x
+///                             abort
+/// ```
+#[test]
+fn test_journal_stays_empty_by_default() {
+    let mut store: TransactionalKeyValueStore<Stuff> = TransactionalKeyValueStore::new();
+
+    // T1 inserts x and commits:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // T2 updates and deletes x and aborts:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", Stuff { a: 2, b: 2 }, t_2).unwrap();
+    store.delete_object("x", t_2).unwrap();
+    store.abort_transaction(t_2).unwrap();
+
+    // none of the seven operations left an entry in the journal:
+    assert!(!store.state.record_journal);
+    assert_eq!(store.state.journal.size(), 0);
+}
+
+/// A store created without a log has none, commits a writing transaction, so that a later transaction reads the
+/// committed value, and is stopped neither by a commit nor by an abort.
+///
+/// ```text
+/// T1                          T2
+/// begin
+/// update x
+/// commit
+///                             begin
+///                             read all -> sees x
+///                             update x
+///                             abort
+/// ```
+#[test]
+fn test_store_without_log_commits_as_before() {
+    let mut store: TransactionalKeyValueStore<Stuff> = TransactionalKeyValueStore::new();
+    assert!(store.state.log.is_none());
+
+    // T1 inserts x and commits:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+    assert!(!store.state.stopped);
+
+    // T2 sees the committed x, writes it and aborts:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_2, None, true),
+        Ok(vec![("x".to_string(), Stuff { a: 1, b: 1 })])
+    );
+    store.update_object("x", Stuff { a: 2, b: 2 }, t_2).unwrap();
+    store.abort_transaction(t_2).unwrap();
+    assert!(!store.state.stopped);
+}
+
+/// Every committed transaction that wrote something adds exactly one record to the log, of the form {"ta_id": begin
+/// timestamp, "commit_timestamp": ..., "updates": {object id: new value}, "deletes": [object ids]}. The record is in
+/// the log and, as the commit flushes the log, on disk.
+///
+/// ```text
+/// T1                          T2
+/// begin (1)
+/// update x
+/// update y
+/// commit (2)
+///                             begin (3)
+///                             update x
+///                             delete y
+///                             commit (4)
+/// ```
+#[test]
+fn test_commit_writes_one_record_with_the_final_state_and_forces_it_to_disk() {
+    let log: Rc<RefCell<TestLog<Named>>> = new_log();
+    let mut store: TransactionalKeyValueStore<Named> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 inserts x and y and commits; the log now holds its record and nothing else:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", account("Ada", 100), t_1).unwrap();
+    store.update_object("y", account("Bob", 50), t_1).unwrap();
+    assert!(log.borrow().records().is_empty());
+    store.commit_transaction(t_1).unwrap();
+    let record_of_t_1: LogRecord<Named> = record(
+        1,
+        2,
+        vec![("x", account("Ada", 100)), ("y", account("Bob", 50))],
+        &[],
+    );
+    assert_eq!(log.borrow().records(), std::slice::from_ref(&record_of_t_1));
+
+    // T2 updates x, deletes y and commits; its record follows the one of T1:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", account("Ada", 70), t_2).unwrap();
+    store.delete_object("y", t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+    let record_of_t_2: LogRecord<Named> = record(3, 4, vec![("x", account("Ada", 70))], &["y"]);
+    assert_eq!(
+        log.borrow().records(),
+        [record_of_t_1.clone(), record_of_t_2.clone()]
+    );
+
+    // the ids and timestamps of the records are those of the store:
+    assert_eq!((t_1, t_2), (1, 3));
+    assert_eq!(store.state.td[&t_1].committed_timestamp, Some(2));
+    assert_eq!(store.state.td[&t_2].committed_timestamp, Some(4));
+
+    // both records were forced to disk by their commits, so the disk holds them without a further flush:
+    assert_eq!(records_after_reopen(&log), [record_of_t_1, record_of_t_2]);
+}
+
+/// The records of two transactions that run at the same time appear in the order of their commits, not of their
+/// begins.
+///
+/// ```text
+/// T1                          T2
+/// begin (1)
+///                             begin (2)
+/// update a
+///                             update b
+///                             commit (3)
+/// commit (4)
+/// ```
+#[test]
+fn test_records_of_overlapping_transactions_are_in_commit_order() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 begins before T2; they write different objects, so both can commit:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("a", 1, t_1).unwrap();
+    store.update_object("b", 2, t_2).unwrap();
+
+    // T2 commits first, then T1:
+    store.commit_transaction(t_2).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // the record of T2 comes first, although T2 began later:
+    let expected: Vec<LogRecord<i64>> = vec![
+        record(t_2, 3, vec![("b", 2)], &[]),
+        record(t_1, 4, vec![("a", 1)], &[]),
+    ];
+    assert_eq!(log.borrow().records(), expected);
+    assert_eq!(records_after_reopen(&log), expected);
+}
+
+/// A transaction that only reads and commits, and a transaction that writes and aborts, add no record to the log:
+/// after the records of the initial load, the next record is the one of the next transaction that writes and
+/// commits.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin
+/// read all
+/// commit
+///                             begin
+///                             update x
+///                             delete y
+///                             abort
+///                                                         begin
+///                                                         update z
+///                                                         commit
+/// ```
+#[test]
+fn test_transactions_that_change_nothing_write_no_record() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // load x and y outside of any transaction; each put writes the record of its load:
+    store.put("x", 1).unwrap();
+    store.put("y", 2).unwrap();
+    let records_of_the_load: Vec<LogRecord<i64>> =
+        vec![load_record(vec![("x", 1)]), load_record(vec![("y", 2)])];
+    assert_eq!(log.borrow().records(), records_of_the_load);
+
+    // T1 reads both objects and commits:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_1, None, true),
+        Ok(vec![("x".to_string(), 1), ("y".to_string(), 2)])
+    );
+    store.commit_transaction(t_1).unwrap();
+
+    // T2 updates x, deletes y and aborts:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 10, t_2).unwrap();
+    store.delete_object("y", t_2).unwrap();
+    store.abort_transaction(t_2).unwrap();
+
+    // the log still holds only the records of the load:
+    assert_eq!(log.borrow().records(), records_of_the_load);
+
+    // T3 inserts z and commits; its record follows the ones of the load:
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("z", 3, t_3).unwrap();
+    store.commit_transaction(t_3).unwrap();
+    let mut expected: Vec<LogRecord<i64>> = records_of_the_load;
+    expected.push(record(t_3, 5, vec![("z", 3)], &[]));
+    assert_eq!(log.borrow().records(), expected);
+    assert_eq!(records_after_reopen(&log), expected);
+}
+
+/// A transaction that is aborted by the validation at its commit adds no record to the log, and the store is not
+/// stopped: the log holds the record of the initial load of x and those of the transactions that committed before
+/// and after it.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+/// read all -> sees x
+/// update y
+///                             update x
+///                             commit (3)
+/// commit -> aborted
+///                                                         begin (5)
+///                                                         update y
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_transaction_that_fails_validation_writes_no_record() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    store.put("x", 1).unwrap();
+
+    // T1 reads x and writes y; T2 changes x, which T1 read, and commits:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_1, None, true),
+        Ok(vec![("x".to_string(), 1)])
+    );
+    store.update_object("y", 2, t_1).unwrap();
+    store.update_object("x", 10, t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+
+    // the commit of T1 fails the validation:
+    assert!(matches!(
+        store.commit_transaction(t_1),
+        Err(StoreError::TransactionAborted(_))
+    ));
+
+    // the store is not stopped, so T3 writes y, which the aborted T1 no longer holds, and commits:
+    assert!(!store.state.stopped);
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("y", 3, t_3).unwrap();
+    store.commit_transaction(t_3).unwrap();
+
+    // the log holds the records of the load of x, of T2 and of T3, and none of T1:
+    let expected: Vec<LogRecord<i64>> = vec![
+        load_record(vec![("x", 1)]),
+        record(t_2, 3, vec![("x", 10)], &[]),
+        record(t_3, 6, vec![("y", 3)], &[]),
+    ];
+    assert_eq!(log.borrow().records(), expected);
+    assert_eq!(records_after_reopen(&log), expected);
+}
+
+/// The record of a transaction holds, for every object it wrote, only its last write: the last value of several
+/// updates, a delete after an update only under "deletes", an update after a delete only under "updates", and the
+/// value `None` as an update, not as a delete. The object ids under "deletes" are sorted.
+///
+/// ```text
+/// T0                          T1
+/// begin (1)
+/// update a, b, c, e
+/// commit (2)
+///                             begin (3)
+///                             update a to 1
+///                             update a to 2
+///                             update c to 3
+///                             delete c
+///                             delete b
+///                             update d to None
+///                             delete e
+///                             update e to 5
+///                             commit (4)
+/// ```
+#[test]
+fn test_record_holds_the_last_write_of_every_object() {
+    let log: Rc<RefCell<TestLog<Option<i64>>>> = new_log();
+    let mut store: TransactionalKeyValueStore<Option<i64>> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T0 inserts a, b, c and e and commits:
+    let t_0: u64 = store.begin_transaction().unwrap();
+    for object_id in ["a", "b", "c", "e"] {
+        store.update_object(object_id, Some(0), t_0).unwrap();
+    }
+    store.commit_transaction(t_0).unwrap();
+
+    // T1 updates a twice:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("a", Some(1), t_1).unwrap();
+    store.update_object("a", Some(2), t_1).unwrap();
+
+    // T1 updates and then deletes c, and deletes b:
+    store.update_object("c", Some(3), t_1).unwrap();
+    store.delete_object("c", t_1).unwrap();
+    store.delete_object("b", t_1).unwrap();
+
+    // T1 inserts d with the value None, and deletes and then updates e:
+    store.update_object("d", None, t_1).unwrap();
+    store.delete_object("e", t_1).unwrap();
+    store.update_object("e", Some(5), t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // the second record is the one of T1, with the last write of each of the five objects:
+    let record_of_t_1: LogRecord<Option<i64>> = record(
+        3,
+        4,
+        vec![("a", Some(2)), ("d", None), ("e", Some(5))],
+        &["b", "c"],
+    );
+    assert_eq!(log.borrow().records()[1], record_of_t_1);
+    let records: Vec<LogRecord<Option<i64>>> = records_after_reopen(&log);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1], record_of_t_1);
+}
+
+/// With autocommit, a put and a delete without a transaction id each add the record of their own transaction to the
+/// log, and a get adds none.
+#[test]
+fn test_autocommit_write_adds_a_record() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_autocommit(true)
+        .with_log(log.clone());
+
+    // the put runs as the transaction 1 and commits with timestamp 2:
+    store.put("x", 1).unwrap();
+    let record_of_put: LogRecord<i64> = record(1, 2, vec![("x", 1)], &[]);
+    assert_eq!(log.borrow().records(), std::slice::from_ref(&record_of_put));
+
+    // the get runs as the transaction 3 (commit timestamp 4) and writes no record:
+    assert_eq!(store.get("x"), Ok(&1));
+    assert_eq!(log.borrow().records(), std::slice::from_ref(&record_of_put));
+
+    // the delete runs as the transaction 5 and commits with timestamp 6:
+    store.delete("x").unwrap();
+    let record_of_delete: LogRecord<i64> = record(5, 6, vec![], &["x"]);
+    let expected: Vec<LogRecord<i64>> = vec![record_of_put, record_of_delete];
+    assert_eq!(log.borrow().records(), expected);
+    assert_eq!(records_after_reopen(&log), expected);
+}
+
+/// If the log refuses the record of a transaction at its commit, as a value cannot be written, the commit returns
+/// `TransactionAborted`, whose message ends with the refusal of the log, and the transaction is aborted: it leaves the
+/// transaction dictionary, its object keeps no work-in-progress version, and the disk of the log is unchanged. The
+/// store is not stopped: the record of the next transaction follows the last one before.
+///
+/// Python checks four values its JSON format refuses, an object of a class, a tuple, a `Decimal` that is NaN and a
+/// `datetime`; here the [`TestLog`] refuses a negative value, so there is one case. Python's check of the index of the
+/// indexed store follows in step 2.
+///
+/// ```text
+/// T0                          T1                          T2
+/// begin (1)
+/// update w
+/// commit (2)
+///                             begin (3)
+///                             update x to a refused value
+///                             commit -> aborted
+///                                                         begin (5)
+///                                                         update x to 5
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_value_the_log_refuses_aborts_the_transaction_and_the_store_goes_on() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().refuse = Some(refuses_negative);
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T0 inserts w and commits, so the disk holds one record:
+    let t_0: u64 = store.begin_transaction().unwrap();
+    store.update_object("w", 1, t_0).unwrap();
+    store.commit_transaction(t_0).unwrap();
+    let on_disk_before: Vec<LogRecord<i64>> = log.borrow().on_disk.clone();
+
+    // T1 writes the value; the store accepts it, as only the commit builds the log record:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", -7, t_1).unwrap();
+
+    // the commit of T1 is aborted, and the refusal of the log is its cause:
+    assert_aborted_by(&store.commit_transaction(t_1), REFUSAL);
+
+    // T1 is gone and left no version of x and no new record, neither on disk nor in the buffer of the log:
+    assert!(!store.state.td.contains_key(&t_1));
+    assert_eq!(store.key_value_store()["x"].wip, None);
+    assert!(store.key_value_store()["x"].committed.is_empty());
+    assert_eq!(log.borrow().on_disk, on_disk_before);
+    assert_eq!(log.borrow().records().len(), 1);
+
+    // the store is not stopped, so T2 writes x with a value the log can write and commits:
+    assert!(!store.state.stopped);
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 5, t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+
+    // the record of T2 follows the one of T0, in the log and on disk:
+    let record_of_t_2: LogRecord<i64> = record(5, 6, vec![("x", 5)], &[]);
+    assert_eq!(
+        log.borrow().records()[1..],
+        *std::slice::from_ref(&record_of_t_2)
+    );
+    assert_eq!(records_after_reopen(&log)[1..], [record_of_t_2]);
+}
+
+/// With the journal on, a transaction whose record the log refuses has the journal entries `Begin`, `Update` and
+/// `Abort`, and no `Commit`: the `Commit` entry is written only after the log write.
+#[test]
+fn test_journal_of_a_transaction_the_log_refuses_ends_with_abort() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().refuse = Some(refuses_negative);
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_log(log.clone())
+        .with_journal(true);
+
+    // T1 writes a value the log refuses at the commit:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", -7, t_1).unwrap();
+    assert_aborted_by(&store.commit_transaction(t_1), REFUSAL);
+
+    // the journal of T1 tells the abort and no commit:
+    assert_eq!(
+        store.state.journal.get(&t_1).unwrap(),
+        [
+            JournalEntry::Begin { ta_id: t_1 },
+            JournalEntry::Update {
+                ta_id: t_1,
+                object_id: "x".to_string(),
+                new_value: -7,
+            },
+            JournalEntry::Abort { ta_id: t_1 },
+        ]
+    );
+}
+
+/// A call of an operation with the id of a transaction on a store `S` whose result is only checked for an error.
+type CallWithTransaction<S> = fn(&mut S, u64) -> Result<(), StoreError>;
+
+/// If the log cannot force the record of a transaction to disk, the commit returns `LogWriteFailed`, whose message
+/// ends with the error of the log, not `TransactionAborted`, and the store is stopped: every operation returns
+/// `LogWriteFailed` from then on and changes nothing. The journal of the transaction holds no `Commit`.
+///
+/// Python's check that the indexed store also refuses to create and to drop an index follows in step 2.
+///
+/// ```text
+/// T1                          T2
+/// begin (1)
+///                             begin (2)
+///                             update y
+/// update x
+/// commit -> LogWriteFailed
+///                             every operation -> LogWriteFailed
+/// ```
+#[test]
+fn test_failed_flush_of_the_log_stops_the_store() {
+    // each operation of a stopped store, by its name; those that need a transaction id get the one of T2:
+    let refused_calls: [(&str, CallWithTransaction<TransactionalKeyValueStore<i64>>); 8] = [
+        ("begin_transaction", |store, _| {
+            store.begin_transaction().map(|_| ())
+        }),
+        ("read_objects", |store, t_2| {
+            store.read_objects(t_2, None, true).map(|_| ())
+        }),
+        ("update_object", |store, t_2| {
+            store.update_object("z", 9, t_2)
+        }),
+        ("delete_object", |store, t_2| store.delete_object("y", t_2)),
+        ("commit_transaction", |store, t_2| {
+            store.commit_transaction(t_2)
+        }),
+        ("commit_transactions", |store, t_2| {
+            store.commit_transactions(&[t_2]).map(|_| ())
+        }),
+        ("commit_transactions of an empty group", |store, _| {
+            store.commit_transactions(&[]).map(|_| ())
+        }),
+        ("abort_transaction", |store, t_2| {
+            store.abort_transaction(t_2)
+        }),
+    ];
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_log(log.clone())
+        .with_journal(true);
+
+    // T1 and T2 begin and write different objects:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("y", 2, t_2).unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+
+    // the commit of T1 fails while forcing its record to disk:
+    log.borrow_mut().flush_error = Some(LogError::Failed("disk failed".to_string()));
+    assert_log_write_failed_by(&store.commit_transaction(t_1), "disk failed");
+    assert!(store.state.stopped);
+
+    // T1 is not committed: x keeps its work-in-progress version and has no committed one, and the journal does not
+    // call T1 committed:
+    assert_eq!(
+        store.key_value_store()["x"],
+        KvStoreEntry {
+            committed: vec![],
+            wip: Some(update_entry(t_1, 1)),
+        }
+    );
+    assert_eq!(journal_kinds(&store, t_1), ["Begin", "Update"]);
+
+    // the log works again, but the store stays stopped, so each operation is refused:
+    log.borrow_mut().flush_error = None;
+    let counter_before: u64 = store.state.ta_id;
+    for (operation, refused_call) in refused_calls {
+        assert_log_write_failed(refused_call(&mut store, t_2), operation);
+    }
+
+    // the refused operations changed nothing; the store is still stopped, has no new id and no z, and T2 is as it
+    // was:
+    assert!(store.state.stopped);
+    assert_eq!(store.state.ta_id, counter_before);
+    assert_eq!(
+        store.state.td[&t_2].write_set,
+        BTreeSet::from(["y".to_string()])
+    );
+    assert_eq!(store.state.td[&t_2].committed_timestamp, None);
+    assert!(!store.key_value_store().contains_key("z"));
+    assert_eq!(store.key_value_store()["y"].wip, Some(update_entry(t_2, 2)));
+}
+
+/// If the log fails to take the record of a transaction for another reason than a value it cannot write, the commit
+/// returns `LogWriteFailed`, whose message ends with the error of the log, not `TransactionAborted`; the transaction is
+/// not aborted, its object keeps the work-in-progress version and has no committed one, and the store is stopped.
+///
+/// Python checks this for a log whose insert raises `OSError` and for a durable queue that refuses every insert since
+/// one of its flushes failed; queues are not ported, and a [`TestLog`] whose insert fails stands for both.
+#[test]
+fn test_failed_insert_into_the_log_stops_the_store() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 writes x, a value the log could write:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+
+    // the insert of the log fails, and the commit of T1 reports the failed log write with the error of the log:
+    log.borrow_mut().insert_error = Some(LogError::Failed("disk failed".to_string()));
+    assert_log_write_failed_by(&store.commit_transaction(t_1), "disk failed");
+
+    // T1 is neither committed nor aborted, so x keeps its work-in-progress version and has no committed one; the log
+    // holds no record, and the store is stopped:
+    assert_eq!(
+        store.key_value_store()["x"],
+        KvStoreEntry {
+            committed: vec![],
+            wip: Some(update_entry(t_1, 1)),
+        }
+    );
+    assert_eq!(store.state.td[&t_1].committed_timestamp, None);
+    assert!(log.borrow().records().is_empty());
+    assert!(store.state.stopped);
+    assert_log_write_failed(store.begin_transaction(), "begin_transaction");
+}
+
+/// An interrupt while the log forces the record of a transaction to disk leaves `commit_transaction` as it is, and the
+/// store is stopped afterwards.
+///
+/// Python raises `KeyboardInterrupt` in the flush of the log; here the flush of the [`TestLog`] panics, and the test
+/// catches the panic.
+#[test]
+fn test_interrupt_during_the_log_write_stops_the_store() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 writes x; its commit is interrupted while the log is flushed:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    log.borrow_mut().panic_in_flush = true;
+    assert!(panics(|| store.commit_transaction(t_1)));
+
+    // nobody knows whether the record is on disk, so the store is stopped:
+    assert!(store.state.stopped);
+    assert_log_write_failed(store.begin_transaction(), "begin_transaction");
+}
+
+/// A commit forces its log record to disk before it touches the store: at the end of the flush the record is on
+/// disk, while the object still has its work-in-progress version and no committed one, and the journal of the
+/// transaction holds no `Commit` yet. During that time the store counts as stopped; after the commit the version is
+/// committed, the journal ends with the `Commit` and the store is usable.
+///
+/// Python looks at the store from a callback at the end of the flush. Here a log whose flush fails after the write
+/// keeps that state visible in a first scenario. In the second scenario the flush panics, which leaves the store as it
+/// was during the flush: it counts as stopped, which tells that the store set the flag before it called the log, not
+/// only after an error of the log. The third scenario, with a working log, checks the state after the commit.
+#[test]
+fn test_record_is_on_disk_before_the_versions_become_committed() {
+    let record_of_t_1: LogRecord<i64> = record(1, 2, vec![("x", 1)], &[]);
+
+    // scenario 1: the flush fails after the record reached the disk, so the commit stops where the flush ends:
+    let scenario: &str = "scenario 1: the flush fails after the write";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().fail_after_write = true;
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_log(log.clone())
+        .with_journal(true);
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    assert!(!store.state.stopped, "{scenario}");
+    assert_log_write_failed(store.commit_transaction(t_1), scenario);
+
+    // the commit flushed once; the record is on disk, x keeps its work-in-progress version and has no committed one,
+    // the store counts as stopped, and the journal of T1 does not call it committed:
+    assert_eq!(log.borrow().flushes, 1, "{scenario}");
+    assert_eq!(
+        log.borrow().on_disk,
+        std::slice::from_ref(&record_of_t_1),
+        "{scenario}"
+    );
+    assert_eq!(
+        store.key_value_store()["x"],
+        KvStoreEntry {
+            committed: vec![],
+            wip: Some(update_entry(t_1, 1)),
+        },
+        "{scenario}"
+    );
+    assert!(store.state.stopped, "{scenario}");
+    assert_eq!(
+        store.state.journal.get(&t_1).unwrap(),
+        [
+            JournalEntry::Begin { ta_id: t_1 },
+            JournalEntry::Update {
+                ta_id: t_1,
+                object_id: "x".to_string(),
+                new_value: 1,
+            },
+        ],
+        "{scenario}"
+    );
+
+    // scenario 2: the flush panics, so the commit stops in the middle of the flush:
+    let scenario: &str = "scenario 2: the flush panics";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().panic_in_flush = true;
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    assert!(panics(|| store.commit_transaction(t_1)), "{scenario}");
+
+    // during the flush, x was not committed and the store counted as stopped, so it refuses a new transaction:
+    assert!(
+        store.key_value_store()["x"].committed.is_empty(),
+        "{scenario}"
+    );
+    assert!(store.state.stopped, "{scenario}");
+    assert_log_write_failed(store.begin_transaction(), scenario);
+
+    // scenario 3: with a working log, T1 inserts x and commits with timestamp 2:
+    let scenario: &str = "scenario 3: a working log";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_log(log.clone())
+        .with_journal(true);
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+    assert_eq!(log.borrow().flushes, 1, "{scenario}");
+    assert_eq!(log.borrow().on_disk, [record_of_t_1], "{scenario}");
+
+    // after the commit, x has its committed version and the store is usable:
+    assert_eq!(
+        store.key_value_store()["x"].committed,
+        [VersionEntry {
+            start_validity: 2,
+            version: Version::Update(1),
+        }],
+        "{scenario}"
+    );
+    assert_eq!(store.key_value_store()["x"].wip, None, "{scenario}");
+    assert!(!store.state.stopped, "{scenario}");
+    let t_2: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_2, None, true),
+        Ok(vec![("x".to_string(), 1)]),
+        "{scenario}"
+    );
+
+    // the journal of T1 now ends with its Commit:
+    assert_eq!(
+        store.state.journal.get(&t_1).unwrap(),
+        [
+            JournalEntry::Begin { ta_id: t_1 },
+            JournalEntry::Update {
+                ta_id: t_1,
+                object_id: "x".to_string(),
+                new_value: 1,
+            },
+            JournalEntry::Commit {
+                ta_id: t_1,
+                commit_timestamp: 2
+            },
+        ],
+        "{scenario}"
+    );
+}
+
+/// With autocommit, a put whose log record cannot be forced to disk returns `LogWriteFailed`, and so does every later
+/// operation without a transaction id, reads included.
+#[test]
+fn test_autocommit_operations_are_refused_after_a_failed_flush() {
+    // each operation without a transaction id, by its name:
+    let refused_calls: [(&str, StoreCall<TransactionalKeyValueStore<i64>>); 7] = [
+        ("get", |store| store.get("x").map(|_| ())),
+        ("put", |store| store.put("z", 3)),
+        ("delete", |store| store.delete("x")),
+        ("bulkload", |store| store.bulkload([("z", 3)])),
+        ("read_objects", |store| {
+            store.read_objects(None, None, true).map(|_| ())
+        }),
+        ("update_object", |store| store.update_object("x", 4, None)),
+        ("delete_object", |store| store.delete_object("x", None)),
+    ];
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_autocommit(true)
+        .with_log(log.clone());
+
+    // a first put works; the second one fails while its record is forced to disk:
+    store.put("x", 1).unwrap();
+    log.borrow_mut().flush_error = Some(LogError::Failed("disk failed".to_string()));
+    assert_log_write_failed(store.put("y", 2), "put of y");
+    assert!(store.state.stopped);
+
+    // the log works again, but every operation without a transaction id is refused:
+    log.borrow_mut().flush_error = None;
+    for (operation, refused_call) in refused_calls {
+        assert_log_write_failed(refused_call(&mut store), operation);
+    }
+}
+
+/// A transaction that only reads commits, and a transaction that writes aborts, without a call of the log: both
+/// succeed with a log whose insert and flush would return an error, and the store is not stopped.
+#[test]
+fn test_transactions_that_change_nothing_do_not_touch_the_log() {
+    // load x, which writes the record of the load; from then on, a call of the log returns an error:
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    store.put("x", 1).unwrap();
+    log.borrow_mut().insert_error = Some(LogError::Failed("the log was touched".to_string()));
+    log.borrow_mut().flush_error = Some(LogError::Failed("the log was touched".to_string()));
+
+    // T1 reads x and commits with timestamp 2:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_1, None, true),
+        Ok(vec![("x".to_string(), 1)])
+    );
+    store.commit_transaction(t_1).unwrap();
+    assert_eq!(store.state.td[&t_1].committed_timestamp, Some(2));
+
+    // T2 writes x and aborts:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 2, t_2).unwrap();
+    store.abort_transaction(t_2).unwrap();
+    assert!(!store.state.td.contains_key(&t_2));
+
+    // the store is not stopped and the log holds only the record of the load:
+    assert!(!store.state.stopped);
+    assert_eq!(log.borrow().records().len(), 1);
+}
+
+/// Without autocommit, a put before the first transaction writes one record with transaction id 0 and commit timestamp
+/// 0 and forces it to disk before the object is loaded: at the end of the flush the record is on disk, the object is
+/// not in the store yet and the store counts as stopped. Afterwards the object has one committed version with start
+/// timestamp 0 and the store is usable.
+///
+/// Python looks at the store from a callback at the end of the flush. Here a log whose flush fails after the write
+/// keeps that state visible in a first scenario. In the second scenario the flush panics, which leaves the store as it
+/// was during the flush: it counts as stopped, which tells that the store set the flag before it called the log, not
+/// only after an error of the log. The third scenario, with a working log, checks the state after the put.
+#[test]
+fn test_load_put_forces_its_record_to_disk_before_the_object_is_loaded() {
+    let record_of_put: LogRecord<Named> = load_record(vec![("x", account("Ada", 100))]);
+
+    // scenario 1: the flush fails after the record reached the disk, so the put stops where the flush ends:
+    let scenario: &str = "scenario 1: the flush fails after the write";
+    let log: Rc<RefCell<TestLog<Named>>> = new_log();
+    log.borrow_mut().fail_after_write = true;
+    let mut store: TransactionalKeyValueStore<Named> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    assert_log_write_failed(store.put("x", account("Ada", 100)), scenario);
+
+    // the put flushed once; its record is on disk, x is not loaded, and the store counts as stopped:
+    assert_eq!(log.borrow().flushes, 1, "{scenario}");
+    assert_eq!(
+        log.borrow().on_disk,
+        std::slice::from_ref(&record_of_put),
+        "{scenario}"
+    );
+    assert!(!store.key_value_store().contains_key("x"), "{scenario}");
+    assert!(store.state.stopped, "{scenario}");
+
+    // scenario 2: the flush panics, so the put stops in the middle of the flush:
+    let scenario: &str = "scenario 2: the flush panics";
+    let log: Rc<RefCell<TestLog<Named>>> = new_log();
+    log.borrow_mut().panic_in_flush = true;
+    let mut store: TransactionalKeyValueStore<Named> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    assert!(panics(|| store.put("x", account("Ada", 100))), "{scenario}");
+
+    // during the flush, x was not loaded and the store counted as stopped, so it refuses a new transaction:
+    assert!(!store.key_value_store().contains_key("x"), "{scenario}");
+    assert!(store.state.stopped, "{scenario}");
+    assert_log_write_failed(store.begin_transaction(), scenario);
+
+    // scenario 3: with a working log, load x with a put; the put flushed once:
+    let scenario: &str = "scenario 3: a working log";
+    let log: Rc<RefCell<TestLog<Named>>> = new_log();
+    let mut store: TransactionalKeyValueStore<Named> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    store.put("x", account("Ada", 100)).unwrap();
+    assert_eq!(log.borrow().flushes, 1, "{scenario}");
+
+    // afterwards x has one committed version with start timestamp 0, and the store is usable:
+    assert_eq!(
+        store.key_value_store()["x"].committed,
+        [update_entry(0, account("Ada", 100))],
+        "{scenario}"
+    );
+    assert!(!store.state.stopped, "{scenario}");
+    assert_eq!(store.get("x"), Ok(&account("Ada", 100)), "{scenario}");
+    assert_eq!(records_after_reopen(&log), [record_of_put], "{scenario}");
+}
+
+/// Without autocommit, a bulkload before the first transaction writes one record with all its objects, in the order
+/// of the input, and forces it to disk once, before any object is loaded; then all objects are loaded with start
+/// timestamp 0.
+///
+/// Python notes the objects in the store from a callback at the end of the flush. Here a log whose flush fails after
+/// the write keeps that state visible in a first scenario. In the second scenario the flush panics, which leaves the
+/// store as it was during the flush: it counts as stopped, which tells that the store set the flag before it called
+/// the log, not only after an error of the log. The third scenario, with a working log, checks the loaded objects.
+#[test]
+fn test_load_bulkload_writes_one_record_with_all_objects() {
+    // three objects, not in the order of their ids:
+    let loaded: Vec<(&str, Named)> = vec![
+        ("c", account("Cy", 0)),
+        ("a", account("Ada", 0)),
+        ("b", account("Bob", 0)),
+    ];
+
+    // scenario 1: the flush fails after the record reached the disk, so the bulkload stops where the flush ends:
+    let scenario: &str = "scenario 1: the flush fails after the write";
+    let log: Rc<RefCell<TestLog<Named>>> = new_log();
+    log.borrow_mut().fail_after_write = true;
+    let mut store: TransactionalKeyValueStore<Named> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    assert_log_write_failed(store.bulkload(loaded.clone()), scenario);
+
+    // the bulkload flushed once, and no object was loaded at that time:
+    assert_eq!(log.borrow().flushes, 1, "{scenario}");
+    assert_eq!(
+        log.borrow().on_disk,
+        [load_record(loaded.clone())],
+        "{scenario}"
+    );
+    assert!(store.key_value_store().is_empty(), "{scenario}");
+    assert!(store.state.stopped, "{scenario}");
+
+    // scenario 2: the flush panics, so the bulkload stops in the middle of the flush:
+    let scenario: &str = "scenario 2: the flush panics";
+    let log: Rc<RefCell<TestLog<Named>>> = new_log();
+    log.borrow_mut().panic_in_flush = true;
+    let mut store: TransactionalKeyValueStore<Named> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    assert!(panics(|| store.bulkload(loaded.clone())), "{scenario}");
+
+    // during the flush, no object was loaded and the store counted as stopped, so it refuses a new transaction:
+    assert!(store.key_value_store().is_empty(), "{scenario}");
+    assert!(store.state.stopped, "{scenario}");
+    assert_log_write_failed(store.begin_transaction(), scenario);
+
+    // scenario 3: with a working log, bulkload the three objects:
+    let scenario: &str = "scenario 3: a working log";
+    let log: Rc<RefCell<TestLog<Named>>> = new_log();
+    let mut store: TransactionalKeyValueStore<Named> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    store.bulkload(loaded.clone()).unwrap();
+    assert_eq!(log.borrow().flushes, 1, "{scenario}");
+
+    // the disk holds one record, which lists the objects in the order of the input:
+    let records: Vec<LogRecord<Named>> = records_after_reopen(&log);
+    assert_eq!(records, [load_record(loaded.clone())], "{scenario}");
+    let ids_in_record: Vec<&str> = records[0].updates.keys().map(String::as_str).collect();
+    assert_eq!(ids_in_record, ["c", "a", "b"], "{scenario}");
+
+    // every object has one committed version with start timestamp 0:
+    for (object_id, object) in loaded {
+        assert_eq!(
+            store.key_value_store()[object_id].committed,
+            [VersionEntry {
+                start_validity: 0,
+                version: Version::Update(object),
+            }],
+            "{scenario}: {object_id}"
+        );
+    }
+}
+
+/// The record of the first transaction follows the records of the load, and the transaction reads the loaded values.
+///
+/// ```text
+/// load phase                  T1
+/// put x
+/// bulkload y, z
+///                             begin (1)
+///                             read all -> x, y, z
+///                             update x
+///                             commit (2)
+/// ```
+#[test]
+fn test_commit_after_the_load_appends_its_record_after_the_load_records() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // load x with a put, y and z with a bulkload:
+    store.put("x", 1).unwrap();
+    store.bulkload([("y", 2), ("z", 3)]).unwrap();
+
+    // T1 reads the loaded values, updates x and commits:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let visible: BTreeMap<String, i64> = store
+        .read_objects(t_1, None, true)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        visible,
+        BTreeMap::from([
+            ("x".to_string(), 1),
+            ("y".to_string(), 2),
+            ("z".to_string(), 3),
+        ])
+    );
+    store.update_object("x", 10, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // the disk holds the two records of the load and then the one of T1:
+    assert_eq!(
+        records_after_reopen(&log),
+        [
+            load_record(vec![("x", 1)]),
+            load_record(vec![("y", 2), ("z", 3)]),
+            record(1, 2, vec![("x", 10)], &[]),
+        ]
+    );
+}
+
+/// With a log, a put of an object id that exists, and a bulkload with an object id that exists or occurs twice,
+/// return `KeyExists` for that id, write no record and load nothing; the store is not stopped.
+#[test]
+fn test_load_of_an_id_that_exists_or_repeats_writes_nothing() {
+    // each refused load, by its name, with the object id it is refused for:
+    let refused_loads: [(&str, &str, StoreCall<TransactionalKeyValueStore<i64>>); 3] = [
+        ("put of an existing id", "x", |store| store.put("x", 2)),
+        ("bulkload with an existing id", "x", |store| {
+            store.bulkload([("y", 2), ("x", 2)])
+        }),
+        ("bulkload with an id twice", "y", |store| {
+            store.bulkload([("y", 2), ("y", 3)])
+        }),
+    ];
+    for (case, object_id, refused_load) in refused_loads {
+        let log: Rc<RefCell<TestLog<i64>>> = new_log();
+        let mut store: TransactionalKeyValueStore<i64> =
+            TransactionalKeyValueStore::new().with_log(log.clone());
+        store.put("x", 1).unwrap();
+
+        // the load is refused:
+        assert_eq!(
+            refused_load(&mut store),
+            Err(StoreError::KeyExists(object_id.to_string())),
+            "{case}"
+        );
+
+        // x is unchanged, y is not loaded and the store is not stopped:
+        assert_eq!(store.get("x"), Ok(&1), "{case}");
+        assert!(!store.key_value_store().contains_key("y"), "{case}");
+        assert!(!store.state.stopped, "{case}");
+
+        // the log holds only the record of the load of x, which is on disk; nothing waits in its buffer:
+        let only_x: Vec<LogRecord<i64>> = vec![load_record(vec![("x", 1)])];
+        assert_eq!(log.borrow().records(), only_x, "{case}");
+        assert_eq!(records_after_reopen(&log), only_x, "{case}");
+    }
+}
+
+/// With a log, a put or a bulkload with a value the log cannot write returns `LogRefused` (Python: the `ValueError` of
+/// the log), writes no record and loads nothing, also not the objects before it in the bulkload; the store is not
+/// stopped, and a later put loads its object.
+///
+/// Python uses a tuple, which its JSON format refuses; here the [`TestLog`] refuses a negative value.
+#[test]
+fn test_load_of_a_value_the_log_refuses_loads_nothing() {
+    // each refused load, by its name:
+    let refused_loads: [(&str, StoreCall<TransactionalKeyValueStore<i64>>); 2] = [
+        ("put", |store| store.put("x", -7)),
+        ("bulkload", |store| store.bulkload([("y", 2), ("x", -7)])),
+    ];
+    for (case, refused_load) in refused_loads {
+        let log: Rc<RefCell<TestLog<i64>>> = new_log();
+        log.borrow_mut().refuse = Some(refuses_negative);
+        let mut store: TransactionalKeyValueStore<i64> =
+            TransactionalKeyValueStore::new().with_log(log.clone());
+
+        // the log refuses the record:
+        assert_eq!(
+            refused_load(&mut store),
+            Err(StoreError::LogRefused(REFUSAL.to_string())),
+            "{case}"
+        );
+
+        // nothing is loaded and the store is not stopped:
+        assert!(store.key_value_store().is_empty(), "{case}");
+        assert!(!store.state.stopped, "{case}");
+
+        // a put with a value the log can write loads its object; its record is the only one:
+        store.put("w", 1).unwrap();
+        assert_eq!(
+            records_after_reopen(&log),
+            [load_record(vec![("w", 1)])],
+            "{case}"
+        );
+    }
+}
+
+/// If the record of a put or bulkload cannot be written or forced to disk, the load returns `LogWriteFailed`, whose
+/// message ends with the error of the log, loads nothing, and the store is stopped: put, bulkload (also of an empty
+/// input) and get of the load phase return `LogWriteFailed` from then on.
+#[test]
+fn test_failed_write_of_a_load_record_stops_the_store() {
+    // each failing load: its name, the load, and whether the insert (else the flush) of the log fails:
+    let failing_loads: [(&str, StoreCall<TransactionalKeyValueStore<i64>>, bool); 4] = [
+        ("put, flush fails", |store| store.put("x", 1), false),
+        (
+            "bulkload, flush fails",
+            |store| store.bulkload([("x", 1), ("y", 2)]),
+            false,
+        ),
+        ("put, insert fails", |store| store.put("x", 1), true),
+        (
+            "bulkload, insert fails",
+            |store| store.bulkload([("x", 1), ("y", 2)]),
+            true,
+        ),
+    ];
+    // each operation of the load phase, by its name:
+    let refused_calls: [(&str, StoreCall<TransactionalKeyValueStore<i64>>); 4] = [
+        ("put", |store| store.put("z", 3)),
+        ("bulkload", |store| store.bulkload([("z", 3)])),
+        ("empty bulkload", |store| {
+            store.bulkload(Vec::<(String, i64)>::new())
+        }),
+        ("get", |store| store.get("w").map(|_| ())),
+    ];
+    for (case, failing_load, insert_fails) in failing_loads {
+        let log: Rc<RefCell<TestLog<i64>>> = new_log();
+        let mut store: TransactionalKeyValueStore<i64> =
+            TransactionalKeyValueStore::new().with_log(log.clone());
+        store.put("w", 0).unwrap();
+
+        // make the insert or the flush of the log fail:
+        let disk_failed: Option<LogError> = Some(LogError::Failed("disk failed".to_string()));
+        if insert_fails {
+            log.borrow_mut().insert_error = disk_failed;
+        } else {
+            log.borrow_mut().flush_error = disk_failed;
+        }
+
+        // the load reports the failed log write, with the error of the log:
+        assert_log_write_failed_by(&failing_load(&mut store), "disk failed");
+
+        // nothing is loaded and the store is stopped:
+        assert!(!store.key_value_store().contains_key("x"), "{case}");
+        assert!(!store.key_value_store().contains_key("y"), "{case}");
+        assert!(store.state.stopped, "{case}");
+
+        // the log works again, but put, bulkload and get are refused and load nothing:
+        log.borrow_mut().insert_error = None;
+        log.borrow_mut().flush_error = None;
+        for (operation, refused_call) in refused_calls {
+            assert_log_write_failed(refused_call(&mut store), &format!("{case}: {operation}"));
+        }
+        assert!(!store.key_value_store().contains_key("z"), "{case}");
+    }
+}
+
+/// An interrupt while the log takes the record of a put or bulkload or forces it to disk leaves the load as it is;
+/// nothing is loaded, and the store is stopped afterwards.
+///
+/// Python raises `KeyboardInterrupt` in the insert or the flush of the log; here the [`TestLog`] panics there, and the
+/// test catches the panic.
+#[test]
+fn test_interrupt_during_the_log_write_of_a_load_stops_the_store() {
+    // each interrupted load, by its name:
+    let loads: [(&str, StoreCall<TransactionalKeyValueStore<i64>>); 2] = [
+        ("put", |store| store.put("x", 1)),
+        ("bulkload", |store| store.bulkload([("x", 1), ("y", 2)])),
+    ];
+    for (case, load) in loads {
+        for interrupted_call in ["insert", "flush"] {
+            let log: Rc<RefCell<TestLog<i64>>> = new_log();
+            let mut store: TransactionalKeyValueStore<i64> =
+                TransactionalKeyValueStore::new().with_log(log.clone());
+
+            // the load is interrupted in the insert or the flush of the log:
+            if interrupted_call == "insert" {
+                log.borrow_mut().panic_in_insert = true;
+            } else {
+                log.borrow_mut().panic_in_flush = true;
+            }
+            assert!(
+                panics(|| load(&mut store)),
+                "{case}, interrupted in {interrupted_call}"
+            );
+
+            // nothing is loaded; nobody knows whether the record is on disk, so the store is stopped:
+            let situation: String = format!("{case}, interrupted in {interrupted_call}");
+            assert!(store.key_value_store().is_empty(), "{situation}");
+            assert!(store.state.stopped, "{situation}");
+            assert_log_write_failed(store.begin_transaction(), &situation);
+        }
+    }
+}
+
+/// With a log, a bulkload of an empty input before the first transaction does not call the log: it succeeds with a
+/// log whose insert and flush would return an error, and the store is not stopped.
+#[test]
+fn test_empty_load_bulkload_writes_no_record() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().insert_error = Some(LogError::Failed("the log was touched".to_string()));
+    log.borrow_mut().flush_error = Some(LogError::Failed("the log was touched".to_string()));
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // the empty bulkload loads nothing and leaves log and store as they were:
+    store.bulkload(Vec::<(String, i64)>::new()).unwrap();
+    assert!(store.key_value_store().is_empty());
+    assert!(log.borrow().records().is_empty());
+    assert!(!store.state.stopped);
+}
+
+/// Without a log, a bulkload before the first transaction loads one object after the other: if an object id exists,
+/// it returns `KeyExists` and keeps the objects loaded before it, and does not load those after it.
+#[test]
+fn test_load_bulkload_without_log_keeps_the_objects_before_an_error() {
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new();
+    store.put("x", 1).unwrap();
+
+    // the bulkload stops at the existing x:
+    assert_eq!(
+        store.bulkload([("y", 2), ("x", 10), ("z", 3)]),
+        Err(StoreError::KeyExists("x".to_string()))
+    );
+
+    // y, loaded before x, stays; z, after x, is not loaded; x is unchanged:
+    assert_eq!(store.get("y"), Ok(&2));
+    assert!(!store.key_value_store().contains_key("z"));
+    assert_eq!(store.get("x"), Ok(&1));
+}
+
+/// Three writing transactions committed in one call are forced to disk with exactly one flush: the log holds their
+/// three records in the order of the list, with the commit timestamps they get one after the other; the result says
+/// that all three committed, in the order of the list, and the store is not stopped.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// update a
+///                             update b
+///                                                         update c
+/// ------------------- commit_transactions([T2, T1, T3]) -------------------
+///                             commit (4)
+/// commit (5)
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_group_of_three_is_forced_to_disk_with_one_flush() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // three transactions write one object each:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("a", 1, t_1).unwrap();
+    store.update_object("b", 2, t_2).unwrap();
+    store.update_object("c", 3, t_3).unwrap();
+
+    // commit them in one call, in an order that differs from their begins:
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_2, t_1, t_3]).unwrap();
+
+    // all three committed; the result follows the order of the list:
+    let listed: Vec<(u64, Result<(), StoreError>)> = outcomes.into_iter().collect();
+    assert_eq!(listed, [(t_2, Ok(())), (t_1, Ok(())), (t_3, Ok(()))]);
+    assert!(!store.state.stopped);
+
+    // one forced write for the whole group:
+    assert_eq!(log.borrow().flushes, 1);
+
+    // the commit timestamps follow the list:
+    assert_eq!((t_1, t_2, t_3), (1, 2, 3));
+    assert_eq!(store.state.td[&t_2].committed_timestamp, Some(4));
+    assert_eq!(store.state.td[&t_1].committed_timestamp, Some(5));
+    assert_eq!(store.state.td[&t_3].committed_timestamp, Some(6));
+
+    // the three records are on disk, in the order of the list, without a further flush:
+    let expected: Vec<LogRecord<i64>> = vec![
+        record(t_2, 4, vec![("b", 2)], &[]),
+        record(t_1, 5, vec![("a", 1)], &[]),
+        record(t_3, 6, vec![("c", 3)], &[]),
+    ];
+    assert_eq!(records_after_reopen(&log), expected);
+}
+
+/// Committing transactions in one call leaves the same versions, commit timestamps, trace of committed transactions
+/// and log records as committing them one by one in the same order with `commit_transaction`.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// update x
+/// delete y
+///                             update z
+///                                                         read all
+///                                                         update w
+/// ----------------- commit T3, T1, T2 (one call or one by one) -----------------
+///                                                         commit (4)
+/// commit (5)
+///                             commit (6)
+/// ```
+#[test]
+fn test_group_commit_has_the_same_effect_as_committing_one_by_one() {
+    /// Builds a store on `log`, runs the schedule and commits T3, T1, T2, with one call of `commit_transactions` if
+    /// `group` is set, otherwise one by one; returns the store after the commits.
+    fn run(log: &Rc<RefCell<TestLog<i64>>>, group: bool) -> TransactionalKeyValueStore<i64> {
+        let mut store: TransactionalKeyValueStore<i64> =
+            TransactionalKeyValueStore::new().with_log(log.clone());
+        store.put("x", 0).unwrap();
+        store.put("y", 0).unwrap();
+
+        // T1 updates x and deletes y, T2 inserts z, T3 reads all objects and inserts w:
+        let t_1: u64 = store.begin_transaction().unwrap();
+        let t_2: u64 = store.begin_transaction().unwrap();
+        let t_3: u64 = store.begin_transaction().unwrap();
+        store.update_object("x", 10, t_1).unwrap();
+        store.delete_object("y", t_1).unwrap();
+        store.update_object("z", 30, t_2).unwrap();
+        store.read_objects(t_3, None, true).unwrap();
+        store.update_object("w", 40, t_3).unwrap();
+
+        // commit them in the order T3, T1, T2:
+        if group {
+            store.commit_transactions(&[t_3, t_1, t_2]).unwrap();
+        } else {
+            for ta_id in [t_3, t_1, t_2] {
+                store.commit_transaction(ta_id).unwrap();
+            }
+        }
+        store
+    }
+
+    // build and run two identical stores, one per way to commit:
+    let group_log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let single_log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut grouped: TransactionalKeyValueStore<i64> = run(&group_log, true);
+    let mut single: TransactionalKeyValueStore<i64> = run(&single_log, false);
+
+    // the versions, commit timestamps and trace are the same:
+    assert_eq!(grouped.key_value_store(), single.key_value_store());
+    let commit_timestamps =
+        |store: &TransactionalKeyValueStore<i64>| -> BTreeMap<u64, Option<u64>> {
+            store
+                .state
+                .td
+                .iter()
+                .map(|(ta_id, entry)| (*ta_id, entry.committed_timestamp))
+                .collect()
+        };
+    assert_eq!(commit_timestamps(&grouped), commit_timestamps(&single));
+    assert_eq!(
+        grouped.state.committed_transactions_trace,
+        single.state.committed_transactions_trace
+    );
+
+    // a new transaction reads the same objects in both stores:
+    let t_grouped: u64 = grouped.begin_transaction().unwrap();
+    let t_single: u64 = single.begin_transaction().unwrap();
+    assert_eq!(
+        grouped.read_objects(t_grouped, None, true),
+        single.read_objects(t_single, None, true)
+    );
+
+    // the disks of both logs hold the same records, two of the initial load and three of the commits:
+    let group_records: Vec<LogRecord<i64>> = records_after_reopen(&group_log);
+    assert_eq!(group_records.len(), 5);
+    assert_eq!(group_records, records_after_reopen(&single_log));
+}
+
+/// A store without a log commits a group, and a later transaction reads the committed values.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+/// update x
+///                             update y
+/// ---- commit_transactions([T1, T2]) ----
+/// commit (3)
+///                             commit (4)
+///                                                         begin (5)
+///                                                         read all -> sees x and y
+/// ```
+#[test]
+fn test_group_commit_without_a_log() {
+    let mut store: TransactionalKeyValueStore<Stuff> = TransactionalKeyValueStore::new();
+    assert!(store.state.log.is_none());
+
+    // T1 and T2 write one object each and commit in one call:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    store.update_object("y", Stuff { a: 2, b: 2 }, t_2).unwrap();
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_1, t_2]).unwrap();
+    let listed: Vec<(u64, Result<(), StoreError>)> = outcomes.into_iter().collect();
+    assert_eq!(listed, [(t_1, Ok(())), (t_2, Ok(()))]);
+    assert!(!store.state.stopped);
+
+    // T3 sees both values:
+    let t_3: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_3, None, true),
+        Ok(vec![
+            ("x".to_string(), Stuff { a: 1, b: 1 }),
+            ("y".to_string(), Stuff { a: 2, b: 2 }),
+        ])
+    );
+}
+
+/// A transaction that only reads commits in a group without a record. A group of only such transactions, and an empty
+/// group, cause no forced write; in a mixed group only the writing transaction adds a record.
+///
+/// ```text
+/// T1                  T2                  T3                  T4
+/// begin (1)
+///                     begin (2)
+/// read all
+///                     read all
+/// ---- commit_transactions([T1, T2]) ----
+/// commit (3)
+///                     commit (4)
+/// ---- commit_transactions([]) ----
+///                                         begin (5)
+///                                         update x
+///                                                             begin (6)
+///                                                             read all
+/// ---------------- commit_transactions([T4, T3]) ----------------
+///                                                             commit (7)
+///                                         commit (8)
+/// ```
+#[test]
+fn test_read_only_transactions_and_empty_group_need_no_forced_write() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // load x, which forces its own record to disk, and count the forced writes from here on:
+    store.put("x", 1).unwrap();
+    let flushes_of_the_load: usize = log.borrow().flushes;
+
+    // two read-only transactions commit in one call without a forced write:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    for ta_id in [t_1, t_2] {
+        assert_eq!(
+            store.read_objects(ta_id, None, true),
+            Ok(vec![("x".to_string(), 1)])
+        );
+    }
+    let listed: Vec<(u64, Result<(), StoreError>)> = store
+        .commit_transactions(&[t_1, t_2])
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(listed, [(t_1, Ok(())), (t_2, Ok(()))]);
+    assert_eq!(
+        (
+            store.state.td[&t_1].committed_timestamp,
+            store.state.td[&t_2].committed_timestamp
+        ),
+        (Some(3), Some(4))
+    );
+    assert_eq!(log.borrow().flushes, flushes_of_the_load);
+
+    // an empty group returns an empty result without a forced write:
+    assert!(store.commit_transactions(&[]).unwrap().is_empty());
+    assert_eq!(log.borrow().flushes, flushes_of_the_load);
+    assert!(!store.state.stopped);
+
+    // a group of a reading T4 and a writing T3: one forced write, one record behind that of the load:
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 2, t_3).unwrap();
+    let t_4: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_4, None, true),
+        Ok(vec![("x".to_string(), 1)])
+    );
+    let listed: Vec<(u64, Result<(), StoreError>)> = store
+        .commit_transactions(&[t_4, t_3])
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(listed, [(t_4, Ok(())), (t_3, Ok(()))]);
+    assert_eq!(log.borrow().flushes, flushes_of_the_load + 1);
+    assert_eq!(
+        records_after_reopen(&log),
+        [
+            load_record(vec![("x", 1)]),
+            record(t_3, 8, vec![("x", 2)], &[]),
+        ]
+    );
+}
+
+/// Puts s and t into the empty `store` and begins three transactions: T1 and T2 both read s and t, T1 updates s and
+/// T2 updates t (write skew); T3 only inserts u (Python: `_begin_write_skew_group`). Returns the ids of T1, T2 and
+/// T3, which are 1, 2 and 3.
+fn begin_write_skew_group(store: &mut TransactionalKeyValueStore<i64>) -> (u64, u64, u64) {
+    store.put("s", 1).unwrap();
+    store.put("t", 2).unwrap();
+
+    // T1 and T2 read both objects, and each updates a different one; T3 writes an object of its own:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    let t_3: u64 = store.begin_transaction().unwrap();
+    for ta_id in [t_1, t_2] {
+        assert_eq!(
+            store.read_objects(ta_id, None, true),
+            Ok(vec![("s".to_string(), 1), ("t".to_string(), 2)])
+        );
+    }
+    store.update_object("s", 10, t_1).unwrap();
+    store.update_object("t", 20, t_2).unwrap();
+    store.update_object("u", 30, t_3).unwrap();
+    (t_1, t_2, t_3)
+}
+
+/// Checks that under serializable with the validation method `validation`, a transaction of a group that read an
+/// object written by an earlier transaction of the same group fails validation (write skew): it alone is aborted, its
+/// outcome is `TransactionAborted`, and the others commit with one forced write. The commit timestamps are the ones of
+/// committing one by one: the aborted transaction uses up its timestamp as well.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// read all
+///                             read all
+/// update s
+///                             update t
+///                                                         update u
+/// ------------------- commit_transactions([T1, T2, T3]) -------------------
+/// commit (4)
+///                             validation (5) -> aborted,
+///                             as T1 changed s
+///                                                         commit (6)
+/// ```
+fn check_transaction_that_fails_validation_against_an_earlier_one_of_the_group_is_aborted_alone(
+    validation: Validation,
+) {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::with_validation(validation).with_log(log.clone());
+    let (t_1, t_2, t_3): (u64, u64, u64) = begin_write_skew_group(&mut store);
+
+    // commit the three in one call: T2 is aborted, T1 and T3 commit:
+    let flushes_before: usize = log.borrow().flushes;
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_1, t_2, t_3]).unwrap();
+    let ids: Vec<u64> = outcomes.keys().copied().collect();
+    assert_eq!(ids, [t_1, t_2, t_3]);
+    assert_eq!(outcomes[&t_1], Ok(()));
+    assert_aborted(outcomes[&t_2].clone(), "T2");
+    assert_eq!(outcomes[&t_3], Ok(()));
+
+    // T2 is gone, and t keeps no work-in-progress version; the store goes on:
+    assert!(!store.state.td.contains_key(&t_2));
+    assert_eq!(store.key_value_store()["t"].wip, None);
+    assert!(!store.state.stopped);
+
+    // the commit timestamps leave the gap of T2, as when committing one by one:
+    let mut single: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::with_validation(validation);
+    begin_write_skew_group(&mut single);
+    single.commit_transaction(t_1).unwrap();
+    assert_aborted(single.commit_transaction(t_2), "T2 alone");
+    single.commit_transaction(t_3).unwrap();
+    assert_eq!(store.state.td[&t_1].committed_timestamp, Some(4));
+    assert_eq!(store.state.td[&t_3].committed_timestamp, Some(6));
+    assert_eq!(
+        (
+            single.state.td[&t_1].committed_timestamp,
+            single.state.td[&t_3].committed_timestamp
+        ),
+        (Some(4), Some(6))
+    );
+    assert_eq!(store.state.ta_id, single.state.ta_id);
+
+    // one forced write with the records of T1 and T3, behind those of the two loaded objects:
+    assert_eq!(log.borrow().flushes, flushes_before + 1);
+    let ids_and_timestamps: Vec<(u64, u64)> = records_after_reopen(&log)
+        .iter()
+        .map(|record| (record.ta_id, record.commit_timestamp))
+        .collect();
+    assert_eq!(ids_and_timestamps, [(0, 0), (0, 0), (t_1, 4), (t_3, 6)]);
+}
+
+/// With validation method 1, a transaction of a group that fails validation against an earlier one of the group is
+/// aborted alone, see
+/// [`check_transaction_that_fails_validation_against_an_earlier_one_of_the_group_is_aborted_alone`].
+#[test]
+fn test_transaction_that_fails_validation_against_an_earlier_one_of_the_group_is_aborted_alone_with_method_1()
+ {
+    check_transaction_that_fails_validation_against_an_earlier_one_of_the_group_is_aborted_alone(
+        Validation::BruteForce,
+    );
+}
+
+/// With validation method 2, a transaction of a group that fails validation against an earlier one of the group is
+/// aborted alone, see
+/// [`check_transaction_that_fails_validation_against_an_earlier_one_of_the_group_is_aborted_alone`].
+#[test]
+fn test_transaction_that_fails_validation_against_an_earlier_one_of_the_group_is_aborted_alone_with_method_2()
+ {
+    check_transaction_that_fails_validation_against_an_earlier_one_of_the_group_is_aborted_alone(
+        Validation::WriteSets,
+    );
+}
+
+/// A transaction of a group that fails validation after an earlier one handed its record to the log is aborted without
+/// `LogWriteFailed`, and the store still counts as stopped until the forced write, as that record is not on disk yet;
+/// afterwards the store goes on.
+///
+/// T3 is not part of the group and stays open.
+///
+/// Python looks at the store from a callback at the end of the flush. Here a log whose flush fails after the write
+/// keeps that state visible in a first scenario: the record of T1 is on disk, T2 is aborted, and the store is stopped.
+/// In the second scenario the flush panics, which leaves the store as it was during the flush: it counts as stopped,
+/// which tells that the abort of T2 left the flag set, not only the error of the log. The third scenario, with a
+/// working log, checks the outcomes and that the store is usable afterwards.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// read all
+///                             read all
+/// update s
+///                             update t
+///                                                         update u
+/// ---------- commit_transactions([T1, T2]) ----------
+/// commit (4), record handed
+/// to the log
+///                             validation (5) -> aborted
+/// flush -> store stopped
+/// ```
+#[test]
+fn test_abort_in_a_group_keeps_the_store_stopped_while_records_wait() {
+    // scenario 1: the flush fails after the record of T1 reached the disk; T2 comes last, so nothing sets the flag
+    // again after its abort:
+    let scenario: &str = "scenario 1: the flush fails after the write";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    let (t_1, t_2, _): (u64, u64, u64) = begin_write_skew_group(&mut store);
+    log.borrow_mut().fail_after_write = true;
+    assert_log_write_failed(store.commit_transactions(&[t_1, t_2]), scenario);
+
+    // at the end of the flush, the record of T1 was on disk, T2 was aborted, and the store counted as stopped:
+    assert_eq!(
+        log.borrow().on_disk.last(),
+        Some(&record(t_1, 4, vec![("s", 10)], &[])),
+        "{scenario}"
+    );
+    assert!(!store.state.td.contains_key(&t_2), "{scenario}");
+    assert!(store.state.stopped, "{scenario}");
+
+    // scenario 2: the flush panics, so the group stops in the middle of the flush:
+    let scenario: &str = "scenario 2: the flush panics";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    let (t_1, t_2, _): (u64, u64, u64) = begin_write_skew_group(&mut store);
+    log.borrow_mut().panic_in_flush = true;
+    assert!(
+        panics(|| store.commit_transactions(&[t_1, t_2])),
+        "{scenario}"
+    );
+
+    // during the flush, T2 was aborted and the store counted as stopped:
+    assert!(!store.state.td.contains_key(&t_2), "{scenario}");
+    assert!(store.state.stopped, "{scenario}");
+
+    // scenario 3: with a working log, T1 commits and T2 is aborted:
+    let scenario: &str = "scenario 3: a working log";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    let (t_1, t_2, _): (u64, u64, u64) = begin_write_skew_group(&mut store);
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_1, t_2]).unwrap();
+    assert_eq!(outcomes[&t_1], Ok(()), "{scenario}");
+    assert_aborted(outcomes[&t_2].clone(), &format!("{scenario}: T2"));
+
+    // the store is usable after the forced write:
+    assert!(!store.state.stopped, "{scenario}");
+    store.begin_transaction().unwrap();
+}
+
+/// Under snapshot isolation, which allows write skew, a group of two transactions that each read what the other one
+/// writes commits both.
+///
+/// T3 is not part of the group and stays open.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// read all
+///                             read all
+/// update s
+///                             update t
+///                                                         update u
+/// ---- commit_transactions([T1, T2]) ----
+/// commit (4)
+///                             commit (5)
+/// ```
+#[test]
+fn test_group_with_write_skew_commits_under_snapshot_isolation() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::with_isolation_level(
+            Validation::WriteSets,
+            IsolationLevel::SnapshotIsolation,
+        )
+        .unwrap()
+        .with_log(log.clone());
+    let (t_1, t_2, _): (u64, u64, u64) = begin_write_skew_group(&mut store);
+
+    // both commit; the timestamps follow the list:
+    let listed: Vec<(u64, Result<(), StoreError>)> = store
+        .commit_transactions(&[t_1, t_2])
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(listed, [(t_1, Ok(())), (t_2, Ok(()))]);
+    assert_eq!(store.state.td[&t_1].committed_timestamp, Some(4));
+    assert_eq!(store.state.td[&t_2].committed_timestamp, Some(5));
+}
+
+/// If the log refuses the record of a transaction in the middle of a group, after the record of an earlier one was
+/// handed to it, only that transaction is aborted: its outcome is `TransactionAborted` whose message ends with the
+/// refusal of the log, it leaves the transaction dictionary, and its object keeps no work-in-progress version. The
+/// store is not stopped afterwards, and the disk holds the records of the other two in order.
+///
+/// Python's check of the index of the indexed store follows in step 2.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// update x
+///                             update y to a refused value
+///                                                         update z
+/// ------------------- commit_transactions([T1, T2, T3]) -------------------
+/// commit (4)
+///                             aborted (5)
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_value_the_log_refuses_aborts_only_that_transaction_of_the_group() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().refuse = Some(refuses_negative);
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T2 writes a value the log refuses, T1 and T3 values it writes:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.update_object("y", -7, t_2).unwrap();
+    store.update_object("z", 3, t_3).unwrap();
+
+    // only T2 is aborted, with the refusal of the log as the cause:
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_1, t_2, t_3]).unwrap();
+    assert_eq!(outcomes[&t_1], Ok(()));
+    assert_eq!(outcomes[&t_3], Ok(()));
+    assert_aborted_by(&outcomes[&t_2], REFUSAL);
+
+    // T2 left nothing behind, and the store is not stopped:
+    assert!(!store.state.td.contains_key(&t_2));
+    assert_eq!(store.key_value_store()["y"].wip, None);
+    assert!(store.key_value_store()["y"].committed.is_empty());
+    assert!(!store.state.stopped);
+
+    // one forced write with the records of T1 and T3, in order:
+    assert_eq!(log.borrow().flushes, 1);
+    assert_eq!(
+        records_after_reopen(&log),
+        [
+            record(t_1, 4, vec![("x", 1)], &[]),
+            record(t_3, 6, vec![("z", 3)], &[]),
+        ]
+    );
+}
+
+/// If the log refuses the record of the first and only writing transaction of a group, no record waits for the forced
+/// write: the log is not forced to disk, the store is not stopped, the read-only transaction after it commits, and a
+/// later transaction writes and commits.
+///
+/// ```text
+/// T1                          T2
+/// begin (1)
+///                             begin (2)
+/// update x to a refused value
+///                             read all
+/// ---------- commit_transactions([T1, T2]) ----------
+/// aborted (3)
+///                             commit (4)
+/// ```
+#[test]
+fn test_group_whose_only_writer_is_aborted_needs_no_forced_write() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().refuse = Some(refuses_negative);
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 writes a value the log refuses, T2 only reads:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", -7, t_1).unwrap();
+    assert_eq!(store.read_objects(t_2, None, true), Ok(vec![]));
+
+    // T1 is aborted and T2 commits:
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_1, t_2]).unwrap();
+    assert_aborted_by(&outcomes[&t_1], REFUSAL);
+    assert_eq!(outcomes[&t_2], Ok(()));
+
+    // no record waits, so there was no forced write, and the store is not stopped:
+    assert_eq!(log.borrow().flushes, 0);
+    assert!(!store.state.stopped);
+
+    // a later transaction writes and commits; its record is the only one on disk:
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_3).unwrap();
+    store.commit_transaction(t_3).unwrap();
+    assert_eq!(log.borrow().flushes, 1);
+    let ids: Vec<u64> = records_after_reopen(&log)
+        .iter()
+        .map(|record| record.ta_id)
+        .collect();
+    assert_eq!(ids, [t_3]);
+}
+
+/// If the log cannot force the records of a group to disk, `commit_transactions` returns `LogWriteFailed`, whose
+/// message ends with the error of the log, and no outcome; the store is stopped, so a new transaction is refused, and
+/// the journal holds no `Commit` for any transaction of the group. The group installs the versions of each transaction
+/// before the forced write, so both objects have their committed versions and both transactions their commit
+/// timestamps, while the records are not on disk.
+///
+/// ```text
+/// T1                          T2
+/// begin (1)
+///                             begin (2)
+/// update x
+///                             update y
+/// ---- commit_transactions([T1, T2]) -> LogWriteFailed ----
+/// ```
+#[test]
+fn test_failed_forced_write_of_a_group_stops_the_store() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_log(log.clone())
+        .with_journal(true);
+
+    // T1 and T2 write one object each:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.update_object("y", 2, t_2).unwrap();
+
+    // the forced write fails:
+    log.borrow_mut().flush_error = Some(LogError::Failed("disk failed".to_string()));
+    assert_log_write_failed_by(&store.commit_transactions(&[t_1, t_2]), "disk failed");
+
+    // the store is stopped:
+    assert!(store.state.stopped);
+    assert_log_write_failed(store.begin_transaction(), "begin_transaction");
+
+    // the journal calls neither transaction committed:
+    assert_eq!(journal_kinds(&store, t_1), ["Begin", "Update"]);
+    assert_eq!(journal_kinds(&store, t_2), ["Begin", "Update"]);
+
+    // the versions of T1 and T2 were installed before the forced write, with the commit timestamps 3 and 4:
+    assert_eq!(
+        store.key_value_store()["x"],
+        KvStoreEntry {
+            committed: vec![update_entry(3, 1)],
+            wip: None,
+        }
+    );
+    assert_eq!(
+        store.key_value_store()["y"],
+        KvStoreEntry {
+            committed: vec![update_entry(4, 2)],
+            wip: None,
+        }
+    );
+    assert_eq!(
+        (
+            store.state.td[&t_1].committed_timestamp,
+            store.state.td[&t_2].committed_timestamp
+        ),
+        (Some(3), Some(4))
+    );
+
+    // their records wait in the buffer of the log and are not on disk:
+    assert!(log.borrow().on_disk.is_empty());
+    assert_eq!(
+        log.borrow().records(),
+        [
+            record(t_1, 3, vec![("x", 1)], &[]),
+            record(t_2, 4, vec![("y", 2)], &[]),
+        ]
+    );
+}
+
+/// If the log fails to take a record of a group for another reason than a value it cannot write,
+/// `commit_transactions` returns `LogWriteFailed`, whose message ends with the error of the log; the transaction is not
+/// aborted, its object keeps the work-in-progress version and has no committed one, and the store is stopped.
+#[test]
+fn test_failed_insert_into_the_log_in_a_group_stops_the_store() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 writes x, and the insert of the log fails:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    log.borrow_mut().insert_error = Some(LogError::Failed("disk failed".to_string()));
+    assert_log_write_failed_by(&store.commit_transactions(&[t_1]), "disk failed");
+
+    // T1 is neither committed nor aborted, so x keeps its work-in-progress version and has no committed one; the
+    // store is stopped:
+    assert_eq!(
+        store.key_value_store()["x"],
+        KvStoreEntry {
+            committed: vec![],
+            wip: Some(update_entry(t_1, 1)),
+        }
+    );
+    assert_eq!(store.state.td[&t_1].committed_timestamp, None);
+    assert!(store.state.stopped);
+    assert_log_write_failed(store.begin_transaction(), "begin_transaction");
+}
+
+/// An interrupt while the log forces the records of a group to disk leaves `commit_transactions` as it is, and the
+/// store is stopped afterwards.
+///
+/// Python raises `KeyboardInterrupt` in the flush of the log; here the flush of the [`TestLog`] panics, and the test
+/// catches the panic.
+///
+/// ```text
+/// T1                          T2
+/// begin (1)
+///                             begin (2)
+/// update x
+///                             update y
+/// ---------- commit_transactions([T1, T2]) ----------
+/// flush -> interrupted
+/// ```
+#[test]
+fn test_interrupt_during_the_forced_write_of_a_group_stops_the_store() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 and T2 write; the forced write is interrupted:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.update_object("y", 2, t_2).unwrap();
+    log.borrow_mut().panic_in_flush = true;
+    assert!(panics(|| store.commit_transactions(&[t_1, t_2])));
+
+    // nobody knows whether the records are on disk, so the store is stopped:
+    assert!(store.state.stopped);
+    assert_log_write_failed(store.begin_transaction(), "begin_transaction");
+}
+
+/// With the journal on, the `Commit` entries of a group are written after its forced write: at the end of the flush no
+/// transaction of the group has one yet and the store counts as stopped; afterwards each committed transaction ends
+/// with its `Commit` entry and the one whose record the log refused with `Abort`. The versions of the committed
+/// transactions are installed already at the end of the flush, as the group installs the versions of each transaction
+/// before the forced write.
+///
+/// Python looks at the store from a callback at the end of the flush. Here a log whose flush fails after the write
+/// keeps that state visible in a first scenario. In the second scenario the flush panics, which leaves the store as it
+/// was during the flush: it counts as stopped, which tells that the store set the flag before it called the log, not
+/// only after an error of the log. The third scenario, with a working log, checks the journal after the group.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// update x
+///                             update y to a refused value
+///                                                         update z
+/// ------------------- commit_transactions([T1, T2, T3]) -------------------
+/// commit (4)
+///                             aborted (5)
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_commit_entries_of_a_group_follow_the_forced_write() {
+    /// Begins T1, T2 and T3 in a new store on `log` that keeps the journal; T2 writes a value the log refuses, T1 and
+    /// T3 values it writes. Returns the store and the ids of the three transactions.
+    fn begin_group(log: &Rc<RefCell<TestLog<i64>>>) -> (TransactionalKeyValueStore<i64>, [u64; 3]) {
+        log.borrow_mut().refuse = Some(refuses_negative);
+        let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+            .with_log(log.clone())
+            .with_journal(true);
+        let t_1: u64 = store.begin_transaction().unwrap();
+        let t_2: u64 = store.begin_transaction().unwrap();
+        let t_3: u64 = store.begin_transaction().unwrap();
+        store.update_object("x", 1, t_1).unwrap();
+        store.update_object("y", -7, t_2).unwrap();
+        store.update_object("z", 3, t_3).unwrap();
+        (store, [t_1, t_2, t_3])
+    }
+
+    /// Checks the state of `store` at the end of the flush of `group`, begun by `begin_group`: T2 was aborted, no
+    /// transaction had a `Commit`, the versions of T1 and T3 were installed, and the store counted as stopped.
+    /// `scenario` names the scenario in the message of a failed assertion.
+    fn check_state_at_the_end_of_the_flush(
+        store: &TransactionalKeyValueStore<i64>,
+        group: [u64; 3],
+        scenario: &str,
+    ) {
+        // T2 was aborted already, and nobody had a Commit:
+        let kinds: Vec<Vec<&str>> = group
+            .iter()
+            .map(|ta_id| journal_kinds(store, *ta_id))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                vec!["Begin", "Update"],
+                vec!["Begin", "Update", "Abort"],
+                vec!["Begin", "Update"],
+            ],
+            "{scenario}"
+        );
+
+        // the versions of T1 and T3 were installed already, with the commit timestamps 4 and 6:
+        assert_eq!(
+            store.key_value_store()["x"],
+            KvStoreEntry {
+                committed: vec![update_entry(4, 1)],
+                wip: None,
+            },
+            "{scenario}"
+        );
+        assert_eq!(
+            store.key_value_store()["z"],
+            KvStoreEntry {
+                committed: vec![update_entry(6, 3)],
+                wip: None,
+            },
+            "{scenario}"
+        );
+
+        // the store counted as stopped:
+        assert!(store.state.stopped, "{scenario}");
+    }
+
+    // the records of T1 and T3, which the group hands to the log:
+    let records_of_t_1_and_t_3: Vec<LogRecord<i64>> = vec![
+        record(1, 4, vec![("x", 1)], &[]),
+        record(3, 6, vec![("z", 3)], &[]),
+    ];
+
+    // scenario 1: the flush fails after the records reached the disk, so the group stops where the flush ends:
+    let scenario: &str = "scenario 1: the flush fails after the write";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let (mut store, group): (TransactionalKeyValueStore<i64>, [u64; 3]) = begin_group(&log);
+    log.borrow_mut().fail_after_write = true;
+    assert_log_write_failed(store.commit_transactions(&group), scenario);
+
+    // at the end of the flush, the records of T1 and T3 were on disk:
+    check_state_at_the_end_of_the_flush(&store, group, scenario);
+    assert_eq!(log.borrow().on_disk, records_of_t_1_and_t_3, "{scenario}");
+
+    // scenario 2: the flush panics, so the group stops in the middle of the flush:
+    let scenario: &str = "scenario 2: the flush panics";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let (mut store, group): (TransactionalKeyValueStore<i64>, [u64; 3]) = begin_group(&log);
+    log.borrow_mut().panic_in_flush = true;
+    assert!(panics(|| store.commit_transactions(&group)), "{scenario}");
+
+    // during the flush, the records of T1 and T3 waited in the buffer of the log and were not on disk:
+    check_state_at_the_end_of_the_flush(&store, group, scenario);
+    assert!(log.borrow().on_disk.is_empty(), "{scenario}");
+    assert_eq!(log.borrow().records(), records_of_t_1_and_t_3, "{scenario}");
+
+    // scenario 3: with a working log, the group commits T1 and T3 and aborts T2:
+    let scenario: &str = "scenario 3: a working log";
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let (mut store, [t_1, t_2, t_3]): (TransactionalKeyValueStore<i64>, [u64; 3]) =
+        begin_group(&log);
+    store.commit_transactions(&[t_1, t_2, t_3]).unwrap();
+
+    // afterwards, T1 and T3 end with their Commit, T2 with Abort:
+    let last_entry = |ta_id: u64| -> Option<JournalEntry<i64>> {
+        store.state.journal.get(&ta_id).unwrap().last().cloned()
+    };
+    assert_eq!(
+        last_entry(t_1),
+        Some(JournalEntry::Commit {
+            ta_id: t_1,
+            commit_timestamp: 4
+        }),
+        "{scenario}"
+    );
+    assert_eq!(
+        last_entry(t_2),
+        Some(JournalEntry::Abort { ta_id: t_2 }),
+        "{scenario}"
+    );
+    assert_eq!(
+        last_entry(t_3),
+        Some(JournalEntry::Commit {
+            ta_id: t_3,
+            commit_timestamp: 6
+        }),
+        "{scenario}"
+    );
+}
+
+/// The error that the validation of [`FailingValidationStore`] returns for its failing transaction; an error the
+/// default validation can return as well.
+fn validation_error() -> StoreError {
+    StoreError::VersionsNotOrdered("x".to_string())
+}
+
+/// A store whose validation returns [`validation_error`] for one transaction, `failing_ta_id`, and validates every
+/// other transaction as [`TransactionalKeyValueStore`] does. It stands for Python's where clause whose evaluation in
+/// the validation raises an ordinary error (`AttributeError` on a value without the attribute), which a Rust where
+/// clause cannot do: it panics instead (compare `StoreWithoutValidation` in `tests/stores/mvcc.rs`).
+#[derive(Debug)]
+struct FailingValidationStore<V> {
+    /// The store that does the actual work.
+    store: TransactionalKeyValueStore<V>,
+    /// The id of the transaction whose validation returns an error.
+    failing_ta_id: u64,
+}
+
+impl<V: Clone + PartialEq + std::fmt::Debug> VersionedStore for FailingValidationStore<V> {
+    type Value = V;
+
+    /// See [`VersionedStore::key_value_store`].
+    fn key_value_store(&self) -> &IndexMap<String, KvStoreEntry<V>> {
+        self.store.key_value_store()
+    }
+
+    /// See [`VersionedStore::key_value_store_mut`].
+    fn key_value_store_mut(&mut self) -> &mut IndexMap<String, KvStoreEntry<V>> {
+        self.store.key_value_store_mut()
+    }
+
+    /// See [`VersionedStore::put`]; runs [`put_transactional`].
+    fn put(&mut self, object_id: impl Into<String>, object: V) -> Result<(), StoreError> {
+        put_transactional(self, object_id, object)
+    }
+
+    /// See [`VersionedStore::get`]; runs [`get_transactional`].
+    fn get(&mut self, object_id: &str) -> Result<&V, StoreError> {
+        get_transactional(self, object_id)
+    }
+
+    /// See [`VersionedStore::delete`]; runs [`delete_transactional`].
+    fn delete(&mut self, object_id: &str) -> Result<(), StoreError> {
+        delete_transactional(self, object_id)
+    }
+
+    /// See [`VersionedStore::bulkload`]; runs [`bulkload_transactional`].
+    fn bulkload<K, I>(&mut self, input_data: I) -> Result<(), StoreError>
+    where
+        K: Into<String>,
+        I: IntoIterator<Item = (K, V)>,
+    {
+        bulkload_transactional(self, input_data)
+    }
+}
+
+impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for FailingValidationStore<V> {
+    /// See [`TransactionalStore::state`].
+    fn state(&self) -> &MvccState<V> {
+        self.store.state()
+    }
+
+    /// See [`TransactionalStore::state_mut`].
+    fn state_mut(&mut self) -> &mut MvccState<V> {
+        self.store.state_mut()
+    }
+
+    /// See [`TransactionalStore::validate_transaction`]. Returns [`validation_error`] for `failing_ta_id` and runs
+    /// [`validate_transaction_default`] for every other transaction.
+    fn validate_transaction(&self, ta_id: u64, commit_timestamp: u64) -> Result<bool, StoreError> {
+        if ta_id == self.failing_ta_id {
+            return Err(validation_error());
+        }
+        validate_transaction_default(self, ta_id, commit_timestamp)
+    }
+}
+
+/// Begins three transactions in the empty `store`, whose validation fails for T2: T2 reads all objects while the
+/// store is still empty and inserts y; T1 inserts x; T3 inserts z (Python:
+/// `_begin_group_whose_middle_validation_raises`, where the read of T2 has a where clause on attribute a and the value
+/// of x has no attribute a). Returns the ids of T1, T2 and T3, which are 1, 2 and 3.
+fn begin_group_whose_middle_validation_fails(
+    store: &mut FailingValidationStore<i64>,
+) -> (u64, u64, u64) {
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    let t_3: u64 = store.begin_transaction().unwrap();
+    assert_eq!(store.failing_ta_id, t_2);
+
+    // T2 reads, while the store is still empty:
+    assert_eq!(store.read_objects(t_2, None, true), Ok(vec![]));
+
+    // each transaction inserts an object of its own:
+    store.update_object("x", 1, t_1).unwrap();
+    store.update_object("y", 2, t_2).unwrap();
+    store.update_object("z", 3, t_3).unwrap();
+    (t_1, t_2, t_3)
+}
+
+/// If the validation of a transaction in the middle of a group returns an error, only that transaction is aborted:
+/// its outcome is `TransactionAborted` whose message ends with the error, it leaves the transaction dictionary and its
+/// object keeps neither a work-in-progress nor a committed version. The others commit with one forced write, the disk
+/// holds their records in order, and the store is not stopped: a later transaction commits.
+///
+/// Python's validation raises an `AttributeError`, as the where clause of T2 cannot be evaluated on the version that
+/// T1 installed; here the validation of [`FailingValidationStore`] returns an error for T2. Python checks this with
+/// both validation methods, as either one evaluates the where clause; here the override returns the error before
+/// either method runs, and T1 and T3 read nothing, so the test runs once.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+///                             read all
+/// update x
+///                             update y
+///                                                         update z
+/// ------------------- commit_transactions([T1, T2, T3]) -------------------
+/// commit (4)
+///                             validation (5) returns
+///                             an error -> aborted
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_error_in_the_validation_of_a_transaction_aborts_only_that_transaction_of_the_group() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: FailingValidationStore<i64> = FailingValidationStore {
+        store: TransactionalKeyValueStore::new().with_log(log.clone()),
+        failing_ta_id: 2,
+    };
+    let (t_1, t_2, t_3): (u64, u64, u64) = begin_group_whose_middle_validation_fails(&mut store);
+
+    // only T2 is aborted, with the error of its validation as the cause:
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_1, t_2, t_3]).unwrap();
+    let ids: Vec<u64> = outcomes.keys().copied().collect();
+    assert_eq!(ids, [t_1, t_2, t_3]);
+    assert_eq!(outcomes[&t_1], Ok(()));
+    assert_eq!(outcomes[&t_3], Ok(()));
+    assert_aborted_by(&outcomes[&t_2], &validation_error().to_string());
+
+    // T2 left nothing behind, and T1 and T3 are committed:
+    assert!(!store.state().td.contains_key(&t_2));
+    assert_eq!(store.key_value_store()["y"].wip, None);
+    assert!(store.key_value_store()["y"].committed.is_empty());
+    assert_eq!(store.state().td[&t_1].committed_timestamp, Some(4));
+    assert_eq!(store.state().td[&t_3].committed_timestamp, Some(6));
+
+    // one forced write for the group:
+    assert_eq!(log.borrow().flushes, 1);
+
+    // the store is not stopped, so a later transaction writes and commits:
+    assert!(!store.state().stopped);
+    let t_4: u64 = store.begin_transaction().unwrap();
+    store.update_object("w", 4, t_4).unwrap();
+    store.commit_transaction(t_4).unwrap();
+    assert_eq!(log.borrow().flushes, 2);
+
+    // the disk holds the records of T1 and T3, in order, and then the one of T4:
+    assert_eq!(
+        records_after_reopen(&log),
+        [
+            record(t_1, 4, vec![("x", 1)], &[]),
+            record(t_3, 6, vec![("z", 3)], &[]),
+            record(t_4, 8, vec![("w", 4)], &[]),
+        ]
+    );
+}
+
+/// Without a log, too, a transaction of a group whose validation returns an error is aborted alone, with the error as
+/// the cause of its outcome; the others commit, and a later transaction reads their values.
+///
+/// Python's validation raises an `AttributeError`; here the validation of [`FailingValidationStore`] returns an error
+/// for T2.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+///                             read all
+/// update x
+///                             update y
+///                                                         update z
+/// ------------------- commit_transactions([T1, T2, T3]) -------------------
+/// commit (4)
+///                             validation (5) returns
+///                             an error -> aborted
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_error_in_the_validation_of_a_transaction_aborts_only_that_transaction_of_a_group_without_a_log()
+ {
+    let mut store: FailingValidationStore<i64> = FailingValidationStore {
+        store: TransactionalKeyValueStore::new(),
+        failing_ta_id: 2,
+    };
+    let (t_1, t_2, t_3): (u64, u64, u64) = begin_group_whose_middle_validation_fails(&mut store);
+
+    // only T2 is aborted, with the error of its validation as the cause:
+    let outcomes: IndexMap<u64, Result<(), StoreError>> =
+        store.commit_transactions(&[t_1, t_2, t_3]).unwrap();
+    let ids: Vec<u64> = outcomes.keys().copied().collect();
+    assert_eq!(ids, [t_1, t_2, t_3]);
+    assert_eq!(outcomes[&t_1], Ok(()));
+    assert_eq!(outcomes[&t_3], Ok(()));
+    assert_aborted_by(&outcomes[&t_2], &validation_error().to_string());
+
+    // T2 left nothing behind, and the store is not stopped:
+    assert!(!store.state().td.contains_key(&t_2));
+    assert_eq!(store.key_value_store()["y"].wip, None);
+    assert!(store.key_value_store()["y"].committed.is_empty());
+    assert!(!store.state().stopped);
+
+    // a later transaction reads the values of T1 and T3, and none of T2:
+    let t_4: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_4, None, true),
+        Ok(vec![("x".to_string(), 1), ("z".to_string(), 3)])
+    );
+}
+
+/// With the journal on, a transaction of a group whose validation returns an error ends with an `Abort` entry, and the
+/// transactions committed in the group end with their `Commit` entries.
+///
+/// Python's validation raises an `AttributeError`; here the validation of [`FailingValidationStore`] returns an error
+/// for T2.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+///                             read all
+/// update x
+///                             update y
+///                                                         update z
+/// ------------------- commit_transactions([T1, T2, T3]) -------------------
+/// commit (4)
+///                             validation (5) returns
+///                             an error -> aborted
+///                                                         commit (6)
+/// ```
+#[test]
+fn test_journal_of_a_group_with_an_error_in_a_validation_has_commit_and_abort_entries() {
+    let mut store: FailingValidationStore<i64> = FailingValidationStore {
+        store: TransactionalKeyValueStore::new()
+            .with_log(new_log::<i64>())
+            .with_journal(true),
+        failing_ta_id: 2,
+    };
+    let (t_1, t_2, t_3): (u64, u64, u64) = begin_group_whose_middle_validation_fails(&mut store);
+    store.commit_transactions(&[t_1, t_2, t_3]).unwrap();
+
+    // T1 and T3 end with their Commit:
+    assert_eq!(
+        store.state().journal.get(&t_1).unwrap().last(),
+        Some(&JournalEntry::Commit {
+            ta_id: t_1,
+            commit_timestamp: 4
+        })
+    );
+    assert_eq!(
+        store.state().journal.get(&t_3).unwrap().last(),
+        Some(&JournalEntry::Commit {
+            ta_id: t_3,
+            commit_timestamp: 6
+        })
+    );
+
+    // T2 ends with Abort and has no Commit:
+    assert_eq!(journal_kinds(&store, t_2), ["Begin", "Update", "Abort"]);
+}
+
+/// A group that lists a transaction twice returns `AlreadyCommitted` (Python: `RuntimeError`) at the second time; as
+/// the record of the first time was handed to the log but not forced to disk, the store stays stopped.
+#[test]
+fn test_duplicate_id_in_a_group_leaves_the_store_stopped() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 writes x and is listed twice:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    assert_eq!(
+        store.commit_transactions(&[t_1, t_1]),
+        Err(StoreError::AlreadyCommitted(t_1))
+    );
+
+    // the store is stopped:
+    assert!(store.state.stopped);
+    assert_log_write_failed(store.begin_transaction(), "begin_transaction");
+}
+
+/// Without a log, a group that lists a transaction twice returns `AlreadyCommitted` (Python: `RuntimeError`) at the
+/// second time; the transaction is committed from the first time, and the store goes on: a later transaction reads its
+/// value.
+#[test]
+fn test_duplicate_id_in_a_group_without_a_log_leaves_the_earlier_ones_committed() {
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new();
+
+    // T1 writes x and is listed twice:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    assert_eq!(
+        store.commit_transactions(&[t_1, t_1]),
+        Err(StoreError::AlreadyCommitted(t_1))
+    );
+
+    // T1 is committed, and the store is not stopped:
+    assert_eq!(store.state.td[&t_1].committed_timestamp, Some(2));
+    assert!(!store.state.stopped);
+
+    // a later transaction reads the value of T1:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_2, None, true),
+        Ok(vec![("x".to_string(), 1)])
+    );
+}
+
+// recovery of the transactional store (Python: the class `RecoveryTest`): a store created on a log that holds records
+// replays them, so that everything committed or loaded before a crash is back and new transactions go on from there.
+// A crash is simulated by opening the log again with only its records on disk ([`TestLog::reopen`]); the store is
+// then recovered by creating a new store on it. Python runs these tests on both transactional stores, with a durable
+// queue as the log; the indexed store follows in step 2 of the port.
+
+/// Recovers a store after a crash of the process that used `log`: opens the log again, which keeps only the records on
+/// disk, and gives it to `store`, a new store with the settings of the test, e.g. the isolation level (Python: `_crash`
+/// and `_recover`). Returns the recovered store and its log.
+fn crash_and_recover<V: Clone + PartialEq + std::fmt::Debug + 'static>(
+    log: &Rc<RefCell<TestLog<V>>>,
+    store: TransactionalKeyValueStore<V>,
+) -> (TransactionalKeyValueStore<V>, Rc<RefCell<TestLog<V>>>) {
+    let recovered_log: Rc<RefCell<TestLog<V>>> = log.borrow().reopen();
+    let recovered: TransactionalKeyValueStore<V> = store.with_log(recovered_log.clone());
+    (recovered, recovered_log)
+}
+
+/// Reads all objects of `store` in a transaction of their own, which commits, and returns them by their ids (Python:
+/// `_read_all`).
+fn read_all<S: TransactionalStore>(store: &mut S) -> BTreeMap<String, S::Value> {
+    let ta_id: u64 = store.begin_transaction().unwrap();
+    let objects: BTreeMap<String, S::Value> = store
+        .read_objects(ta_id, None, true)
+        .unwrap()
+        .into_iter()
+        .collect();
+    store.commit_transaction(ta_id).unwrap();
+    objects
+}
+
+/// After a crash, a new store on the log holds the final state of every committed transaction: updated objects have
+/// their last committed value, deleted objects are gone. The writes of a transaction that was still running at the
+/// crash are lost.
+///
+/// Python stores dictionaries with a balance; here the balance alone. Python also checks that the new queue sees the
+/// crash (`opened_after_crash`), a property of its durable queue, which the Rust port does not have.
+///
+/// ```text
+/// T1                  T2                  T3
+/// begin (1)
+/// insert x, y
+/// commit (2)
+///                     begin (3)
+///                     update x
+///                     delete y
+///                     commit (4)
+///                                         begin (5)
+///                                         update x
+///                                         insert z
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_committed_updates_and_deletes_come_back_and_uncommitted_writes_do_not() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 inserts x and y, T2 updates x and deletes y; both commit:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 100, t_1).unwrap();
+    store.update_object("y", 50, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 70, t_2).unwrap();
+    store.delete_object("y", t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+
+    // T3 writes x and z and is still running at the crash:
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 0, t_3).unwrap();
+    store.update_object("z", 1, t_3).unwrap();
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&log, TransactionalKeyValueStore::new());
+
+    // the recovered store holds x as T2 left it; y is deleted, and the writes of T3 are lost:
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([("x".to_string(), 70)])
+    );
+}
+
+/// A recovered store is not stopped, and its transaction dictionary, its trace of committed transactions and its
+/// journal are empty, also if it keeps the journal: no transaction runs across a crash.
+///
+/// ```text
+/// T1                  T2
+/// begin (1)
+/// insert x
+/// commit (2)
+///                     begin (3)
+///                     update x
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_recovered_store_starts_without_transactions() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> = TransactionalKeyValueStore::new()
+        .with_log(log.clone())
+        .with_journal(true);
+
+    // T1 commits x, T2 is running at the crash:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 2, t_2).unwrap();
+
+    // the recovered store, which keeps the journal while it replays the log, knows no transaction and is usable:
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&log, TransactionalKeyValueStore::new().with_journal(true));
+    assert!(!recovered.state.stopped);
+    assert!(recovered.state.td.is_empty());
+    assert!(recovered.state.committed_transactions_trace.is_empty());
+    assert_eq!(recovered.state.journal.size(), 0);
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([("x".to_string(), 1)])
+    );
+}
+
+/// The objects of an initial load (put and bulkload) come back after a crash. If no transaction had committed, the
+/// counter stays at 1 and the load phase is still open: a further put loads an object and appends its record at the
+/// end of the log.
+///
+/// ```text
+/// load phase
+/// put x
+/// bulkload y, z
+/// crash
+/// recovery
+/// put w
+/// ```
+#[test]
+fn test_initial_load_comes_back_and_the_load_phase_stays_open() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // load x with a put, y and z with a bulkload, and crash:
+    store.put("x", 1).unwrap();
+    store.bulkload([("y", 2), ("z", 3)]).unwrap();
+    let (mut recovered, recovered_log): (
+        TransactionalKeyValueStore<i64>,
+        Rc<RefCell<TestLog<i64>>>,
+    ) = crash_and_recover(&log, TransactionalKeyValueStore::new());
+
+    // the recovered store is still in the load phase and holds the loaded objects:
+    assert_eq!(recovered.state.ta_id, 1);
+    assert_eq!(recovered.get("x"), Ok(&1));
+    assert_eq!(recovered.get("y"), Ok(&2));
+    assert_eq!(recovered.get("z"), Ok(&3));
+
+    // a further put loads w; its record follows the two records of the load before the crash:
+    recovered.put("w", 4).unwrap();
+    assert_eq!(
+        recovered_log.borrow().on_disk,
+        [
+            load_record(vec![("x", 1)]),
+            load_record(vec![("y", 2), ("z", 3)]),
+            load_record(vec![("w", 4)]),
+        ]
+    );
+
+    // the first transaction sees all four objects:
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([
+            ("x".to_string(), 1),
+            ("y".to_string(), 2),
+            ("z".to_string(), 3),
+            ("w".to_string(), 4),
+        ])
+    );
+}
+
+/// If the log holds a commit, the recovered store is past the load phase (put without autocommit returns
+/// `AutocommitRequired`, Python: `RuntimeError`), and its counter is the highest commit timestamp in the log plus one,
+/// so that new transaction ids and commit timestamps are greater than every timestamp in the log. Ids that a
+/// transaction used up without writing a record are not in the log and are given out again.
+///
+/// ```text
+/// load phase          T1                  T2                  T3
+/// put x
+///                     begin (1)
+///                                         begin (2)
+///                                         insert y
+///                                         commit (3)
+///                     update x
+///                     commit (4)
+///                                                             begin (5)
+///                                                             abort
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_after_commits_the_load_phase_is_over_and_the_counter_follows_the_log() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // load x; T2 commits before T1, so the highest commit timestamp (4) is that of T1:
+    store.put("x", 1).unwrap();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("y", 2, t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+    store.update_object("x", 10, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // T3 uses up the id 5 and aborts, so it writes no record:
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.abort_transaction(t_3).unwrap();
+    assert_eq!(t_3, 5);
+
+    // the counter of the recovered store follows the highest commit timestamp in the log:
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&log, TransactionalKeyValueStore::new());
+    assert_eq!(recovered.state.ta_id, 5);
+
+    // the load phase is over:
+    assert_eq!(recovered.put("w", 3), refused("put", true));
+
+    // a new transaction gets the next id and sees x and y as committed:
+    let t_4: u64 = recovered.begin_transaction().unwrap();
+    assert_eq!(t_4, 5);
+    let visible: BTreeMap<String, i64> = recovered
+        .read_objects(t_4, None, true)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        visible,
+        BTreeMap::from([("x".to_string(), 10), ("y".to_string(), 2)])
+    );
+}
+
+/// A commit after recovery appends its record at the end of the log, after the records from before the crash. A second
+/// crash and recovery give the state of the commits before and after the first recovery.
+///
+/// ```text
+/// T1                  T2
+/// begin (1)
+/// insert x
+/// commit (2)
+/// crash
+/// recovery
+///                     begin (3)
+///                     update x
+///                     insert y
+///                     commit (4)
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_commit_after_recovery_appends_its_record_and_a_second_recovery_gives_the_combined_state() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 inserts x and commits; then the process crashes:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // after recovery, T2 updates x, inserts y and commits:
+    let (mut recovered, recovered_log): (
+        TransactionalKeyValueStore<i64>,
+        Rc<RefCell<TestLog<i64>>>,
+    ) = crash_and_recover(&log, TransactionalKeyValueStore::new());
+    let t_2: u64 = recovered.begin_transaction().unwrap();
+    recovered.update_object("x", 2, t_2).unwrap();
+    recovered.update_object("y", 3, t_2).unwrap();
+    recovered.commit_transaction(t_2).unwrap();
+
+    // the record of T2 follows the one of T1 on disk:
+    assert_eq!(
+        recovered_log.borrow().on_disk,
+        [
+            record(1, 2, vec![("x", 1)], &[]),
+            record(3, 4, vec![("x", 2), ("y", 3)], &[]),
+        ]
+    );
+
+    // a second crash and recovery give the state after T2, and the counter goes on after it:
+    let (mut second, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&recovered_log, TransactionalKeyValueStore::new());
+    assert_eq!(second.state.ta_id, 5);
+    assert_eq!(
+        read_all(&mut second),
+        BTreeMap::from([("x".to_string(), 2), ("y".to_string(), 3)])
+    );
+}
+
+/// A committed delete of an object that has no committed version (its insert was aborted) writes a record with only
+/// the delete. After recovery the object has a committed delete marker and is not visible: a read does not return it,
+/// and get with autocommit returns `KeyNotFound` (Python: `KeyError`).
+///
+/// ```text
+/// T1                  T2
+/// begin (1)
+/// insert x
+/// abort
+///                     begin (2)
+///                     delete x
+///                     commit (3)
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_delete_of_an_object_without_committed_version_comes_back_as_a_delete() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 inserts x and aborts, which leaves x without any version; T2 deletes x and commits:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.abort_transaction(t_1).unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.delete_object("x", t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+    assert_eq!(log.borrow().on_disk, [record(2, 3, vec![], &["x"])]);
+
+    // after recovery, the delete of x is there, and x is neither read nor got:
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(
+            &log,
+            TransactionalKeyValueStore::new().with_autocommit(true),
+        );
+    assert_eq!(recovered.state.ta_id, 4);
+    assert_eq!(
+        recovered.key_value_store()["x"].committed,
+        [VersionEntry {
+            start_validity: 3,
+            version: Version::Delete,
+        }]
+    );
+    assert_eq!(read_all(&mut recovered), BTreeMap::new());
+    assert_eq!(
+        recovered.get("x"),
+        Err(StoreError::KeyNotFound("x".to_string()))
+    );
+}
+
+/// If forcing the record of a transaction to disk fails, the store stops, as it is unknown whether the transaction
+/// committed. Recovery answers this from the disk alone: the transaction committed if its record is there, and never
+/// happened otherwise. The recovered store is not stopped.
+///
+/// The record reaches the disk with a log whose flush fails after the write, and stays in the buffer of the log with
+/// one whose flush fails before it.
+///
+/// ```text
+/// T1                  T2
+/// begin (1)
+/// insert x
+/// commit (2)
+///                     begin (3)
+///                     update x
+///                     commit -> LogWriteFailed, the store stops
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_recovery_tells_whether_the_transaction_of_a_failed_commit_committed() {
+    for record_on_disk in [false, true] {
+        let log: Rc<RefCell<TestLog<i64>>> = new_log();
+        let mut store: TransactionalKeyValueStore<i64> =
+            TransactionalKeyValueStore::new().with_log(log.clone());
+
+        // T1 inserts x and commits:
+        let t_1: u64 = store.begin_transaction().unwrap();
+        store.update_object("x", 1, t_1).unwrap();
+        store.commit_transaction(t_1).unwrap();
+
+        // the commit of T2 fails, either before or after its record is on disk; the store stops:
+        if record_on_disk {
+            log.borrow_mut().fail_after_write = true;
+        } else {
+            log.borrow_mut().flush_error = Some(LogError::Failed("disk failed".to_string()));
+        }
+        let t_2: u64 = store.begin_transaction().unwrap();
+        store.update_object("x", 2, t_2).unwrap();
+        let case: String = format!("record on disk: {record_on_disk}");
+        assert_log_write_failed(store.commit_transaction(t_2), &case);
+        assert!(store.state.stopped, "{case}");
+
+        // the recovered store holds the write of T2 exactly if its record is on disk:
+        let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+            crash_and_recover(&log, TransactionalKeyValueStore::new());
+        assert!(!recovered.state.stopped, "{case}");
+        assert_eq!(
+            recovered.state.ta_id,
+            if record_on_disk { 5 } else { 3 },
+            "{case}"
+        );
+        assert_eq!(
+            read_all(&mut recovered),
+            BTreeMap::from([("x".to_string(), if record_on_disk { 2 } else { 1 })]),
+            "{case}"
+        );
+    }
+}
+
+/// After a crash, the recovered store holds the writes of exactly those transactions of a group that
+/// `commit_transactions` reported as committed, each with its own commit timestamp.
+///
+/// ```text
+/// T1                          T2                          T3
+/// begin (1)
+///                             begin (2)
+///                                                         begin (3)
+/// insert x
+///                             insert y with a value the log refuses
+///                                                         insert z
+/// ------------------- commit_transactions([T1, T2, T3]) -------------------
+/// commit (4)
+///                             aborted (5)
+///                                                         commit (6)
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_group_commit_comes_back_as_it_was_reported() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    log.borrow_mut().refuse = Some(refuses_negative);
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1, T2 and T3 insert one object each; T2 inserts a value the log refuses:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.update_object("y", -2, t_2).unwrap();
+    store.update_object("z", 3, t_3).unwrap();
+
+    // the group commits T1 and T3 and aborts T2; then the process crashes:
+    let committed: Vec<u64> = store
+        .commit_transactions(&[t_1, t_2, t_3])
+        .unwrap()
+        .into_iter()
+        .filter(|(_, outcome)| outcome.is_ok())
+        .map(|(ta_id, _)| ta_id)
+        .collect();
+    assert_eq!(committed, [t_1, t_3]);
+
+    // the recovered store holds x and z with the timestamps of their commits, and no y:
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&log, TransactionalKeyValueStore::new());
+    assert_eq!(recovered.state.ta_id, 7);
+    assert_eq!(
+        recovered.key_value_store()["x"].committed,
+        [update_entry(4, 1)]
+    );
+    assert_eq!(
+        recovered.key_value_store()["z"].committed,
+        [update_entry(6, 3)]
+    );
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([("x".to_string(), 1), ("z".to_string(), 3)])
+    );
+}
+
+/// Returns a new empty store with the validation method `validation` and the isolation level `isolation_level`, the
+/// settings of a recovery test (Python: `VALIDATION_SETTINGS`).
+fn store_with_settings(
+    validation: Validation,
+    isolation_level: IsolationLevel,
+) -> TransactionalKeyValueStore<i64> {
+    TransactionalKeyValueStore::with_isolation_level(validation, isolation_level).unwrap()
+}
+
+/// Checks that after recovery, a transaction that read x is aborted if a newer transaction changed x and committed
+/// after it began: under serializable (with the validation method `validation`) at its commit, under snapshot
+/// isolation (`isolation_level`) at once when it writes x.
+///
+/// ```text
+/// T1                  Ta                  Tb
+/// begin (1)
+/// insert x, y
+/// commit (2)
+/// crash
+/// recovery
+///                     begin (3)
+///                     read all
+///                                         begin (4)
+///                                         update x
+///                                         commit (5)
+///                     update x, y (snapshot isolation: aborted at the update of x)
+///                     commit -> aborted (serializable)
+/// ```
+fn check_validation_after_recovery_detects_a_conflict_with_a_new_commit(
+    validation: Validation,
+    isolation_level: IsolationLevel,
+) {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        store_with_settings(validation, isolation_level).with_log(log.clone());
+
+    // T1 inserts x and y and commits; then the process crashes:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.update_object("y", 1, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+
+    // after recovery, Ta reads x and y; Tb then updates x and commits:
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&log, store_with_settings(validation, isolation_level));
+    let t_a: u64 = recovered.begin_transaction().unwrap();
+    assert_eq!(
+        recovered.read_objects(t_a, None, true),
+        Ok(vec![("x".to_string(), 1), ("y".to_string(), 1)])
+    );
+    let t_b: u64 = recovered.begin_transaction().unwrap();
+    recovered.update_object("x", 2, t_b).unwrap();
+    recovered.commit_transaction(t_b).unwrap();
+
+    // Ta writes x and y: snapshot isolation aborts it at the write of x, serializable at its commit:
+    if isolation_level == IsolationLevel::SnapshotIsolation {
+        assert_aborted(recovered.update_object("x", 3, t_a), "update of x by Ta");
+    } else {
+        recovered.update_object("x", 3, t_a).unwrap();
+        recovered.update_object("y", 3, t_a).unwrap();
+        assert_aborted(recovered.commit_transaction(t_a), "commit of Ta");
+    }
+
+    // Ta is gone; x has the value of Tb:
+    assert!(!recovered.state.td.contains_key(&t_a));
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([("x".to_string(), 2), ("y".to_string(), 1)])
+    );
+}
+
+/// Under serializable with validation method 1, validation after recovery detects a conflict with a new commit, see
+/// [`check_validation_after_recovery_detects_a_conflict_with_a_new_commit`].
+#[test]
+fn test_validation_after_recovery_detects_a_conflict_with_a_new_commit_with_method_1() {
+    check_validation_after_recovery_detects_a_conflict_with_a_new_commit(
+        Validation::BruteForce,
+        IsolationLevel::Serializable,
+    );
+}
+
+/// Under serializable with validation method 2, validation after recovery detects a conflict with a new commit, see
+/// [`check_validation_after_recovery_detects_a_conflict_with_a_new_commit`].
+#[test]
+fn test_validation_after_recovery_detects_a_conflict_with_a_new_commit_with_method_2() {
+    check_validation_after_recovery_detects_a_conflict_with_a_new_commit(
+        Validation::WriteSets,
+        IsolationLevel::Serializable,
+    );
+}
+
+/// Under snapshot isolation, a write after recovery detects a conflict with a new commit, see
+/// [`check_validation_after_recovery_detects_a_conflict_with_a_new_commit`].
+#[test]
+fn test_validation_after_recovery_detects_a_conflict_with_a_new_commit_under_snapshot_isolation() {
+    check_validation_after_recovery_detects_a_conflict_with_a_new_commit(
+        Validation::WriteSets,
+        IsolationLevel::SnapshotIsolation,
+    );
+}
+
+/// Checks that after recovery, the replayed versions are older than every new transaction: a transaction that reads
+/// and writes objects replayed from the log commits, with the validation method `validation` and the isolation level
+/// `isolation_level`.
+///
+/// ```text
+/// T1                  T2                  Ta
+/// begin (1)
+/// insert x, y
+/// commit (2)
+///                     begin (3)
+///                     update x
+///                     commit (4)
+/// crash
+/// recovery
+///                                         begin (5)
+///                                         read all
+///                                         update x, y
+///                                         commit (6)
+/// ```
+fn check_replayed_versions_cause_no_conflict(
+    validation: Validation,
+    isolation_level: IsolationLevel,
+) {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        store_with_settings(validation, isolation_level).with_log(log.clone());
+
+    // T1 inserts x and y, T2 updates x; both commit, then the process crashes:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.update_object("y", 1, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 2, t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+
+    // after recovery, Ta reads both objects, writes both and commits:
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&log, store_with_settings(validation, isolation_level));
+    let t_a: u64 = recovered.begin_transaction().unwrap();
+    assert_eq!(
+        recovered.read_objects(t_a, None, true),
+        Ok(vec![("x".to_string(), 2), ("y".to_string(), 1)])
+    );
+    recovered.update_object("x", 3, t_a).unwrap();
+    recovered.update_object("y", 3, t_a).unwrap();
+    recovered.commit_transaction(t_a).unwrap();
+
+    // a new transaction sees the writes of Ta:
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([("x".to_string(), 3), ("y".to_string(), 3)])
+    );
+}
+
+/// Under serializable with validation method 1, the replayed versions cause no conflict, see
+/// [`check_replayed_versions_cause_no_conflict`].
+#[test]
+fn test_replayed_versions_cause_no_conflict_with_method_1() {
+    check_replayed_versions_cause_no_conflict(Validation::BruteForce, IsolationLevel::Serializable);
+}
+
+/// Under serializable with validation method 2, the replayed versions cause no conflict, see
+/// [`check_replayed_versions_cause_no_conflict`].
+#[test]
+fn test_replayed_versions_cause_no_conflict_with_method_2() {
+    check_replayed_versions_cause_no_conflict(Validation::WriteSets, IsolationLevel::Serializable);
+}
+
+/// Under snapshot isolation, the replayed versions cause no conflict, see
+/// [`check_replayed_versions_cause_no_conflict`].
+#[test]
+fn test_replayed_versions_cause_no_conflict_under_snapshot_isolation() {
+    check_replayed_versions_cause_no_conflict(
+        Validation::WriteSets,
+        IsolationLevel::SnapshotIsolation,
+    );
+}
+
+/// An object that one transaction deleted and a later one inserted again comes back after a crash with the value of
+/// the second insert; its committed versions are replayed in the order of their start timestamps: insert, delete
+/// marker, insert.
+///
+/// ```text
+/// T1                  T2                  T3
+/// begin (1)
+/// insert x
+/// commit (2)
+///                     begin (3)
+///                     delete x
+///                     commit (4)
+///                                         begin (5)
+///                                         insert x
+///                                         commit (6)
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_object_deleted_and_inserted_again_comes_back_with_the_new_value() {
+    let log: Rc<RefCell<TestLog<String>>> = new_log();
+    let mut store: TransactionalKeyValueStore<String> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 inserts x, T2 deletes it, T3 inserts it again with a new value; all commit:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", "old".to_string(), t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.delete_object("x", t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+    let t_3: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", "new".to_string(), t_3).unwrap();
+    store.commit_transaction(t_3).unwrap();
+
+    // the recovered store holds x with the value of T3:
+    let (mut recovered, _): (
+        TransactionalKeyValueStore<String>,
+        Rc<RefCell<TestLog<String>>>,
+    ) = crash_and_recover(&log, TransactionalKeyValueStore::new());
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([("x".to_string(), "new".to_string())])
+    );
+
+    // the committed versions of x are insert, delete marker and insert, in the order of their start timestamps:
+    assert_eq!(
+        recovered.key_value_store()["x"].committed,
+        [
+            update_entry(2, "old".to_string()),
+            VersionEntry {
+                start_validity: 4,
+                version: Version::Delete,
+            },
+            update_entry(6, "new".to_string()),
+        ]
+    );
+}
+
+/// An object written by two committed transactions comes back after a crash with the newer value and with both
+/// committed versions, at the two commit timestamps. A reading transaction that began between the two commits and was
+/// still running at the crash plays no part after recovery.
+///
+/// ```text
+/// T1                  Tr                  T2
+/// begin (1)
+/// insert x
+/// commit (2)
+///                     begin (3)
+///                     read all
+///                                         begin (4)
+///                                         update x
+///                                         commit (5)
+/// crash
+/// recovery
+/// ```
+#[test]
+fn test_object_written_by_two_commits_comes_back_with_both_versions() {
+    let log: Rc<RefCell<TestLog<i64>>> = new_log();
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+
+    // T1 inserts x and commits; Tr begins and reads x:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 1, t_1).unwrap();
+    store.commit_transaction(t_1).unwrap();
+    let t_r: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(t_r, None, true),
+        Ok(vec![("x".to_string(), 1)])
+    );
+
+    // T2 updates x and commits; Tr is still running at the crash:
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("x", 2, t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+
+    // the recovered store holds x with the value of T2 and knows no transaction:
+    let (mut recovered, _): (TransactionalKeyValueStore<i64>, Rc<RefCell<TestLog<i64>>>) =
+        crash_and_recover(&log, TransactionalKeyValueStore::new());
+    assert!(recovered.state.td.is_empty());
+    assert_eq!(
+        read_all(&mut recovered),
+        BTreeMap::from([("x".to_string(), 2)])
+    );
+
+    // x has two committed versions, at the commit timestamps of T1 and T2:
+    assert_eq!(
+        recovered.key_value_store()["x"].committed,
+        [update_entry(2, 1), update_entry(5, 2)]
+    );
+}
+
+/// A store created on a new, empty log holds no object, its counter is 1, and the load phase is open: a put loads an
+/// object, which the first transaction then sees.
+///
+/// ```text
+/// load phase
+/// put x
+///                     T1
+///                     begin (1)
+///                     read all
+///                     commit
+/// ```
+#[test]
+fn test_store_on_an_empty_new_log_has_nothing_and_the_load_phase_is_open() {
+    let mut store: TransactionalKeyValueStore<i64> =
+        TransactionalKeyValueStore::new().with_log(new_log::<i64>());
+
+    // the store holds nothing and its counter is 1:
+    assert!(store.key_value_store().is_empty());
+    assert_eq!(store.state.ta_id, 1);
+
+    // the load phase is open: a put loads x, and the first transaction sees it:
+    store.put("x", 1).unwrap();
+    assert_eq!(read_all(&mut store), BTreeMap::from([("x".to_string(), 1)]));
 }

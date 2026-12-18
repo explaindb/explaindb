@@ -19,12 +19,17 @@
 //
 //
 
-//! Multi-version concurrency control transactional key-value store with journaling (Python:
-//! `system/stores/MVCC.py`).
+//! Multi-version concurrency control transactional key-value store, with an optional durable log of its commits and
+//! an optional journal of the operations of each transaction (Python: `system/stores/MVCC.py`).
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::panic::resume_unwind;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -58,7 +63,7 @@ pub enum JournalEntry<V> {
         /// The transaction id.
         ta_id: u64,
     },
-    /// An update or insert of an object (Python: `Update`, whose field `nev_value` is `new_value` here).
+    /// An update or insert of an object (Python: `Update`).
     Update {
         /// The transaction id.
         ta_id: u64,
@@ -74,6 +79,80 @@ pub enum JournalEntry<V> {
         /// The object id of the object that was deleted.
         object_id: String,
     },
+}
+
+/// The log record of a committed transaction or of a load of the initial state (Python: a dictionary with the keys
+/// `ta_id`, `commit_timestamp`, `updates` and `deletes`), e.g. the record of transaction 5, which committed at 9,
+/// updated a to 1 and deleted b:
+///
+/// ```text
+/// {"ta_id": 5, "commit_timestamp": 9, "updates": {"a": 1}, "deletes": ["b"]}
+/// ```
+///
+/// A load of the initial state writes a record with transaction id 0 and commit timestamp 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogRecord<V> {
+    /// The id of the transaction, which is its begin timestamp; 0 for a load of the initial state.
+    pub ta_id: u64,
+    /// The commit timestamp of the transaction; 0 for a load of the initial state.
+    pub commit_timestamp: u64,
+    /// The final value of every object the transaction inserted or updated, by object id: in the order of the object
+    /// ids for a commit, in the order of the input for a load (Python: the order of the dictionary). `==` of two
+    /// records ignores this order, as `==` of two `IndexMap`s does.
+    pub updates: IndexMap<String, V>,
+    /// The object ids of the objects the transaction deleted, sorted.
+    pub deletes: Vec<String>,
+}
+
+/// An error of a [`Log`] (Python: an exception raised by the queue of the log).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogError {
+    /// The log refused the record, as its format cannot write a value of it, so nothing of the record reached the
+    /// disk (Python: the `ValueError` of `insert`). The message says why.
+    Refused(String),
+    /// Any other failure of the log, e.g. a write to disk that failed (Python: any other exception). The message says
+    /// why.
+    Failed(String),
+}
+
+impl fmt::Display for LogError {
+    /// Writes the message, as Python's `str` of the exception does.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LogError::Refused(message) | LogError::Failed(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// The log of a transactional store: the records of its commits and of its loads of the initial state, in the order
+/// they were written, forced to disk on request (Python: the queue given as `log`, a `ReadWriteQueue[dict]`, in
+/// practice a `DurableQueue`, which writes JSON lines with checksums to a file).
+///
+/// The store uses only these three operations. The Rust port has no durable log of its own: queues are not ported,
+/// and the generated code does not reach files. A log is shared between the store and its caller, who creates it
+/// and keeps a handle to it, as `Rc<RefCell<dyn Log<V>>>` (see [`MvccState::with_log`]).
+pub trait Log<V>: fmt::Debug {
+    /// Appends `record` to the log; it may stay in a buffer in main memory until the next [`Log::flush`] (Python:
+    /// `insert`).
+    ///
+    /// # Errors
+    ///
+    /// - [`LogError::Refused`] if the format of the log cannot write a value of the record; nothing was written;
+    /// - [`LogError::Failed`] for any other failure, e.g. a log that refuses every record since an earlier write
+    ///   failed.
+    fn insert(&mut self, record: LogRecord<V>) -> Result<(), LogError>;
+
+    /// Forces every record inserted so far to disk (Python: `flush`).
+    ///
+    /// # Errors
+    ///
+    /// A [`LogError`] if forcing to disk fails; whether the records reached the disk is then unknown.
+    fn flush(&mut self) -> Result<(), LogError>;
+
+    /// Returns copies of all records of the log, from its start, in the order they were inserted (Python:
+    /// `for record in log`). A log opened again after a crash holds exactly the records forced to disk before the
+    /// crash; a log still in use also returns the records not forced to disk yet.
+    fn records(&self) -> Vec<LogRecord<V>>;
 }
 
 /// A read of a transaction, kept for its validation: the where clause used and, for validation method 1, the
@@ -184,13 +263,26 @@ pub fn checksum<V: fmt::Debug>(objects: &[(String, V)]) -> String {
     hex
 }
 
-/// The state of a transactional store: the versions of all objects, the journal, the transaction dictionary and
-/// the trace of the committed transactions (Python: the attributes of `TransactionalKeyValueStore`).
+/// The state of a transactional store: the versions of all objects, the log, the journal, the transaction dictionary
+/// and the trace of the committed transactions (Python: the attributes of `TransactionalKeyValueStore`).
 #[derive(Debug)]
 pub struct MvccState<V> {
     /// The mapping from object id to the versions of the object, see [`crate::VersionedKeyValueStore`].
     pub key_value_store: IndexMap<String, KvStoreEntry<V>>,
-    /// The journal (aka redo log): for each transaction id, its journal entries in order.
+    /// The log that receives one record for every committed transaction that wrote something and for every load of
+    /// the initial state, shared with the caller, who creates it; `None` (the default) means the store keeps no log
+    /// (see [`TransactionalStore`]). Set it with [`MvccState::with_log`], which also replays the records the log holds
+    /// already.
+    pub log: Option<Rc<RefCell<dyn Log<V>>>>,
+    /// Whether the store keeps the journal, i.e. the entries of every operation of every transaction in main memory;
+    /// if `false` (the default), the journal stays empty (Python: `record_journal`).
+    pub record_journal: bool,
+    /// Set while a commit or a load of the initial state writes to the log and installs its versions, and left set if
+    /// that fails or panics: the store then refuses every operation with [`StoreError::LogWriteFailed`] (see
+    /// [`TransactionalStore`]).
+    pub stopped: bool,
+    /// The journal: for each transaction id, its journal entries in order; it stays empty unless `record_journal` is
+    /// set.
     pub journal: DictionaryIndex<u64, JournalEntry<V>>,
     /// The transaction id counter: the next transaction id or commit timestamp to hand out; starts at 1 (Python:
     /// `TA_id`).
@@ -223,6 +315,9 @@ impl<V> MvccState<V> {
     pub fn with_validation(validation: Validation) -> MvccState<V> {
         MvccState {
             key_value_store: IndexMap::new(),
+            log: None,
+            record_journal: false,
+            stopped: false,
             journal: DictionaryIndex::new(),
             ta_id: 1,
             td: BTreeMap::new(),
@@ -265,6 +360,92 @@ impl<V> MvccState<V> {
     /// constructor, e.g. `MvccState::new().with_autocommit(true)`.
     pub fn with_autocommit(self, autocommit: bool) -> MvccState<V> {
         MvccState { autocommit, ..self }
+    }
+
+    /// Returns this state with the journal switched on (`true`) or off (`false`) (Python: the parameter
+    /// `record_journal` of `TransactionalKeyValueStore.__init__`). A builder method, used after a constructor, e.g.
+    /// `MvccState::new().with_journal(true)`.
+    pub fn with_journal(self, record_journal: bool) -> MvccState<V> {
+        MvccState {
+            record_journal,
+            ..self
+        }
+    }
+
+    /// Returns this state with the log `log`, which the caller creates and keeps a handle to (Python: the parameter
+    /// `log` of `TransactionalKeyValueStore.__init__`). A builder method for a new store, used after a constructor,
+    /// e.g. `MvccState::new().with_log(log)`. The records the log holds already are replayed, which recovers the
+    /// store (Python: `_replay_log`): every object of a record gets a committed version with the commit timestamp
+    /// of the record as start timestamp, and the counter follows the highest commit timestamp in the log (see
+    /// [`TransactionalStore`]).
+    pub fn with_log(self, log: Rc<RefCell<dyn Log<V>>>) -> MvccState<V> {
+        let mut state: MvccState<V> = MvccState {
+            log: Some(Rc::clone(&log)),
+            ..self
+        };
+
+        // a log that holds records is the state of a store before a crash: recover it (see replay_log):
+        state.replay_log(&*log.borrow());
+        state
+    }
+
+    /// Recovers the store from `log`: replays every record in log order and sets the counter (Python:
+    /// `_replay_log`).
+    ///
+    /// Each object under `updates` gets a committed version with its value, each object under `deletes` a committed
+    /// delete marker, both with the commit timestamp of the record as start timestamp; a record with commit
+    /// timestamp 0 loads the initial state. The versions are written into main memory directly, not through the
+    /// operations of the store, so no record is written again and nothing that a store overrides runs (Python's
+    /// indexed store creates its indexes only after this). Afterwards the counter is the highest commit timestamp
+    /// plus one if a record has a commit timestamp above 0; otherwise it stays at 1 and the load phase is still
+    /// open. The field `ta_id` of the records is not needed.
+    ///
+    /// No undo is needed, as the log holds only the initial load and committed transactions, each as its final
+    /// state, in commit order. Transaction dictionary, trace of committed transactions and journal stay empty: no
+    /// transaction runs across a crash. The values are not copied again: [`Log::records`] returns copies.
+    ///
+    /// `log` is the log of the store, read from its start; a log opened again after the crash, so that it holds
+    /// exactly the records forced to disk before the crash.
+    fn replay_log(&mut self, log: &dyn Log<V>) {
+        let mut highest_commit_timestamp: u64 = 0;
+
+        for record in log.records() {
+            let commit_timestamp: u64 = record.commit_timestamp;
+            highest_commit_timestamp = highest_commit_timestamp.max(commit_timestamp);
+
+            // the final value of every object the record changed becomes a committed version:
+            for (object_id, value) in record.updates {
+                self.replayed_entry(object_id).committed.push(VersionEntry {
+                    start_validity: commit_timestamp,
+                    version: Version::Update(value),
+                });
+            }
+
+            // every object the record deleted gets a committed delete marker:
+            for object_id in record.deletes {
+                self.replayed_entry(object_id).committed.push(VersionEntry {
+                    start_validity: commit_timestamp,
+                    version: Version::Delete,
+                });
+            }
+        }
+
+        // new transaction ids and commit timestamps follow those in the log; after a log of initial loads only, the
+        // counter stays at 1, so the load phase goes on:
+        if highest_commit_timestamp > 0 {
+            self.ta_id = highest_commit_timestamp + 1;
+        }
+    }
+
+    /// Returns the entry of object `object_id` in main memory, creating an empty one if the object has none yet
+    /// (Python: `_replayed_entry`); `object_id` is the object id of a replayed version.
+    fn replayed_entry(&mut self, object_id: String) -> &mut KvStoreEntry<V> {
+        self.key_value_store
+            .entry(object_id)
+            .or_insert_with(|| KvStoreEntry {
+                committed: Vec::new(),
+                wip: None,
+            })
     }
 
     /// Gets the version of object `object_id` visible at `timestamp`, i.e. in the snapshot of the transaction with
@@ -458,7 +639,8 @@ fn selected<V>(where_clause: Option<&dyn Clause<V>>, object: Option<&V>) -> bool
 /// paragraph).
 ///
 /// A store that changes `begin_transaction`, `read_objects`, `update_object`, `delete_object`, `load`,
-/// `validate_transaction`, `commit_transaction` or `abort_transaction` overrides it and can call the original through
+/// `validate_transaction`, `commit_transaction`, `commit_transactions` or `abort_transaction` overrides it and can
+/// call the original through
 /// the free function `*_default` of the same name, e.g. [`abort_transaction_default`] or [`load_default`]. These
 /// functions call the other methods of this trait through the trait, as Python's `self.` does, so an override of one of
 /// them is used by the others; `read_objects` and validation also read through the trait methods `read_snapshot` and
@@ -489,6 +671,32 @@ fn selected<V>(where_clause: Option<&dyn Clause<V>>, object: Option<&V>) -> bool
 /// `update_object` inserts or overwrites; `delete` returns [`StoreError::KeyNotFound`] if the object is not visible,
 /// while `delete_object` returns it only for an object id the store has no entry for (an aborted insert leaves an
 /// empty entry) and writes another delete marker on an object deleted already.
+///
+/// Log and journal are two different things, both optional and set with the builder methods
+/// [`MvccState::with_log`] and [`MvccState::with_journal`] (or those of [`TransactionalKeyValueStore`]):
+///
+/// - The log makes commits durable. Given a [`Log`], the store appends one [`LogRecord`] for every committed
+///   transaction that wrote something and forces it to disk before the commit takes effect (write-ahead logging);
+///   see [`commit_transaction_default`]; [`commit_transactions_default`] commits several transactions with one
+///   forced write (group commit). Nothing of an uncommitted transaction is ever written to the log. Without
+///   autocommit, each `put` and `bulkload` of the initial state writes one record with transaction id 0 and commit
+///   timestamp 0 and forces it to disk before it loads its objects (see [`put_transactional`]): a `put` costs one
+///   forced write, so `bulkload` is the path for loading much data. Giving a new store a log that holds records
+///   recovers it: the store replays the records, so everything committed or loaded before is back. To recover after
+///   a crash, open the log again, so that it holds exactly the records forced to disk, and give it to a new store; a
+///   log still in use would also return records not forced to disk yet.
+/// - The journal is the history of every transaction in main memory, for understanding and debugging: if it is
+///   switched on, each begin, update, delete, commit and abort adds a [`JournalEntry`] to `journal` under the id of
+///   its transaction. It is never written to disk.
+///
+/// If the log record of a commit cannot be forced to disk, or the commit panics after that point, it is unknown
+/// whether the transaction committed: its record may be on disk although main memory does not hold its versions. For
+/// a group (`commit_transactions`) it is the other way round: main memory holds the versions, but their records may
+/// not be on disk. The store then stops: the commit returns [`StoreError::LogWriteFailed`], and so does every
+/// operation afterwards that begins, commits or aborts a transaction, or reads or writes objects. The calls of `put`,
+/// `bulkload`, `get` and `delete` that are refused without autocommit anyway (see above) return
+/// [`StoreError::AutocommitRequired`], also on a stopped store. Only the log can tell what holds; the store has to be
+/// rebuilt from it. The same holds for the record of a `put` or `bulkload` of the initial state.
 ///
 /// Python's store overrides `put`, `bulkload`, `get` and `delete` of the versioned store. In Rust, every store that
 /// implements this trait overrides these four methods in its implementation of [`VersionedStore`] and calls
@@ -546,7 +754,11 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
     }
 
     /// Begins a new transaction and returns its id, see [`begin_transaction_default`].
-    fn begin_transaction(&mut self) -> u64 {
+    ///
+    /// # Errors
+    ///
+    /// See [`begin_transaction_default`].
+    fn begin_transaction(&mut self) -> Result<u64, StoreError> {
         begin_transaction_default(self)
     }
 
@@ -640,12 +852,33 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
         commit_transaction_default(self, ta_id)
     }
 
+    /// Commits the transactions `ta_ids` in the given order with one forced write of the log (group commit), see
+    /// [`commit_transactions_default`].
+    ///
+    /// # Errors
+    ///
+    /// See [`commit_transactions_default`].
+    ///
+    /// # Panics
+    ///
+    /// See [`commit_transactions_default`].
+    fn commit_transactions(
+        &mut self,
+        ta_ids: &[u64],
+    ) -> Result<IndexMap<u64, Result<(), StoreError>>, StoreError> {
+        commit_transactions_default(self, ta_ids)
+    }
+
     /// Aborts transaction `ta_id`, see [`abort_transaction_default`].
+    ///
+    /// # Errors
+    ///
+    /// See [`abort_transaction_default`].
     ///
     /// # Panics
     ///
     /// See [`abort_transaction_default`].
-    fn abort_transaction(&mut self, ta_id: u64) {
+    fn abort_transaction(&mut self, ta_id: u64) -> Result<(), StoreError> {
         abort_transaction_default(self, ta_id)
     }
 
@@ -657,17 +890,27 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
     }
 }
 
-/// Begins a new transaction and returns its id: writes a [`JournalEntry::Begin`] and adds the transaction to the
-/// transaction dictionary (Python: `begin_transaction`).
-pub fn begin_transaction_default<S: TransactionalStore + ?Sized>(store: &mut S) -> u64 {
+/// Begins a new transaction and returns its id: writes a [`JournalEntry::Begin`], if the journal is kept, and adds the
+/// transaction to the transaction dictionary (Python: `begin_transaction`).
+///
+/// # Errors
+///
+/// [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]).
+pub fn begin_transaction_default<S: TransactionalStore + ?Sized>(
+    store: &mut S,
+) -> Result<u64, StoreError> {
+    refuse_if_stopped(store.state())?;
+
     // obtain the next transaction id:
     let next_ta_id: u64 = store.next_ta_id();
     let state: &mut MvccState<S::Value> = store.state_mut();
 
-    // append the Begin entry to the journal:
-    state
-        .journal
-        .put(next_ta_id, JournalEntry::Begin { ta_id: next_ta_id });
+    // append the Begin entry to the journal, if it is kept:
+    if state.record_journal {
+        state
+            .journal
+            .put(next_ta_id, JournalEntry::Begin { ta_id: next_ta_id });
+    }
 
     // create a new entry for this transaction in the transaction dictionary:
     let committed_transactions_at_begin: usize = state.committed_transactions_trace.len();
@@ -680,7 +923,7 @@ pub fn begin_transaction_default<S: TransactionalStore + ?Sized>(store: &mut S) 
             committed_transactions_at_begin,
         },
     );
-    next_ta_id
+    Ok(next_ta_id)
 }
 
 /// Returns all objects visible to transaction `ta_id` (its snapshot plus its own changes) that match
@@ -698,6 +941,7 @@ pub fn begin_transaction_default<S: TransactionalStore + ?Sized>(store: &mut S) 
 ///
 /// # Errors
 ///
+/// - [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]);
 /// - [`StoreError::TransactionNotFound`] if the transaction is not in the transaction dictionary (Python:
 ///   `KeyError`);
 /// - [`StoreError::AlreadyCommitted`] if the transaction has committed (Python: `RuntimeError`);
@@ -716,6 +960,8 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
     where_clause: Option<Rc<dyn Clause<S::Value>>>,
     collect_read_clause: bool,
 ) -> Result<Vec<(String, S::Value)>, StoreError> {
+    refuse_if_stopped(store.state())?;
+
     // without a transaction id, read in a transaction of its own (only with autocommit):
     let Some(ta_id) = ta_id.into() else {
         refuse_without_autocommit(store.state(), "read_objects")?;
@@ -765,9 +1011,11 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
 /// A missing object id creates a new entry, and writing a deleted object stores a new version of it. Fails if the
 /// transaction has committed already. Aborts the transaction if another transaction holds a work-in-progress
 /// version of the object; under the isolation level snapshot isolation, also if another transaction changed the
-/// object and committed after the transaction began. Otherwise writes a [`JournalEntry::Update`], stores the object
-/// as the work-in-progress version of the object (a second write by the same transaction replaces it; the committed
-/// versions stay untouched) and adds the object id to the transaction's write set.
+/// object and committed after the transaction began. Otherwise writes a [`JournalEntry::Update`] with a copy of the
+/// object, if the journal is kept, stores the object as the work-in-progress version of the object (a second write by
+/// the same transaction replaces it; the committed versions stay untouched) and adds the object id to the
+/// transaction's write set. Python copies the value first, so that a value that cannot be copied changes nothing; in
+/// Rust the store takes the value, and copying it for the journal cannot fail.
 ///
 /// The transaction id `None` runs the operation in a transaction of its own and needs autocommit (see
 /// [`TransactionalStore`]): this function then calls the trait method of the same name with the id of that
@@ -776,6 +1024,7 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
 ///
 /// # Errors
 ///
+/// - [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]);
 /// - [`StoreError::TransactionNotFound`] if the transaction is not in the transaction dictionary (Python:
 ///   `KeyError`);
 /// - [`StoreError::AlreadyCommitted`] if the transaction has committed (Python: `RuntimeError`);
@@ -784,13 +1033,15 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
 ///   open, as in Python);
 /// - [`StoreError::TransactionAborted`] if another transaction holds a work-in-progress version of the object, or,
 ///   under snapshot isolation, if another transaction committed the object after this transaction began; the
-///   transaction is aborted first, through [`TransactionalStore::abort_transaction`].
+///   transaction is aborted first, through [`TransactionalStore::abort_transaction`], whose errors are passed on.
 pub fn update_object_default<S: TransactionalStore + ?Sized>(
     store: &mut S,
     object_id: &str,
     updated_object: S::Value,
     ta_id: impl Into<Option<u64>>,
 ) -> Result<(), StoreError> {
+    refuse_if_stopped(store.state())?;
+
     // without a transaction id, write in a transaction of its own (only with autocommit):
     let Some(ta_id) = ta_id.into() else {
         refuse_without_autocommit(store.state(), "update_object")?;
@@ -810,7 +1061,7 @@ pub fn update_object_default<S: TransactionalStore + ?Sized>(
 
     // no other writer on this object is allowed:
     if written_by_other_transaction(state, object_id, ta_id) {
-        store.abort_transaction(ta_id);
+        store.abort_transaction(ta_id)?;
         return Err(StoreError::TransactionAborted(format!(
             "another transaction is currently modifying object {object_id} already"
         )));
@@ -821,15 +1072,18 @@ pub fn update_object_default<S: TransactionalStore + ?Sized>(
 
     let state: &mut MvccState<S::Value> = store.state_mut();
 
-    // 1. write to the journal:
-    state.journal.put(
-        ta_id,
-        JournalEntry::Update {
+    // 1. write to the journal, if it is kept; the journal entry holds a copy of the object, the store the object
+    // itself, so a change of one never reaches the other:
+    if state.record_journal {
+        state.journal.put(
             ta_id,
-            object_id: object_id.to_string(),
-            new_value: updated_object.clone(),
-        },
-    );
+            JournalEntry::Update {
+                ta_id,
+                object_id: object_id.to_string(),
+                new_value: updated_object.clone(),
+            },
+        );
+    }
 
     // 2. now update the actual store: the committed versions stay untouched, as other transactions may still read
     // them in their snapshots; the new version goes into the wip slot (replacing an earlier write of ta_id), and
@@ -866,8 +1120,9 @@ pub fn update_object_default<S: TransactionalStore + ?Sized>(
 /// Fails if the transaction has committed already or the object is not in the store. Aborts the transaction if
 /// another transaction holds a work-in-progress version of the object; under the isolation level snapshot isolation,
 /// also if another transaction changed the object and committed after the transaction began. Otherwise writes a
-/// [`JournalEntry::Delete`], adds a delete marker as the work-in-progress version of the object and adds the object
-/// id to the transaction's write set. On an object deleted already, it writes another delete marker.
+/// [`JournalEntry::Delete`], if the journal is kept, adds a delete marker as the work-in-progress version of the
+/// object and adds the object id to the transaction's write set. On an object deleted already, it writes another
+/// delete marker.
 ///
 /// The transaction id `None` runs the operation in a transaction of its own and needs autocommit (see
 /// [`TransactionalStore`]): this function then calls the trait method of the same name with the id of that
@@ -876,6 +1131,7 @@ pub fn update_object_default<S: TransactionalStore + ?Sized>(
 ///
 /// # Errors
 ///
+/// - [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]);
 /// - [`StoreError::AlreadyCommitted`] if the transaction has committed (Python: `RuntimeError`);
 /// - with the transaction id `None`: [`StoreError::AutocommitRequired`] without autocommit, and the errors of
 ///   [`TransactionalStore::commit_transaction`] for the transaction of its own (an error of the validation leaves it
@@ -883,7 +1139,7 @@ pub fn update_object_default<S: TransactionalStore + ?Sized>(
 /// - [`StoreError::KeyNotFound`] if the object id is not in the store (Python: `KeyError`);
 /// - [`StoreError::TransactionAborted`] if another transaction holds a work-in-progress version of the object, or,
 ///   under snapshot isolation, if another transaction committed the object after this transaction began; the
-///   transaction is aborted first, through [`TransactionalStore::abort_transaction`].
+///   transaction is aborted first, through [`TransactionalStore::abort_transaction`], whose errors are passed on.
 ///
 /// # Panics
 ///
@@ -893,6 +1149,8 @@ pub fn delete_object_default<S: TransactionalStore + ?Sized>(
     object_id: &str,
     ta_id: impl Into<Option<u64>>,
 ) -> Result<(), StoreError> {
+    refuse_if_stopped(store.state())?;
+
     // without a transaction id, delete in a transaction of its own (only with autocommit):
     let Some(ta_id) = ta_id.into() else {
         refuse_without_autocommit(store.state(), "delete_object")?;
@@ -916,7 +1174,7 @@ pub fn delete_object_default<S: TransactionalStore + ?Sized>(
 
     // no other writer on this object is allowed:
     if written_by_other_transaction(state, object_id, ta_id) {
-        store.abort_transaction(ta_id);
+        store.abort_transaction(ta_id)?;
         return Err(StoreError::TransactionAborted(format!(
             "another transaction is currently modifying object {object_id} already"
         )));
@@ -927,14 +1185,16 @@ pub fn delete_object_default<S: TransactionalStore + ?Sized>(
 
     let state: &mut MvccState<S::Value> = store.state_mut();
 
-    // 1. write to the journal:
-    state.journal.put(
-        ta_id,
-        JournalEntry::Delete {
+    // 1. write to the journal, if it is kept:
+    if state.record_journal {
+        state.journal.put(
             ta_id,
-            object_id: object_id.to_string(),
-        },
-    );
+            JournalEntry::Delete {
+                ta_id,
+                object_id: object_id.to_string(),
+            },
+        );
+    }
 
     // 2. now update the store: a delete marker as wip entry (the object is in the store, see above)
     if let Some(entry) = state.key_value_store.get_mut(object_id) {
@@ -981,7 +1241,7 @@ fn committed_after_begin<V>(state: &MvccState<V>, object_id: &str, ta_id: u64) -
 /// # Errors
 ///
 /// [`StoreError::TransactionAborted`] after aborting the transaction through
-/// [`TransactionalStore::abort_transaction`].
+/// [`TransactionalStore::abort_transaction`], whose errors are passed on.
 fn abort_if_committed_after_begin<S: TransactionalStore + ?Sized>(
     store: &mut S,
     object_id: &str,
@@ -991,7 +1251,7 @@ fn abort_if_committed_after_begin<S: TransactionalStore + ?Sized>(
     if state.isolation_level == IsolationLevel::SnapshotIsolation
         && committed_after_begin(state, object_id, ta_id)
     {
-        store.abort_transaction(ta_id);
+        store.abort_transaction(ta_id)?;
         return Err(StoreError::TransactionAborted(format!(
             "transaction {ta_id} aborted under snapshot isolation: another transaction changed object \
              {object_id} and committed after transaction {ta_id} began"
@@ -1023,9 +1283,10 @@ fn abort_if_committed_after_begin<S: TransactionalStore + ?Sized>(
 /// # Errors
 ///
 /// - method 1: the errors of [`TransactionalStore::read_snapshot`];
-/// - method 2: [`StoreError::TransactionNotFound`] for a transaction that committed meanwhile and was aborted
-///   afterwards, so that it is no longer in the transaction dictionary (Python: `KeyError`), and the errors of
-///   [`TransactionalStore::get_visible_object_version`].
+/// - method 2: [`StoreError::TransactionNotFound`] for a transaction in the trace of committed transactions that is
+///   no longer in the transaction dictionary (Python: `KeyError`), and the errors of
+///   [`TransactionalStore::get_visible_object_version`]. The store keeps every committed transaction in the
+///   dictionary and refuses to abort it, so only a state changed directly holds such a transaction.
 ///
 /// # Panics
 ///
@@ -1090,8 +1351,9 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
     }
 
     // method 2 (write sets):
-    // 1. combine the write sets of all transactions that committed after ta_id began (a committed transaction
-    // that was aborted afterwards is no longer in the dictionary: Python raises a KeyError there):
+    // 1. combine the write sets of all transactions that committed after ta_id began (a transaction of the trace
+    // that is no longer in the dictionary, which only a state changed directly holds, gives TransactionNotFound:
+    // Python raises a KeyError there):
     let mut combined_write_set: BTreeSet<&String> = BTreeSet::new();
     for other in &state.committed_transactions_trace[td_entry.committed_transactions_at_begin..] {
         let other_entry: &TdEntry<S::Value> = state
@@ -1129,10 +1391,15 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
 
 /// Commits transaction `ta_id` (Python: `commit_transaction`).
 ///
-/// Draws a commit timestamp (the counter advances even if the validation fails), validates the transaction
-/// through [`TransactionalStore::validate_transaction`], writes and flushes a [`JournalEntry::Commit`], and makes
-/// the transaction's work-in-progress versions committed versions with the commit timestamp as start of their
-/// validity.
+/// Refuses a transaction that has committed already, before the counter, the journal or the store are touched.
+/// Otherwise draws a commit timestamp (the counter advances even if the validation fails) and validates the
+/// transaction through [`TransactionalStore::validate_transaction`]; on a conflict the transaction is aborted. On
+/// success, and if the store has a log and the transaction wrote something, its [`LogRecord`] is appended to the log
+/// and forced to disk; from then on the transaction is committed. If the log refuses the record (a value its format
+/// cannot write), nothing reached the disk: the transaction is aborted. If writing or forcing the record to disk
+/// fails, the store is stopped (see [`TransactionalStore`]). Finally a [`JournalEntry::Commit`] is written, if the
+/// journal is kept, and the transaction's work-in-progress versions become committed versions with the commit
+/// timestamp as start of their validity.
 ///
 /// This must run serially, otherwise the write skew anomaly can go undetected. E.g., both transactions pass
 /// validation and commit in this schedule, although each one read an object that the other one wrote:
@@ -1160,31 +1427,43 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
 ///
 /// # Errors
 ///
-/// - [`StoreError::TransactionAborted`] if the validation finds a conflict; the transaction is aborted first,
-///   through [`TransactionalStore::abort_transaction`];
+/// - [`StoreError::LogWriteFailed`] if the store is stopped, or if the log record could not be written or forced to
+///   disk; the store is then stopped, as it is unknown whether the transaction committed (Python:
+///   `LogWriteFailedError`);
+/// - [`StoreError::AlreadyCommitted`] if the transaction has committed already (Python: `RuntimeError`); nothing
+///   changes;
+/// - [`StoreError::TransactionAborted`] if the validation finds a conflict, or if the log refuses the record (its
+///   message then ends with the message of the log, Python's cause); the transaction is aborted first, through
+///   [`TransactionalStore::abort_transaction`], whose errors are passed on;
 /// - an error of the validation, without aborting (Python raises it, too).
 ///
 /// # Panics
 ///
 /// If the transaction is not in the transaction dictionary (Python: `assert`), or if an object of its write set has
-/// no work-in-progress version or one of another transaction (Python crashes or its `assert` fails, too).
-/// Also if the validation panics, see [`TransactionalStore::validate_transaction`]. Committing a transaction a
-/// second time validates it again: it may be aborted, or reach the panic above; a transaction that wrote nothing
-/// commits again and enters the trace a second time, as in Python.
+/// no work-in-progress version or one of another transaction (Python's `assert` fails, too). Also if the validation
+/// panics, see [`TransactionalStore::validate_transaction`], or the log; a panic of the log leaves the store
+/// stopped, as an interrupt does in Python.
 pub fn commit_transaction_default<S: TransactionalStore + ?Sized>(
     store: &mut S,
     ta_id: u64,
 ) -> Result<(), StoreError> {
-    let Some(_) = store.state().td.get(&ta_id) else {
+    refuse_if_stopped(store.state())?;
+
+    let Some(td_entry) = store.state().td.get(&ta_id) else {
         missing_transaction(ta_id)
     };
+
+    // a transaction commits only once: refuse before the counter, the journal or the store are touched:
+    if td_entry.committed_timestamp.is_some() {
+        return Err(StoreError::AlreadyCommitted(ta_id));
+    }
 
     // a unique commit timestamp just for validating and committing this transaction:
     let commit_timestamp: u64 = store.next_ta_id();
 
     // 1. validation phase:
     if !store.validate_transaction(ta_id, commit_timestamp)? {
-        store.abort_transaction(ta_id);
+        store.abort_transaction(ta_id)?;
         return Err(StoreError::TransactionAborted(format!(
             "validation failed, Transaction {ta_id} failed the validation phase and therefore was aborted due to a \
              conflict with another transaction"
@@ -1194,30 +1473,156 @@ pub fn commit_transaction_default<S: TransactionalStore + ?Sized>(
     // do not confuse the commit timestamp with the start timestamp of the transaction:
     assert!(commit_timestamp > ta_id);
 
-    // I. write to the journal and flush it (write-ahead logging):
-    let state: &mut MvccState<S::Value> = store.state_mut();
-    state.journal.put(
-        ta_id,
-        JournalEntry::Commit {
-            ta_id,
-            commit_timestamp,
-        },
-    );
-    state
-        .journal
-        .flush(&ta_id)
-        .expect("the journal holds the Begin entry of the transaction");
+    // I. write to the log (write-ahead logging: the log record is on disk before the store changes):
 
-    // II. commit phase: every wip entry of ta_id becomes a new committed version
+    // a transaction that wrote something gets one log record; force it to disk before the store is touched:
+    let log: Option<Rc<RefCell<dyn Log<S::Value>>>> = store.state().log.clone();
+    let wrote_something: bool = store
+        .state()
+        .td
+        .get(&ta_id)
+        .is_some_and(|td_entry| !td_entry.write_set.is_empty());
+    if let Some(log) = log
+        && wrote_something
+    {
+        // from here until the versions are installed, the outcome of the commit is open: if anything fails or panics
+        // in between, the store stays stopped
+        store.state_mut().stopped = true;
+
+        let record: LogRecord<S::Value> = log_record(store.state(), ta_id, commit_timestamp);
+        let inserted: Result<(), LogError> = log.borrow_mut().insert(record);
+        match inserted {
+            Ok(()) => {}
+            Err(LogError::Refused(message)) => {
+                // the log refused the record (a value its format cannot write), so nothing reached the disk: the
+                // transaction is aborted and the store goes on
+                store.state_mut().stopped = false;
+                store.abort_transaction(ta_id)?;
+                return Err(StoreError::TransactionAborted(format!(
+                    "Transaction {ta_id} was aborted, as the log refused its record: {message}"
+                )));
+            }
+            Err(LogError::Failed(message)) => {
+                // e.g. the log refuses every record since an earlier write failed
+                return Err(StoreError::LogWriteFailed(format!(
+                    "the log record of transaction {ta_id} could not be written; the store is stopped: {message}"
+                )));
+            }
+        }
+
+        let flushed: Result<(), LogError> = log.borrow_mut().flush();
+        if let Err(error) = flushed {
+            // the record may or may not be on disk, so the transaction is neither committed nor aborted for certain;
+            // only the log can tell, after a restart
+            return Err(StoreError::LogWriteFailed(format!(
+                "the log record of transaction {ta_id} could not be forced to disk; the store is stopped, as it is \
+                 unknown whether the transaction committed: {error}"
+            )));
+        }
+    }
+
+    // post: the transaction is committed: after a crash, its log record tells so
+
+    // append the Commit entry to the journal, if it is kept:
+    let state: &mut MvccState<S::Value> = store.state_mut();
+    if state.record_journal {
+        state.journal.put(
+            ta_id,
+            JournalEntry::Commit {
+                ta_id,
+                commit_timestamp,
+            },
+        );
+    }
+
+    // II. update the store:
+
+    // 2. commit phase:
+    install_versions(state, ta_id, commit_timestamp);
+
+    // the commit is complete:
+    state.stopped = false;
+    Ok(())
+}
+
+/// Returns [`StoreError::LogWriteFailed`] if the store with the state `state` is stopped, i.e. if a commit or a load
+/// of the initial state failed or panicked while it wrote to the log or installed its versions (Python:
+/// `_refuse_if_stopped`). Main memory and log may then disagree, so the store is of no use until it is rebuilt from
+/// the log.
+fn refuse_if_stopped<V>(state: &MvccState<V>) -> Result<(), StoreError> {
+    if state.stopped {
+        return Err(StoreError::LogWriteFailed(
+            "the store is stopped: a commit or a load failed while writing to the log, so it is unknown whether its \
+             changes are on disk"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the log record of transaction `ta_id` of the store with the state `state`, which is about to commit with
+/// the commit timestamp `commit_timestamp` (Python: `_log_record`): its id (which is its begin timestamp), its commit
+/// timestamp, and for every object of its write set the final state from the work-in-progress entry, i.e. a copy of
+/// the new value under `updates` or the object id under `deletes`.
+///
+/// # Panics
+///
+/// If the transaction is not in the transaction dictionary, or an object of its write set is not in the store.
+fn log_record<V: Clone>(state: &MvccState<V>, ta_id: u64, commit_timestamp: u64) -> LogRecord<V> {
+    let mut updates: IndexMap<String, V> = IndexMap::new();
+    let mut deletes: Vec<String> = Vec::new();
+
+    let Some(td_entry) = state.td.get(&ta_id) else {
+        missing_transaction(ta_id)
+    };
+
+    // sorted, so that equal transactions give equal records (the write set is a BTreeSet, which iterates in order):
+    for object_id in &td_entry.write_set {
+        let entry: &KvStoreEntry<V> = state
+            .key_value_store
+            .get(object_id)
+            .expect("every object of the write set is in the store");
+        match &entry.wip {
+            Some(VersionEntry {
+                version: Version::Update(value),
+                ..
+            }) => {
+                updates.insert(object_id.clone(), value.clone());
+            }
+            _ => deletes.push(object_id.clone()),
+        }
+    }
+
+    LogRecord {
+        ta_id,
+        commit_timestamp,
+        updates,
+        deletes,
+    }
+}
+
+/// Turns the work-in-progress versions of transaction `ta_id` of the store with the state `state` into committed
+/// versions under `commit_timestamp`, marks the transaction as committed and appends it to the trace of committed
+/// transactions (Python: `_install_versions`). Used by [`commit_transaction_default`] and
+/// [`commit_transactions_default`] for a transaction that passed validation.
+///
+/// # Panics
+///
+/// If the transaction is not in the transaction dictionary, or if an object of its write set has no
+/// work-in-progress version or one of another transaction (Python's `assert` fails, too).
+fn install_versions<V>(state: &mut MvccState<V>, ta_id: u64, commit_timestamp: u64) {
+    // every wip entry of ta_id becomes a new committed version:
     let MvccState {
         key_value_store,
         td,
         committed_transactions_trace,
         ..
     } = state;
-    let td_entry: &mut TdEntry<S::Value> = td.get_mut(&ta_id).expect("checked above");
+    let Some(td_entry) = td.get_mut(&ta_id) else {
+        missing_transaction(ta_id)
+    };
     for object_id in &td_entry.write_set {
-        let entry: &mut KvStoreEntry<S::Value> = key_value_store
+        let entry: &mut KvStoreEntry<V> = key_value_store
             .get_mut(object_id)
             .expect("every object of the write set is in the store");
         // so far, the start of the validity of the wip entry is ta_id; check it before anything changes:
@@ -1227,7 +1632,7 @@ pub fn commit_transaction_default<S: TransactionalStore + ?Sized>(
         assert_eq!(wip.start_validity, ta_id);
         assert!(wip.start_validity < commit_timestamp);
         // take the wip entry out: this allows other writers to modify the object again
-        let mut wip: VersionEntry<S::Value> = entry.wip.take().expect("checked above");
+        let mut wip: VersionEntry<V> = entry.wip.take().expect("checked above");
         // the start of the validity becomes the commit timestamp:
         wip.start_validity = commit_timestamp;
         entry.committed.push(wip);
@@ -1237,26 +1642,250 @@ pub fn commit_transaction_default<S: TransactionalStore + ?Sized>(
     // uses it to find the transactions that committed after a transaction began:
     td_entry.committed_timestamp = Some(commit_timestamp);
     committed_transactions_trace.push(ta_id);
-    Ok(())
 }
 
-/// Aborts transaction `ta_id` (Python: `abort_transaction`): writes a [`JournalEntry::Abort`], removes the
-/// work-in-progress version of every object in its write set and removes it from the transaction dictionary.
+/// Commits the transactions `ta_ids` in the given order with one forced write of the log (group commit) and returns
+/// the outcome of each (Python: `commit_transactions`).
 ///
-/// As in Python, this is also allowed for a committed transaction; it then removes the work-in-progress versions
-/// of the objects it wrote, whoever holds them now.
+/// For each transaction in order: it gets its commit timestamp and is validated; if the store has a log and the
+/// transaction wrote something, its log record is handed to the log, which buffers it; then its versions are
+/// installed, so that the next transaction of the group is validated against it. A transaction that fails
+/// validation, or whose record the log refuses (a value its format cannot write), is aborted alone; the rest of the
+/// group goes on. The same holds if the validation of a transaction returns an error: nothing of the transaction was
+/// handed to the log yet, so it is aborted alone, with the error as the cause of its outcome. After the last
+/// transaction the log is forced to disk once, if a record was handed to it; then the [`JournalEntry::Commit`]
+/// entries follow, if the journal is kept.
+///
+/// Within the call the versions are in place before their records are on disk. This is not observable: the store
+/// runs one call at a time, and the call returns only after the forced write. If the forced write fails, or the log
+/// fails to take a record for another reason than a refused value, or the call panics after the first record was
+/// handed to the log, the store stops as for [`commit_transaction_default`] (see [`TransactionalStore`]) and no
+/// outcome is returned.
+///
+/// The ids are not checked in advance: a duplicate, unknown or already committed id returns an error or panics in the
+/// middle of the loop. The same holds for a panic while the versions of a transaction are installed, i.e. after its
+/// record was handed to the log. The transactions before it have their versions installed, but no
+/// [`JournalEntry::Commit`]. If a record was handed to the log already, the store stays stopped, as the records were
+/// not forced to disk; otherwise those transactions count as committed and the store goes on.
+///
+/// Python also aborts a transaction alone if its validation raises another ordinary exception, e.g. the
+/// `AttributeError` of a where clause that reads an object installed earlier in the group without the attribute. A
+/// Rust where clause panics instead, and that panic escapes the group, as described above.
+///
+/// Returns one outcome per id, in the given order: `Ok(())` if the transaction committed (and is durable), otherwise
+/// [`StoreError::TransactionAborted`], whose message tells why the transaction was aborted; for a value the log
+/// refused or an error of the validation, it ends with the message of that error (Python: `None` or the
+/// `TransactionAbortedException`, with the error as its cause).
+///
+/// # Errors
+///
+/// - [`StoreError::LogWriteFailed`] if the store is stopped at the call, or if the log fails to take a record for
+///   another reason than a refused value, or if the forced write fails; the store is then stopped (Python:
+///   `LogWriteFailedError`);
+/// - [`StoreError::AlreadyCommitted`] for the id of a transaction that has committed already, e.g. an id that occurs
+///   twice (Python: `RuntimeError`);
+/// - the errors of [`TransactionalStore::abort_transaction`] for a transaction aborted in the group.
+///
+/// # Panics
+///
+/// If an id is not in the transaction dictionary (Python: `assert`), e.g. the second occurrence of an id whose
+/// transaction was aborted in the group; if an object of a write set has no work-in-progress version of its
+/// transaction; and if a validation, the log or an abort panics. An abort that panics leaves the store stopped as
+/// long as records of the group wait for the forced write, as Python's `finally` does.
+pub fn commit_transactions_default<S: TransactionalStore + ?Sized>(
+    store: &mut S,
+    ta_ids: &[u64],
+) -> Result<IndexMap<u64, Result<(), StoreError>>, StoreError> {
+    refuse_if_stopped(store.state())?;
+
+    let mut outcomes: IndexMap<u64, Result<(), StoreError>> = IndexMap::new();
+
+    // the committed transactions with their commit timestamps, for the journal after the forced write:
+    let mut committed: Vec<(u64, u64)> = Vec::new();
+
+    // whether a record was handed to the log and still waits for the forced write:
+    let mut records_pending: bool = false;
+
+    let log: Option<Rc<RefCell<dyn Log<S::Value>>>> = store.state().log.clone();
+    for &ta_id in ta_ids {
+        let Some(td_entry) = store.state().td.get(&ta_id) else {
+            missing_transaction(ta_id)
+        };
+        if td_entry.committed_timestamp.is_some() {
+            return Err(StoreError::AlreadyCommitted(ta_id));
+        }
+        let wrote_something: bool = !td_entry.write_set.is_empty();
+
+        // 1. validation phase, against the store including the transactions committed earlier in this call; the
+        // log record is built here as well, so that everything up to the hand-over to the log is in one place:
+        let commit_timestamp: u64 = store.next_ta_id();
+        let valid: bool = match store.validate_transaction(ta_id, commit_timestamp) {
+            Ok(valid) => valid,
+            Err(error) => {
+                // nothing of this transaction was handed to the log yet, so the error concerns it alone: abort it
+                abort_in_group(store, ta_id, records_pending)?;
+                outcomes.insert(
+                    ta_id,
+                    Err(StoreError::TransactionAborted(format!(
+                        "Transaction {ta_id} was aborted, as committing it raised an error: {error}"
+                    ))),
+                );
+                continue;
+            }
+        };
+        let record: Option<LogRecord<S::Value>> = if valid && log.is_some() && wrote_something {
+            Some(log_record(store.state(), ta_id, commit_timestamp))
+        } else {
+            None
+        };
+
+        // validation returned a conflict with another transaction:
+        if !valid {
+            abort_in_group(store, ta_id, records_pending)?;
+            outcomes.insert(
+                ta_id,
+                Err(StoreError::TransactionAborted(format!(
+                    "validation failed, Transaction {ta_id} failed the validation phase and therefore was aborted \
+                     due to a conflict with another transaction"
+                ))),
+            );
+            continue;
+        }
+
+        // I. hand the record to the log; it is forced to disk after the loop:
+        if let Some(log) = &log
+            && let Some(record) = record
+        {
+            // from here until the forced write, the outcome of the group is open: if anything fails or panics in
+            // between, the store stays stopped
+            store.state_mut().stopped = true;
+            let inserted: Result<(), LogError> = log.borrow_mut().insert(record);
+            match inserted {
+                Ok(()) => {}
+                Err(LogError::Refused(message)) => {
+                    // the log refused the record, so it holds nothing of this transaction: abort it alone
+                    abort_in_group(store, ta_id, records_pending)?;
+                    outcomes.insert(
+                        ta_id,
+                        Err(StoreError::TransactionAborted(format!(
+                            "Transaction {ta_id} was aborted, as the log refused its record: {message}"
+                        ))),
+                    );
+                    continue;
+                }
+                Err(LogError::Failed(message)) => {
+                    return Err(StoreError::LogWriteFailed(format!(
+                        "the log record of transaction {ta_id} could not be written; the store is stopped: \
+                         {message}"
+                    )));
+                }
+            }
+            records_pending = true;
+        }
+
+        // II. install the versions, so that the next transaction is validated against them:
+        install_versions(store.state_mut(), ta_id, commit_timestamp);
+        outcomes.insert(ta_id, Ok(()));
+        committed.push((ta_id, commit_timestamp));
+    }
+
+    // one forced write for all records of the group:
+    if let Some(log) = &log
+        && records_pending
+    {
+        let flushed: Result<(), LogError> = log.borrow_mut().flush();
+        if let Err(error) = flushed {
+            return Err(StoreError::LogWriteFailed(format!(
+                "the log records of the group could not be forced to disk; the store is stopped, as it is unknown \
+                 whether its transactions that wrote something committed: {error}"
+            )));
+        }
+    }
+
+    // post: every transaction reported as committed is durable
+    let state: &mut MvccState<S::Value> = store.state_mut();
+    state.stopped = false;
+
+    // append the Commit entries to the journal, if it is kept:
+    if state.record_journal {
+        for (ta_id, commit_timestamp) in committed {
+            state.journal.put(
+                ta_id,
+                JournalEntry::Commit {
+                    ta_id,
+                    commit_timestamp,
+                },
+            );
+        }
+    }
+
+    Ok(outcomes)
+}
+
+/// Aborts transaction `ta_id` inside [`commit_transactions_default`] (Python: `_abort_in_group`).
+/// [`TransactionalStore::abort_transaction`] refuses to run while the store is stopped, so the flag is cleared for
+/// the abort and set again afterwards as long as records of the group wait for the forced write
+/// (`records_pending`), also if the abort panics: the panic is caught, the flag set and the panic passed on, as
+/// Python's `finally` does.
+///
+/// # Errors
+///
+/// The errors of [`TransactionalStore::abort_transaction`].
+///
+/// # Panics
+///
+/// If the abort panics, after the flag is set again.
+fn abort_in_group<S: TransactionalStore + ?Sized>(
+    store: &mut S,
+    ta_id: u64,
+    records_pending: bool,
+) -> Result<(), StoreError> {
+    store.state_mut().stopped = false;
+
+    // AssertUnwindSafe: after a panic, only the flag of the store is set before the panic is passed on:
+    let aborted: Result<Result<(), StoreError>, Box<dyn Any + Send>> =
+        catch_unwind(AssertUnwindSafe(|| store.abort_transaction(ta_id)));
+    store.state_mut().stopped = records_pending;
+
+    match aborted {
+        Ok(result) => result,
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// Aborts transaction `ta_id` (Python: `abort_transaction`): writes a [`JournalEntry::Abort`], if the journal is
+/// kept, removes the work-in-progress version of every object in its write set and removes it from the transaction
+/// dictionary.
+///
+/// # Errors
+///
+/// - [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]);
+/// - [`StoreError::AlreadyCommitted`] if the transaction has committed (Python: `RuntimeError`); nothing changes.
 ///
 /// # Panics
 ///
 /// If the transaction is not in the transaction dictionary (Python: `assert`).
-pub fn abort_transaction_default<S: TransactionalStore + ?Sized>(store: &mut S, ta_id: u64) {
+pub fn abort_transaction_default<S: TransactionalStore + ?Sized>(
+    store: &mut S,
+    ta_id: u64,
+) -> Result<(), StoreError> {
+    refuse_if_stopped(store.state())?;
+
     let state: &mut MvccState<S::Value> = store.state_mut();
-    let Some(_) = state.td.get(&ta_id) else {
+    let Some(td_entry) = state.td.get(&ta_id) else {
         missing_transaction(ta_id)
     };
 
-    // append the Abort entry to the journal:
-    state.journal.put(ta_id, JournalEntry::Abort { ta_id });
+    // a committed transaction cannot be aborted: its versions are visible to others, and the work-in-progress
+    // versions of the objects it wrote may belong to other transactions by now:
+    if td_entry.committed_timestamp.is_some() {
+        return Err(StoreError::AlreadyCommitted(ta_id));
+    }
+
+    // append the Abort entry to the journal, if it is kept:
+    if state.record_journal {
+        state.journal.put(ta_id, JournalEntry::Abort { ta_id });
+    }
 
     // remove all wip entries of this transaction, so other transactions can modify the objects again:
     let td_entry: TdEntry<S::Value> = state.td.remove(&ta_id).expect("checked above");
@@ -1265,6 +1894,7 @@ pub fn abort_transaction_default<S: TransactionalStore + ?Sized>(store: &mut S, 
             entry.wip = None;
         }
     }
+    Ok(())
 }
 
 // operations without a transaction id (see the documentation of TransactionalStore):
@@ -1290,8 +1920,9 @@ fn check_load_phase<V>(state: &MvccState<V>, operation: &str) -> Result<bool, St
         return Ok(false);
     }
 
-    // the counter starts at 1 and only begin_transaction and commit_transaction advance it, so it is still 1 as long
-    // as no transaction has begun:
+    // the counter starts at 1; begin_transaction and commit_transaction advance it, and recovery does if the log holds
+    // a commit. So it is still 1 as long as no transaction has begun since the store was created and the log it was
+    // recovered from, if any, holds only initial loads:
     if state.ta_id != 1 {
         return Err(StoreError::AutocommitRequired {
             operation: operation.to_string(),
@@ -1306,10 +1937,17 @@ fn check_load_phase<V>(state: &MvccState<V>, operation: &str) -> Result<bool, St
 ///
 /// If `operation` returns an error, the transaction is aborted through [`TransactionalStore::abort_transaction`]
 /// (unless the store aborted it already: `update_object` and `delete_object` abort it themselves on a conflict) and
-/// the error is passed on. A panic inside `operation` is not caught and leaves the transaction open; Python aborts
-/// it on every exception, an interrupt included. An error of the commit is passed on without an abort, as in Python.
-/// The commit cannot fail validation: the store runs one call at a time, so no transaction commits between the begin
-/// and the commit of this one.
+/// the error is passed on; if the abort returns an error, that error is returned instead, as in Python an exception
+/// raised while handling another one replaces it. A panic inside `operation` is not caught and leaves the
+/// transaction open; Python aborts it on every exception, an interrupt included. An error of the commit is passed on
+/// without an abort, as in Python. The commit cannot fail validation: the store runs one call at a time, so no
+/// transaction commits between the begin and the commit of this one. It can fail in the log, as every commit can
+/// (see [`commit_transaction_default`]).
+///
+/// # Errors
+///
+/// The errors of [`TransactionalStore::begin_transaction`], of `operation`, of
+/// [`TransactionalStore::abort_transaction`] and of [`TransactionalStore::commit_transaction`].
 fn run_as_own_transaction<S, T>(
     store: &mut S,
     operation: impl FnOnce(&mut S, u64) -> Result<T, StoreError>,
@@ -1317,13 +1955,13 @@ fn run_as_own_transaction<S, T>(
 where
     S: TransactionalStore + ?Sized,
 {
-    let ta_id: u64 = store.begin_transaction();
+    let ta_id: u64 = store.begin_transaction()?;
     let result: T = match operation(store, ta_id) {
         Ok(result) => result,
         Err(error) => {
             // the caller does not know the id of the transaction and could not end it:
             if store.state().td.contains_key(&ta_id) {
-                store.abort_transaction(ta_id);
+                store.abort_transaction(ta_id)?;
             }
             return Err(error);
         }
@@ -1395,15 +2033,108 @@ pub fn load_default<S: TransactionalStore + ?Sized>(
     put_default(store, object_id, object)
 }
 
+/// Loads `objects`, the `(object id, object)` pairs, as part of the initial state and writes one log record for all
+/// of them to `log` first, in the same form as the record of a commit, with transaction id 0 and commit timestamp 0;
+/// its updates hold the objects in the order of `objects` (Python: `_load_with_log_record`), e.g.:
+///
+/// ```text
+/// {"ta_id": 0, "commit_timestamp": 0, "updates": {"a": 1, "b": 2}, "deletes": []}
+/// ```
+///
+/// The order is the one of a commit: every object id is checked, the record is built, handed to the log and forced to
+/// disk, and only then are the objects installed, through [`TransactionalStore::load`]. If the log refuses the
+/// record (a value its format cannot write), nothing is loaded and the store goes on. Any other failure from handing
+/// over the record until all objects are installed leaves the store stopped, as a failed commit does. Python copies
+/// every value first, so that a caller that changes it later changes neither the record nor the store; in Rust the
+/// store takes the values, and the record holds copies.
+///
+/// # Errors
+///
+/// - [`StoreError::KeyExists`] if an object id exists in the store or occurs twice in `objects`; nothing is written
+///   (Python: `KeyError`);
+/// - [`StoreError::LogRefused`] if the log refuses the record; nothing is loaded (Python: the `ValueError` of the
+///   log);
+/// - [`StoreError::LogWriteFailed`] if the record could not be written or forced to disk; the store is stopped;
+/// - the errors of [`TransactionalStore::load`]; the store is stopped.
+fn load_with_log_record<S: TransactionalStore + ?Sized>(
+    store: &mut S,
+    log: Rc<RefCell<dyn Log<S::Value>>>,
+    objects: Vec<(String, S::Value)>,
+) -> Result<(), StoreError> {
+    // check every object id before anything is written:
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (object_id, _) in &objects {
+        if store.state().key_value_store.contains_key(object_id) || !seen.insert(object_id) {
+            return Err(StoreError::KeyExists(object_id.clone()));
+        }
+    }
+
+    // the record holds copies of the values, the store gets the values themselves:
+    let record: LogRecord<S::Value> = LogRecord {
+        ta_id: 0,
+        commit_timestamp: 0,
+        updates: objects
+            .iter()
+            .map(|(object_id, object)| (object_id.clone(), object.clone()))
+            .collect(),
+        deletes: Vec::new(),
+    };
+
+    // from here until all objects are installed, the outcome of the load is open: if anything fails or panics in
+    // between, the store stays stopped
+    store.state_mut().stopped = true;
+
+    let inserted: Result<(), LogError> = log.borrow_mut().insert(record);
+    match inserted {
+        Ok(()) => {}
+        Err(LogError::Refused(message)) => {
+            // the log refused the record (a value its format cannot write), so nothing reached the disk: nothing is
+            // loaded and the store goes on
+            store.state_mut().stopped = false;
+            return Err(StoreError::LogRefused(message));
+        }
+        Err(LogError::Failed(message)) => {
+            // e.g. the log refuses every record since an earlier write failed
+            return Err(StoreError::LogWriteFailed(format!(
+                "the log record of the initial load could not be written; the store is stopped: {message}"
+            )));
+        }
+    }
+
+    let flushed: Result<(), LogError> = log.borrow_mut().flush();
+    if let Err(error) = flushed {
+        // the record may or may not be on disk; only the log can tell, after a restart
+        return Err(StoreError::LogWriteFailed(format!(
+            "the log record of the initial load could not be forced to disk; the store is stopped, as it is unknown \
+             whether the objects were loaded: {error}"
+        )));
+    }
+
+    // post: the record is on disk; install the objects:
+    for (object_id, object) in objects {
+        store.load(object_id, object)?;
+    }
+
+    // the load is complete:
+    store.state_mut().stopped = false;
+    Ok(())
+}
+
 /// The `put` of a transactional store, see [`VersionedStore::put`] (Python: `TransactionalKeyValueStore.put`).
 ///
 /// Without autocommit, only allowed before the first transaction begins (it then loads the initial state through
-/// [`TransactionalStore::load`]). With autocommit, inserts the object in a transaction of its own, through
-/// [`TransactionalStore::update_object`].
+/// [`TransactionalStore::load`], or returns [`StoreError::LogWriteFailed`] if the store is stopped); returns
+/// [`StoreError::AutocommitRequired`] afterwards, also if the store is stopped. With a log, it first writes one log
+/// record with the object and forces it to disk (see [`TransactionalStore`]): each `put` costs one forced write, so
+/// [`bulkload_transactional`] is the path for loading much data. With autocommit, inserts the object in a transaction
+/// of its own, through [`TransactionalStore::update_object`].
 ///
 /// # Errors
 ///
 /// - [`StoreError::AutocommitRequired`] without autocommit once a transaction has begun;
+/// - [`StoreError::LogWriteFailed`] if the store is stopped, or if the log record of the load could not be written or
+///   forced to disk; the store is then stopped;
+/// - [`StoreError::LogRefused`] if the log refuses the record of the load (Python: `ValueError`); nothing is loaded;
 /// - [`StoreError::KeyExists`] if the object exists (with autocommit: is visible; a deleted object can be inserted
 ///   again);
 /// - with autocommit, [`StoreError::TransactionAborted`] if an open transaction is writing the object, the errors of
@@ -1415,6 +2146,10 @@ pub fn put_transactional<S: TransactionalStore + ?Sized>(
 ) -> Result<(), StoreError> {
     let object_id: String = object_id.into();
     if check_load_phase(store.state(), "put")? {
+        refuse_if_stopped(store.state())?;
+        if let Some(log) = store.state().log.clone() {
+            return load_with_log_record(store, log, vec![(object_id, object)]);
+        }
         return store.load(object_id, object);
     }
     run_as_own_transaction(store, |store: &mut S, ta_id: u64| {
@@ -1425,15 +2160,22 @@ pub fn put_transactional<S: TransactionalStore + ?Sized>(
 /// The `bulkload` of a transactional store, see [`VersionedStore::bulkload`] (Python:
 /// `TransactionalKeyValueStore.bulkload`).
 ///
-/// Without autocommit, only allowed before the first transaction begins (one `put` per object, as
-/// [`bulkload_default`] does). With autocommit, inserts all objects in one transaction, all or none; an empty
-/// `input_data` still runs an (empty) transaction.
+/// Without autocommit, only allowed before the first transaction begins (it then returns
+/// [`StoreError::LogWriteFailed`] if the store is stopped); returns [`StoreError::AutocommitRequired`] afterwards,
+/// also if the store is stopped. Without a log, one `put` per object, as [`bulkload_default`] does: an error ends the
+/// load and keeps the objects loaded before. With a log, all or none: it writes one log record with all objects and
+/// forces it to disk before any of them is loaded (one forced write for the whole load, see [`TransactionalStore`]);
+/// an empty `input_data` writes no record. With autocommit, inserts all objects in one transaction, all or none; an
+/// empty `input_data` still runs an (empty) transaction.
 ///
 /// # Errors
 ///
 /// - [`StoreError::AutocommitRequired`] without autocommit once a transaction has begun;
+/// - [`StoreError::LogWriteFailed`] if the store is stopped, or if the log record of the load could not be written or
+///   forced to disk; the store is then stopped;
+/// - [`StoreError::LogRefused`] if the log refuses the record of the load (Python: `ValueError`); nothing is loaded;
 /// - [`StoreError::KeyExists`] if an object exists (with autocommit: is visible) or occurs twice in `input_data`;
-///   without autocommit, the objects before it stay loaded;
+///   without autocommit and without a log, the objects before it stay loaded;
 /// - with autocommit, [`StoreError::TransactionAborted`] if an open transaction is writing one of the objects, the
 ///   errors of [`MvccState::get_visible_object_version`], and those of [`TransactionalStore::commit_transaction`].
 ///
@@ -1448,7 +2190,20 @@ where
     I: IntoIterator<Item = (K, S::Value)>,
 {
     if check_load_phase(store.state(), "bulkload")? {
-        return bulkload_default(store, input_data);
+        refuse_if_stopped(store.state())?;
+        let Some(log) = store.state().log.clone() else {
+            return bulkload_default(store, input_data);
+        };
+
+        // read the whole input first, as the one record holds all objects; an empty load writes no record:
+        let objects: Vec<(String, S::Value)> = input_data
+            .into_iter()
+            .map(|(object_id, object)| (object_id.into(), object))
+            .collect();
+        if !objects.is_empty() {
+            load_with_log_record(store, log, objects)?;
+        }
+        return Ok(());
     }
 
     // insert every object of input_data in the transaction of the bulkload:
@@ -1463,13 +2218,15 @@ where
 
 /// The `get` of a transactional store, see [`VersionedStore::get`] (Python: `TransactionalKeyValueStore.get`).
 ///
-/// Without autocommit, only allowed before the first transaction begins (it then reads as [`get_default`] does).
-/// With autocommit, reads the newest committed version in a transaction of its own and returns the version visible
-/// in that transaction's snapshot after its commit.
+/// Without autocommit, only allowed before the first transaction begins (it then reads as [`get_default`] does, or
+/// returns [`StoreError::LogWriteFailed`] if the store is stopped); returns [`StoreError::AutocommitRequired`]
+/// afterwards, also if the store is stopped. With autocommit, reads the newest committed version in a transaction of
+/// its own and returns the version visible in that transaction's snapshot after its commit.
 ///
 /// # Errors
 ///
 /// - [`StoreError::AutocommitRequired`] without autocommit once a transaction has begun;
+/// - [`StoreError::LogWriteFailed`] if the store is stopped;
 /// - without autocommit, the errors of [`get_default`];
 /// - with autocommit, [`StoreError::KeyNotFound`] if the object does not exist or is deleted, the errors of
 ///   [`MvccState::get_visible_object_version`], and those of [`TransactionalStore::commit_transaction`].
@@ -1478,6 +2235,7 @@ pub fn get_transactional<'a, S: TransactionalStore + ?Sized>(
     object_id: &str,
 ) -> Result<&'a S::Value, StoreError> {
     if check_load_phase(store.state(), "get")? {
+        refuse_if_stopped(store.state())?;
         return get_default(store, object_id);
     }
     let ta_id: u64 = run_as_own_transaction(store, |store: &mut S, ta_id: u64| {
@@ -1497,6 +2255,7 @@ pub fn get_transactional<'a, S: TransactionalStore + ?Sized>(
 /// # Errors
 ///
 /// - [`StoreError::AutocommitRequired`] without autocommit;
+/// - [`StoreError::LogWriteFailed`] if the store is stopped;
 /// - [`StoreError::KeyNotFound`] if the object does not exist or is deleted already;
 /// - [`StoreError::TransactionAborted`] if an open transaction is writing the object, the errors of
 ///   [`MvccState::get_visible_object_version`], and those of [`TransactionalStore::commit_transaction`].
@@ -1519,8 +2278,9 @@ pub fn delete_transactional<S: TransactionalStore + ?Sized>(
 ///
 /// Python's constructor parameters `use_brute_force_validation` and `isolation_level` are the [`Validation`] and the
 /// [`IsolationLevel`] of [`TransactionalKeyValueStore::with_isolation_level`] (or the [`Validation`] of
-/// [`TransactionalKeyValueStore::with_validation`] for a serializable store), and `autocommit` is set with
-/// [`TransactionalKeyValueStore::with_autocommit`]; `persistence_layer` is not ported, as it is not used.
+/// [`TransactionalKeyValueStore::with_validation`] for a serializable store); `autocommit`, `log` and `record_journal`
+/// are set with [`TransactionalKeyValueStore::with_autocommit`], [`TransactionalKeyValueStore::with_log`] and
+/// [`TransactionalKeyValueStore::with_journal`]; `persistence_layer` is not ported, as it is not used.
 #[derive(Debug)]
 pub struct TransactionalKeyValueStore<V> {
     /// The state of the store.
@@ -1559,6 +2319,22 @@ impl<V> TransactionalKeyValueStore<V> {
     pub fn with_autocommit(self, autocommit: bool) -> TransactionalKeyValueStore<V> {
         TransactionalKeyValueStore {
             state: self.state.with_autocommit(autocommit),
+        }
+    }
+
+    /// Returns this store with the journal switched on (`true`) or off (`false`), see [`MvccState::with_journal`]. A
+    /// builder method, used after a constructor, e.g. `TransactionalKeyValueStore::new().with_journal(true)`.
+    pub fn with_journal(self, record_journal: bool) -> TransactionalKeyValueStore<V> {
+        TransactionalKeyValueStore {
+            state: self.state.with_journal(record_journal),
+        }
+    }
+
+    /// Returns this store with the log `log`, whose records are replayed, see [`MvccState::with_log`]. A builder
+    /// method for a new store, used after a constructor, e.g. `TransactionalKeyValueStore::new().with_log(log)`.
+    pub fn with_log(self, log: Rc<RefCell<dyn Log<V>>>) -> TransactionalKeyValueStore<V> {
+        TransactionalKeyValueStore {
+            state: self.state.with_log(log),
         }
     }
 }
