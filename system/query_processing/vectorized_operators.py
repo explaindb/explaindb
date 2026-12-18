@@ -36,7 +36,10 @@ import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
+
+from system.interfaces.query_processing.readable_store import ReadableStore
+from system.query_processing.operators import table_scan_prefix
 
 if TYPE_CHECKING:
     # for the type checker only: numpy_operators imports this module, so an import at run time would be circular
@@ -334,6 +337,93 @@ class VectorizedScan(VectorizedOperator[PythonBatch]):
         print(
             self.indent_(indent)
             + f"VectorizedScan({self.file}{bound}, batch_size={self.batch_size})"
+        )
+
+
+class VectorizedTableScan(VectorizedOperator[PythonBatch]):
+    """
+    Scan operator that reads all rows of one table of a store in a transaction and pushes them in batches.
+
+    It reads the rows that :class:`~system.query_processing.operators.TableScan` reads, in the same order: with one
+    prefix read when it is opened, in the given transaction, which it never begins, commits or aborts. All rows must
+    have the same columns in the same order, as the schema-checking store writes them; otherwise opening raises
+    ``ValueError`` before any batch is pushed.
+    """
+
+    def __init__(
+        self,
+        store: ReadableStore,
+        namespace: str,
+        table: str,
+        TA_id: int,
+        batch_size: int = 1024,
+    ) -> None:
+        """Create a vectorized scan over one table of a store.
+
+        :param store: The store holding the table, decorated or not.
+        :param namespace: The namespace of the table, e.g. ``tpch``; not ``catalog``.
+        :param table: The name of the table, e.g. ``orders``.
+        :param TA_id: The id of the open transaction that the scan reads in.
+        :param batch_size: Maximum number of rows per batch.
+        :raises TypeError: If ``TA_id`` or ``batch_size`` is no int.
+        :raises ValueError: If a name does not match ``[a-z_][a-z0-9_]*``, the namespace is ``catalog``, or
+            ``batch_size`` is 0 or less.
+        """
+        super().__init__(None, None)
+        self.prefix: str = table_scan_prefix(namespace, table, TA_id)
+        _check_batch_size(batch_size)
+        self.store: ReadableStore = store
+        self.namespace: str = namespace
+        self.table: str = table
+        self.TA_id: int = TA_id
+        self.batch_size: int = batch_size
+
+    def interpret_open(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_open`.
+
+        Source operator: reads the rows of the table in the transaction, cuts them into batches of ``batch_size``
+        rows (the last one may be smaller) and pushes each batch to the parent. An empty table pushes no batch.
+
+        :raises ValueError: If a row does not have the same columns in the same order as the first one; the check
+            runs over all rows before the first batch is pushed.
+        """
+        # every row of a table is a dict from column name to value (the store types it as an object):
+        rows: list[dict[str, Any]] = [
+            cast(dict[str, Any], row)
+            for _, row in self.store.read_objects(self.TA_id, prefix=self.prefix)
+        ]
+        # the schema-checking store writes every row with its columns in the order of the schema; rows of an
+        # undecorated store must agree as well, so that both scans give the same tuples:
+        names: list[str] = VectorizedScan._column_names(rows)
+        for start in range(0, len(rows), self.batch_size):
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            # the rows of this batch; the last batch may hold fewer than batch_size of them:
+            chunk: list[dict[str, Any]] = rows[start : start + self.batch_size]
+            columns: dict[str, list[Any]] = {
+                name: [row[name] for row in chunk] for name in names
+            }
+            self.parent.interpret_next(PythonBatch(columns, len(chunk)))
+
+    def interpret_next(self, batch: PythonBatch) -> None:
+        """See :meth:`VectorizedOperator.interpret_next`.
+
+        Unreachable: a source operator has no child that could push to it.
+        """
+        raise AssertionError("Expected to be unreachable")
+
+    def interpret_close(self) -> None:
+        """See :meth:`VectorizedOperator.interpret_close`.
+
+        Leaf/source operator: no child to close.
+        """
+        # leaf/source operator: no child operator to close
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`VectorizedOperator.dump`."""
+        print(
+            self.indent_(indent)
+            + f"VectorizedTableScan({self.namespace}.{self.table}, batch_size={self.batch_size})"
         )
 
 

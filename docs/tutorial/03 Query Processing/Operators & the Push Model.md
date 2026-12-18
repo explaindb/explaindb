@@ -34,14 +34,13 @@ columns.
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
-  (`Relation`, `Scan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Sort`, `GroupBy`, `Print`, `Collect`, `Count`); the
-  predicates of a `Filter` are expression trees from
-  [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see
-  [Code Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in
-  [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized
-  operators are in
-  [`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py) and
-  [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py).
+  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Sort`, `GroupBy`, `Print`, `Collect`,
+  `Count`); the predicates of a `Filter` are expression trees from
+  [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see [Code
+  Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in
+  [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized operators
+  are in [`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py)
+  and [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py).
 - **Interfaces:**
   [`system/interfaces/query_processing/operators.py`](../../../system/interfaces/query_processing/operators.py),
   [`system/interfaces/query_processing/query_processing.py`](../../../system/interfaces/query_processing/query_processing.py).

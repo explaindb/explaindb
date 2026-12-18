@@ -18,7 +18,7 @@
 #
 #
 
-"""Concrete query-processing operators: scan, filter, simple hash join, semi-join, projection, sort, grouping,
+"""Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, projection, sort, grouping,
 print, collect, count."""
 
 import itertools
@@ -27,10 +27,13 @@ import os
 import pickle
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, Literal, get_args
+from typing import Any, Literal, cast, get_args
 
+from system.catalog.schema import CATALOG_NAMESPACE, check_name
 from system.interfaces.query_processing.operators import Operator
+from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_processing.expressions import Predicate
+from system.stores.keys import table_prefix
 
 
 class _VariableNumbers:
@@ -196,6 +199,103 @@ class Scan(Operator):
             print(self.indent_(indent) + f"Scan({self.file})")
         else:
             print(self.indent_(indent) + f"Scan({self.file}, {self.num_tuples})")
+
+
+def table_scan_prefix(namespace: str, table: str, TA_id: int) -> str:
+    """Check the arguments of a table scan and return the prefix of the object ids of the table.
+
+    Both :class:`TableScan` and the vectorized table scan check their arguments with this function.
+
+    :param namespace: The namespace of the table, e.g. ``tpch``; not ``catalog``.
+    :param table: The name of the table, e.g. ``orders``.
+    :param TA_id: The id of the open transaction that the scan reads in.
+    :return: The prefix of the table, e.g. ``tpch/orders/``.
+    :raises TypeError: If ``TA_id`` is no int; a bool and ``None`` are refused.
+    :raises ValueError: If a name does not match ``[a-z_][a-z0-9_]*`` like every name of the catalog, or the
+        namespace is ``catalog``.
+    """
+    # a bool is an int in Python, and None would read in a transaction of its own, so only an int passes:
+    if type(TA_id) is not int:  # pylint: disable=unidiomatic-typecheck
+        raise TypeError(
+            f"a table scan needs the id of an open transaction, not {TA_id!r}"
+        )
+    check_name("namespace", namespace)
+    check_name("table", table)
+    if namespace == CATALOG_NAMESPACE:
+        raise ValueError(
+            f"the namespace {CATALOG_NAMESPACE} holds the catalog, not tables to scan"
+        )
+    return table_prefix(namespace, table)
+
+
+class TableScan(Operator):
+    """
+    Scan operator that reads all rows of one table of a store in a transaction and pushes them one by one.
+
+    The scan reads the rows with one prefix read when it is opened, so it sees the committed rows of the
+    transaction's snapshot and the transaction's own writes up to that moment. It never begins, commits or aborts
+    the transaction. The rows come in the order of the store; the scan does not promise any order. A table that
+    does not exist has no rows: the scan pushes nothing, as checking a table's existence is the task of the layer
+    that builds the plan.
+    """
+
+    def __init__(
+        self, store: ReadableStore, namespace: str, table: str, TA_id: int
+    ) -> None:
+        """Create a scan over one table of a store.
+
+        :param store: The store holding the table, decorated or not.
+        :param namespace: The namespace of the table, e.g. ``tpch``; not ``catalog``.
+        :param table: The name of the table, e.g. ``orders``.
+        :param TA_id: The id of the open transaction that the scan reads in.
+        :raises TypeError: If ``TA_id`` is no int.
+        :raises ValueError: If a name does not match ``[a-z_][a-z0-9_]*``, or the namespace is ``catalog``.
+        """
+        super().__init__(None, None)
+        self.prefix: str = table_scan_prefix(namespace, table, TA_id)
+        self.store: ReadableStore = store
+        self.namespace: str = namespace
+        self.table: str = table
+        self.TA_id: int = TA_id
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Source operator: reads the rows of the table in the transaction and pushes each row (a dict from column name
+        to value) to the parent.
+        """
+        # the store returns deep copies, so the rows can be pushed as they are:
+        for _, row in self.store.read_objects(self.TA_id, prefix=self.prefix):
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            # every row of a table is a dict from column name to value (the store types it as an object):
+            self.parent.interpret_next(cast(dict[str, Any], row))
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        Unreachable: a source operator has no child that could push to it.
+        """
+        # unreachable as this operator does not have a child operator that could call this method
+        raise AssertionError("Expected to be unreachable")
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Leaf/source operator: no child to close.
+        """
+        # leaf/source operator: no child operator to close
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Not supported: the generated code has no handle to the store.
+        """
+        raise NotImplementedError
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        print(self.indent_(indent) + f"TableScan({self.namespace}.{self.table})")
 
 
 class Filter(Operator):

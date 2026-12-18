@@ -67,9 +67,10 @@ compares such values exactly, as Python does.
 
 - **Implementation:**
   [`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py)
-  (`PythonBatch`, `VectorizedScan`, `VectorizedFilter`, `VectorizedSHJ`, `VectorizedCollect`, `VectorizedCount`)
-  and [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py)
-  (`NumpyBatch`, `NumpyScan`, `NumpyFilter`, `ToPython`).
+  (`PythonBatch`, `VectorizedScan`, `VectorizedTableScan`, `VectorizedFilter`, `VectorizedSHJ`, `VectorizedCollect`,
+  `VectorizedCount`) and
+  [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py) (`NumpyBatch`,
+  `NumpyScan`, `NumpyFilter`, `ToPython`).
 - **Tests:**
   [`test_vectorized_operators.py`](../../../system/tests/query_processing/test_vectorized_operators.py),
   [`test_numpy_operators.py`](../../../system/tests/query_processing/test_numpy_operators.py), and

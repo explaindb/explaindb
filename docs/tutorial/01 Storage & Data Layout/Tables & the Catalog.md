@@ -244,3 +244,33 @@ store.read_object(t, "tpch/partsupp/1/2/")
 
 A second namespace can hold another copy, e.g. `load_tpch(store, t, namespace="bench")`; its foreign keys then
 point into `bench`.
+
+## Reading a table in a plan
+
+A query plan reads a table with a **table scan**, the leaf of the plan that pushes the rows of one table to its
+parent: `TableScan(store, namespace, table, TA_id)` in the push model of
+[`operators.py`](../../../system/query_processing/operators.py), and `VectorizedTableScan(…, batch_size=1024)`, which
+pushes batches of columns, in [`vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py).
+Both read the table with one read of its prefix (`tpch/orders/`) in the transaction they are given, when the plan is
+opened; they neither begin nor end that transaction. All scans of a plan therefore read the same snapshot, and they
+see the transaction's own writes up to the moment the plan is opened. The order of the rows is not specified.
+
+```python
+t = store.begin_transaction()
+plan = Count(
+    Filter(
+        TableScan(store, "tpch", "orders", t),
+        Lt(Column("o_orderdate"), Constant(date(1993, 1, 1))),
+    )
+)
+plan.interpret_open()
+plan.interpret_close()
+plan.num_tuples  # 2256
+plan.dump()
+# Count
+#   Filter on `o_orderdate < DATE '1993-01-01'`
+#     TableScan(tpch.orders)
+```
+
+A scan does not check that its table exists: a scan of a missing table pushes nothing. Checking names against the
+catalog is the job of the layer that builds the plan from SQL, a later step of the optimizer.
