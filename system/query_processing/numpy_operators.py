@@ -137,7 +137,7 @@ class NumpyColumn:
     dictionary: list[str] | None = None
 
     @staticmethod
-    def from_values(values: list[Any]) -> "Column":
+    def from_values(values: list[Any]) -> "BatchColumn":
         """Store a list of Python values as a column of the fitting kind.
 
         :param values: The values of one column, one per row; ``None`` stands for ``NULL``.
@@ -377,7 +377,7 @@ class PythonColumn:
 
 
 # a column of a numpy batch, of one of the three kinds:
-type Column = NumpyColumn | NullColumn | PythonColumn
+type BatchColumn = NumpyColumn | NullColumn | PythonColumn
 
 
 @dataclass(frozen=True)
@@ -391,7 +391,7 @@ class NumpyBatch:
     receives.
     """
 
-    columns: dict[str, Column]
+    columns: dict[str, BatchColumn]
     length: int
     sel: Positions | None = None
 
@@ -435,7 +435,7 @@ class NumpyScan(VectorizedScan):
         limit: int = self._limit(len(tuples))
         names: list[str] = self._column_names(tuples[:limit])
         # store every column once, over all tuples read:
-        columns: dict[str, Column] = {
+        columns: dict[str, BatchColumn] = {
             name: NumpyColumn.from_values([tup[name] for tup in tuples[:limit]])
             for name in names
         }
