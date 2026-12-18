@@ -83,3 +83,10 @@ can take all four slots of the runner, so that other jobs wait for a slot. Weigh
 the jobs grow unevenly.
 
 <!-- notes below: skill never overwrites past this marker -->
+
+**2026-12-18: eight jobs.** With six jobs, the job that tested the landscape and the row-or-column page took 538 to
+608 s and hit the timeout of 10 minutes twice (job 3/6 of the pipelines 163504 and 163599); in the second, seven of its
+tests had ended with an error before. Measured locally, the landscape takes 105 s and the row-or-column
+page 48 s, besides the tests for every page with sound. With `parallel: 8` (`CI_JOBS` = 8) the two are in different
+jobs; the longest share measured locally went from 302 s to 227 s. The rule that assigns the pages is unchanged; the
+cost is two more installations of Playwright and Chromium per pipeline.
