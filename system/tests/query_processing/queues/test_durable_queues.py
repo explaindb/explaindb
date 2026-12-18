@@ -32,6 +32,10 @@ import sys
 import tempfile
 import unittest
 import zlib
+from collections import OrderedDict
+from datetime import date, datetime
+from decimal import Decimal, localcontext
+from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Any, Iterable
 from unittest import mock
 
@@ -40,6 +44,7 @@ from system.query_processing.queues.durable_queues import (
     JsonLinesFormat,
     QueueCorruptedError,
     QueueUnusableError,
+    Record,
     RecordFormat,
 )
 
@@ -56,6 +61,26 @@ else:
 
 class Fruit:
     """A class of our own, as an example of an object that is no plain JSON value."""
+
+
+class _DecimalSubclass(Decimal):
+    """A subclass of Decimal, which the JSON lines format refuses as it would read it back as a Decimal."""
+
+
+class _DateSubclass(date):
+    """A subclass of date, which the JSON lines format refuses as it would read it back as a date."""
+
+
+class _DollarKey(StrEnum):
+    """A StrEnum whose member is a str starting with $, as the key of a dictionary shaped like a tag."""
+
+    PRICE = "$price"
+
+
+class _Priority(IntEnum):
+    """An IntEnum, a subclass of int that JSON writes as its number."""
+
+    HIGH = 3
 
 
 def _insert_all(queue: DurableQueue[Any], entries: Iterable[Any]) -> None:
@@ -1241,6 +1266,384 @@ class JsonLinesDurableQueueTest(DurableQueueTestMixin, unittest.TestCase):
         from_file: list[Any] = list(self._open_queue(path))
         self.assertEqual(from_file, entries)
         self.assertEqual([type(entry) for entry in from_file], types)
+
+    def test_decimal_and_date_are_written_as_tags_and_come_back_exactly(
+        self,
+    ) -> None:
+        """A row with a Decimal and a date is written with the tags "$decimal" and "$date" and comes back with the
+        same types and the same digits and exponent of the Decimal (17.00, not 17)."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any]()
+        row: dict[str, Any] = {
+            "l_extendedprice": Decimal("17.00"),
+            "l_shipdate": date(1996, 3, 13),
+        }
+
+        # the record part of the line holds the Decimal and the date as tags:
+        record: Record[Any] = record_format.encode(row, 0)
+        record_part: bytes = (
+            b'{"l_extendedprice": {"$decimal": "17.00"}, '
+            b'"l_shipdate": {"$date": "1996-03-13"}}'
+        )
+        self.assertEqual(
+            record.data,
+            b'{"crc": %d, "parent": 0, "record": %b}\n'
+            % (zlib.crc32(record_part), record_part),
+        )
+
+        # decoding the line gives the row back, with the exact types:
+        decoded: dict[str, Any] = record_format.decode(record.data).entry
+        self.assertEqual(decoded, row)
+        self.assertIs(type(decoded["l_extendedprice"]), Decimal)
+        self.assertIs(type(decoded["l_shipdate"]), date)
+
+        # the Decimal keeps its two digits after the point, which 17 == 17.00 would not show:
+        self.assertEqual(
+            decoded["l_extendedprice"].as_tuple(), Decimal("17.00").as_tuple()
+        )
+        self.assertEqual(decoded["l_extendedprice"].as_tuple().exponent, -2)
+
+    def test_nested_decimals_and_dates_come_back_exactly(self) -> None:
+        """Decimals and dates inside lists and dictionaries, at any depth, come back with their types and their
+        digits and exponents."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any]()
+        entry: dict[str, Any] = {
+            "prices": [Decimal("0.04"), Decimal("1E+3"), [Decimal("-0.00")]],
+            "order": {
+                "o_orderdate": date(1995, 1, 1),
+                "lines": [{"qty": Decimal("5")}],
+            },
+        }
+
+        # encode and decode the entry:
+        decoded: dict[str, Any] = record_format.decode(
+            record_format.encode(entry, 0).data
+        ).entry
+        self.assertEqual(decoded, entry)
+
+        # every nested value has its type, and every Decimal its digits and exponent:
+        prices: list[Any] = decoded["prices"]
+        self.assertEqual(
+            [prices[0].as_tuple(), prices[1].as_tuple(), prices[2][0].as_tuple()],
+            [
+                Decimal("0.04").as_tuple(),
+                Decimal("1E+3").as_tuple(),
+                Decimal("-0.00").as_tuple(),
+            ],
+        )
+        self.assertIs(type(decoded["order"]["o_orderdate"]), date)
+        self.assertEqual(
+            decoded["order"]["lines"][0]["qty"].as_tuple(), Decimal("5").as_tuple()
+        )
+
+    def test_dictionary_shaped_like_a_tag_comes_back_unchanged(self) -> None:
+        """A dictionary with a single key starting with $, such as {"$date": "x"} or {"$x": 1}, is written with one
+        more $ and comes back unchanged, also nested in another dictionary."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any](checksum=False)
+        cases: list[tuple[Any, bytes]] = [
+            ({"$date": "x"}, b'{"record": {"$$date": "x"}}\n'),
+            ({"$x": 1}, b'{"record": {"$$x": 1}}\n'),
+            ({"a": {"$x": 1}}, b'{"record": {"a": {"$$x": 1}}}\n'),
+        ]
+
+        entry: Any
+        line: bytes
+        for entry, line in cases:
+            with self.subTest(entry=entry):
+                # the key is written with one more $:
+                record: Record[Any] = record_format.encode(entry, None)
+                self.assertEqual(record.data, line)
+
+                # reading the line removes it again:
+                self.assertEqual(record_format.decode(line).entry, entry)
+
+    def test_decimals_and_dates_json_cannot_hold_exactly_are_refused(self) -> None:
+        """Encoding refuses with ValueError a Decimal that is NaN or infinite, a datetime, and a subclass of Decimal
+        or of date, also nested in a list: none of them would come back as it was."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any]()
+        refused_values: dict[str, Any] = {
+            "Decimal NaN": Decimal("NaN"),
+            "Decimal sNaN": Decimal("sNaN"),
+            "Decimal Infinity": Decimal("Infinity"),
+            "Decimal -Infinity": Decimal("-Infinity"),
+            "datetime, a subclass of date": datetime(1996, 3, 13, 12, 30),
+            "subclass of Decimal": _DecimalSubclass("17.00"),
+            "subclass of date": _DateSubclass(1996, 3, 13),
+        }
+
+        description: str
+        value: Any
+        for description, value in refused_values.items():
+            # the value is refused by itself and inside a list:
+            for entry in (value, [1, value]):
+                with self.subTest(description, entry=entry):
+                    with self.assertRaises(ValueError):
+                        record_format.encode(entry, 0)
+
+    def test_entry_that_contains_itself_or_is_nested_too_deeply_is_refused(
+        self,
+    ) -> None:
+        """Encoding refuses with ValueError, not with RecursionError, a dictionary that contains itself and a list
+        nested 100,000 levels deep."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any]()
+
+        # a dictionary that is its own value:
+        cyclic: dict[str, Any] = {}
+        cyclic["self"] = cyclic
+
+        # a list in a list in a list ..., 100,000 levels deep:
+        deep: list[Any] = []
+        innermost: list[Any] = deep
+        for _ in range(100_000):
+            inner: list[Any] = []
+            innermost.append(inner)
+            innermost = inner
+
+        description: str
+        entry: Any
+        for description, entry in {"cyclic": cyclic, "deep": deep}.items():
+            with self.subTest(description):
+                with self.assertRaises(ValueError):
+                    record_format.encode(entry, 0)
+
+    def test_tuples_inside_other_values_are_refused(self) -> None:
+        """A tuple inside a list or a tag-shaped dictionary, and a tuple inside a tuple, is refused with ValueError,
+        as JSON reads it back as a list."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any]()
+        entries: list[Any] = [
+            [{"$x": (1, 2)}],
+            [((1,), Decimal("1.0"))],
+            ((1,),),
+        ]
+
+        entry: Any
+        for entry in entries:
+            with self.subTest(entry=entry):
+                with self.assertRaises(ValueError):
+                    record_format.encode(entry, 0)
+
+    def test_damaged_tags_are_reported_as_corrupted_records(self) -> None:
+        """Decoding a line whose tag is unknown, whose payload is no str, or whose payload is not written exactly
+        as encoding writes it (finite, canonical decimal; date as YYYY-MM-DD) raises QueueCorruptedError.
+        """
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any](checksum=False)
+        damaged_record_parts: dict[str, bytes] = {
+            "unknown tag": b'{"$foo": 1}',
+            "decimal payload is a number": b'{"$decimal": 17}',
+            "decimal payload is null": b'{"$decimal": null}',
+            "decimal payload is a list": b'{"$decimal": ["17"]}',
+            "date payload is a number": b'{"$date": 19960313}',
+            "date payload is null": b'{"$date": null}',
+            "date payload is a list": b'{"$date": ["1996-03-13"]}',
+            "decimal that does not parse": b'{"$decimal": "abc"}',
+            "decimal NaN": b'{"$decimal": "NaN"}',
+            "decimal Infinity": b'{"$decimal": "Infinity"}',
+            "decimal sNaN": b'{"$decimal": "sNaN"}',
+            "decimal with a space behind": b'{"$decimal": "17.0 "}',
+            "decimal with a space before": b'{"$decimal": " 17"}',
+            "decimal with an underscore": b'{"$decimal": "1_000"}',
+            "decimal with a lowercase exponent": b'{"$decimal": "1e-7"}',
+            "decimal with a plus sign": b'{"$decimal": "+1"}',
+            "date without dashes": b'{"$date": "19960313"}',
+            "week date": b'{"$date": "1996-W11-3"}',
+            "date without leading zeros": b'{"$date": "1996-3-13"}',
+            "date that does not parse": b'{"$date": "abc"}',
+            "damaged tag nested in a list": b'[1, {"$decimal": "abc"}]',
+        }
+
+        description: str
+        record_part: bytes
+        for description, record_part in damaged_record_parts.items():
+            with self.subTest(description):
+                with self.assertRaises(QueueCorruptedError):
+                    record_format.decode(b'{"record": %b}\n' % record_part)
+
+    def test_damaged_tag_in_a_complete_line_is_refused_also_as_last_line(self) -> None:
+        """After a crash, a last line that is valid JSON but holds a damaged tag was written completely: opening
+        raises QueueCorruptedError and leaves the file unchanged, as it does for the same line followed by another
+        one. A last line that is no valid JSON is cut off as a torn tail.
+        """
+        damaged_line: bytes = b'{"record": {"$decimal": "abc"}}\n'
+
+        # a crashed queue leaves 0..3 in the file; a complete last line with a damaged tag is refused:
+        path: str = self._make_path()
+        self._create_file_with_four_records(path, crash=True)
+        with open(path, "ab") as file:
+            file.write(damaged_line)
+        self._assert_opening_is_refused(path)
+
+        # the same line between two valid ones is refused as well:
+        middle_path: str = self._make_path()
+        with open(middle_path, "wb") as file:
+            file.write(b'{"record": 0}\n' + damaged_line + b'{"record": 2}\n')
+        self._assert_opening_is_refused(middle_path)
+
+        # a last line with a damaged tag that is no valid JSON, or whose checksum is not written as expected, is
+        # cut off as a torn tail, and opening keeps 0..3:
+        torn_lines: list[bytes] = [
+            b'{"record": {"$decimal": "1\n',
+            b'{"record": {"$decimal": "abc"}, \n',
+            b'{"record": {"$decimal": "abc"}, "crc": 1, "parent": 0}\n',
+        ]
+        for torn_line in torn_lines:
+            with self.subTest(torn_line=torn_line):
+                torn_path: str = self._make_path()
+                self._create_file_with_four_records(torn_path, crash=True)
+                size_before_tail: int = os.path.getsize(torn_path)
+                with open(torn_path, "ab") as file:
+                    file.write(torn_line)
+                reopened: DurableQueue[Any] = self._open_queue(torn_path)
+                self.assertEqual(reopened.discarded_bytes, len(torn_line))
+                self.assertEqual(os.path.getsize(torn_path), size_before_tail)
+                self.assertEqual(list(reopened), [0, 1, 2, 3])
+
+    def test_complete_last_line_with_unknown_tag_is_no_torn_tail(self) -> None:
+        """After a crash, a last line whose checksum matches but which holds a tag the reader does not know was
+        written completely: opening raises QueueCorruptedError and leaves the file unchanged, instead of cutting the
+        committed record off as a torn tail.
+        """
+        # a crashed queue leaves 0..3 in the file; take the checksum of its last line:
+        path: str = self._make_path()
+        self._create_file_with_four_records(path, crash=True)
+        with open(path, "rb") as file:
+            last_line: bytes = file.read().splitlines()[-1]
+        previous: int = json.loads(last_line)["crc"]
+
+        # append a complete line, chained to it, that holds an unknown tag:
+        record_part: bytes = b'{"$time": "12:00"}'
+        line: bytes = b'{"crc": %d, "parent": %d, "record": %b}\n' % (
+            zlib.crc32(record_part, previous),
+            previous,
+            record_part,
+        )
+        with open(path, "ab") as file:
+            file.write(line)
+
+        # opening refuses the file and keeps the line:
+        size: int = os.path.getsize(path)
+        self._assert_opening_is_refused(path)
+        self.assertEqual(os.path.getsize(path), size)
+
+    def test_line_nested_too_deeply_is_a_corrupted_record(self) -> None:
+        """A line nested more deeply than the reader can follow is reported as a damaged record."""
+        # a million opening brackets, as only a damaged or hand-edited file holds them:
+        line: bytes = b'{"record": ' + b"[" * 1_000_000 + b"]" * 1_000_000 + b"}\n"
+        with self.assertRaises(QueueCorruptedError):
+            JsonLinesFormat[Any](checksum=False).decode(line)
+
+    def test_decimals_keep_all_digits_whatever_their_number(self) -> None:
+        """Nested Decimals with a zero and a negative exponent, a negative zero, and 40 digits come back with
+        exactly their sign, digits and exponent: neither encoding nor decoding rounds them to the 28 digits of the
+        default decimal context."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any]()
+        forty_digits: Decimal = Decimal("1234567890123456789012345678901234567.890")
+        entry: dict[str, Any] = {
+            "a": [Decimal("0E-7"), {"b": Decimal("-0.00")}],
+            "c": [[forty_digits]],
+            "e": Decimal("1E+100"),
+            "f": date(1, 1, 1),
+        }
+
+        # encode and decode the entry:
+        decoded: dict[str, Any] = record_format.decode(
+            record_format.encode(entry, 0).data
+        ).entry
+
+        # every Decimal has its exact sign, digits and exponent:
+        self.assertEqual(
+            [
+                decoded["a"][0].as_tuple(),
+                decoded["a"][1]["b"].as_tuple(),
+                decoded["c"][0][0].as_tuple(),
+            ],
+            [
+                Decimal("0E-7").as_tuple(),
+                Decimal("-0.00").as_tuple(),
+                forty_digits.as_tuple(),
+            ],
+        )
+        self.assertEqual(len(decoded["c"][0][0].as_tuple().digits), 40)
+
+    def test_bytes_written_do_not_depend_on_the_decimal_context_of_the_caller(
+        self,
+    ) -> None:
+        """A Decimal is written the same, with checksum, inside a decimal context with lowercase exponents as under
+        the default context, and is read back with all its digits there, even with a precision of 3.
+        """
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any]()
+        entry: list[Any] = [Decimal("1E-7"), Decimal("1234567.891")]
+
+        # write the entry under the default context:
+        default_record: Record[Any] = record_format.encode(entry, 0)
+        self.assertIn(b'"1E-7"', default_record.data)
+
+        # write it again in a context of lowercase exponents and 3 digits, and read it back there:
+        with localcontext() as context:
+            context.capitals = 0
+            context.prec = 3
+            record: Record[Any] = record_format.encode(entry, 0)
+            decoded: list[Any] = record_format.decode(record.data).entry
+
+        # the lines are identical, and both Decimals came back with all their digits:
+        self.assertEqual(record.data, default_record.data)
+        self.assertEqual(
+            [value.as_tuple() for value in decoded],
+            [value.as_tuple() for value in entry],
+        )
+
+    def test_tag_shaped_dictionaries_are_escaped_at_any_depth(self) -> None:
+        """A dictionary with a single key starting with $ gets one more $ in the file, also if its key starts with
+        $$ already and also inside a list; a dictionary with two such keys is no tag and is written as it is. All
+        come back unchanged."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any](checksum=False)
+        cases: list[tuple[Any, bytes]] = [
+            ({"$$x": 1}, b'{"record": {"$$$x": 1}}\n'),
+            ([1, {"$x": {"$y": 2}}], b'{"record": [1, {"$$x": {"$$y": 2}}]}\n'),
+            ({"$a": 1, "$b": 2}, b'{"record": {"$a": 1, "$b": 2}}\n'),
+        ]
+
+        entry: Any
+        line: bytes
+        for entry, line in cases:
+            with self.subTest(entry=entry):
+                # the line is written as expected:
+                record: Record[Any] = record_format.encode(entry, None)
+                self.assertEqual(record.data, line)
+
+                # reading it gives the entry back:
+                self.assertEqual(record_format.decode(line).entry, entry)
+
+    def test_str_enum_key_shaped_like_a_tag_is_escaped_and_comes_back_as_str(
+        self,
+    ) -> None:
+        """A dictionary whose single key is a StrEnum member starting with $ is escaped as a str key is, and its
+        key comes back as a plain str."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any](checksum=False)
+
+        # the key is written with one more $:
+        record: Record[Any] = record_format.encode({_DollarKey.PRICE: 1}, None)
+        self.assertEqual(record.data, b'{"record": {"$$price": 1}}\n')
+
+        # it comes back as the str "$price", not as the member:
+        self.assertEqual(record.entry, {"$price": 1})
+        self.assertEqual([type(key) for key in record.entry], [str])
+
+    def test_nested_subclasses_of_json_types_come_back_as_plain_values(
+        self,
+    ) -> None:
+        """An IntEnum and an OrderedDict inside a list are accepted and come back as a plain int and a plain
+        dictionary."""
+        record_format: JsonLinesFormat[Any] = JsonLinesFormat[Any](checksum=False)
+        entry: list[Any] = [_Priority.HIGH, OrderedDict(b=2, a=Decimal("1.5"))]
+
+        # both are written as plain JSON values, the Decimal inside the OrderedDict as a tag:
+        record: Record[Any] = record_format.encode(entry, None)
+        self.assertEqual(
+            record.data, b'{"record": [3, {"b": 2, "a": {"$decimal": "1.5"}}]}\n'
+        )
+
+        # they come back equal, but as an int and a dictionary:
+        self.assertEqual(record.entry, entry)
+        self.assertEqual([type(value) for value in record.entry], [int, dict])
 
     def test_complete_last_line_that_is_no_record_counts_as_torn_tail(self) -> None:
         """After a crash, a last line that ends with a newline but is no valid record is cut off like an

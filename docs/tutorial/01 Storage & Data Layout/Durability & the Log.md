@@ -170,6 +170,19 @@ initial state is loaded: an object of a class of its own, a tuple, a dictionary 
 numbers NaN and infinity. A value whose class extends one of the accepted types, e.g. a member of an integer
 enumeration or an `OrderedDict`, is accepted and logged as the plain value, so its class is lost in the log.
 
+Beyond JSON, the format accepts a finite `decimal.Decimal` and a `datetime.date`, the types of prices and dates in
+TPC-H. They must be of exactly these types: a `datetime`, or a Decimal that is NaN or infinite, is refused. The log
+writes them as small tagged objects that keep every digit, so `Decimal("17.00")` comes back as `17.00`, not as `17`:
+
+```json
+{"l_quantity": {"$decimal": "17.00"}, "l_shipdate": {"$date": "1996-03-13"}}
+```
+
+A dictionary of your own with a single key that starts with `$` could be taken for such a tag, so the log writes its
+key with one more `$` (`{"$x": 1}` becomes `{"$$x": 1}`) and removes it again when reading. If you change a line by
+hand, keep the tags and the extra `$` as they are; a tag that is not written exactly so is read as a damaged
+record.
+
 ## When the log cannot be written
 
 Two cases are told apart. They only arise when a record is written, i.e. in a store with a log, at the commit of a

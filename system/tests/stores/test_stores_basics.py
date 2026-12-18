@@ -31,6 +31,8 @@ import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, NamedTuple
 
 from system.interfaces.indexing.Index import IndexProperties, KeyValueStore
@@ -2398,10 +2400,13 @@ class CommitLogTest(AbstractUnitTest):
                                                                 update x to 5
                                                                 commit (6)
         """
-        # the JSON format of the log writes neither an object of a class of our own nor a tuple:
+        # the JSON format of the log writes neither an object of a class of our own nor a tuple, nor a Decimal
+        # that is NaN nor a datetime (it writes finite Decimals and dates only):
         refused_values: dict[str, object] = {
             "object of a class": self.Stuff(7, 7),
             "tuple": (7, 7),
+            "Decimal NaN": Decimal("NaN"),
+            "datetime": datetime(1996, 3, 13, 12, 30),
         }
         store_class: type[TransactionalKeyValueStore]
         case: str
@@ -4528,6 +4533,54 @@ class RecoveryTest(AbstractUnitTest):
 
                 # the recovered store holds x as T2 left it; y is deleted, and the writes of T3 are lost:
                 self.assertEqual(self._read_all(recovered), {"x": {"balance": 70}})
+
+    def test_row_with_decimal_and_date_comes_back_exactly(self) -> None:
+        """A committed row with a Decimal and a date is back after a crash with the same types and the same digits
+        and exponent of the Decimal (17.00, not 17).
+
+        T1
+        begin (1)
+        insert lineitem/1
+        commit (2)
+        crash
+        recovery
+        """
+        row: dict[str, Any] = {
+            "l_quantity": Decimal("17.00"),
+            "l_discount": Decimal("0.04"),
+            "l_shipdate": date(1996, 3, 13),
+        }
+        store_class: type[TransactionalKeyValueStore]
+        for store_class in RecoveryTest.STORE_CLASSES:
+            with self.subTest(store_class=store_class.__name__):
+                path: str = self._create_log_path()
+                log: DurableQueue[dict[str, Any]] = self._open_log(path)
+                store: TransactionalKeyValueStore = store_class(log=log)
+
+                # T1 commits the row:
+                T1: int = store.begin_transaction()
+                store.update_object("lineitem/1", row, T1)
+                store.commit_transaction(T1)
+                self._crash(log)
+
+                # the recovered store holds an equal row:
+                recovered: TransactionalKeyValueStore
+                recovered, _ = self._recover(store_class, path)
+                objects: dict[str, Any] = self._read_all(recovered)
+                self.assertEqual(objects, {"lineitem/1": row})
+
+                # every value has its exact type, and the Decimals keep their digits and exponents:
+                recovered_row: dict[str, Any] = objects["lineitem/1"]
+                self.assertEqual(
+                    {key: type(value) for key, value in recovered_row.items()},
+                    {"l_quantity": Decimal, "l_discount": Decimal, "l_shipdate": date},
+                )
+                self.assertEqual(
+                    recovered_row["l_quantity"].as_tuple(), Decimal("17.00").as_tuple()
+                )
+                self.assertEqual(
+                    recovered_row["l_discount"].as_tuple(), Decimal("0.04").as_tuple()
+                )
 
     def test_recovered_store_starts_without_transactions(self) -> None:
         """A recovered store is not stopped, and its transaction dictionary, its trace of committed transactions and

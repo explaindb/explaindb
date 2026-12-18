@@ -22,6 +22,8 @@
 """Durable queue backed by a named file, with the record format as a strategy; the file of the log."""
 
 import contextlib
+import datetime
+import decimal
 import errno
 import json
 import os
@@ -30,6 +32,7 @@ import sys
 import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, BinaryIO, Iterator, Self, cast
 
 from system.interfaces.queues import ReadWriteQueue
@@ -37,6 +40,13 @@ from system.interfaces.queues import ReadWriteQueue
 
 class QueueCorruptedError(Exception):
     """Raised when the file of a durable queue cannot be read as a sequence of valid records."""
+
+
+class UnreadableRecordError(QueueCorruptedError):
+    """Raised when a record was written completely (valid JSON, with a matching checksum if it has one) but holds a
+    value the reader refuses, e.g. a tag it does not know. Unlike other damage, such a record at the end of a file is
+    no torn tail.
+    """
 
 
 class QueueUnusableError(Exception):
@@ -117,15 +127,121 @@ class RecordFormat[ObjectType](ABC):
         @raise TornTailError: if the last record of the file is incomplete or invalid by itself; its offset is the
         end of the last valid record
         @raise QueueCorruptedError: if an invalid record is followed by further bytes, or if a valid record, also
-        the last one, does not name the checksum of the one before it
+        the last one, does not name the checksum of the one before it, or if a record that was written completely
+        holds a value that cannot be read (:class:`UnreadableRecordError`), also as the last one
         """
+
+
+# the tags of the values JSON has no type for, e.g. {"$decimal": "17.00"} and {"$date": "1996-03-13"}
+_DECIMAL_TAG: str = "$decimal"
+_DATE_TAG: str = "$date"
+
+
+class _TagError(ValueError):
+    """Raised by :func:`_from_json` for a tag it does not know or that is not written as :func:`_to_json` writes it."""
+
+
+# the decimal context in which Decimals are written and read: fixed, so that the bytes of a line do not depend on
+# the context of the caller (e.g. "1E-7", not "1e-7")
+_DECIMAL_CONTEXT: decimal.Context = decimal.Context(capitals=1)
+
+
+def _is_tag_shaped(value: dict[Any, Any]) -> bool:
+    """Whether a dictionary looks like a tag: exactly one key, a str or a str subclass starting with ``$``.
+
+    @param value: the dictionary
+    @return: True if it has the shape of a tag
+    """
+    if len(value) != 1:
+        return False
+    key: Any = next(iter(value))
+    return isinstance(key, str) and key.startswith("$")
+
+
+def _to_json(value: Any) -> Any:
+    """Writes the Decimals and dates in a value as tags, and escapes the dictionaries that look like a tag.
+
+    A Decimal becomes ``{"$decimal": "17.00"}`` and a date ``{"$date": "1996-03-13"}``. A dictionary of the shape of
+    a tag gets one more ``$`` in its key (``{"$x": 1}`` becomes ``{"$$x": 1}``), so that it is not read as a tag.
+    A tuple becomes a list, as ``json.dumps`` writes it. Everything else is left to ``json.dumps``, which refuses
+    what JSON cannot hold. Called inside the fixed decimal context :data:`_DECIMAL_CONTEXT`.
+
+    @param value: the value to write
+    @return: the value with tags in place of Decimals and dates
+    @raise ValueError: for a Decimal that is NaN or infinite
+    @raise RecursionError: for a value that contains itself or is nested too deeply
+    """
+    # most values are plain JSON values:
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    # exactly Decimal and date: a subclass such as datetime is left to json.dumps, which refuses it
+    if type(value) is Decimal:  # pylint: disable=unidiomatic-typecheck
+        if not value.is_finite():
+            raise ValueError(f"{value} is no finite decimal")
+        return {_DECIMAL_TAG: str(value)}
+    if type(value) is datetime.date:  # pylint: disable=unidiomatic-typecheck
+        return {_DATE_TAG: value.isoformat()}
+    # the containers json.dumps writes: dictionaries, lists and tuples (as lists) and their subclasses
+    if isinstance(value, dict):
+        written: dict[Any, Any] = {key: _to_json(item) for key, item in value.items()}
+        if _is_tag_shaped(written):
+            ((key, item),) = written.items()
+            written = {"$" + key: item}
+        return written
+    if isinstance(value, (list, tuple)):
+        return [_to_json(item) for item in value]
+    return value
+
+
+def _from_json(value: dict[Any, Any]) -> Any:
+    """Reads a tag back as a Decimal or a date and removes the escaping of a dictionary, see :func:`_to_json`.
+
+    Called by ``json.loads`` for every JSON object, innermost first, inside the fixed decimal context
+    :data:`_DECIMAL_CONTEXT`. A tag must be written exactly as :func:`_to_json` writes it.
+
+    @param value: a JSON object, read as a dictionary
+    @return: the Decimal or date of a tag, the dictionary without its escaping, or the dictionary unchanged
+    @raise _TagError: for an unknown tag or a tag whose value is not written as :func:`_to_json` writes it
+    """
+    if not _is_tag_shaped(value):
+        return value
+    ((key, item),) = value.items()
+    # an escaped dictionary: remove one $
+    if key.startswith("$$"):
+        return {key[1:]: item}
+    if key not in (_DECIMAL_TAG, _DATE_TAG):
+        raise _TagError(f"unknown tag {key}")
+    if not isinstance(item, str):
+        raise _TagError(f"the value of {key} is no str")
+
+    result: Decimal | datetime.date
+    if key == _DECIMAL_TAG:
+        try:
+            result = Decimal(item)
+        except decimal.InvalidOperation as error:
+            raise _TagError(f"{item!r} is no decimal") from error
+        # canonical and finite only, i.e. exactly what _to_json writes:
+        if not result.is_finite() or str(result) != item:
+            raise _TagError(f"{item!r} is not written as a finite decimal")
+        return result
+
+    try:
+        result = datetime.date.fromisoformat(item)
+    except ValueError as error:
+        raise _TagError(f"{item!r} is no date") from error
+    if result.isoformat() != item:
+        raise _TagError(f"{item!r} is not written as YYYY-MM-DD")
+    return result
 
 
 class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
     """Writes one JSON object per line, readable in a text editor: ``{"crc": 456, "parent": 123, "record": ...}``.
 
     An entry is a plain JSON value: None, a bool, an int, a float, a str, or a list or a dictionary with str keys
-    of such values.
+    of such values; besides, a finite ``Decimal`` and a ``date`` (both of exactly these types, so no ``datetime``).
+    A Decimal is written as ``{"$decimal": "17.00"}`` with all its digits, a date as ``{"$date": "1996-03-13"}``.
+    A dictionary with a single key that starts with ``$`` gets one more ``$`` in the file (``{"$$x": 1}`` for
+    ``{"$x": 1}``), so that it is not taken for such a tag; reading removes it again.
 
     ``"parent"`` is the checksum of the line before, 0 in the first line. ``"crc"`` is the CRC32 of exactly the bytes
     of the record part as written, continued from ``"parent"``. It therefore depends on all lines before: a line that
@@ -134,7 +250,9 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
 
     When reading, a checksum found in a line is verified and a line without one is accepted, so a file can be read
     whatever the setting it was written with. To change a line by hand, remove its ``"crc"`` and ``"parent"`` fields.
-    Such a line interrupts the chain: the line after it is not checked against it.
+    Such a line interrupts the chain: the line after it is not checked against it. A changed line must keep the tags
+    and the extra ``$`` as they are written: a damaged tag is read as a damaged record, and a missing ``$`` turns an
+    escaped dictionary into a tag or into another dictionary.
     """
 
     # a line with checksum: the three groups are the checksum, the one of the line before and the bytes of the
@@ -171,12 +289,14 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
         reads it back as a list) or a dictionary with int keys (JSON reads them back as str). A change of type
         deeper inside an entry that still compares equal is not noticed.
         """
-        # write the record part first, as the checksum is computed over its bytes:
+        # write the record part first, as the checksum is computed over its bytes; Decimals and dates become tags
+        # (a RecursionError comes from an entry that contains itself or is nested too deeply):
         try:
-            record_part: bytes = json.dumps(
-                entry, allow_nan=False, ensure_ascii=False
-            ).encode("utf-8")
-        except (TypeError, ValueError) as error:
+            with decimal.localcontext(_DECIMAL_CONTEXT):
+                record_part: bytes = json.dumps(
+                    _to_json(entry), allow_nan=False, ensure_ascii=False
+                ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as error:
             raise ValueError(f"entry cannot be written as JSON: {error}") from error
 
         line: bytes
@@ -191,18 +311,59 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
         else:
             line = b'{"record": %b}\n' % record_part
 
-        # refuse an entry that would be read back as something else:
-        record: Record[ObjectType] = self.decode(line)
+        # refuse an entry that would be read back as something else, or not at all:
+        try:
+            record: Record[ObjectType] = self.decode(line)
+        except QueueCorruptedError as error:
+            raise ValueError(f"entry cannot be read back: {error}") from error
         if type(record.entry) is not type(entry) or record.entry != entry:
             raise ValueError("entry does not come back unchanged from JSON")
 
         return record
 
+    def _is_complete(self, data: bytes) -> bool:
+        """Whether a line was written completely: it is valid JSON, and its checksum, if it has one, matches.
+
+        @param data: the bytes of the line
+        @return: True if the line is complete
+        """
+        try:
+            line: Any = json.loads(data, parse_constant=self._refuse_constant)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(line, dict) or "crc" not in line:
+            return True
+        match: re.Match[bytes] | None = self._LINE_WITH_CHECKSUM.fullmatch(data)
+        if match is None:
+            return False
+        checksum, previous = int(match.group(1)), int(match.group(2))
+        return (
+            previous <= self._MAX_CHECKSUM
+            and zlib.crc32(match.group(3), previous) == checksum
+        )
+
     def decode(self, data: bytes) -> Record[ObjectType]:
-        """See :meth:`RecordFormat.decode`."""
+        """See :meth:`RecordFormat.decode`.
+
+        @raise UnreadableRecordError: if the line was written completely (valid JSON, with a matching checksum if
+        it has one) but holds a tag that cannot be read
+        """
         try:
             # NaN and infinity are no JSON; refuse them as encode does (json.loads would accept them):
-            line: Any = json.loads(data, parse_constant=self._refuse_constant)
+            try:
+                with decimal.localcontext(_DECIMAL_CONTEXT):
+                    line: Any = json.loads(
+                        data,
+                        parse_constant=self._refuse_constant,
+                        object_hook=_from_json,
+                    )
+            except _TagError as error:
+                # a line written completely must not be cut as a torn tail:
+                if self._is_complete(data):
+                    raise UnreadableRecordError(
+                        f"complete record with a value that cannot be read: {error}"
+                    ) from error
+                raise
             # nothing but a record, with both checksums or none: a damaged name must not switch the check off
             if not isinstance(line, dict) or line.keys() not in (
                 {"record"},
@@ -229,8 +390,9 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
             return Record[ObjectType](
                 cast(ObjectType, line["record"]), data, checksum, previous
             )
-        except ValueError as error:
-            # json.loads raises a subclass of ValueError, also for bytes that are not UTF-8
+        except (ValueError, RecursionError) as error:
+            # json.loads raises a subclass of ValueError, also for bytes that are not UTF-8, and a RecursionError
+            # for a line nested too deeply
             raise QueueCorruptedError(f"invalid record: {error}") from error
 
     def read(
@@ -254,6 +416,9 @@ class JsonLinesFormat[ObjectType](RecordFormat[ObjectType]):
 
             try:
                 record: Record[ObjectType] = self.decode(line)
+            except UnreadableRecordError:
+                # written completely, so no torn tail even as the last line:
+                raise
             except QueueCorruptedError:
                 # an invalid line at the very end is a torn tail, one followed by further bytes is corruption:
                 if len(file.read(1)) == 0:
