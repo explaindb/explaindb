@@ -46,6 +46,7 @@ from system.playground.schedules import (
     StoredObject,
     TransactionRecord,
     first_difference,
+    format_outcome,
     format_read_result,
     run_schedule,
     serial_order,
@@ -410,14 +411,14 @@ def order_line(
     names: str = order_names(order)
     if difference is None:
         return f"Order {names}: same read results and final state."
-    if difference.read is None:
+    if difference.operation is None:
         return (
-            f"Order {names}: the final state would be {format_read_result(difference.serial)}, "
-            f"but is {format_read_result(difference.observed)}."
+            f"Order {names}: the final state would be {format_outcome(difference.serial)}, "
+            f"but is {format_outcome(difference.observed)}."
         )
     return (
-        f"Order {names}: {difference.transaction}'s {difference.read} would return "
-        f"{format_read_result(difference.serial)}, but returned {format_read_result(difference.observed)}."
+        f"Order {names}: {difference.transaction}'s {difference.operation} would return "
+        f"{format_outcome(difference.serial)}, but returned {format_outcome(difference.observed)}."
     )
 
 
@@ -476,9 +477,9 @@ def serializability_verdict(
     marked_position: int | None = difference.position
     marked_explanation: str | None = (
         None
-        if difference.read is None
+        if difference.operation is None
         else f"in the order {order_names(committed)} this read would return "
-        f"{format_read_result(difference.serial)}"
+        f"{format_outcome(difference.serial)}"
     )
     # the lines of the orders that differ, starting with the order of the serialization points:
     lines: list[str] = [order_line(committed, difference)]

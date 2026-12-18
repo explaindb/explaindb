@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from collections.abc import Callable, Iterator
@@ -29,7 +30,12 @@ from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from system.query_processing.predicates import WHERE_Clause
-from system.stores.MVCC import TransactionAbortedException, TransactionalKeyValueStore
+from system.stores import keys
+from system.stores.MVCC import (
+    DuplicateKeyError,
+    TransactionAbortedException,
+    TransactionalKeyValueStore,
+)
 from system.stores.VersionedKeyValueStore import VersionedKeyValueStore
 
 
@@ -45,28 +51,92 @@ class Row:
         return f"(a={self.a}, b={self.b})"
 
 
+@functools.lru_cache(maxsize=1024)
+def display_id(object_id: str) -> str:
+    """Shows an object id briefly: ``t.x`` for the id ``s/t/x/`` of keys.object_id, any other id as it is.
+
+    The few ids of a schedule space are shown millions of times, so the result is cached.
+    """
+    try:
+        _, table, key = keys.split_object_id(object_id)
+    except ValueError:
+        return object_id
+    return ".".join((table, *key))
+
+
+def display_prefix(prefix: str) -> str:
+    """Shows the prefix of a read briefly: ``t`` for the table prefix ``s/t/``, ``""`` for all objects."""
+    return prefix.removesuffix("/").rsplit("/", 1)[-1]
+
+
+# the kinds of data operations: a read with a where clause, a read of one object, an insert that fails for a key the
+# transaction sees, an update (which inserts a missing key) and a delete:
+DataOperationKind = Literal["read", "read_object", "insert", "update", "delete"]
+
+
+def _article(word: str) -> str:
+    """Returns the indefinite article for word: ``an`` before a vowel, else ``a``."""
+    return "an" if word[0] in "aeiou" else "a"
+
+
+# the fields each kind of data operation uses besides its kind:
+_FIELDS: dict[str, frozenset[str]] = {
+    "read": frozenset({"a_equals", "prefix"}),
+    "read_object": frozenset({"key"}),
+    "insert": frozenset({"key", "row"}),
+    "update": frozenset({"key", "row"}),
+    "delete": frozenset({"key"}),
+}
+
+
 @dataclass(frozen=True)
 class DataOperation:
     """One data operation of a transaction.
 
-    A read returns the objects with ``a == a_equals``, or all objects if ``a_equals`` is None. An update stores
-    ``row`` under ``key``, inserting ``key`` if it does not exist. A delete removes ``key``.
+    A read returns the objects whose id starts with ``prefix`` and that have ``a == a_equals`` (all of them if
+    ``a_equals`` is None). A read_object returns the object ``key`` or tells that it is absent. An insert stores
+    ``row`` under ``key`` unless the transaction sees ``key`` already (then it is refused as a duplicate and the
+    transaction goes on). An update stores ``row`` under ``key``, inserting ``key`` if it does not exist. A delete
+    removes ``key``.
     """
 
-    kind: Literal["read", "update", "delete"]
+    kind: DataOperationKind
     key: str | None = None
     row: Row | None = None
     a_equals: int | None = None
+    prefix: str = ""
+
+    def __post_init__(self) -> None:
+        """Refuses an unknown kind and a field set that does not belong to the kind; requires key and row where
+        the kind uses them.
+        """
+        if self.kind not in _FIELDS:
+            raise ValueError(f"unknown operation kind {self.kind}")
+        fields: frozenset[str] = _FIELDS[self.kind]
+        given: dict[str, bool] = {
+            "key": self.key is not None,
+            "row": self.row is not None,
+            "a_equals": self.a_equals is not None,
+            "prefix": self.prefix != "",
+        }
+        for name, is_given in given.items():
+            # a read may leave out its where clause and its prefix; the other kinds need every field they use:
+            if is_given and name not in fields:
+                raise ValueError(f"{_article(self.kind)} {self.kind} has no {name}")
+            if not is_given and name in fields and self.kind != "read":
+                raise ValueError(f"{_article(self.kind)} {self.kind} needs a {name}")
 
     def __str__(self) -> str:
         """Shows the operation as in the schedule tables, e.g. ``update x ← (a=1, b=0)``."""
         if self.kind == "read":
-            return "read all" if self.a_equals is None else f"read a=={self.a_equals}"
-        if self.kind == "update":
-            return f"update {self.key} ← {self.row}"
-        if self.kind == "delete":
-            return f"delete {self.key}"
-        raise ValueError(f"unknown operation kind {self.kind}")
+            where: str = "all" if self.a_equals is None else f"a=={self.a_equals}"
+            table: str = display_prefix(self.prefix)
+            return f"read {where}" if table == "" else f"read {table} {where}"
+        # the kinds other than read name their key:
+        assert self.key is not None
+        if self.kind in ("insert", "update"):
+            return f"{self.kind} {display_id(self.key)} ← {self.row}"
+        return f"{self.kind} {display_id(self.key)}"
 
 
 # how a transaction ends: it commits, or it aborts on its own (the store may also abort it earlier):
@@ -104,15 +174,73 @@ class StoredObject:
 ReadResult = tuple[StoredObject, ...]
 
 
+@dataclass(frozen=True)
+class Absent:
+    """The outcome of a read_object that found no object."""
+
+    def __str__(self) -> str:
+        """Shows the outcome as ``absent``."""
+        return "absent"
+
+
+# the outcome of a read_object: the row the transaction sees, or Absent:
+ObjectResult = Row | Absent
+
+# the outcome of an insert: the key was absent and the row is inserted, or the transaction saw the key already:
+InsertResult = Literal["inserted", "duplicate"]
+
+# the outcome of an update or a delete: it always writes (the store aborts the transaction otherwise):
+WriteResult = Literal["written"]
+
+# what a data operation observed, one kind of outcome per kind of data operation:
+Outcome = ReadResult | ObjectResult | InsertResult | WriteResult
+
+
+def outcome_fits(kind: DataOperationKind, outcome: Outcome) -> bool:
+    """True if outcome is an outcome of a data operation of the given kind."""
+    if kind == "read":
+        return isinstance(outcome, tuple)
+    if kind == "read_object":
+        return isinstance(outcome, (Row, Absent))
+    if kind == "insert":
+        return outcome in ("inserted", "duplicate")
+    return outcome == "written"
+
+
+def format_outcome(outcome: Outcome) -> str:
+    """Shows an outcome, e.g. ``{x: (a=1, b=0)}`` for a read, ``absent`` for a read_object, ``duplicate``."""
+    if isinstance(outcome, tuple):
+        return format_read_result(outcome)
+    return str(outcome)
+
+
 @dataclass(slots=True)
 class ExecutedDataOperation:
-    """A data operation a transaction executed, with the result it observed if it is a read."""
+    """A data operation a transaction executed, with the outcome it observed."""
 
     data_operation: DataOperation
-    # None unless data_operation is a read:
-    result: ReadResult | None = None
+    # the outcome of the data operation; an update or a delete always writes:
+    outcome: Outcome = "written"
     # the operation's position in the schedule, from 0; None for one not run from a schedule (e.g. made in a test):
     position: int | None = None
+
+    def __post_init__(self) -> None:
+        """Refuses an outcome that does not belong to the kind of the data operation."""
+        if not outcome_fits(self.data_operation.kind, self.outcome):
+            raise ValueError(
+                f"{self.data_operation} cannot have the outcome {self.outcome!r}"
+            )
+
+    @property
+    def wrote(self) -> bool:
+        """True if the data operation wrote to the store: an update, a delete or an insert that was not refused.
+
+        A write need not change the state: an update may store the same row, a delete may find no object.
+        """
+        kind: DataOperationKind = self.data_operation.kind
+        return kind in ("update", "delete") or (
+            kind == "insert" and self.outcome == "inserted"
+        )
 
 
 @dataclass(slots=True)
@@ -298,7 +426,7 @@ class TransactionRecord:  # pylint: disable=too-many-instance-attributes
     name: str
     # the transaction id assigned by the store at begin:
     TA_id: int | None = None
-    # the executed data operations in the transaction's order, each with the observed result for reads:
+    # the executed data operations in the transaction's order, each with its observed outcome:
     data_operations: list[ExecutedDataOperation] = field(default_factory=list)
     # True if the transaction committed:
     committed: bool = False
@@ -315,10 +443,11 @@ class TransactionRecord:  # pylint: disable=too-many-instance-attributes
 
     @property
     def wrote(self) -> bool:
-        """True if the transaction executed an update or delete."""
-        return any(
-            executed.data_operation.kind != "read" for executed in self.data_operations
-        )
+        """True if the transaction wrote to the store: an update, a delete or an insert that was not refused.
+
+        A transaction whose only writes were refused inserts wrote nothing; the store does not validate it.
+        """
+        return any(executed.wrote for executed in self.data_operations)
 
     @property
     def serialization_point(self) -> int:
@@ -351,19 +480,28 @@ class ScheduleRun:
 def format_read_result(result: ReadResult) -> str:
     """Shows a read result as keys and values, e.g. ``{x: (a=1, b=0)}``."""
     return (
-        "{" + ", ".join(f"{stored.object_id}: {stored.row}" for stored in result) + "}"
+        "{"
+        + ", ".join(
+            f"{display_id(stored.object_id)}: {stored.row}" for stored in result
+        )
+        + "}"
     )
 
 
-def evaluate_read(state: dict[str, Row], a_equals: int | None) -> ReadResult:
-    """Returns what a read with ``a == a_equals`` (or of all objects if a_equals is None) returns on state."""
+def evaluate_read(
+    state: dict[str, Row], a_equals: int | None, prefix: str = ""
+) -> ReadResult:
+    """Returns what a read with ``a == a_equals`` (or of all objects if a_equals is None) of the ids starting with
+    prefix returns on state.
+    """
     # the matching objects, sorted by object_id like the observed read results, so that both can be compared:
     return tuple(
         sorted(
             (
                 StoredObject(object_id, row)
                 for object_id, row in state.items()
-                if a_equals is None or row.a == a_equals
+                if object_id.startswith(prefix)
+                and (a_equals is None or row.a == a_equals)
             ),
             key=lambda stored: stored.object_id,
         )
@@ -429,8 +567,9 @@ def execute_operation(
         record.commit_timestamp = commit_timestamp
         record.committed = True
         return f"commit (ts {record.commit_timestamp})"
+    outcome: Outcome = "written"
     if operation.kind == "read":
-        # a read with a == a_equals, or of all objects:
+        # a read with a == a_equals, or of all objects, of the ids that start with the prefix:
         where: WHERE_Clause | None = (
             None
             if operation.a_equals is None
@@ -438,35 +577,49 @@ def execute_operation(
         )
         # the store returns (object_id, object)-pairs in its own order (a schedule stores only Rows); sorted, they can
         # be compared with the result of the same read in the serial replay:
-        result: ReadResult = tuple(
+        outcome = tuple(
             sorted(
                 (
                     StoredObject(object_id, cast(Row, row))
-                    for object_id, row in store.read_objects(record.TA_id, where)
+                    for object_id, row in store.read_objects(
+                        record.TA_id, where, prefix=operation.prefix
+                    )
                 ),
                 key=lambda stored: stored.object_id,
             )
         )
-        # record what the transaction saw, the oracle checks it later:
-        record.data_operations.append(
-            ExecutedDataOperation(operation, result, position)
+    elif operation.kind == "read_object":
+        # the row the transaction sees, or Absent (a schedule stores only Rows):
+        assert operation.key is not None
+        seen: Row | None = cast(
+            Row | None, store.read_object(record.TA_id, operation.key)
         )
-        return f"{operation} → {format_read_result(result)}"
+        outcome = Absent() if seen is None else seen
+    elif operation.kind == "insert":
+        # a key the transaction sees already is refused; the transaction goes on:
+        assert operation.key is not None and operation.row is not None
+        try:
+            store.insert_object(operation.key, operation.row, record.TA_id)
+            outcome = "inserted"
+        except DuplicateKeyError:
+            outcome = "duplicate"
     # a write creates a work-in-progress version, visible to other transactions only after the commit (an update
     # always names its key and row, a delete its key):
-    if operation.kind == "update":
-        assert (
-            operation.key is not None and operation.row is not None
-        ), f"{operation} needs a key and a row"
+    elif operation.kind == "update":
+        assert operation.key is not None and operation.row is not None
         store.update_object(operation.key, operation.row, record.TA_id)
     elif operation.kind == "delete":
-        assert operation.key is not None, f"{operation} needs a key"
+        assert operation.key is not None
         store.delete_object(operation.key, record.TA_id)
     else:
-        raise ValueError(f"unknown operation {operation}")
-    # record the write, the oracle applies it in the serial replay:
-    record.data_operations.append(ExecutedDataOperation(operation, position=position))
-    return str(operation)
+        raise ValueError(f"unknown operation kind {operation.kind}")
+    # record what the transaction saw and did, the oracle checks and replays it later:
+    record.data_operations.append(ExecutedDataOperation(operation, outcome, position))
+    return (
+        str(operation)
+        if outcome == "written"
+        else f"{operation} → {format_outcome(outcome)}"
+    )
 
 
 def run_schedule(
@@ -517,7 +670,15 @@ def run_schedule(
                     execute_operation(store, record, operation, position),
                 )
             )
-        except TransactionAbortedException:
+        except TransactionAbortedException as error:
+            # an abort caused by another error (e.g. a where clause that failed in the validation) is a bug: every
+            # row of a schedule is valid, so the store must not fail on it:
+            if error.__cause__ is not None:
+                description: str = (
+                    f"{operation}: aborted because of {type(error.__cause__).__name__}: {error.__cause__}"
+                )
+                log.append(LogLine(transaction_index, description))
+                return ScheduleRun(records, {}, log, error=description)
             # the store aborted the transaction, in a data operation or in its validation phase; this is
             # allowed, the oracle only checks committed transactions:
             record.aborted = True
@@ -525,7 +686,7 @@ def run_schedule(
         except Exception as error:  # pylint: disable=broad-exception-caught
             # any other exception is a bug of the store, it is reported with the schedule table; the state of the
             # store is undefined now, so the run stops here:
-            description: str = f"{operation}: raised {type(error).__name__}: {error}"
+            description = f"{operation}: raised {type(error).__name__}: {error}"
             log.append(LogLine(transaction_index, description))
             return ScheduleRun(records, {}, log, error=description)
 
@@ -543,32 +704,59 @@ def serial_order(records: list[TransactionRecord]) -> list[TransactionRecord]:
 
 @dataclass(frozen=True)
 class Difference:
-    """The first difference between a concurrent run and a serial replay: a read that returned something else, or,
-    if all reads match, the final state.
+    """The first difference between a concurrent run and a serial replay: a data operation that observed something
+    else, or, if all of them match, the final state.
     """
 
-    # the transaction and the read that differ, None if only the final state differs:
+    # the transaction and the data operation that differ, None if only the final state differs:
     transaction: str | None
-    read: DataOperation | None
-    # the read's position in the schedule, None if only the final state differs or the read was not run from one:
+    operation: DataOperation | None
+    # the operation's position in the schedule, None if only the final state differs or it was not run from one:
     position: int | None
-    # what the concurrent run gave (the read's result or the final state), and what the serial replay gives:
-    observed: ReadResult
-    serial: ReadResult
+    # what the concurrent run gave (the operation's outcome or the final state), and what the serial replay gives:
+    observed: Outcome
+    serial: Outcome
 
     def description(self) -> str:
         """Returns the difference as a sentence, e.g. ``T2: read a==1 returned {x: (a=1, b=0)}, in the serial order
         it returns {}``.
         """
-        if self.read is None:
+        if self.operation is None:
             return (
-                f"final state is {format_read_result(self.observed)}, "
-                f"in the serial order it is {format_read_result(self.serial)}"
+                f"final state is {format_outcome(self.observed)}, "
+                f"in the serial order it is {format_outcome(self.serial)}"
             )
         return (
-            f"{self.transaction}: {self.read} returned {format_read_result(self.observed)}, "
-            f"in the serial order it returns {format_read_result(self.serial)}"
+            f"{self.transaction}: {self.operation} returned {format_outcome(self.observed)}, "
+            f"in the serial order it returns {format_outcome(self.serial)}"
         )
+
+
+def replay(state: dict[str, Row], data_operation: DataOperation) -> Outcome:
+    """Runs data_operation on the state of the serial replay, changes the state, and returns the outcome."""
+    if data_operation.kind == "read":
+        # in a serial execution, the read sees exactly the current state, including the transaction's own writes:
+        return evaluate_read(state, data_operation.a_equals, data_operation.prefix)
+    # the kinds other than read name their key; insert and update also their row:
+    assert data_operation.key is not None
+    if data_operation.kind == "read_object":
+        return state.get(data_operation.key, Absent())
+    if data_operation.kind == "delete":
+        # deleting an object that does not exist (any more) changes nothing:
+        state.pop(data_operation.key, None)
+        return "written"
+    assert data_operation.row is not None
+    if data_operation.kind == "insert":
+        # an insert succeeds exactly if the key is absent; only then it changes the state:
+        if data_operation.key in state:
+            return "duplicate"
+        state[data_operation.key] = data_operation.row
+        return "inserted"
+    if data_operation.kind != "update":
+        raise ValueError(f"unknown operation kind {data_operation.kind}")
+    # an update inserts the object if it does not exist:
+    state[data_operation.key] = data_operation.row
+    return "written"
 
 
 def first_difference(
@@ -580,15 +768,15 @@ def first_difference(
     """Replays the committed transactions serially and returns the first difference from the concurrent run, or None.
 
     The transactions are replayed one after another in the order of their serialization points, or in the given
-    order. Every read in the replay must return what it returned in the concurrent run, and the final state must be
-    the same.
+    order. Every data operation in the replay must observe what it observed in the concurrent run (a read its rows, a
+    read_object its row or absent, an insert inserted or duplicate), and the final state must be the same.
 
     @param initial_state: the objects before the first operation
     @param records: what each transaction did in the concurrent run
     @param final_state: the committed objects after the concurrent run
     @param order: the committed transactions in the order to replay them; None for the serialization points
-    @return: the first read that returns something else in the replay, or the final state if only it differs; None
-        if the run behaved like this serial order
+    @return: the first data operation that observes something else in the replay, or the final state if only it
+        differs; None if the run behaved like this serial order
     """
     # the state of the serial replay, a plain dictionary from object id to object:
     state: dict[str, Row] = dict(initial_state)
@@ -596,36 +784,20 @@ def first_difference(
     for record in serial_order(records) if order is None else order:
         # ... each with its data operations in the order it ran them:
         for executed in record.data_operations:
-            data_operation: DataOperation = executed.data_operation
-            if data_operation.kind == "read":
-                # in a serial execution, the read sees exactly the current state, including the transaction's
-                # own earlier writes:
-                expected: ReadResult = evaluate_read(state, data_operation.a_equals)
-                # a read always records its result:
-                assert executed.result is not None
-                if executed.result != expected:
-                    return Difference(
-                        transaction=record.name,
-                        read=data_operation,
-                        position=executed.position,
-                        observed=executed.result,
-                        serial=expected,
-                    )
-            elif data_operation.kind == "update":
-                # an update inserts the object if it does not exist; it always names its key and row:
-                assert data_operation.key is not None and data_operation.row is not None
-                state[data_operation.key] = data_operation.row
-            elif data_operation.kind == "delete":
-                # deleting an object that does not exist (any more) changes nothing; a delete always names its key:
-                assert data_operation.key is not None
-                state.pop(data_operation.key, None)
-            else:
-                raise ValueError(f"unknown data operation {data_operation}")
-    # all reads matched; the store must end in the state of the serial replay as well:
+            expected: Outcome = replay(state, executed.data_operation)
+            if executed.outcome != expected:
+                return Difference(
+                    transaction=record.name,
+                    operation=executed.data_operation,
+                    position=executed.position,
+                    observed=executed.outcome,
+                    serial=expected,
+                )
+    # all outcomes matched; the store must end in the state of the serial replay as well:
     if state != final_state:
         return Difference(
             transaction=None,
-            read=None,
+            operation=None,
             position=None,
             observed=evaluate_read(final_state, None),
             serial=evaluate_read(state, None),
@@ -688,6 +860,13 @@ class ScheduleCheck:
     two_commits_during_writer: int = 0
     # the number of schedules in which the store aborted a transaction in its validation phase:
     validation_aborts: int = 0
+    # the number of schedules in which an insert was refused as a duplicate, and those in which a transaction that
+    # wrote, and so was validated, committed after one of its inserts was refused:
+    duplicate_inserts: int = 0
+    commits_after_duplicate_insert: int = 0
+    # the number of schedules in which a writer that read one table committed although another transaction committed,
+    # while it ran, a row of another table that its read would select (see :func:`writer_beside_other_table_write`):
+    writers_beside_other_table_write: int = 0
     # the description of the first violation, including the schedule table; None if there is none:
     violation: str | None = None
 
@@ -754,6 +933,72 @@ def two_commits_during_writer(records: list[TransactionRecord]) -> bool:
     return False
 
 
+def writer_beside_other_table_write(records: list[TransactionRecord]) -> bool:
+    """True if a committed writer read a table while another writer committed a row of another table that the read
+    would select if it ignored its prefix.
+
+    The validation must not abort such a writer: the row lies outside the table it read.
+    """
+    for record in records:
+        if not (record.committed and record.wrote):
+            continue
+        # it committed, so it ran operations and has its first and last position set:
+        assert record.first_position is not None and record.last_position is not None
+        for executed in record.data_operations:
+            read: DataOperation = executed.data_operation
+            if read.kind != "read" or read.prefix == "":
+                continue
+            for other in records:
+                # another writer that committed while record ran (a committed transaction has its last position set):
+                if not (
+                    other is not record
+                    and other.committed
+                    and other.last_position is not None
+                    and record.first_position
+                    < other.last_position
+                    < record.last_position
+                ):
+                    continue
+                # ... and committed a row outside the read's table that the read's where clause selects:
+                for key, row in committed_rows(other).items():
+                    if (
+                        row is not None
+                        and not key.startswith(read.prefix)
+                        and (read.a_equals is None or row.a == read.a_equals)
+                    ):
+                        return True
+    return False
+
+
+def committed_rows(record: TransactionRecord) -> dict[str, Row | None]:
+    """Returns the row each key has after the transaction's writes, None for a deleted key.
+
+    A later write of the same key replaces an earlier one; a refused insert writes nothing.
+    """
+    rows: dict[str, Row | None] = {}
+    for executed in record.data_operations:
+        if executed.wrote:
+            # a write names its key:
+            assert executed.data_operation.key is not None
+            rows[executed.data_operation.key] = executed.data_operation.row
+    return rows
+
+
+def refused_inserts(record: TransactionRecord) -> bool:
+    """True if one of the transaction's inserts was refused as a duplicate."""
+    return any(executed.outcome == "duplicate" for executed in record.data_operations)
+
+
+def wrote_after_refused_insert(record: TransactionRecord) -> bool:
+    """True if the transaction wrote after one of its inserts was refused as a duplicate."""
+    refused: bool = False
+    for executed in record.data_operations:
+        if refused and executed.wrote:
+            return True
+        refused = refused or executed.outcome == "duplicate"
+    return False
+
+
 def check_all_schedules(
     store_factory: Callable[[], TransactionalKeyValueStore], space: ScheduleSpace
 ) -> ScheduleCheck:
@@ -804,5 +1049,16 @@ def check_all_schedules(
         # a validation had to take two commits into account:
         if two_commits_during_writer(run.records):
             check.two_commits_during_writer += 1
+        # an insert was refused, and a transaction went on, wrote and committed after that:
+        if any(refused_inserts(record) for record in run.records):
+            check.duplicate_inserts += 1
+        if any(
+            record.committed and wrote_after_refused_insert(record)
+            for record in run.records
+        ):
+            check.commits_after_duplicate_insert += 1
+        # a writer that read one table was not aborted for a write to another table:
+        if writer_beside_other_table_write(run.records):
+            check.writers_beside_other_table_write += 1
     # every schedule passed:
     return check

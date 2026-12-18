@@ -602,7 +602,13 @@ cannot tell whether the PNG still matches its SVG.
 `system/tests/stores/test_mvcc_serializability.py` runs every schedule of a *schedule space*: a set of
 schedules given by the initial state, the data operations, how many of them each transaction runs,
 and how the transactions end. The regular test job runs every schedule of two short transactions
-(one or two data operations each).
+(one or two data operations each, at most three in all for the object operations), in three
+spaces: reads and writes of plain ids, reads of one table (an id prefix) beside writes into another
+table, and `read_object` and `insert_object` on present and absent ids. Each operation has an
+outcome that the serial replay must reproduce: the rows of a read, a row or "absent" for
+`read_object`, "inserted" or "duplicate" for an insert.
+Broken store variants in the test check that it finds phantoms, lost inserts and false conflicts
+across tables.
 
 The larger spaces (three transactions, voluntary aborts, longer transactions) take about half an
 hour locally (about two hours on CI). They run in the job `serializability_nightly` of the nightly

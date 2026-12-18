@@ -386,7 +386,7 @@ class VerdictTest(unittest.TestCase):
         # with x = (a=1, b=1):
         difference: Difference = Difference(
             transaction=None,
-            read=None,
+            operation=None,
             position=None,
             observed=(StoredObject("x", Row(1, 2)),),
             serial=(StoredObject("x", Row(1, 1)),),
