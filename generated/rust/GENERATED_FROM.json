@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:cbdf67dd808f0bff",
+      "sha256": "sha256:03dc2515275bc04a",
       "sources": [],
       "path": "README.md"
     },
@@ -35,7 +35,7 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:993aef02ca2d8b70",
+      "sha256": "sha256:9744b04d4bdde665",
       "sources": [
         {
           "sha256": "sha256:2badddba761e1ebf",
@@ -48,6 +48,10 @@
         {
           "sha256": "sha256:d12e774cc1cc7033",
           "path": "system/indexes/indexes.py"
+        },
+        {
+          "sha256": "sha256:de5ca0ebf6ad53cd",
+          "path": "system/stores/keys.py"
         }
       ],
       "path": "src/error.rs"
@@ -72,7 +76,7 @@
       "path": "src/indexes/indexes.rs"
     },
     {
-      "sha256": "sha256:fc2cddc1155fab4a",
+      "sha256": "sha256:97b322e50553f984",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -92,9 +96,19 @@
       "path": "src/query_processing/predicates.rs"
     },
     {
-      "sha256": "sha256:42b82c88618dc436",
+      "sha256": "sha256:a2a107f914613a7c",
       "sources": [],
       "path": "src/stores.rs"
+    },
+    {
+      "sha256": "sha256:71029d92709f0484",
+      "sources": [
+        {
+          "sha256": "sha256:de5ca0ebf6ad53cd",
+          "path": "system/stores/keys.py"
+        }
+      ],
+      "path": "src/stores/keys.rs"
     },
     {
       "sha256": "sha256:fb8c40b73bc8aadd",
@@ -177,7 +191,7 @@
       "path": "tests/query_processing/test_query_processing.rs"
     },
     {
-      "sha256": "sha256:9a248aa3f72ef09b",
+      "sha256": "sha256:9faafed06f7f4edd",
       "sources": [],
       "path": "tests/stores/main.rs"
     },
@@ -194,6 +208,16 @@
         }
       ],
       "path": "tests/stores/mvcc.rs"
+    },
+    {
+      "sha256": "sha256:cff8be82196e00e5",
+      "sources": [
+        {
+          "sha256": "sha256:eab05212beb906a4",
+          "path": "system/tests/stores/test_keys.py"
+        }
+      ],
+      "path": "tests/stores/test_keys.rs"
     },
     {
       "sha256": "sha256:0752285ab0783542",
@@ -216,15 +240,11 @@
       "path": "tests/stores/test_stores_basics.rs"
     },
     {
-      "sha256": "sha256:92dcb5ec81798ad3",
+      "sha256": "sha256:b9887c6fec1e9d2e",
       "sources": [
         {
           "sha256": "sha256:3783e632d9607bd0",
           "path": "system/tests/stores/test_table_reads.py"
-        },
-        {
-          "sha256": "sha256:de5ca0ebf6ad53cd",
-          "path": "system/stores/keys.py"
         }
       ],
       "path": "tests/stores/test_table_reads.rs"

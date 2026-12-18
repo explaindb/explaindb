@@ -26,6 +26,7 @@
 mod common;
 
 mod mvcc;
+mod test_keys;
 mod test_store_anomalies;
 mod test_stores_basics;
 mod test_table_reads;

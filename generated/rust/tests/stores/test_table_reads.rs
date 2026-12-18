@@ -1,4 +1,4 @@
-// Code generated from system/tests/stores/test_table_reads.py, system/stores/keys.py. DO NOT EDIT.
+// Code generated from system/tests/stores/test_table_reads.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -24,28 +24,37 @@
 //!
 //! Python runs each test on the transactional and on the indexed store, with both validation methods; here each test
 //! runs on [`TransactionalKeyValueStore`] once per method (`..._with_method_1`, `..._with_method_2`), and the indexed
-//! store follows in step 2 of the port. The object ids are written out as `system/stores/keys.py` builds them, e.g.
-//! `tpch/part/1/` for `object_id("tpch", "part", (1,))`, as `keys.py` is not ported yet.
+//! store follows in step 2 of the port.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use crate::test_stores_basics::{FailingValidationStore, validation_error};
 use explaindb::{
-    Attributes, Clause, ScalarRef, StoreError, TransactionalKeyValueStore, TransactionalStore,
-    Validation, VersionedStore, WhereClause,
+    Attributes, Clause, KeyPart, ScalarRef, StoreError, TransactionalKeyValueStore,
+    TransactionalStore, Validation, VersionedStore, WhereClause, object_id, table_prefix,
 };
 
-/// The prefix of the object ids of the table `part` (Python: `table_prefix("tpch", "part")`).
-const PART: &str = "tpch/part/";
-/// The id of part row 1 (Python: `object_id("tpch", "part", (1,))`).
-const PART_1: &str = "tpch/part/1/";
+// the prefix of table part and the ids of the rows that most tests use; they are statics computed on first use
+// (`LazyLock`), as a constant cannot call `table_prefix` or `object_id`. A call that takes a `&str` gets `&PART_1`, one
+// that takes `impl Into<String>` (`put`, `bulkload`) gets `PART_1.as_str()`. An id that only one test uses is a local
+// `&str` that borrows the `String` returned by `object_id`, e.g. `let part_3: &str = &object_id(...).unwrap();`:
+
+/// The prefix of the object ids of the table `part`.
+static PART: LazyLock<String> = LazyLock::new(|| table_prefix("tpch", "part").unwrap());
+/// The id of part row 1.
+static PART_1: LazyLock<String> =
+    LazyLock::new(|| object_id("tpch", "part", &[KeyPart::Int(1)]).unwrap());
 /// The id of part row 2.
-const PART_2: &str = "tpch/part/2/";
-/// The id of part row 12, whose id is no extension of the one of part row 1, as every key part ends with `/`.
-const PART_12: &str = "tpch/part/12/";
+static PART_2: LazyLock<String> =
+    LazyLock::new(|| object_id("tpch", "part", &[KeyPart::Int(2)]).unwrap());
+/// The id of part row 12, which does not start with the id of part row 1, as every key part ends with `/`.
+static PART_12: LazyLock<String> =
+    LazyLock::new(|| object_id("tpch", "part", &[KeyPart::Int(12)]).unwrap());
 /// The id of orders row 1.
-const ORDERS_1: &str = "tpch/orders/1/";
+static ORDERS_1: LazyLock<String> =
+    LazyLock::new(|| object_id("tpch", "orders", &[KeyPart::Int(1)]).unwrap());
 
 /// A row of the tests (Python: a dictionary): a row of `part` with the columns `size` and `tags`, or a row of `orders`
 /// with the column `total`. Python's columns are `p_size`, `p_tags` and `o_total`; a [`WhereClause`] accepts attribute
@@ -103,11 +112,11 @@ fn clause(attribute: &str, operator: &str, constant: i64) -> Option<Rc<dyn Claus
 fn new_store(validation: Validation, with_orders: bool) -> TransactionalKeyValueStore<Row> {
     let mut store: TransactionalKeyValueStore<Row> =
         TransactionalKeyValueStore::with_validation(validation);
-    store.put(PART_1, part(5, &["small"])).unwrap();
-    store.put(PART_2, part(20, &[])).unwrap();
-    store.put(PART_12, part(7, &[])).unwrap();
+    store.put(PART_1.as_str(), part(5, &["small"])).unwrap();
+    store.put(PART_2.as_str(), part(20, &[])).unwrap();
+    store.put(PART_12.as_str(), part(7, &[])).unwrap();
     if with_orders {
-        store.put(ORDERS_1, orders(100)).unwrap();
+        store.put(ORDERS_1.as_str(), orders(100)).unwrap();
     }
     store
 }
@@ -117,10 +126,10 @@ fn new_store(validation: Validation, with_orders: bool) -> TransactionalKeyValue
 fn new_autocommit_store(validation: Validation) -> TransactionalKeyValueStore<Row> {
     let mut store: TransactionalKeyValueStore<Row> =
         TransactionalKeyValueStore::with_validation(validation).with_autocommit(true);
-    store.put(PART_1, part(5, &["small"])).unwrap();
-    store.put(PART_2, part(20, &[])).unwrap();
-    store.put(PART_12, part(7, &[])).unwrap();
-    store.put(ORDERS_1, orders(100)).unwrap();
+    store.put(PART_1.as_str(), part(5, &["small"])).unwrap();
+    store.put(PART_2.as_str(), part(20, &[])).unwrap();
+    store.put(PART_12.as_str(), part(7, &[])).unwrap();
+    store.put(ORDERS_1.as_str(), orders(100)).unwrap();
     store
 }
 
@@ -172,14 +181,14 @@ fn check_prefix_returns_only_rows_of_the_table(validation: Validation) {
 
     // the read of part returns the part rows only:
     assert_eq!(
-        sorted_ids(&store.read_objects(ta, None, true, PART).unwrap()),
-        sorted(&[PART_1, PART_2, PART_12])
+        sorted_ids(&store.read_objects(ta, None, true, &PART).unwrap()),
+        sorted(&[&PART_1, &PART_2, &PART_12])
     );
 
     // the read with the empty prefix returns every row:
     assert_eq!(
         sorted_ids(&store.read_objects(ta, None, true, "").unwrap()),
-        sorted(&[PART_1, PART_2, PART_12, ORDERS_1])
+        sorted(&[&PART_1, &PART_2, &PART_12, &ORDERS_1])
     );
     store.commit_transaction(ta).unwrap();
 }
@@ -207,9 +216,9 @@ fn check_predicate_is_not_evaluated_on_rows_of_another_table(validation: Validat
 
     // size < 10 matches part rows 1 and 12:
     let result: Vec<(String, Row)> = store
-        .read_objects(ta, clause("size", "<", 10), true, PART)
+        .read_objects(ta, clause("size", "<", 10), true, &PART)
         .unwrap();
-    assert_eq!(sorted_ids(&result), sorted(&[PART_1, PART_12]));
+    assert_eq!(sorted_ids(&result), sorted(&[&PART_1, &PART_12]));
     store.commit_transaction(ta).unwrap();
 }
 
@@ -244,19 +253,20 @@ fn test_predicate_is_not_evaluated_on_rows_of_another_table_with_method_2() {
 fn check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort(
     validation: Validation,
 ) {
-    let partsupp_1_2: &str = "tpch/partsupp/1/2/";
+    let partsupp_1_2: &str =
+        &object_id("tpch", "partsupp", &[KeyPart::Int(1), KeyPart::Int(2)]).unwrap();
     for (case, where_clause) in [("all", None), ("size < 10", clause("size", "<", 10))] {
         let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
         let t1: u64 = store.begin_transaction().unwrap();
         let t2: u64 = store.begin_transaction().unwrap();
 
         // T1 reads part; T2 inserts a partsupp row that the read would match, and commits:
-        store.read_objects(t1, where_clause, true, PART).unwrap();
+        store.read_objects(t1, where_clause, true, &PART).unwrap();
         store.insert_object(partsupp_1_2, part(1, &[]), t2).unwrap();
         store.commit_transaction(t2).unwrap();
 
         // T1 writes and commits:
-        store.update_object(PART_2, part(21, &[]), t1).unwrap();
+        store.update_object(&PART_2, part(21, &[]), t1).unwrap();
         assert_eq!(store.commit_transaction(t1), Ok(()), "{case}");
         assert!(
             store.state().td[&t1].committed_timestamp.is_some(),
@@ -304,22 +314,22 @@ fn check_concurrent_commit_to_another_table_does_not_abort(validation: Validatio
 
     // T1 reads the small parts:
     store
-        .read_objects(t1, clause("size", "<", 10), true, PART)
+        .read_objects(t1, clause("size", "<", 10), true, &PART)
         .unwrap();
 
     // T2 inserts an orders row and commits:
-    let orders_2: &str = "tpch/orders/2/";
+    let orders_2: &str = &object_id("tpch", "orders", &[KeyPart::Int(2)]).unwrap();
     store.insert_object(orders_2, orders(5), t2).unwrap();
     store.commit_transaction(t2).unwrap();
 
     // T1 writes, is validated and commits:
-    store.update_object(PART_2, part(21, &[]), t1).unwrap();
+    store.update_object(&PART_2, part(21, &[]), t1).unwrap();
     assert_eq!(store.commit_transaction(t1), Ok(()));
 
     // both writes are visible to a later transaction:
     let t3: u64 = store.begin_transaction().unwrap();
     assert_eq!(store.read_object(t3, orders_2), Ok(Some(orders(5))));
-    assert_eq!(store.read_object(t3, PART_2), Ok(Some(part(21, &[]))));
+    assert_eq!(store.read_object(t3, &PART_2), Ok(Some(part(21, &[]))));
     store.commit_transaction(t3).unwrap();
 }
 
@@ -357,17 +367,21 @@ fn check_phantom_in_the_same_table_aborts(validation: Validation) {
 
     // T1 reads the small parts:
     store
-        .read_objects(t1, clause("size", "<", 10), true, PART)
+        .read_objects(t1, clause("size", "<", 10), true, &PART)
         .unwrap();
 
     // T2 inserts a small part and commits (a phantom for T1):
     store
-        .insert_object("tpch/part/3/", part(1, &[]), t2)
+        .insert_object(
+            &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap(),
+            part(1, &[]),
+            t2,
+        )
         .unwrap();
     store.commit_transaction(t2).unwrap();
 
     // T1 writes and fails the validation:
-    store.update_object(PART_2, part(21, &[]), t1).unwrap();
+    store.update_object(&PART_2, part(21, &[]), t1).unwrap();
     assert_aborted(store.commit_transaction(t1), "phantom");
 }
 
@@ -389,8 +403,8 @@ fn test_phantom_in_the_same_table_aborts_with_method_2() {
 fn check_autocommit_read_keeps_to_the_prefix(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_autocommit_store(validation);
     assert_eq!(
-        sorted_ids(&store.read_objects(None, None, true, PART).unwrap()),
-        sorted(&[PART_1, PART_2, PART_12])
+        sorted_ids(&store.read_objects(None, None, true, &PART).unwrap()),
+        sorted(&[&PART_1, &PART_2, &PART_12])
     );
     assert_eq!(open_transactions(&store), BTreeSet::new());
 }
@@ -420,7 +434,7 @@ fn check_returns_a_deep_copy_or_none(validation: Validation) {
     let ta: u64 = store.begin_transaction().unwrap();
 
     // change the returned row in place, a column and the content of its list:
-    let mut row: Row = store.read_object(ta, PART_1).unwrap().unwrap();
+    let mut row: Row = store.read_object(ta, &PART_1).unwrap().unwrap();
     assert_eq!(row, part(5, &["small"]));
     let Row::Part { size, tags } = &mut row else {
         panic!("part row 1 is a part row");
@@ -429,8 +443,14 @@ fn check_returns_a_deep_copy_or_none(validation: Validation) {
     tags.push("changed".to_string());
 
     // the next read still returns the row as it was put; an absent id gives None:
-    assert_eq!(store.read_object(ta, PART_1), Ok(Some(part(5, &["small"]))));
-    assert_eq!(store.read_object(ta, "tpch/part/4/"), Ok(None));
+    assert_eq!(
+        store.read_object(ta, &PART_1),
+        Ok(Some(part(5, &["small"])))
+    );
+    assert_eq!(
+        store.read_object(ta, &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap()),
+        Ok(None)
+    );
     store.commit_transaction(ta).unwrap();
 }
 
@@ -467,12 +487,12 @@ fn check_concurrent_update_of_the_read_row_aborts(validation: Validation) {
     let t2: u64 = store.begin_transaction().unwrap();
 
     // T1 reads part 1; T2 updates it and commits:
-    store.read_object(t1, PART_1).unwrap();
-    store.update_object(PART_1, part(6, &[]), t2).unwrap();
+    store.read_object(t1, &PART_1).unwrap();
+    store.update_object(&PART_1, part(6, &[]), t2).unwrap();
     store.commit_transaction(t2).unwrap();
 
     // T1 writes another row and fails the validation:
-    store.update_object(PART_2, part(21, &[]), t1).unwrap();
+    store.update_object(&PART_2, part(21, &[]), t1).unwrap();
     assert_aborted(store.commit_transaction(t1), "update of the read row");
 }
 
@@ -509,12 +529,12 @@ fn check_concurrent_update_of_another_row_does_not_abort(validation: Validation)
     let t2: u64 = store.begin_transaction().unwrap();
 
     // T1 reads part 1; T2 updates part 12 and commits:
-    store.read_object(t1, PART_1).unwrap();
-    store.update_object(PART_12, part(8, &[]), t2).unwrap();
+    store.read_object(t1, &PART_1).unwrap();
+    store.update_object(&PART_12, part(8, &[]), t2).unwrap();
     store.commit_transaction(t2).unwrap();
 
     // T1 writes and commits:
-    store.update_object(PART_2, part(21, &[]), t1).unwrap();
+    store.update_object(&PART_2, part(21, &[]), t1).unwrap();
     assert_eq!(store.commit_transaction(t1), Ok(()));
 }
 
@@ -554,19 +574,19 @@ fn check_own_uncommitted_write_is_returned_and_not_recorded(validation: Validati
         let t2: u64 = store.begin_transaction().unwrap();
 
         // T2 updates part 1 and commits after T1 began:
-        store.update_object(PART_1, part(6, &[]), t2).unwrap();
+        store.update_object(&PART_1, part(6, &[]), t2).unwrap();
         store.commit_transaction(t2).unwrap();
 
         // T1 writes part 1 without reading it first, then reads its own write back:
         let expected: Option<Row> = if own_write == "update" {
-            store.update_object(PART_1, part(7, &[]), t1).unwrap();
+            store.update_object(&PART_1, part(7, &[]), t1).unwrap();
             Some(part(7, &[]))
         } else {
-            store.delete_object(PART_1, t1).unwrap();
+            store.delete_object(&PART_1, t1).unwrap();
             None
         };
         assert_eq!(
-            store.read_object(t1, PART_1),
+            store.read_object(t1, &PART_1),
             Ok(expected.clone()),
             "{own_write}"
         );
@@ -575,7 +595,7 @@ fn check_own_uncommitted_write_is_returned_and_not_recorded(validation: Validati
         // T1 commits, and its write is the newest version of part 1:
         assert_eq!(store.commit_transaction(t1), Ok(()), "{own_write}");
         let t3: u64 = store.begin_transaction().unwrap();
-        assert_eq!(store.read_object(t3, PART_1), Ok(expected), "{own_write}");
+        assert_eq!(store.read_object(t3, &PART_1), Ok(expected), "{own_write}");
         store.commit_transaction(t3).unwrap();
     }
 }
@@ -609,7 +629,7 @@ fn test_own_uncommitted_write_is_returned_and_not_recorded_with_method_2() {
 /// Would fail if the validation of read ids skipped ids without a version in the snapshot of T1, or if it validated
 /// read-only transactions as well.
 fn check_concurrent_insert_of_an_id_read_as_absent(validation: Validation) {
-    let part_4: &str = "tpch/part/4/";
+    let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
     for writes in [true, false] {
         let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
         let t1: u64 = store.begin_transaction().unwrap();
@@ -622,7 +642,7 @@ fn check_concurrent_insert_of_an_id_read_as_absent(validation: Validation) {
 
         // T1 aborts only if it wrote something:
         if writes {
-            store.update_object(PART_2, part(21, &[]), t1).unwrap();
+            store.update_object(&PART_2, part(21, &[]), t1).unwrap();
             assert_aborted(store.commit_transaction(t1), "writes: true");
             assert!(!store.state().td.contains_key(&t1));
         } else {
@@ -666,14 +686,14 @@ fn check_concurrent_update_to_an_equal_row_does_not_abort(validation: Validation
     let t2: u64 = store.begin_transaction().unwrap();
 
     // T1 reads part 1; T2 writes a new but equal row and commits:
-    store.read_object(t1, PART_1).unwrap();
+    store.read_object(t1, &PART_1).unwrap();
     store
-        .update_object(PART_1, part(5, &["small"]), t2)
+        .update_object(&PART_1, part(5, &["small"]), t2)
         .unwrap();
     store.commit_transaction(t2).unwrap();
 
     // T1 writes and commits:
-    store.update_object(PART_2, part(21, &[]), t1).unwrap();
+    store.update_object(&PART_2, part(21, &[]), t1).unwrap();
     assert_eq!(store.commit_transaction(t1), Ok(()));
     assert!(store.state().td[&t1].committed_timestamp.is_some());
 }
@@ -697,7 +717,7 @@ fn test_concurrent_update_to_an_equal_row_does_not_abort_with_method_2() {
 /// of `insert_object` could not tell from `KeyExists`.
 fn check_unknown_or_ended_transaction_is_refused(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
-    let part_4: &str = "tpch/part/4/";
+    let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
 
     // one committed and one aborted transaction, and an id that never began:
     let committed: u64 = store.begin_transaction().unwrap();
@@ -712,7 +732,7 @@ fn check_unknown_or_ended_transaction_is_refused(validation: Validation) {
         (aborted, StoreError::TransactionNotFound(aborted)),
         (unknown, StoreError::TransactionNotFound(unknown)),
     ] {
-        assert_eq!(store.read_object(ta, PART_1), Err(error.clone()));
+        assert_eq!(store.read_object(ta, &PART_1), Err(error.clone()));
         assert_eq!(store.insert_object(part_4, part(1, &[]), ta), Err(error));
     }
 
@@ -743,12 +763,12 @@ fn test_unknown_or_ended_transaction_is_refused_with_method_2() {
 /// Would fail if the `KeyExists` of the refused insert left its transaction open.
 fn check_autocommit_runs_each_call_in_a_transaction_of_its_own(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_autocommit_store(validation);
-    let part_4: &str = "tpch/part/4/";
+    let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
 
     // read_object runs in a transaction of its own, which uses up counter values and is not left open:
     let counter: u64 = store.state().ta_id;
     assert_eq!(
-        store.read_object(None, PART_1),
+        store.read_object(None, &PART_1),
         Ok(Some(part(5, &["small"])))
     );
     assert!(store.state().ta_id > counter);
@@ -790,9 +810,9 @@ fn test_autocommit_runs_each_call_in_a_transaction_of_its_own_with_method_2() {
 /// `insert_object`, or if a refused bulkload kept the rows before the duplicate.
 fn check_autocommit_put_and_bulkload_insert_rows(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_autocommit_store(validation);
-    let part_3: &str = "tpch/part/3/";
-    let part_4: &str = "tpch/part/4/";
-    let part_5: &str = "tpch/part/5/";
+    let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
+    let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
+    let part_5: &str = &object_id("tpch", "part", &[KeyPart::Int(5)]).unwrap();
 
     // put and bulkload insert new rows:
     store.put(part_3, part(3, &[])).unwrap();
@@ -802,21 +822,21 @@ fn check_autocommit_put_and_bulkload_insert_rows(validation: Validation) {
 
     // a put of an existing id is refused and keeps the row:
     assert_eq!(
-        store.put(PART_1, part(9, &[])),
+        store.put(PART_1.as_str(), part(9, &[])),
         Err(StoreError::KeyExists(PART_1.to_string()))
     );
     assert_eq!(
-        store.read_object(None, PART_1),
+        store.read_object(None, &PART_1),
         Ok(Some(part(5, &["small"])))
     );
 
     // a bulkload with an existing id is refused and inserts none of its rows:
     assert_eq!(
-        store.bulkload([(part_5, part(5, &[])), (PART_2, part(9, &[]))]),
+        store.bulkload([(part_5, part(5, &[])), (PART_2.as_str(), part(9, &[]))]),
         Err(StoreError::KeyExists(PART_2.to_string()))
     );
     assert_eq!(store.read_object(None, part_5), Ok(None));
-    assert_eq!(store.read_object(None, PART_2), Ok(Some(part(20, &[]))));
+    assert_eq!(store.read_object(None, &PART_2), Ok(Some(part(20, &[]))));
     assert_eq!(open_transactions(&store), BTreeSet::new());
 }
 
@@ -838,11 +858,11 @@ fn test_autocommit_put_and_bulkload_insert_rows_with_method_2() {
 /// Would fail if a call without a transaction id read or wrote outside of any transaction.
 fn check_without_autocommit_none_is_refused(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
-    let part_4: &str = "tpch/part/4/";
+    let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
     let counter: u64 = store.state().ta_id;
 
     // read_object is refused at once, naming the operation (Rust writes `true` where Python writes `True`):
-    let read_refused: Result<Option<Row>, StoreError> = store.read_object(None, PART_1);
+    let read_refused: Result<Option<Row>, StoreError> = store.read_object(None, &PART_1);
     assert_eq!(
         read_refused,
         Err(StoreError::AutocommitRequired {
@@ -894,7 +914,7 @@ fn test_without_autocommit_none_is_refused_with_method_2() {
 /// Would fail if `insert_object` overwrote an existing row instead of refusing it.
 fn check_second_insert_in_a_later_transaction_raises(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
-    let part_3: &str = "tpch/part/3/";
+    let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
 
     // T1 inserts part 3 and commits:
     let t1: u64 = store.begin_transaction().unwrap();
@@ -939,7 +959,7 @@ fn test_second_insert_in_a_later_transaction_raises_with_method_2() {
 /// overwrote the row of T1.
 fn check_concurrent_inserts_of_one_key_cannot_both_commit(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
-    let part_3: &str = "tpch/part/3/";
+    let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
 
@@ -985,7 +1005,7 @@ fn test_concurrent_inserts_of_one_key_cannot_both_commit_with_method_2() {
 /// version of T1 instead of aborting T2.
 fn check_insert_of_a_key_another_open_transaction_inserted_aborts(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
-    let part_3: &str = "tpch/part/3/";
+    let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
 
@@ -1023,7 +1043,7 @@ fn test_insert_of_a_key_another_open_transaction_inserted_aborts_with_method_2()
 /// second insert overwrote the first one.
 fn check_second_insert_in_the_same_transaction_raises(validation: Validation) {
     let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
-    let part_3: &str = "tpch/part/3/";
+    let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     let ta: u64 = store.begin_transaction().unwrap();
 
     // the first insert passes, the second one is refused:
@@ -1069,7 +1089,7 @@ fn test_second_insert_in_the_same_transaction_raises_with_method_2() {
 /// Would fail if the refused insert did not record the id: T1 acted on part 1 existing (e.g. it wrote part 3
 /// instead), and committing after part 1 vanished would be a write skew.
 fn check_concurrent_delete_after_a_refused_insert_aborts(validation: Validation) {
-    let part_3: &str = "tpch/part/3/";
+    let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     for deleted in [true, false] {
         let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
         let t1: u64 = store.begin_transaction().unwrap();
@@ -1077,7 +1097,7 @@ fn check_concurrent_delete_after_a_refused_insert_aborts(validation: Validation)
 
         // T1 tries to insert the existing part 1 and is refused:
         assert_eq!(
-            store.insert_object(PART_1, part(9, &[]), t1),
+            store.insert_object(&PART_1, part(9, &[]), t1),
             Err(StoreError::KeyExists(PART_1.to_string())),
             "deleted: {deleted}"
         );
@@ -1089,7 +1109,7 @@ fn check_concurrent_delete_after_a_refused_insert_aborts(validation: Validation)
 
         // T2 deletes part 1 and commits, or just commits:
         if deleted {
-            store.delete_object(PART_1, t2).unwrap();
+            store.delete_object(&PART_1, t2).unwrap();
         }
         store.commit_transaction(t2).unwrap();
 
@@ -1150,9 +1170,9 @@ fn test_predicate_on_a_row_without_the_column_aborts() {
         store: TransactionalKeyValueStore::new(),
         failing_ta_id: 1,
     };
-    store.put(PART_1, part(5, &["small"])).unwrap();
-    store.put(PART_2, part(20, &[])).unwrap();
-    store.put(PART_12, part(7, &[])).unwrap();
+    store.put(PART_1.as_str(), part(5, &["small"])).unwrap();
+    store.put(PART_2.as_str(), part(20, &[])).unwrap();
+    store.put(PART_12.as_str(), part(7, &[])).unwrap();
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
     assert_eq!(store.failing_ta_id, t1);
@@ -1164,15 +1184,15 @@ fn test_predicate_on_a_row_without_the_column_aborts() {
                 .read_objects(t1, clause("size", "<", 10), true, "")
                 .unwrap()
         ),
-        sorted(&[PART_1, PART_12])
+        sorted(&[&PART_1, &PART_12])
     );
 
     // T2 inserts an orders row without size and commits:
-    store.insert_object(ORDERS_1, orders(100), t2).unwrap();
+    store.insert_object(&ORDERS_1, orders(100), t2).unwrap();
     store.commit_transaction(t2).unwrap();
 
     // T1 writes; its validation returns an error, which aborts T1:
-    store.update_object(PART_2, part(21, &[]), t1).unwrap();
+    store.update_object(&PART_2, part(21, &[]), t1).unwrap();
     assert_eq!(
         store.commit_transaction(t1),
         Err(StoreError::TransactionAborted(format!(
@@ -1185,9 +1205,9 @@ fn test_predicate_on_a_row_without_the_column_aborts() {
     // the store keeps working: T3 updates part 2 itself, which T1 left untouched, and commits:
     let t3: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t3, clause("size", "==", 20), true, PART),
+        store.read_objects(t3, clause("size", "==", 20), true, &PART),
         Ok(vec![(PART_2.to_string(), part(20, &[]))])
     );
-    store.update_object(PART_2, part(22, &[]), t3).unwrap();
+    store.update_object(&PART_2, part(22, &[]), t3).unwrap();
     assert_eq!(store.commit_transaction(t3), Ok(()));
 }

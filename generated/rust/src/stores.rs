@@ -21,5 +21,6 @@
 
 //! Stores (Python: the package `system/stores/`).
 
+pub mod keys;
 pub mod mvcc;
 pub mod versioned_key_value_store;

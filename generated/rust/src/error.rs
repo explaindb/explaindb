@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -19,16 +19,16 @@
 //
 //
 
-//! Errors returned by the stores where the Python original raises an exception.
+//! Errors returned by the stores and by the object ids of table rows where the Python original raises an exception.
 
 use std::fmt;
 
-/// An error of a store operation. Each variant carries what it is about: an object id, a transaction id, a message
-/// or the key (and value) of an index.
+/// An error of a store operation, or of building or splitting an object id. Each variant carries what it is about: an
+/// object id, a transaction id, a message or the key (and value) of an index.
 ///
-/// The Python stores raise an exception in these cases (`KeyError` and its subclass `DuplicateKeyError`,
-/// `RuntimeError`, `ValueError`, `TransactionAbortedException` or `LogWriteFailedError`). Rust panics on the
-/// programming errors that Python checks with `assert`.
+/// The Python stores and `system/stores/keys.py` raise an exception in these cases (`KeyError` and its subclass
+/// `DuplicateKeyError`, `RuntimeError`, `ValueError`, `TransactionAbortedException` or `LogWriteFailedError`). Rust
+/// panics on the programming errors that Python checks with `assert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// The object id is already in the store (Python: `KeyError` in `put`), or the transaction sees the object
@@ -94,13 +94,19 @@ pub enum StoreError {
         /// The value, as text.
         value: String,
     },
+    /// A namespace or table name, a key or an object id that the functions of [`crate::stores::keys`] refuse: a name
+    /// that is empty or holds `/` or `%`, an empty key, or an id that is not written as `object_id` writes it (Python:
+    /// `ValueError` in `system/stores/keys.py`). The message says why; it shows names and ids as Rust's `Debug` text,
+    /// e.g. `"a/b"` with double quotes (Python: `'a/b'`), and calls a key a slice (Python: a tuple).
+    InvalidObjectId(String),
 }
 
 impl fmt::Display for StoreError {
-    /// Writes the messages of the Python stores; the message of `VersionsNotOrdered` also names the object, the
-    /// message of `InvalidConfiguration` names the Rust settings (`Validation::BruteForce`,
-    /// `IsolationLevel::Serializable`) instead of Python's parameters, and the message of `AutocommitRequired` writes
-    /// Rust's `true` (`autocommit=true`) instead of Python's `True`.
+    /// Writes the messages of the Python stores and of `system/stores/keys.py`; the message of `VersionsNotOrdered`
+    /// also names the object, the message of `InvalidConfiguration` names the Rust settings (`Validation::BruteForce`,
+    /// `IsolationLevel::Serializable`) instead of Python's parameters, the message of `AutocommitRequired` writes
+    /// Rust's `true` (`autocommit=true`) instead of Python's `True`, and the message of `InvalidObjectId` shows names
+    /// and ids as Rust's `Debug` text and calls a key a slice.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::KeyExists(object_id) => {
@@ -144,6 +150,7 @@ impl fmt::Display for StoreError {
             StoreError::IndexValueNotFound { key, value } => {
                 write!(f, "Value {value} not found for key {key}")
             }
+            StoreError::InvalidObjectId(message) => write!(f, "{message}"),
         }
     }
 }
