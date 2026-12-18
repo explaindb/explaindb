@@ -21,7 +21,11 @@ How the store makes a commit survive a crash is the topic of [Durability & the L
 - **Interface:** [`system/interfaces/stores.py`](../../../system/interfaces/stores.py).
 - **Tests:** [`system/tests/stores/test_stores_basics.py`](../../../system/tests/stores/test_stores_basics.py) and
   [`system/tests/stores/test_store_anomalies.py`](../../../system/tests/stores/test_store_anomalies.py) — the latter
-  drives concurrency anomalies (dirty read, lost update, …) and checks how the store handles them.
+  drives concurrency anomalies (dirty read, lost update, …) and checks how the store handles them;
+  [`system/tests/stores/test_mvcc_serializability.py`](../../../system/tests/stores/test_mvcc_serializability.py)
+  runs every interleaving of small transactions and checks each result (see
+  [Testing serializability exhaustively](#testing-serializability-exhaustively)), built on
+  [`system/playground/schedules.py`](../../../system/playground/schedules.py).
 - **Notebook:** [`MVCC-Playground.ipynb`](../../../notebooks/MVCC-Playground.ipynb) — build schedules by
   clicking and run them on the MVCC store, operation by operation.
 - **Visualization:** [`validation-interval-to-point.html`](../../../visualizations/validation-interval-to-point.html)
@@ -188,6 +192,43 @@ PostgreSQL's index entries point to row versions without saying which snapshots 
 version it reads, and InnoDB's secondary indexes do not store which versions are visible either. Unlike this store,
 they remove the entries of versions that no snapshot can see any more (PostgreSQL with `VACUUM`, InnoDB with its
 purge); here no committed version is ever removed, so the lists of candidates keep growing.
+
+## Testing serializability exhaustively
+
+The serializable check is the subtle part of the store, and a handful of hand-written schedules cannot show that it
+is right. The test `test_mvcc_serializability.py` therefore tries them all. It defines several small **spaces** of
+schedules, each with its own few data operations: reads of all objects and of the objects with `a == 1` with
+updates, deletes and inserts; reads of one table; reads and inserts of one object. In each space it forms every
+transaction of `begin`, one or two of these operations and `commit`, and runs every interleaving of two such
+transactions on the real store. An **oracle** then checks each run: it replays the committed transactions one after
+the other on a plain dict, in the order of their commits; a transaction that only reads is placed at its begin, as
+it sees the snapshot of its begin. Every read must return the same in this serial run as in the interleaved one, and
+the store must end in the same state as the dict:
+
+```text
+interleaved run on the store             serial replay on a dict
+t_1           t_2                        t_2: read all -> must see the same
+begin                                    t_1: update x  -> same final state
+              begin
+              read all
+update x
+commit
+              commit
+```
+
+For the oracle an abort is always allowed (aborting too often is still serializable), a wrong result never. For one
+table among several, the test uses two tables whose names start alike (`t` and `t2`): a read of `t` must not see
+rows of `t2`, and a phantom in `t` must be caught. That a write to `t2` does not abort a reader of `t` is no
+question of correctness, so counters check it: such a pair of transactions must commit side by side in some
+interleaving. A separate space checks `read_object` and `insert`, among others that of two concurrent inserts of
+the same key only one commits.
+
+A test that never fails proves nothing, so the test also runs against broken stores, and each must be caught: one
+without any validation, one that skips the validation of table reads, and one that forgets which single objects
+were read are caught by the oracle; one that ignores the table of a read and so aborts too often is caught by the
+counters. The smaller spaces of two transactions run in every CI pipeline (about 20 seconds); the larger ones
+(voluntary aborts, longer transactions) and all spaces of three transactions run nightly (set
+`EXPLAINDB_NIGHTLY=1` to run them locally).
 
 ## Try it
 

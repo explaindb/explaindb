@@ -32,6 +32,7 @@ How bytes are arranged and where they live.
 - [RAID Cost Modeling](<01 Storage & Data Layout/RAID Cost Modeling.md>)
 - [MVCC & Versioned Stores](<01 Storage & Data Layout/MVCC & Versioned Stores.md>)
 - [Durability & the Log](<01 Storage & Data Layout/Durability & the Log.md>)
+- [Tables & the Catalog](<01 Storage & Data Layout/Tables & the Catalog.md>)
 
 ### [02 Indexing](<02 Indexing>)
 

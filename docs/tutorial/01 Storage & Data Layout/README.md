@@ -15,3 +15,5 @@ how concurrent versions are kept, and how commits are made durable — shape eve
   readers and writers do not block each other.
 - [**Durability & the Log**](<Durability & the Log.md>) — making commits survive a crash: one log record per
   committed transaction, forced to disk before the store changes.
+- [**Tables & the Catalog**](<Tables & the Catalog.md>) — column types, primary and foreign keys, the id of a row in
+  the key-value store, namespaces, and a schema stored as data in the same store.
