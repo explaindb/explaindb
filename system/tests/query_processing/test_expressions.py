@@ -50,6 +50,7 @@ from system.query_processing.expressions import (
     Not,
     Or,
     Predicate,
+    QualifiedColumn,
 )
 from system.query_processing.operators import (
     SHJ,
@@ -377,11 +378,94 @@ class TestReprEqualityHash(unittest.TestCase):
                 self.assertTrue(expression != 5)
 
 
+class TestQualifiedColumn(unittest.TestCase):
+    """Columns of one relation of a query, named ``relation.column``."""
+
+    def test_name_evaluate_and_compile(self) -> None:
+        """A qualified column reads the row under the name ``relation.column``, interpreted and compiled."""
+        # the parts and the name that joins them with a dot:
+        column: QualifiedColumn = QualifiedColumn("c", "name")
+        self.assertEqual(
+            (column.relation, column.column, column.name), ("c", "name", "c.name")
+        )
+
+        # a row of a join holds the column under its qualified name:
+        row: dict[str, Any] = {"c.name": "Ada", "n.name": "FRANCE"}
+        self.assertEqual(column.evaluate(row), "Ada")
+        self.assertEqual(column.compile(), "tup['c.name']")
+        self.assertEqual(column.columns(), frozenset({"c.name"}))
+
+    def test_str(self) -> None:
+        """str gives the column as in SQL, also inside a comparison."""
+        # the column alone:
+        self.assertEqual(str(QualifiedColumn("n1", "name")), "n1.name")
+
+        # both sides of a join condition:
+        self.assertEqual(
+            str(Eq(QualifiedColumn("n1", "id"), QualifiedColumn("c", "nation_id"))),
+            "n1.id = c.nation_id",
+        )
+
+    def test_repr(self) -> None:
+        """repr names the class and both parts, so it differs from the repr of a plain column of the same name."""
+        self.assertEqual(
+            repr(QualifiedColumn("n1", "name")), "QualifiedColumn('n1', 'name')"
+        )
+
+    def test_equality_and_hash(self) -> None:
+        """Qualified columns with equal parts are equal; a plain column of the same name is not."""
+        # equal parts give equal columns with equal hashes:
+        self.assertEqual(QualifiedColumn("c", "id"), QualifiedColumn("c", "id"))
+        self.assertEqual(
+            hash(QualifiedColumn("c", "id")), hash(QualifiedColumn("c", "id"))
+        )
+        self.assertNotEqual(QualifiedColumn("c", "id"), QualifiedColumn("o", "id"))
+
+        # a plain column named "c.id" differs, from both sides of ==:
+        self.assertNotEqual(QualifiedColumn("c", "id"), Column("c.id"))
+        self.assertNotEqual(Column("c.id"), QualifiedColumn("c", "id"))
+        self.assertEqual(len({QualifiedColumn("c", "id"), Column("c.id")}), 2)
+
+    def test_inequality_inside_a_comparison(self) -> None:
+        """A comparison on a plain column named ``a.x`` differs from the same comparison on the qualified ``a.x``.
+
+        Would fail if comparisons compared only the names of their columns, so that a predicate on a plain
+        column could stand in for one on a qualified column in a set of predicates.
+        """
+        plain: Predicate = Eq(Column("a.x"), 1)
+        qualified: Predicate = Eq(QualifiedColumn("a", "x"), 1)
+        self.assertNotEqual(plain, qualified)
+        self.assertNotEqual(qualified, plain)
+        self.assertEqual(len({plain, qualified}), 2)
+
+    def test_invalid_parts(self) -> None:
+        """A relation or column part that does not match ``[a-z_][a-z0-9_]*``, or is no exact str, is refused."""
+
+        class Name(str):
+            """A subclass of str, which could change how the name is printed."""
+
+        # every bad part, given once as the relation and once as the column:
+        bad_parts: list[Any] = ["N1", "n.1", "", "1n", None, 1, Name("n1")]
+        for part in bad_parts:
+            with self.subTest(part=repr(part), kind="relation"):
+                with self.assertRaises(ValueError) as caught:
+                    QualifiedColumn(part, "name")
+                self.assertIn(
+                    f"relation name {part!r} does not match", str(caught.exception)
+                )
+            with self.subTest(part=repr(part), kind="column"):
+                with self.assertRaises(ValueError) as caught:
+                    QualifiedColumn("n1", part)
+                self.assertIn(
+                    f"column name {part!r} does not match", str(caught.exception)
+                )
+
+
 class TestImmutable(unittest.TestCase):
     """Expressions cannot be changed after they are created."""
 
     def test_set_and_delete_attribute(self) -> None:
-        """Setting or deleting an attribute of a column, constant, comparison, And, Not or IsNull raises AttributeError.
+        """Setting or deleting an attribute of any expression, a qualified column included, raises AttributeError.
 
         Would fail if a predicate could be changed after it was put into a set or a read set, which changes its hash.
         """
@@ -392,6 +476,8 @@ class TestImmutable(unittest.TestCase):
             (And(Lt(Column("price"), 10)), "parts"),
             (Not(Lt(Column("price"), 10)), "part"),
             (IsNull(Column("price")), "operand"),
+            (QualifiedColumn("n1", "name"), "relation"),
+            (QualifiedColumn("n1", "name"), "column"),
         ]
         for expression, attribute in cases:
             with self.subTest(expression=repr(expression), attribute=attribute):

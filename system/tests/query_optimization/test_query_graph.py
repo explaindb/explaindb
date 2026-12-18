@@ -1,0 +1,1077 @@
+#
+#    This is ExplainDB, educational database systems materials.
+#
+#    Copyright (C) 2026 Prof. Dr. Jens Dittrich, Saarland University
+#
+#    This program is free software: you can redistribute it and/or modify
+#    it under the terms of the GNU Affero General Public License as
+#    published by the Free Software Foundation, either version 3 of the
+#    License, or (at your option) any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU Affero General Public License for more details.
+#
+#    You should have received a copy of the GNU Affero General Public License
+#    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+#
+# Test modules use self-documenting method/class names, so pylint's naming and
+# docstring checks are relaxed here.
+# pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
+"""Tests for the query graph: names of relations, nodes, edges, join predicates and the mapping to the join graph."""
+
+import unittest
+from collections.abc import Callable
+from decimal import Decimal
+from typing import Any
+
+from system.catalog.schema import Column, PrimaryKey, TableSchema
+from system.catalog.types import DATE, INT, VARCHAR, decimal
+from system.query_optimization.join_graph import JoinGraph
+from system.query_optimization.problems import Problem
+from system.query_optimization.query_graph import (
+    JoinEdge,
+    JoinPredicate,
+    OutputColumn,
+    QueryGraph,
+    RelationNames,
+    RelationNode,
+    relations_of,
+)
+from system.query_processing.expressions import Column as PlainColumn
+from system.query_processing.expressions import (
+    And,
+    Constant,
+    Eq,
+    Gt,
+    IsNull,
+    Lt,
+    Ne,
+    Not,
+    Predicate,
+    QualifiedColumn,
+)
+
+#: the schema of shop.nation:
+NATION: TableSchema = TableSchema(
+    "shop", "nation", (Column("id", INT), Column("name", VARCHAR)), PrimaryKey(("id",))
+)
+
+#: the schema of shop.customer:
+CUSTOMER: TableSchema = TableSchema(
+    "shop",
+    "customer",
+    (Column("id", INT), Column("name", VARCHAR), Column("nation_id", INT)),
+    PrimaryKey(("id",)),
+)
+
+#: the schema of shop.orders:
+ORDERS: TableSchema = TableSchema(
+    "shop",
+    "orders",
+    (
+        Column("id", INT),
+        Column("customer_id", INT),
+        Column("order_date", DATE),
+        Column("total", decimal(15, 2)),
+    ),
+    PrimaryKey(("id",)),
+)
+
+
+def col(relation: str, column: str) -> QualifiedColumn:
+    """A short form of :class:`QualifiedColumn` for the tests.
+
+    :param relation: The name of the relation.
+    :param column: The name of the column.
+    :return: The qualified column.
+    """
+    return QualifiedColumn(relation, column)
+
+
+def self_join_graph() -> QueryGraph:
+    """The graph of a query with a self-join of nation, built by hand::
+
+        SELECT c.name AS customer, n2.name AS other_nation
+        FROM shop.nation n1, shop.nation n2, shop.customer c, shop.orders o
+        WHERE n1.id = c.nation_id AND c.id = o.customer_id AND n1.name <> n2.name
+          AND n1.name = 'FRANCE' AND o.total > 100
+
+    :return: The query graph.
+    """
+    return QueryGraph(
+        nodes=(
+            RelationNode("n1", "n1", NATION, (Eq(col("n1", "name"), "FRANCE"),)),
+            RelationNode("n2", "n2", NATION),
+            RelationNode("c", "c", CUSTOMER),
+            RelationNode("o", "o", ORDERS, (Gt(col("o", "total"), Decimal("100")),)),
+        ),
+        edges=(
+            JoinEdge("n1", "c", ((col("n1", "id"), col("c", "nation_id")),)),
+            JoinEdge("c", "o", ((col("c", "id"), col("o", "customer_id")),)),
+        ),
+        join_predicates=(
+            JoinPredicate("n1", "n2", Ne(col("n1", "name"), col("n2", "name"))),
+        ),
+        outputs=(
+            OutputColumn("customer", col("c", "name")),
+            OutputColumn("other_nation", col("n2", "name")),
+        ),
+    )
+
+
+def neighbours(graph: JoinGraph, relation_id: int) -> set[int]:
+    """The relation ids that the join graph joins with a relation.
+
+    :param graph: The join graph.
+    :param relation_id: The relation id.
+    :return: The ids of its neighbours.
+    """
+    return {
+        problem.get_relation_id() for problem in graph.adjacency_matrix[relation_id]
+    }
+
+
+class TestRelationNames(unittest.TestCase):
+    """Unique names for the relations of a query."""
+
+    def test_distinct_aliases_keep_their_names(self) -> None:
+        """Every alias that is not yet taken becomes the name."""
+        names: RelationNames = RelationNames()
+        self.assertEqual(
+            [names.fresh(alias) for alias in ("n1", "n2", "c")], ["n1", "n2", "c"]
+        )
+
+    def test_repeated_alias_gets_numbered_names(self) -> None:
+        """The first occurrence keeps the alias, later ones get ``alias_1``, ``alias_2``."""
+        names: RelationNames = RelationNames()
+        self.assertEqual(
+            [names.fresh("lineitem") for _ in range(3)],
+            ["lineitem", "lineitem_1", "lineitem_2"],
+        )
+
+    def test_taken_names_are_skipped(self) -> None:
+        """A numbered name that is already taken, here by an alias, is skipped."""
+        names: RelationNames = RelationNames()
+        self.assertEqual(
+            [names.fresh(alias) for alias in ("l_1", "l", "l")], ["l_1", "l", "l_2"]
+        )
+
+
+class TestQueryGraph(unittest.TestCase):
+    """Building query graphs by hand and mapping them onto the bitset join graph."""
+
+    def test_relations_of(self) -> None:
+        """relations_of collects the relations of all qualified columns of a predicate."""
+        # a join condition and a filter under one And read n1 and c, c twice but counted once:
+        predicate: And = And(
+            Eq(col("n1", "id"), col("c", "nation_id")), Lt(col("c", "id"), 10)
+        )
+        self.assertEqual(relations_of(predicate), frozenset({"n1", "c"}))
+
+        # a filter reads one relation:
+        self.assertEqual(relations_of(Eq(col("o", "id"), 1)), frozenset({"o"}))
+
+    def test_self_join_as_text(self) -> None:
+        """The text form lists the nodes with their filters, the edges, the join predicates and the outputs."""
+        self.assertEqual(
+            str(self_join_graph()),
+            "nodes:\n"
+            "  0 n1: shop.nation AS n1\n"
+            "    filter: n1.name = 'FRANCE'\n"
+            "  1 n2: shop.nation AS n2\n"
+            "  2 c: shop.customer AS c\n"
+            "  3 o: shop.orders AS o\n"
+            "    filter: o.total > 100\n"
+            "edges:\n"
+            "  n1 - c: n1.id = c.nation_id\n"
+            "  c - o: c.id = o.customer_id\n"
+            "join predicates:\n"
+            "  n1 - n2: n1.name <> n2.name\n"
+            "outputs:\n"
+            "  c.name AS customer\n"
+            "  n2.name AS other_nation",
+        )
+
+    def test_self_join_maps_to_join_graph(self) -> None:
+        """Node i is relation id i; edges and join predicates both become joins of the bitset graph."""
+        graph: QueryGraph = self_join_graph()
+
+        # names and relation ids map onto each other in node order:
+        for relation_id, name in enumerate(("n1", "n2", "c", "o")):
+            self.assertEqual(graph.relation_id(name), relation_id)
+            self.assertEqual(graph.name_of(relation_id), name)
+            self.assertEqual(graph.node(name).name, name)
+
+        # n1 is joined with c by an edge and with n2 by a join predicate; c is joined with o:
+        join_graph: JoinGraph = graph.join_graph()
+        self.assertEqual(len(join_graph), 4)
+        self.assertEqual(neighbours(join_graph, 0), {1, 2})
+        self.assertEqual(neighbours(join_graph, 1), {0})
+        self.assertEqual(neighbours(join_graph, 2), {0, 3})
+        self.assertEqual(neighbours(join_graph, 3), {2})
+        self.assertTrue(graph.is_connected())
+
+    def test_edges_and_predicates_between(self) -> None:
+        """edges_between and predicates_between give the joins that cross between two sets of relations."""
+        graph: QueryGraph = self_join_graph()
+
+        # between {n1, n2} and {c, o} only the edge n1 - c crosses:
+        self.assertEqual(
+            graph.edges_between({"n1", "n2"}, {"c", "o"}), (graph.edges[0],)
+        )
+        self.assertEqual(graph.predicates_between({"n1", "n2"}, {"c", "o"}), ())
+
+        # the join predicate n1 - n2 crosses between {n2} and {n1, c}, in either order of the sides:
+        self.assertEqual(
+            graph.predicates_between({"n2"}, {"n1", "c"}), graph.join_predicates
+        )
+        self.assertEqual(
+            graph.predicates_between({"n1", "c"}, {"n2"}), graph.join_predicates
+        )
+        self.assertEqual(graph.edges_between({"n2"}, {"o"}), ())
+
+    def test_composite_edge_with_join_predicate(self) -> None:
+        """An edge holds all equalities of one pair; a join predicate on the same pair adds no second join."""
+        # orders of the same customer on the same day, the earlier one first:
+        graph: QueryGraph = QueryGraph(
+            nodes=(RelationNode("o1", "o1", ORDERS), RelationNode("o2", "o2", ORDERS)),
+            edges=(
+                JoinEdge(
+                    "o1",
+                    "o2",
+                    (
+                        (col("o1", "customer_id"), col("o2", "customer_id")),
+                        (col("o1", "order_date"), col("o2", "order_date")),
+                    ),
+                ),
+            ),
+            join_predicates=(
+                JoinPredicate("o1", "o2", Lt(col("o1", "id"), col("o2", "id"))),
+            ),
+            outputs=(
+                OutputColumn("first", col("o1", "id")),
+                OutputColumn("second", col("o2", "id")),
+            ),
+        )
+        self.assertEqual(
+            str(graph.edges[0]),
+            "o1.customer_id = o2.customer_id AND o1.order_date = o2.order_date",
+        )
+
+        # the pair o1 - o2 is one join of the bitset graph:
+        join_graph: JoinGraph = graph.join_graph()
+        self.assertEqual(neighbours(join_graph, 0), {1})
+        self.assertEqual(neighbours(join_graph, 1), {0})
+        self.assertTrue(graph.is_connected())
+
+    def test_join_predicate_connects(self) -> None:
+        """A join predicate alone connects its two relations."""
+        graph: QueryGraph = QueryGraph(
+            nodes=(RelationNode("n1", "n1", NATION), RelationNode("n2", "n2", NATION)),
+            edges=(),
+            join_predicates=(
+                JoinPredicate("n1", "n2", Ne(col("n1", "id"), col("n2", "id"))),
+            ),
+            outputs=(OutputColumn("name", col("n1", "name")),),
+        )
+        self.assertEqual(neighbours(graph.join_graph(), 0), {1})
+        self.assertTrue(graph.is_connected())
+
+    def test_disconnected_graph(self) -> None:
+        """A graph without a join between two relations is allowed and reported as disconnected."""
+        graph: QueryGraph = QueryGraph(
+            nodes=(RelationNode("n", "n", NATION), RelationNode("c", "c", CUSTOMER)),
+            edges=(),
+            join_predicates=(),
+            outputs=(
+                OutputColumn("nation", col("n", "name")),
+                OutputColumn("customer", col("c", "name")),
+            ),
+        )
+
+        # no join in the bitset graph, so a plan needs a cross product:
+        join_graph: JoinGraph = graph.join_graph()
+        self.assertEqual(join_graph.adjacency_matrix[0], Problem(0, 2))
+        self.assertEqual(join_graph.adjacency_matrix[1], Problem(0, 2))
+        self.assertFalse(graph.is_connected())
+        self.assertIn("edges:\n  (none)\njoin predicates:\n  (none)\n", str(graph))
+
+    def test_single_node(self) -> None:
+        """A graph of one relation without joins is connected; its join graph has one relation.
+
+        Would fail if a graph without joins counted as disconnected even when no cross product is needed.
+        """
+        graph: QueryGraph = build_graph((RelationNode("n", "n", NATION),))
+
+        # one relation, which needs no join and no cross product:
+        join_graph: JoinGraph = graph.join_graph()
+        self.assertEqual(len(join_graph), 1)
+        self.assertEqual(neighbours(join_graph, 0), set())
+        self.assertTrue(graph.is_connected())
+        self.assertEqual(graph.name_of(0), "n")
+
+    def test_name_differs_from_alias(self) -> None:
+        """The text form shows the name of a node first and its alias after AS; columns use the name.
+
+        Would fail if str() printed the alias where the name belongs or the other way round.
+        """
+        # the second nation of a query, both written with the alias n, gets the name n_1:
+        graph: QueryGraph = build_graph(
+            (
+                RelationNode("n", "n", NATION),
+                RelationNode("n_1", "n", NATION, (Eq(col("n_1", "name"), "FRANCE"),)),
+            ),
+            join_predicates=(
+                JoinPredicate("n", "n_1", Ne(col("n", "id"), col("n_1", "id"))),
+            ),
+            outputs=(OutputColumn("other", col("n_1", "name")),),
+        )
+        self.assertEqual(
+            str(graph),
+            "nodes:\n"
+            "  0 n: shop.nation AS n\n"
+            "  1 n_1: shop.nation AS n\n"
+            "    filter: n_1.name = 'FRANCE'\n"
+            "edges:\n"
+            "  (none)\n"
+            "join predicates:\n"
+            "  n - n_1: n.id <> n_1.id\n"
+            "outputs:\n"
+            "  n_1.name AS other",
+        )
+
+
+def build_graph(
+    nodes: tuple[RelationNode, ...],
+    edges: tuple[JoinEdge, ...] = (),
+    join_predicates: tuple[JoinPredicate, ...] = (),
+    outputs: tuple[OutputColumn, ...] | None = None,
+) -> QueryGraph:
+    """Builds a query graph; without outputs, the graph outputs the column ``id`` of its first node.
+
+    :param nodes: The nodes.
+    :param edges: The edges.
+    :param join_predicates: The join predicates.
+    :param outputs: The outputs, or None for the default output.
+    :return: The query graph.
+    """
+    if outputs is None:
+        outputs = (OutputColumn("id", col(nodes[0].name, "id")),)
+    return QueryGraph(nodes, edges, join_predicates, outputs)
+
+
+#: the nodes n1, n2 (both nation) and c (customer), in this order:
+N1_N2_C: tuple[RelationNode, ...] = (
+    RelationNode("n1", "n1", NATION),
+    RelationNode("n2", "n2", NATION),
+    RelationNode("c", "c", CUSTOMER),
+)
+
+
+class TestRefusals(unittest.TestCase):
+    """Parts of a query graph that do not fit together are refused when they are built."""
+
+    def assert_refused(
+        self, error: type[Exception], message: str, build: Callable[[], object]
+    ) -> None:
+        """Checks that building something raises an error whose message contains a given text.
+
+        :param error: The expected type of the error.
+        :param message: A distinctive part of the expected message.
+        :param build: Builds the refused part.
+        """
+        with self.assertRaises(error) as caught:
+            build()
+        self.assertIn(message, str(caught.exception))
+
+    def test_relation_names_cascading_collisions(self) -> None:
+        """Repeated aliases that collide with numbered names, too, get the next free number each."""
+        names: RelationNames = RelationNames()
+        self.assertEqual(
+            [names.fresh(alias) for alias in ("l", "l", "l_1", "l_1")],
+            ["l", "l_1", "l_1_1", "l_1_2"],
+        )
+
+    def test_relation_names_invalid_alias(self) -> None:
+        """An alias that does not match ``[a-z_][a-z0-9_]*`` gets no name and takes none."""
+        names: RelationNames = RelationNames()
+        for alias in ("N1", "n.1", "", "1n"):
+            with self.subTest(alias=alias):
+                self.assert_refused(
+                    ValueError,
+                    f"relation name {alias!r} does not match",
+                    lambda alias=alias: names.fresh(alias),
+                )
+
+        # the refused aliases took no name, so the next valid alias keeps its name:
+        self.assertEqual(names.fresh("n"), "n")
+
+    def test_relation_node_filter_over_another_relation(self) -> None:
+        """A filter of a node that reads another relation, alone or besides its own, is refused."""
+        for predicate in (
+            Eq(col("n2", "name"), "FRANCE"),
+            Eq(col("n1", "name"), col("n2", "name")),
+        ):
+            with self.subTest(predicate=str(predicate)):
+                self.assert_refused(
+                    ValueError,
+                    "reads other relations than n1",
+                    lambda predicate=predicate: RelationNode(
+                        "n1", "n1", NATION, (predicate,)
+                    ),
+                )
+
+    def test_relation_node_filter_without_column(self) -> None:
+        """A filter that reads no column at all is refused."""
+        self.assert_refused(
+            ValueError,
+            "reads no column",
+            lambda: RelationNode("n1", "n1", NATION, (Eq(Constant(1), 1),)),
+        )
+
+    def test_relation_node_filter_with_unknown_column(self) -> None:
+        """A filter on a column that the schema of the node does not have is refused."""
+        self.assert_refused(
+            ValueError,
+            "table shop.nation has no column 'region'",
+            lambda: RelationNode("n1", "n1", NATION, (Eq(col("n1", "region"), 1),)),
+        )
+
+    def test_relation_node_filter_with_plain_column(self) -> None:
+        """A filter on a plain column, which names no relation, is refused."""
+        self.assert_refused(
+            TypeError,
+            "reads only qualified columns, not Column('name')",
+            lambda: RelationNode(
+                "n1", "n1", NATION, (Eq(PlainColumn("name"), "FRANCE"),)
+            ),
+        )
+
+    def test_plain_column_nested_in_filter_or_join_predicate(self) -> None:
+        """A plain column deep inside And, Not or IsNull is refused in a filter and in a join predicate.
+
+        Would fail if only the top-level operands of a predicate were checked for qualified columns.
+        """
+        plain: PlainColumn = PlainColumn("name")
+        nested: list[tuple[str, Predicate]] = [
+            ("And", And(Eq(plain, "FRANCE"))),
+            ("Not", Not(Eq(plain, "FRANCE"))),
+            ("IsNull", IsNull(plain)),
+            (
+                "And of a qualified and a plain column",
+                And(Eq(col("n1", "id"), 1), Eq(plain, 2)),
+            ),
+        ]
+        for case, predicate in nested:
+            # the predicate as the filter of n1:
+            with self.subTest(case=case, part="filter"):
+                self.assert_refused(
+                    TypeError,
+                    "reads only qualified columns, not Column('name')",
+                    lambda predicate=predicate: RelationNode(
+                        "n1", "n1", NATION, (predicate,)
+                    ),
+                )
+
+            # the predicate next to a valid join condition of n1 and n2:
+            with self.subTest(case=case, part="join predicate"):
+                self.assert_refused(
+                    TypeError,
+                    "reads only qualified columns, not Column('name')",
+                    lambda predicate=predicate: JoinPredicate(
+                        "n1",
+                        "n2",
+                        And(Ne(col("n1", "name"), col("n2", "name")), predicate),
+                    ),
+                )
+
+    def test_relation_node_bad_parts(self) -> None:
+        """A node with a bad name or alias, a schema that is no TableSchema or a filter that is no Predicate is refused.
+
+        Would fail if a node accepted e.g. the schema or a filter as a string, which breaks later lookups.
+        """
+        bad_schema: Any = "shop.nation"
+        bad_filter: Any = "n1.name = 'FRANCE'"
+        cases: list[tuple[str, type[Exception], str, Callable[[], object]]] = [
+            (
+                "name",
+                ValueError,
+                "relation name 'N1' does not match",
+                lambda: RelationNode("N1", "n1", NATION),
+            ),
+            (
+                "alias",
+                ValueError,
+                "alias name 'n 1' does not match",
+                lambda: RelationNode("n1", "n 1", NATION),
+            ),
+            (
+                "schema",
+                TypeError,
+                "the schema is a TableSchema, not 'shop.nation'",
+                lambda: RelationNode("n1", "n1", bad_schema),
+            ),
+            (
+                "filter",
+                TypeError,
+                "a filter is a Predicate, not \"n1.name = 'FRANCE'\"",
+                lambda: RelationNode("n1", "n1", NATION, (bad_filter,)),
+            ),
+        ]
+        for case, error, message, build in cases:
+            with self.subTest(case=case):
+                self.assert_refused(error, message, build)
+
+    def test_output_column_with_plain_column(self) -> None:
+        """An output of a plain column, which names no relation, is refused."""
+        plain: Any = PlainColumn("name")
+        self.assert_refused(
+            TypeError,
+            "an output reads only a qualified column, not Column('name')",
+            lambda: OutputColumn("name", plain),
+        )
+
+    def test_query_graph_part_of_wrong_type(self) -> None:
+        """A string among the nodes, edges, join predicates or outputs of a graph is refused.
+
+        Would fail if a part were used without checking its type, e.g. a node name given instead of a node.
+        """
+        node: RelationNode = RelationNode("n1", "n1", NATION)
+        output: OutputColumn = OutputColumn("id", col("n1", "id"))
+        # a string where a part belongs, typed Any so that the type checker lets it through:
+        text: Any = "n1"
+        cases: list[tuple[str, str, Callable[[], object]]] = [
+            (
+                "nodes",
+                "expected RelationNode, not 'n1'",
+                lambda: QueryGraph((text,), (), (), (output,)),
+            ),
+            (
+                "edges",
+                "expected JoinEdge, not 'n1'",
+                lambda: QueryGraph((node,), (text,), (), (output,)),
+            ),
+            (
+                "join_predicates",
+                "expected JoinPredicate, not 'n1'",
+                lambda: QueryGraph((node,), (), (text,), (output,)),
+            ),
+            (
+                "outputs",
+                "expected OutputColumn, not 'n1'",
+                lambda: QueryGraph((node,), (), (), (text,)),
+            ),
+        ]
+        for case, message, build in cases:
+            with self.subTest(case=case):
+                self.assert_refused(TypeError, message, build)
+
+    def test_join_edge_refusals(self) -> None:
+        """An edge without a pair, with a pair twice or with a pair that is not (column of left, column of right)."""
+        n1_id: QualifiedColumn = col("n1", "id")
+        c_nation: QualifiedColumn = col("c", "nation_id")
+        cases: list[tuple[str, list[tuple[QualifiedColumn, QualifiedColumn]], str]] = [
+            ("no pair", [], "the edge n1 - c has no column pair"),
+            (
+                "repeated pair",
+                [(n1_id, c_nation), (n1_id, c_nation)],
+                "the edge n1 - c has a column pair twice",
+            ),
+            (
+                "swapped pair",
+                [(c_nation, n1_id)],
+                "the pair c.nation_id = n1.id is no (column of n1, column of c)",
+            ),
+            (
+                "third relation",
+                [(n1_id, col("o", "customer_id"))],
+                "the pair n1.id = o.customer_id is no (column of n1, column of c)",
+            ),
+        ]
+        for case, pairs, message in cases:
+            with self.subTest(case=case):
+                self.assert_refused(
+                    ValueError,
+                    message,
+                    lambda pairs=pairs: JoinEdge("n1", "c", tuple(pairs)),
+                )
+
+    def test_join_edge_with_itself(self) -> None:
+        """An edge from a relation to itself is refused."""
+        self.assert_refused(
+            ValueError,
+            "not n1 with itself",
+            lambda: JoinEdge("n1", "n1", ((col("n1", "id"), col("n1", "id")),)),
+        )
+
+    def test_join_edge_with_plain_column(self) -> None:
+        """An edge whose pair holds a plain column, on either side, is refused."""
+        pairs: list[tuple[Any, Any]] = [
+            (PlainColumn("id"), col("c", "nation_id")),
+            (col("n1", "id"), PlainColumn("nation_id")),
+        ]
+        for pair in pairs:
+            with self.subTest(pair=repr(pair)):
+                self.assert_refused(
+                    TypeError,
+                    "an edge reads only qualified columns, not Column(",
+                    lambda pair=pair: JoinEdge("n1", "c", (pair,)),
+                )
+
+    def test_join_predicate_refusals(self) -> None:
+        """A join predicate that reads only one of its relations or a third one besides them is refused."""
+        # a predicate on n1 alone, and one on n1 and n2 that also reads c:
+        cases: list[tuple[str, Predicate]] = [
+            ("one relation", Ne(col("n1", "name"), "FRANCE")),
+            (
+                "three relations",
+                And(
+                    Ne(col("n1", "name"), col("n2", "name")),
+                    Eq(col("c", "nation_id"), 1),
+                ),
+            ),
+        ]
+
+        # each is refused as a join predicate of n1 and n2:
+        for case, predicate in cases:
+            with self.subTest(case=case):
+                self.assert_refused(
+                    ValueError,
+                    "reads other relations than n1 and n2",
+                    lambda predicate=predicate: JoinPredicate("n1", "n2", predicate),
+                )
+
+    def test_join_predicate_with_plain_column(self) -> None:
+        """A join predicate on a plain column is refused."""
+        self.assert_refused(
+            TypeError,
+            "reads only qualified columns, not Column('name')",
+            lambda: JoinPredicate(
+                "n1", "n2", Ne(col("n1", "name"), PlainColumn("name"))
+            ),
+        )
+
+    def test_join_predicate_bad_parts(self) -> None:
+        """A join predicate of a relation with itself, with a bad end name or with no Predicate is refused."""
+        bad_predicate: Any = "n1.name <> n2.name"
+        cases: list[tuple[str, type[Exception], str, Callable[[], object]]] = [
+            (
+                "same relation",
+                ValueError,
+                "a join predicate joins two different relations, not n1 with itself",
+                lambda: JoinPredicate("n1", "n1", Ne(col("n1", "name"), "FRANCE")),
+            ),
+            (
+                "bad end name",
+                ValueError,
+                "relation name 'N2' does not match",
+                lambda: JoinPredicate(
+                    "n1", "N2", Ne(col("n1", "name"), col("n2", "name"))
+                ),
+            ),
+            (
+                "no predicate",
+                TypeError,
+                "a join predicate is a Predicate, not 'n1.name <> n2.name'",
+                lambda: JoinPredicate("n1", "n2", bad_predicate),
+            ),
+        ]
+        for case, error, message, build in cases:
+            with self.subTest(case=case):
+                self.assert_refused(error, message, build)
+
+    def test_join_edge_bad_end_name(self) -> None:
+        """An edge whose end does not match ``[a-z_][a-z0-9_]*`` is refused, on either side."""
+        pairs: tuple[tuple[QualifiedColumn, QualifiedColumn], ...] = (
+            (col("n1", "id"), col("c", "nation_id")),
+        )
+        for left, right, bad in (("N1", "c", "N1"), ("n1", "c.x", "c.x")):
+            with self.subTest(left=left, right=right):
+                self.assert_refused(
+                    ValueError,
+                    f"relation name {bad!r} does not match",
+                    lambda left=left, right=right: JoinEdge(left, right, pairs),
+                )
+
+    def test_join_edge_pairs_as_lists(self) -> None:
+        """Pairs given as lists are accepted and stored as tuples, so the edge equals one built from tuples.
+
+        Would fail if the inner lists were kept, which makes the edge unhashable and unequal to the tuple form.
+        """
+        as_lists: Any = [[col("n1", "id"), col("c", "nation_id")]]
+        edge: JoinEdge = JoinEdge("n1", "c", as_lists)
+
+        # the pairs are a tuple of tuples:
+        self.assertEqual(edge.column_pairs, ((col("n1", "id"), col("c", "nation_id")),))
+        self.assertIsInstance(edge.column_pairs[0], tuple)
+
+        # the edge equals the one built from tuples and can be hashed:
+        self.assertEqual(
+            edge, JoinEdge("n1", "c", ((col("n1", "id"), col("c", "nation_id")),))
+        )
+        self.assertEqual(len({edge}), 1)
+
+    def test_string_instead_of_a_collection(self) -> None:
+        """A single string where a collection is expected is refused as a whole, not split into its characters."""
+        text: Any = "n1"
+        # filters, column pairs and the parts of a graph:
+        self.assert_refused(
+            TypeError,
+            "the filters are a collection, not the string 'n1'",
+            lambda: RelationNode("n1", "n1", NATION, text),
+        )
+        self.assert_refused(
+            TypeError,
+            "the column pairs are a collection, not the string 'n1'",
+            lambda: JoinEdge("n1", "c", text),
+        )
+        self.assert_refused(
+            TypeError,
+            "the nodes are a collection, not the string 'n1'",
+            lambda: QueryGraph(text, (), (), ()),
+        )
+
+    def test_join_edge_pair_of_three_columns(self) -> None:
+        """A pair of three columns is refused, although each column belongs to one of the two relations."""
+        pair: Any = (col("n1", "id"), col("c", "nation_id"), col("c", "id"))
+        self.assert_refused(
+            ValueError,
+            "a column pair has two columns, not (QualifiedColumn('n1', 'id'),",
+            lambda: JoinEdge("n1", "c", (pair,)),
+        )
+
+    def test_join_edge_repeated_pair_with_plain_column(self) -> None:
+        """A repeated pair that holds a plain column is refused for the plain column, not for the repetition.
+
+        Would fail if the repetition were checked before the type of the columns.
+        """
+        pair: Any = (col("n1", "id"), PlainColumn("nation_id"))
+        self.assert_refused(
+            TypeError,
+            "an edge reads only qualified columns, not Column('nation_id')",
+            lambda: JoinEdge("n1", "c", (pair, pair)),
+        )
+
+    def test_output_column_invalid_name(self) -> None:
+        """An output name that does not match ``[a-z_][a-z0-9_]*`` is refused."""
+        for name in ("Customer", "c.name", ""):
+            with self.subTest(name=name):
+                self.assert_refused(
+                    ValueError,
+                    f"output column name {name!r} does not match",
+                    lambda name=name: OutputColumn(name, col("c", "name")),
+                )
+
+    def test_query_graph_without_nodes_or_outputs(self) -> None:
+        """A graph needs at least one node and at least one output column."""
+        self.assert_refused(
+            ValueError,
+            "at least one node",
+            lambda: QueryGraph((), (), (), (OutputColumn("id", col("n1", "id")),)),
+        )
+        self.assert_refused(
+            ValueError,
+            "at least one output column",
+            lambda: build_graph(N1_N2_C, outputs=()),
+        )
+
+    def test_query_graph_duplicate_names(self) -> None:
+        """Two nodes or two outputs of the same name are refused."""
+        # two nodes named n1, although with different aliases:
+        self.assert_refused(
+            ValueError,
+            "a node name occurs twice: ['n1', 'n1']",
+            lambda: build_graph(
+                (RelationNode("n1", "n1", NATION), RelationNode("n1", "n", NATION))
+            ),
+        )
+
+        # two outputs named name, although of different relations:
+        self.assert_refused(
+            ValueError,
+            "an output name occurs twice: ['name', 'name']",
+            lambda: build_graph(
+                N1_N2_C,
+                outputs=(
+                    OutputColumn("name", col("n1", "name")),
+                    OutputColumn("name", col("c", "name")),
+                ),
+            ),
+        )
+
+    def test_query_graph_edge_with_unknown_end(self) -> None:
+        """An edge or a join predicate to a relation that is not a node is refused."""
+        self.assert_refused(
+            ValueError,
+            "the query graph has no relation 'o'",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(JoinEdge("c", "o", ((col("c", "id"), col("o", "id")),)),),
+            ),
+        )
+        self.assert_refused(
+            ValueError,
+            "the query graph has no relation 'o'",
+            lambda: build_graph(
+                N1_N2_C,
+                join_predicates=(
+                    JoinPredicate("c", "o", Ne(col("c", "id"), col("o", "id"))),
+                ),
+            ),
+        )
+
+    def test_query_graph_left_after_right(self) -> None:
+        """An edge or a join predicate whose left end comes after its right end in the nodes is refused."""
+        self.assert_refused(
+            ValueError,
+            "c comes after n1 in the nodes",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(
+                    JoinEdge("c", "n1", ((col("c", "nation_id"), col("n1", "id")),)),
+                ),
+            ),
+        )
+        self.assert_refused(
+            ValueError,
+            "n2 comes after n1 in the nodes",
+            lambda: build_graph(
+                N1_N2_C,
+                join_predicates=(
+                    JoinPredicate("n2", "n1", Ne(col("n1", "id"), col("n2", "id"))),
+                ),
+            ),
+        )
+
+    def test_query_graph_second_edge_for_same_pair(self) -> None:
+        """A second edge between the same two relations is refused, also when it is given reversed."""
+        first: JoinEdge = JoinEdge(
+            "n1", "c", ((col("n1", "id"), col("c", "nation_id")),)
+        )
+
+        # the second edge in the same direction:
+        self.assert_refused(
+            ValueError,
+            "two edges join the same pair of relations: [('n1', 'c'), ('n1', 'c')]",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(
+                    first,
+                    JoinEdge("n1", "c", ((col("n1", "id"), col("c", "id")),)),
+                ),
+            ),
+        )
+
+        # the second edge reversed, from c to n1:
+        self.assert_refused(
+            ValueError,
+            "two edges join the same pair of relations",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(
+                    first,
+                    JoinEdge("c", "n1", ((col("c", "id"), col("n1", "id")),)),
+                ),
+            ),
+        )
+
+    def test_query_graph_unknown_columns(self) -> None:
+        """An output or edge column of an unknown relation, or a column its schema lacks, is refused."""
+        # outputs, an edge and a join predicate that read a relation or a column the graph does not have:
+        cases: list[tuple[str, Callable[[], QueryGraph], str]] = [
+            (
+                "output of an unknown relation",
+                lambda: build_graph(
+                    N1_N2_C, outputs=(OutputColumn("id", col("o", "id")),)
+                ),
+                "the query graph has no relation 'o'",
+            ),
+            (
+                "output of an unknown column",
+                lambda: build_graph(
+                    N1_N2_C, outputs=(OutputColumn("total", col("c", "total")),)
+                ),
+                "table shop.customer has no column 'total'",
+            ),
+            (
+                "edge on an unknown column",
+                lambda: build_graph(
+                    N1_N2_C,
+                    edges=(
+                        JoinEdge("n1", "c", ((col("n1", "id"), col("c", "region")),)),
+                    ),
+                ),
+                "table shop.customer has no column 'region'",
+            ),
+            (
+                "join predicate on an unknown column",
+                lambda: build_graph(
+                    N1_N2_C,
+                    join_predicates=(
+                        JoinPredicate(
+                            "n1", "n2", Ne(col("n1", "region"), col("n2", "name"))
+                        ),
+                    ),
+                ),
+                "table shop.nation has no column 'region'",
+            ),
+        ]
+
+        # each is refused when the graph is built:
+        for case, build, message in cases:
+            with self.subTest(case=case):
+                self.assert_refused(ValueError, message, build)
+
+    def test_query_graph_unknown_name_or_id(self) -> None:
+        """Looking up a relation by an unknown name or id raises an error instead of giving another relation."""
+        graph: QueryGraph = build_graph(N1_N2_C)
+
+        # relation ids are 0, 1 and 2; a negative id does not count from the end:
+        for relation_id in (-1, 3):
+            with self.subTest(relation_id=relation_id):
+                self.assert_refused(
+                    IndexError,
+                    f"the query graph has no relation id {relation_id}",
+                    lambda relation_id=relation_id: graph.name_of(relation_id),
+                )
+
+        # the name o is no node:
+        self.assert_refused(
+            ValueError, "the query graph has no relation 'o'", lambda: graph.node("o")
+        )
+        self.assert_refused(
+            ValueError,
+            "the query graph has no relation 'o'",
+            lambda: graph.relation_id("o"),
+        )
+
+    def test_cut_refusals(self) -> None:
+        """edges_between and predicates_between refuse a side given as a string, an unknown name and overlapping sides.
+
+        Would fail if a string side were read as a set of its characters, or a bad cut silently gave no joins.
+        """
+        graph: QueryGraph = self_join_graph()
+        name: Any = "n1"
+        cases: list[tuple[str, type[Exception], str, Any, Any]] = [
+            (
+                "string as left side",
+                TypeError,
+                "a side of a cut is a collection of names, not the string 'n1'",
+                name,
+                {"c"},
+            ),
+            (
+                "string as right side",
+                TypeError,
+                "a side of a cut is a collection of names, not the string 'n1'",
+                {"c"},
+                name,
+            ),
+            (
+                "unknown name",
+                ValueError,
+                "the query graph has no relation 'x'",
+                {"n1"},
+                {"c", "x"},
+            ),
+            (
+                "overlapping sides",
+                ValueError,
+                "the relations ['n1'] are on both sides of the cut",
+                {"n1", "n2"},
+                {"n1", "c"},
+            ),
+        ]
+        for case, error, message, left, right in cases:
+            for method in (graph.edges_between, graph.predicates_between):
+                with self.subTest(case=case, method=method.__name__):
+                    self.assert_refused(
+                        error,
+                        message,
+                        lambda method=method, left=left, right=right: method(
+                            left, right
+                        ),
+                    )
+
+
+class TestJoinsOfQueryGraph(unittest.TestCase):
+    """Edge cases of the mapping onto the join graph and of the joins that cross a cut."""
+
+    def test_several_join_predicates_on_one_pair(self) -> None:
+        """Two join predicates on the same pair are allowed and give one join of the bitset graph."""
+        graph: QueryGraph = build_graph(
+            N1_N2_C[:2],
+            join_predicates=(
+                JoinPredicate("n1", "n2", Ne(col("n1", "id"), col("n2", "id"))),
+                JoinPredicate("n1", "n2", Lt(col("n1", "name"), col("n2", "name"))),
+            ),
+        )
+        join_graph: JoinGraph = graph.join_graph()
+        self.assertEqual(neighbours(join_graph, 0), {1})
+        self.assertEqual(neighbours(join_graph, 1), {0})
+        self.assertEqual(
+            graph.predicates_between({"n1"}, {"n2"}), graph.join_predicates
+        )
+
+    def test_triangle(self) -> None:
+        """In a cyclic graph, a cut that separates one relation from the other two is crossed by two edges."""
+        # three customers, each pair with the same nation, joined in a triangle a - b - c - a:
+        graph: QueryGraph = build_graph(
+            (
+                RelationNode("a", "a", CUSTOMER),
+                RelationNode("b", "b", CUSTOMER),
+                RelationNode("c", "c", CUSTOMER),
+            ),
+            edges=(
+                JoinEdge("a", "b", ((col("a", "nation_id"), col("b", "nation_id")),)),
+                JoinEdge("b", "c", ((col("b", "nation_id"), col("c", "nation_id")),)),
+                JoinEdge("a", "c", ((col("a", "nation_id"), col("c", "nation_id")),)),
+            ),
+        )
+        ab, bc, ac = graph.edges
+
+        # the cut {b} | {a, c} is crossed by the edges a - b and b - c, in the order of the graph:
+        self.assertEqual(graph.edges_between({"b"}, {"a", "c"}), (ab, bc))
+        self.assertEqual(graph.edges_between({"a", "c"}, {"b"}), (ab, bc))
+
+        # between {a} and {c} only the edge a - c crosses; a cut with an empty side is crossed by none:
+        self.assertEqual(graph.edges_between({"a"}, {"c"}), (ac,))
+        self.assertEqual(graph.edges_between({"a", "c"}, set()), ())
+
+        # every relation is joined with both others:
+        join_graph: JoinGraph = graph.join_graph()
+        for relation_id in range(3):
+            self.assertEqual(
+                neighbours(join_graph, relation_id), {0, 1, 2} - {relation_id}
+            )
+        self.assertTrue(graph.is_connected())
+
+    def test_cut_sides_as_iterators(self) -> None:
+        """A side of a cut may be an iterator: it is read only once, so the crossing edge is still found."""
+        graph: QueryGraph = build_graph(
+            N1_N2_C,
+            edges=(JoinEdge("n1", "c", ((col("n1", "id"), col("c", "nation_id")),)),),
+        )
+        self.assertEqual(graph.edges_between(iter(["n1"]), iter(["c"])), graph.edges)
+
+    def test_partial_cut(self) -> None:
+        """A join to a relation that is on neither side of a cut does not cross the cut.
+
+        Would fail if a relation not in one side were taken to be in the other one.
+        """
+        graph: QueryGraph = self_join_graph()
+
+        # the cut {n1} | {c} leaves out n2 and o: only the edge n1 - c crosses, in either order of the sides:
+        self.assertEqual(graph.edges_between({"n1"}, {"c"}), (graph.edges[0],))
+        self.assertEqual(graph.edges_between({"c"}, {"n1"}), (graph.edges[0],))
+
+        # the join predicate n1 - n2 and the edge c - o have an end outside the cut:
+        self.assertEqual(graph.predicates_between({"n1"}, {"c"}), ())
+        self.assertEqual(graph.edges_between({"n1", "n2"}, {"o"}), ())
+
+
+if __name__ == "__main__":
+    unittest.main()

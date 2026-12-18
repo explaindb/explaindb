@@ -28,6 +28,7 @@ from abc import ABC, abstractmethod
 from decimal import Decimal
 from typing import Any, ClassVar
 
+from system.catalog.schema import check_name
 from system.query_processing.predicates import Clause
 
 # the exact types a constant may have; a subclass (e.g. bool for int) is refused:
@@ -139,14 +140,45 @@ class Column(Value):
         return f"Column({self.name!r})"
 
     def __eq__(self, other: object) -> bool:
-        """Two columns are equal if they have the same name."""
+        """Two columns are equal if they are of the same class and have the same name.
+
+        So ``Column('n1.name')`` differs from ``QualifiedColumn('n1', 'name')``, although both have the same name.
+        """
         if not isinstance(other, Column):
             return NotImplemented
-        return other.name == self.name
+        return type(other) is type(self) and other.name == self.name
 
     def __hash__(self) -> int:
         """Consistent with ``__eq__``."""
-        return hash((Column, self.name))
+        return hash((type(self), self.name))
+
+
+class QualifiedColumn(Column):
+    """A column of one relation of a query, e.g. ``n1.name``: the column ``name`` of the relation named ``n1``.
+
+    Its name is ``relation.column``; a row of a join holds the column under this name, so two relations with a
+    column of the same name, as in a self-join, keep both values apart. Evaluating and compiling work as for a
+    :class:`Column` of that name.
+    """
+
+    def __init__(self, relation: str, column: str):
+        """Create a reference to a column of a relation.
+
+        :param relation: The name of the relation in the query, e.g. ``n1``.
+        :param column: The name of the column in the schema of the relation, e.g. ``name``.
+        :raises ValueError: If a part does not match ``[a-z_][a-z0-9_]*``, so neither part contains a dot.
+        """
+        check_name("relation", relation)
+        check_name("column", column)
+        super().__init__(f"{relation}.{column}")
+        self.relation: str
+        self.column: str
+        object.__setattr__(self, "relation", relation)
+        object.__setattr__(self, "column", column)
+
+    def __repr__(self) -> str:
+        """E.g. ``QualifiedColumn('n1', 'name')``."""
+        return f"QualifiedColumn({self.relation!r}, {self.column!r})"
 
 
 class Constant(Value):
