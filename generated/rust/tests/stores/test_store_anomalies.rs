@@ -163,7 +163,7 @@ where
     let ta_id: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 4243));
     let result_initial: Vec<(String, Stuff)> = store
-        .read_objects(ta_id, Some(Rc::clone(&where_clause)), true)
+        .read_objects(ta_id, Some(Rc::clone(&where_clause)), true, "")
         .unwrap();
     assert_eq!(
         result_initial,
@@ -205,8 +205,9 @@ where
 
     // read the same object again: the snapshot read still returns the transaction's own wip version, not the newer
     // committed one:
-    let result_reread: Vec<(String, Stuff)> =
-        store.read_objects(ta_id, Some(where_clause), true).unwrap();
+    let result_reread: Vec<(String, Stuff)> = store
+        .read_objects(ta_id, Some(where_clause), true, "")
+        .unwrap();
     assert_eq!(result_reread, [(object_id.to_string(), new_version)]);
 }
 
@@ -367,7 +368,7 @@ where
     // t_1 reads the object from the store:
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 7));
     let result_initial: Vec<(String, Stuff)> = store
-        .read_objects(ta_id_1, Some(Rc::clone(&where_clause)), true)
+        .read_objects(ta_id_1, Some(Rc::clone(&where_clause)), true, "")
         .unwrap();
     assert_eq!(
         result_initial,
@@ -394,7 +395,7 @@ where
 
     // t_1 must not see the wip version of t_2, it still sees the old object:
     let result_reread: Vec<(String, Stuff)> = store
-        .read_objects(ta_id_1, Some(Rc::clone(&where_clause)), true)
+        .read_objects(ta_id_1, Some(Rc::clone(&where_clause)), true, "")
         .unwrap();
     assert_eq!(result_reread, result_initial);
 
@@ -408,7 +409,7 @@ where
     // t_1 must not see the new value even though t_2 has committed: t_1 still sees the old object in its snapshot
     // read, so its reads are repeatable
     let result_reread: Vec<(String, Stuff)> = store
-        .read_objects(ta_id_1, Some(Rc::clone(&where_clause)), true)
+        .read_objects(ta_id_1, Some(Rc::clone(&where_clause)), true, "")
         .unwrap();
     assert_eq!(result_reread, result_initial);
 
@@ -423,7 +424,7 @@ where
     // a new transaction t_3 sees the value committed by t_2:
     let ta_id_3: u64 = store.begin_transaction().unwrap();
     let result_ta_3: Vec<(String, Stuff)> = store
-        .read_objects(ta_id_3, Some(where_clause), true)
+        .read_objects(ta_id_3, Some(where_clause), true, "")
         .unwrap();
     assert_eq!(result_ta_3, [(object_id.to_string(), new_version)]);
 }
@@ -476,11 +477,11 @@ where
     // t_1 and then t_2 read both objects X and Y from the store:
     for ta_id in [ta_id_1, ta_id_2] {
         let result_x: Vec<(String, Stuff)> = store
-            .read_objects(ta_id, Some(Rc::clone(&where_x)), true)
+            .read_objects(ta_id, Some(Rc::clone(&where_x)), true, "")
             .unwrap();
         assert_eq!(result_x, [("X".to_string(), Stuff { a: 1, b: 0 })]);
         let result_y: Vec<(String, Stuff)> = store
-            .read_objects(ta_id, Some(Rc::clone(&where_y)), true)
+            .read_objects(ta_id, Some(Rc::clone(&where_y)), true, "")
             .unwrap();
         assert_eq!(result_y, [("Y".to_string(), Stuff { a: 2, b: 0 })]);
     }
@@ -551,7 +552,7 @@ where
     let ta_id: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 4243));
     let result_initial: Vec<(String, Stuff)> = store
-        .read_objects(ta_id, Some(Rc::clone(&where_clause)), true)
+        .read_objects(ta_id, Some(Rc::clone(&where_clause)), true, "")
         .unwrap();
     assert_eq!(
         result_initial,
@@ -589,7 +590,7 @@ where
 
     // the committed transaction must not read, delete or update any more:
     assert_eq!(
-        store.read_objects(ta_id, Some(Rc::clone(&where_clause)), true),
+        store.read_objects(ta_id, Some(Rc::clone(&where_clause)), true, ""),
         Err(StoreError::AlreadyCommitted(ta_id))
     );
     assert_eq!(
@@ -604,7 +605,7 @@ where
     // a new transaction must not see the object any more:
     let ta_id_2: u64 = store.begin_transaction().unwrap();
     let result_ta_2: Vec<(String, Stuff)> = store
-        .read_objects(ta_id_2, Some(where_clause), true)
+        .read_objects(ta_id_2, Some(where_clause), true, "")
         .unwrap();
     assert_eq!(result_ta_2, []);
 }
@@ -762,7 +763,7 @@ where
         .update_object(object_id, Stuff { a: 1, b: 1 }, ta_id_1)
         .unwrap();
     let result: Vec<(String, Stuff)> = store
-        .read_objects(ta_id_1, Some(Rc::clone(&where_a)), true)
+        .read_objects(ta_id_1, Some(Rc::clone(&where_a)), true, "")
         .unwrap();
     assert_eq!(result, [(object_id.to_string(), Stuff { a: 1, b: 1 })]);
 
@@ -771,13 +772,15 @@ where
         .update_object(object_id, Stuff { a: 1, b: 2 }, ta_id_1)
         .unwrap();
     let result: Vec<(String, Stuff)> = store
-        .read_objects(ta_id_1, Some(Rc::clone(&where_a)), true)
+        .read_objects(ta_id_1, Some(Rc::clone(&where_a)), true, "")
         .unwrap();
     assert_eq!(result, [(object_id.to_string(), Stuff { a: 1, b: 2 })]);
 
     // third change, i.e. delete the object, then read again:
     store.delete_object(object_id, ta_id_1).unwrap();
-    let result: Vec<(String, Stuff)> = store.read_objects(ta_id_1, Some(where_a), true).unwrap();
+    let result: Vec<(String, Stuff)> = store
+        .read_objects(ta_id_1, Some(where_a), true, "")
+        .unwrap();
     assert_eq!(result, []);
 }
 
@@ -814,7 +817,7 @@ where
 
     // read the object:
     let ret1: Vec<(String, Stuff)> = store
-        .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 1))), true)
+        .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 1))), true, "")
         .unwrap();
     assert_eq!(ret1, [("1".to_string(), Stuff { a: 1, b: 1 })]);
 
@@ -823,7 +826,7 @@ where
 
     // issue the read again (with a new clause object, so both reads are kept):
     let ret2: Vec<(String, Stuff)> = store
-        .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 1))), true)
+        .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 1))), true, "")
         .unwrap();
     assert_eq!(ret2, []);
 
@@ -893,7 +896,7 @@ where
 
         // t1 reads everything from its snapshot with a TrueClause:
         let ret1: Vec<(String, Stuff)> = store
-            .read_objects(t1, Some(Rc::new(TrueClause)), true)
+            .read_objects(t1, Some(Rc::new(TrueClause)), true, "")
             .unwrap();
         assert_eq!(
             sorted(ret1),
@@ -960,7 +963,7 @@ where
 
     // C did not exist in the snapshot of t_i:
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(TrueClause)), true)
+        .read_objects(t_i, Some(Rc::new(TrueClause)), true, "")
         .unwrap();
     assert_eq!(result, [("A".to_string(), Stuff { a: 1, b: 0 })]);
 }
@@ -1000,7 +1003,7 @@ where
         .unwrap();
 
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(TrueClause)), true)
+        .read_objects(t_i, Some(Rc::new(TrueClause)), true, "")
         .unwrap();
     assert_eq!(result, [("A".to_string(), Stuff { a: 1, b: 0 })]);
 }
@@ -1033,7 +1036,7 @@ where
     store.update_object("C", Stuff { a: 2, b: 0 }, t).unwrap();
 
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t, Some(Rc::new(TrueClause)), true)
+        .read_objects(t, Some(Rc::new(TrueClause)), true, "")
         .unwrap();
     assert_eq!(
         sorted(result),
@@ -1081,7 +1084,7 @@ where
     // the aborted insert must not be visible:
     let t2: u64 = store.begin_transaction().unwrap();
     let result_t2: Vec<(String, Stuff)> = store
-        .read_objects(t2, Some(Rc::new(TrueClause)), true)
+        .read_objects(t2, Some(Rc::new(TrueClause)), true, "")
         .unwrap();
     assert_eq!(result_t2, [("A".to_string(), Stuff { a: 1, b: 0 })]);
 
@@ -1093,7 +1096,7 @@ where
     // a later transaction sees the value inserted again:
     let t4: u64 = store.begin_transaction().unwrap();
     let result_t4: Vec<(String, Stuff)> = store
-        .read_objects(t4, Some(Rc::new(TrueClause)), true)
+        .read_objects(t4, Some(Rc::new(TrueClause)), true, "")
         .unwrap();
     assert_eq!(
         sorted(result_t4),
@@ -1185,7 +1188,12 @@ where
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 42))), true)
+        .read_objects(
+            t_i,
+            Some(Rc::new(WhereClause::new("a", "==", 42))),
+            true,
+            "",
+        )
         .unwrap();
     assert_eq!(result, [("A".to_string(), Stuff { a: 42, b: 0 })]);
 
@@ -1245,7 +1253,12 @@ where
 
     // t_i reads and finds nothing:
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 42))), true)
+        .read_objects(
+            t_i,
+            Some(Rc::new(WhereClause::new("a", "==", 42))),
+            true,
+            "",
+        )
         .unwrap();
     assert_eq!(result, []);
 
@@ -1308,7 +1321,12 @@ where
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 42))), true)
+        .read_objects(
+            t_i,
+            Some(Rc::new(WhereClause::new("a", "==", 42))),
+            true,
+            "",
+        )
         .unwrap();
     assert_eq!(result, [("A".to_string(), Stuff { a: 42, b: 0 })]);
 
@@ -1369,7 +1387,7 @@ where
     let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads everything, i.e. without a where clause:
-    let result: Vec<(String, Stuff)> = store.read_objects(t_i, None, true).unwrap();
+    let result: Vec<(String, Stuff)> = store.read_objects(t_i, None, true, "").unwrap();
     assert_eq!(
         sorted(result),
         [
@@ -1435,7 +1453,12 @@ where
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 42))), true)
+        .read_objects(
+            t_i,
+            Some(Rc::new(WhereClause::new("a", "==", 42))),
+            true,
+            "",
+        )
         .unwrap();
     assert_eq!(result, [("A".to_string(), Stuff { a: 42, b: 0 })]);
 
@@ -1504,7 +1527,12 @@ fn check_validation_ignores_concurrent_write_that_leaves_read_object_unchanged<S
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 42))), true)
+        .read_objects(
+            t_i,
+            Some(Rc::new(WhereClause::new("a", "==", 42))),
+            true,
+            "",
+        )
         .unwrap();
     assert_eq!(result, [("A".to_string(), Stuff { a: 42, b: 0 })]);
 
@@ -1573,7 +1601,12 @@ fn check_read_only_transaction_commits_despite_concurrent_change_of_read_object<
 
     // t_i reads A:
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 42))), true)
+        .read_objects(
+            t_i,
+            Some(Rc::new(WhereClause::new("a", "==", 42))),
+            true,
+            "",
+        )
         .unwrap();
     assert_eq!(result, [("A".to_string(), Stuff { a: 42, b: 0 })]);
 
@@ -1583,7 +1616,12 @@ fn check_read_only_transaction_commits_despite_concurrent_change_of_read_object<
 
     // snapshot read: t_i still sees the old version of A:
     let result_reread: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 42))), true)
+        .read_objects(
+            t_i,
+            Some(Rc::new(WhereClause::new("a", "==", 42))),
+            true,
+            "",
+        )
         .unwrap();
     assert_eq!(result_reread, result);
 
@@ -1645,13 +1683,13 @@ where
 
     // t_i reads A:
     let result_i: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "<", 0))), true)
+        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "<", 0))), true, "")
         .unwrap();
     assert_eq!(result_i, [("A".to_string(), Stuff { a: -1, b: 0 })]);
 
     // t_j reads B:
     let result_j: Vec<(String, Stuff)> = store
-        .read_objects(t_j, Some(Rc::new(WhereClause::new("a", ">=", 0))), true)
+        .read_objects(t_j, Some(Rc::new(WhereClause::new("a", ">=", 0))), true, "")
         .unwrap();
     assert_eq!(result_j, [("B".to_string(), Stuff { a: 0, b: 0 })]);
 
@@ -1720,7 +1758,7 @@ where
     let t_j: u64 = store.begin_transaction().unwrap();
 
     // t_i reads everything, i.e. without a where clause:
-    let result: Vec<(String, Stuff)> = store.read_objects(t_i, None, true).unwrap();
+    let result: Vec<(String, Stuff)> = store.read_objects(t_i, None, true, "").unwrap();
     assert_eq!(
         sorted(result),
         [
@@ -1783,7 +1821,7 @@ where
 
     // t_i reads A:
     let result: Vec<(String, Account)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 1))), true)
+        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 1))), true, "")
         .unwrap();
     assert_eq!(result, [("A".to_string(), Account { a: 1, b: 0 })]);
 
@@ -1847,7 +1885,7 @@ where
 
     // t_i reads A:
     let result: Vec<(String, Account)> = store
-        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 1))), true)
+        .read_objects(t_i, Some(Rc::new(WhereClause::new("a", "==", 1))), true, "")
         .unwrap();
     assert_eq!(result, [("A".to_string(), Account { a: 1, b: 0 })]);
 
@@ -1972,7 +2010,7 @@ where
                 Rc::new(WhereClause::new("a", "==", object_numbers[object_id]));
             result.extend(
                 store
-                    .read_objects(ta_id, Some(where_clause), collect)
+                    .read_objects(ta_id, Some(where_clause), collect, "")
                     .unwrap(),
             );
         }
@@ -2120,7 +2158,8 @@ fn test_validation_replays_interval_to_point_example_with_method_2() {
 /// 2, and twice per object with method 1, which evaluates it a second time on the committed snapshot to compute the
 /// checksum. The result contains the transaction's own change. The read is kept in the transaction's reads with the
 /// same clause object; with method 1, it carries the checksum of the committed snapshot, i.e. of the version of A
-/// before the change of t_i; with method 2, it carries no checksum.
+/// before the change of t_i; with method 2, it carries no checksum. With both methods its prefix is empty, as it read
+/// all objects.
 ///
 /// ```text
 /// t_i
@@ -2153,7 +2192,7 @@ where
     });
     let where_clause: Rc<dyn Clause<Stuff>> = counting.clone();
     let result: Vec<(String, Stuff)> = store
-        .read_objects(t_i, Some(Rc::clone(&where_clause)), true)
+        .read_objects(t_i, Some(Rc::clone(&where_clause)), true, "")
         .unwrap();
 
     // check the counter before any commit, as the validation in commit evaluates the clause again: two objects,
@@ -2176,7 +2215,8 @@ where
         Validation::WriteSets => None,
     };
 
-    // the read is kept with the same clause object and the expected checksum:
+    // the read is kept with the same clause object, the expected checksum and the empty prefix of a read of all
+    // objects:
     let read_clauses: &Vec<ReadClause<Stuff>> = &store.state().td[&t_i].read_clauses;
     assert_eq!(read_clauses.len(), 1);
     let kept_clause: &Rc<dyn Clause<Stuff>> = read_clauses[0]
@@ -2185,6 +2225,7 @@ where
         .expect("the read has a where clause");
     assert!(Rc::ptr_eq(kept_clause, &where_clause));
     assert_eq!(read_clauses[0].checksum, expected_checksum);
+    assert_eq!(read_clauses[0].prefix, "");
 }
 
 /// `read_objects` of a [`TransactionalKeyValueStore`] with validation method 1 evaluates the where clause twice per
@@ -2490,9 +2531,9 @@ fn test_snapshot_isolation_level_allows_write_skew() {
     let t_j: u64 = store.begin_transaction().unwrap();
 
     // both transactions read s and t:
-    let result_i: Vec<(String, Stuff)> = store.read_objects(t_i, None, true).unwrap();
+    let result_i: Vec<(String, Stuff)> = store.read_objects(t_i, None, true, "").unwrap();
     assert_eq!(sorted(result_i), original);
-    let result_j: Vec<(String, Stuff)> = store.read_objects(t_j, None, true).unwrap();
+    let result_j: Vec<(String, Stuff)> = store.read_objects(t_j, None, true, "").unwrap();
     assert_eq!(sorted(result_j), original);
 
     // t_i updates s and commits:
@@ -2507,7 +2548,7 @@ fn test_snapshot_isolation_level_allows_write_skew() {
 
     // a later transaction sees both changes:
     let t_k: u64 = store.begin_transaction().unwrap();
-    let result_k: Vec<(String, Stuff)> = store.read_objects(t_k, None, true).unwrap();
+    let result_k: Vec<(String, Stuff)> = store.read_objects(t_k, None, true, "").unwrap();
     assert_eq!(
         sorted(result_k),
         [

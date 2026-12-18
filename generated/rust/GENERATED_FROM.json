@@ -11,12 +11,12 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:61c495bc866ded78",
+      "sha256": "sha256:cbdf67dd808f0bff",
       "sources": [],
       "path": "README.md"
     },
     {
-      "sha256": "sha256:a90c628ca41b7b17",
+      "sha256": "sha256:a5fb08c4b40a0051",
       "sources": [
         {
           "sha256": "sha256:4d6034a4693f08d0",
@@ -35,14 +35,14 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:e21f2c39ca60ef82",
+      "sha256": "sha256:993aef02ca2d8b70",
       "sources": [
         {
           "sha256": "sha256:2badddba761e1ebf",
           "path": "system/stores/VersionedKeyValueStore.py"
         },
         {
-          "sha256": "sha256:727ffc43c2a76499",
+          "sha256": "sha256:197a6481ea48704d",
           "path": "system/stores/MVCC.py"
         },
         {
@@ -72,7 +72,7 @@
       "path": "src/indexes/indexes.rs"
     },
     {
-      "sha256": "sha256:6324fa22affdf257",
+      "sha256": "sha256:fc2cddc1155fab4a",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -97,10 +97,10 @@
       "path": "src/stores.rs"
     },
     {
-      "sha256": "sha256:f5b5d57753e8c78c",
+      "sha256": "sha256:fb8c40b73bc8aadd",
       "sources": [
         {
-          "sha256": "sha256:727ffc43c2a76499",
+          "sha256": "sha256:197a6481ea48704d",
           "path": "system/stores/MVCC.py"
         },
         {
@@ -140,7 +140,7 @@
           "path": "system/tests/query_processing/test_query_processing.py"
         },
         {
-          "sha256": "sha256:56d7650a5bd3c9f5",
+          "sha256": "sha256:f13963ef736fc913",
           "path": "system/tests/stores/test_store_anomalies.py"
         }
       ],
@@ -177,36 +177,36 @@
       "path": "tests/query_processing/test_query_processing.rs"
     },
     {
-      "sha256": "sha256:093949c68fa46653",
+      "sha256": "sha256:9a248aa3f72ef09b",
       "sources": [],
       "path": "tests/stores/main.rs"
     },
     {
-      "sha256": "sha256:4bd012faa4eda1ae",
+      "sha256": "sha256:43d2a6660c8d18f5",
       "sources": [
         {
-          "sha256": "sha256:727ffc43c2a76499",
+          "sha256": "sha256:197a6481ea48704d",
           "path": "system/stores/MVCC.py"
         },
         {
-          "sha256": "sha256:1163648670df4480",
+          "sha256": "sha256:393dcab037e61c00",
           "path": "system/playground/mvcc_playground.py"
         }
       ],
       "path": "tests/stores/mvcc.rs"
     },
     {
-      "sha256": "sha256:a4f4d00d9278d400",
+      "sha256": "sha256:0752285ab0783542",
       "sources": [
         {
-          "sha256": "sha256:56d7650a5bd3c9f5",
+          "sha256": "sha256:f13963ef736fc913",
           "path": "system/tests/stores/test_store_anomalies.py"
         }
       ],
       "path": "tests/stores/test_store_anomalies.rs"
     },
     {
-      "sha256": "sha256:4035b3c88d62e7a2",
+      "sha256": "sha256:901c55c85b16170c",
       "sources": [
         {
           "sha256": "sha256:cf2ee036aa6a3cc5",
@@ -214,6 +214,20 @@
         }
       ],
       "path": "tests/stores/test_stores_basics.rs"
+    },
+    {
+      "sha256": "sha256:92dcb5ec81798ad3",
+      "sources": [
+        {
+          "sha256": "sha256:3783e632d9607bd0",
+          "path": "system/tests/stores/test_table_reads.py"
+        },
+        {
+          "sha256": "sha256:de5ca0ebf6ad53cd",
+          "path": "system/stores/keys.py"
+        }
+      ],
+      "path": "tests/stores/test_table_reads.rs"
     }
   ]
 }

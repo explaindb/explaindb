@@ -51,7 +51,7 @@ The port is built in steps (see
 |---|---|---|
 | 1a | WHERE-clause predicates, versioned key-value store | done |
 | audit | blocking `cargo audit` of the Rust dependencies in CI | done |
-| 1b | MVCC store (`TransactionalKeyValueStore`) with optional journal, both validation methods, both isolation levels, log, recovery and group commit | done |
+| 1b | MVCC store (`TransactionalKeyValueStore`) with optional journal, both validation methods, both isolation levels, log, recovery and group commit, reads of one table and of one object | done |
 | 2 | indexed MVCC store, serializability test | planned |
 | 3 | benchmarks: Python against Rust | done: workloads, results and HTML report |
 
@@ -161,13 +161,14 @@ committed results.
 | [`system/stores/VersionedKeyValueStore.py`](../../system/stores/VersionedKeyValueStore.py) | [`src/stores/versioned_key_value_store.rs`](src/stores/versioned_key_value_store.rs) |
 | [`system/stores/MVCC.py`](../../system/stores/MVCC.py) | [`src/stores/mvcc.rs`](src/stores/mvcc.rs) |
 | [`system/indexes/indexes.py`](../../system/indexes/indexes.py) (`PythonDictionaryIndex`) | [`src/indexes/indexes.rs`](src/indexes/indexes.rs) (`DictionaryIndex`) |
-| exceptions raised by the stores (`KeyError`, `RuntimeError`, `ValueError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
+| exceptions raised by the stores (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
 | [`system/tests/stores/test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/stores/test_store_anomalies.rs`](tests/stores/test_store_anomalies.rs) |
+| [`system/tests/stores/test_table_reads.py`](../../system/tests/stores/test_table_reads.py), with the object ids of [`system/stores/keys.py`](../../system/stores/keys.py) written out | [`tests/stores/test_table_reads.rs`](tests/stores/test_table_reads.rs) |
 | [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (`test_indexing_basics_with_duplicates` and the `test_delete_...` tests of the dictionary index only) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
-| (no Python test file; tests of [`system/stores/MVCC.py`](../../system/stores/MVCC.py), with `StoreWithoutValidation` of [`system/playground/mvcc_playground.py`](../../system/playground/mvcc_playground.py)) | [`tests/stores/mvcc.rs`](tests/stores/mvcc.rs): error paths, the read set without duplicates, overriding of the MVCC store (also of the transactional operations under autocommit), what tells the two validation methods apart, the behaviour of method 1, the settings of the isolation level and of autocommit |
+| (no Python test file; tests of [`system/stores/MVCC.py`](../../system/stores/MVCC.py), with `StoreWithoutValidation` of [`system/playground/mvcc_playground.py`](../../system/playground/mvcc_playground.py)) | [`tests/stores/mvcc.rs`](tests/stores/mvcc.rs): error paths, the read set without duplicates, reads of one table past broken objects of other tables, overriding of the MVCC store (also of the transactional operations under autocommit), what tells the two validation methods apart, the behaviour of method 1, the settings of the isolation level and of autocommit |
 | [`system/tests/abstract_unit_test.py`](../../system/tests/abstract_unit_test.py), `Named` (stands in for the `Stuff` with a string attribute in [`test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py)) and the value type `Account` of [`test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/common/mod.rs`](tests/common/mod.rs) |
 
 Cargo builds one test program per folder in `tests/` that has a `main.rs` (e.g. `tests/stores/main.rs`); it
@@ -198,14 +199,17 @@ includes the test files of that folder and the shared `tests/common/mod.rs`.
 | `begin_transaction` returns the id, `abort_transaction` nothing; both raise `LogWriteFailedError` on a stopped store, `abort_transaction` a `RuntimeError` for a committed transaction | `begin_transaction` returns `Result<u64, StoreError>`, `abort_transaction` `Result<(), StoreError>` | errors are values in Rust |
 | `commit_transactions` returns a `dict` from transaction id to `None` (committed) or the `TransactionAbortedException` | returns `IndexMap<u64, Result<(), StoreError>>`, in the order of the ids, with `Ok(())` or `Err(StoreError::TransactionAborted)` | `IndexMap` keeps the order, as Python's `dict` does |
 | `raise TransactionAbortedException(...) from error`, the error as `__cause__` | the message of `StoreError::TransactionAborted` ends with the text of the error | `StoreError` stays `Clone` and `Eq`, which an error that holds another error could not |
-| `TA_id: int \| None` of `read_objects`, `update_object` and `delete_object` | `ta_id: impl Into<Option<u64>>`: a call passes an id (`t_1`) or `None`, as in Python | `None` stands for "no transaction id"; `impl Into` keeps the calls with an id unchanged |
+| `TA_id: int \| None` of `read_objects`, `read_object`, `insert_object`, `update_object` and `delete_object` | `ta_id: impl Into<Option<u64>>`: a call passes an id (`t_1`) or `None`, as in Python | `None` stands for "no transaction id"; `impl Into` keeps the calls with an id unchanged |
 | `raise RuntimeError("... needs autocommit=True")` | returns `Err(StoreError::AutocommitRequired { operation, transaction_begun })` | errors are values in Rust |
 | `TDEntry.last_committed_TA_index_in_TA_trace` (starts at -1) | `TdEntry::committed_transactions_at_begin`, the length of the trace (one more) | an unsigned index cannot be -1 |
-| read clauses in a `set` of `HashableDict` | a `Vec<ReadClause>` without duplicates (same clause object and checksum) | clause objects (`Rc<dyn Clause>`) have no hash; Python's clauses compare by identity |
+| read clauses in a `set` of `HashableDict` | a `Vec<ReadClause>` without duplicates (same clause object, checksum and prefix) | clause objects (`Rc<dyn Clause>`) have no hash; Python's clauses compare by identity |
 | `use_brute_force_validation=True` / `False` | `Validation::BruteForce` / `Validation::WriteSets` (method 1 / method 2), set with `with_validation` or `with_isolation_level` | an enum names the two methods |
 | `isolation_level="serializable"` / `"snapshot isolation"` | `IsolationLevel::Serializable` / `IsolationLevel::SnapshotIsolation`, set with `with_isolation_level` (of the store or of `MvccState`), which returns `Err(StoreError::InvalidConfiguration)` for snapshot isolation with method 1 where Python raises a `ValueError` | an enum names the two levels; an unknown level cannot be written |
 | checksum: SHA-256 of `repr` of the read result | [`checksum`](src/stores/mvcc.rs): SHA-256 of the `Debug` text of the read result (crate `sha2`) | Rust has no `repr`; the `Debug` text of a derived `Debug` shows all fields |
 | `raise TransactionAbortedException` | the transaction is aborted and the method returns `Err(StoreError::TransactionAborted)` | errors are values in Rust |
+| `prefix=""` of `read_objects` (all objects) | the parameter `prefix: &str`, which every call writes out, `""` for all objects | Rust has no default arguments |
+| `read_object` returns a deep copy of the object, or `None` for an absent one | returns `Result<Option<V>, StoreError>` with a copy (`Clone`) of the value | `Option` marks the absent object; errors are values in Rust |
+| `raise DuplicateKeyError(...)`, a subclass of `KeyError`, in `insert_object` | returns `Err(StoreError::KeyExists)`, as `put` of the versioned store does for an existing key | `StoreError` has no subclasses; `KeyExists` already stands for an existing key |
 
 ## Deviations from Python
 
@@ -228,10 +232,11 @@ includes the test files of that folder and the shared `tests/common/mod.rs`.
 - Python's unused parameters `persistence_layer` (of the store) and `_object` (of `delete`) are dropped.
 - Integers are `i64`; Python's have no size limit. Python also accepts `True` as an integer constant; Rust does not.
 - `show` and `show_transaction_dictionary` print all levels; Python's `pprint` stops at depth 3.
-- Validation method 2 returns `Err(StoreError::TransactionNotFound)` for a transaction in the trace of committed
-  transactions that is no longer in the transaction dictionary; Python raises a `KeyError` there. The store keeps
-  every committed transaction in the dictionary and refuses to abort it, so this happens only for a state changed
-  directly.
+- Validation method 2, and method 1 for a transaction that read objects one by one (`read_object`, `insert_object`),
+  returns `Err(StoreError::TransactionNotFound)` for a transaction in the trace of committed transactions that is no
+  longer in the transaction dictionary; Python raises a `KeyError` there. In both, `commit_transaction` then aborts
+  the transaction. The store keeps every committed transaction in the dictionary and refuses to abort it, so this
+  happens only for a state changed directly.
 - `DictionaryIndex` has no `flush` without a key (in Python it does nothing); dropping a key takes time
   proportional to the number of keys after it, as it keeps their order like Python's dict. Its `delete` takes the
   value as `Option<&V>`: `None` stands for Python's call without a value and drops the key with all its values;
@@ -251,10 +256,11 @@ includes the test files of that folder and the shared `tests/common/mod.rs`.
   generated code does not reach files. Its tests use a log in main memory.
 - The error that Python attaches to a `TransactionAbortedException` as its cause (`__cause__`), e.g. the refusal of
   the log, ends the message of `StoreError::TransactionAborted` as text.
-- Inside `commit_transactions`, Python aborts a transaction alone if its validation raises an ordinary exception, e.g.
-  the `AttributeError` of a where clause that reads an object installed earlier in the group without the attribute.
-  A Rust where clause panics instead, and the panic escapes the group; an `Err` of the validation aborts the
-  transaction alone, as in Python.
+- Python's `commit_transaction` aborts a transaction if its validation raises an ordinary exception, e.g. the
+  `KeyError` or `AttributeError` of a where clause that reads an object without the attribute (one of another table,
+  or one installed earlier in a group of `commit_transactions`, which aborts that transaction alone). A Rust where
+  clause panics instead, and the panic escapes `commit_transaction` (and the group) and leaves the transaction open;
+  an `Err` of the validation aborts the transaction (in a group: alone), as in Python.
 
 ## Which Python test became which Rust test
 
@@ -296,7 +302,12 @@ includes the test files of that folder and the shared `tests/common/mod.rs`.
 | `test_store_anomalies.py::test_checksums_on_self_updates` | `test_store_anomalies.rs::test_checksums_on_self_updates` (method 1 only, as in Python) |
 | `test_store_anomalies.py::test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin` | `test_store_anomalies.rs::test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin`; its variant with the indexed store follows in step 2 |
 | `test_store_anomalies.py::test_snapshot_isolation_level_rejects_invalid_configuration` | `test_store_anomalies.rs::test_snapshot_isolation_level_rejects_invalid_configuration`, without the unknown level, which cannot be written in Rust |
-| (no Python test file) | `tests/stores/mvcc.rs`: Rust-only tests of the MVCC store (`system/stores/MVCC.py`, with `StoreWithoutValidation` of `system/playground/mvcc_playground.py`): the errors and panics of each operation, the read set without duplicates, stores that override `abort_transaction` or `validate_transaction`, stores that override the transactional operations under autocommit or `load` in the load phase, what tells the two validation methods apart, the behaviour of validation method 1, and the settings of the isolation level and of autocommit |
+| `test_table_reads.py`: all tests not listed below | `test_table_reads.rs`, same names, on `TransactionalKeyValueStore`, once per validation method (`..._with_method_1`, `..._with_method_2`); the indexed store, the second half of `all_stores()`, follows in step 2. The rows are the enum `Row` (Python: dictionaries) with the columns `size`, `tags` and `total` (Python: `p_size`, `p_tags`, `o_total`), as `WhereClause` accepts attribute names of letters only; the predicates are `WhereClause`s instead of the expressions of `system/query_processing/expressions.py`, which is not ported; the object ids are written out (e.g. `tpch/part/1/`), as `system/stores/keys.py` is not ported yet. `KeyExists` stands for `DuplicateKeyError`, `AlreadyCommitted` and `TransactionNotFound` for `RuntimeError` |
+| `test_table_reads.py::test_read_through_an_index_keeps_to_the_prefix`, `..._read_through_an_index_whose_candidates_are_all_in_other_tables`, `..._validation_of_a_read_through_an_index_keeps_to_the_prefix` | step 2 |
+| `test_table_reads.py::test_non_str_prefix_is_refused_before_any_read`, `..._non_str_object_id_is_refused_before_anything_is_recorded` | not ported: the prefix and the object id are `&str`, so a call with a value of another type does not compile |
+| `test_table_reads.py::test_predicate_on_a_row_without_the_column_aborts` | the store `FailingValidationStore`, whose overridden `validate_transaction` returns an error for T1, stands for Python's predicate that raises a `KeyError` on the orders row: a Rust where clause panics instead (see the deviations above); runs once, as the override returns the error before either validation method runs |
+| `test_keys.py` | not ported yet: `system/stores/keys.py` is a new part, ported in a run of its own |
+| (no Python test file) | `tests/stores/mvcc.rs`: Rust-only tests of the MVCC store (`system/stores/MVCC.py`, with `StoreWithoutValidation` of `system/playground/mvcc_playground.py`): the errors and panics of each operation (also of `read_object` and `insert_object` on a stopped store or after a failed lookup, which records the id first), the read set without duplicates, reads of one table (prefix) past objects of other tables whose versions are out of order, stores that override `abort_transaction` (also called once when the validation returns an error) or `validate_transaction`, stores that override the transactional operations under autocommit or `load` in the load phase, what tells the two validation methods apart, the behaviour of validation method 1, and the settings of the isolation level and of autocommit |
 | (no Python test file) | `tests/stores/mvcc.rs::refused_log_record_calls_overridden_abort`, `..._abort_in_a_group_calls_overridden_abort`, `..._panicking_abort_in_a_group_keeps_the_store_stopped_while_records_wait`, `..._failing_overridden_load_after_the_forced_write_stops_the_store`: paths of the log that only a store with an overridden method reaches: a refused log record and an abort inside a group (validation conflict or refused record) go through the overridden `abort_transaction` of `CountingAbortStore`; an overridden abort that panics inside a group leaves the store stopped while a record of the group waits for the forced write, and not otherwise; an overridden `load` that fails after the record of a load was forced to disk (`FailingLoadStore`) leaves the store stopped |
 | `test_indexing.py::test_indexing_basics_with_duplicates` | `test_indexing.rs::test_indexing_basics_with_duplicates`, passing the value as `Some(..)`; the other tests of `test_indexing.py` (B-trees, radix tries, ...) are not ported; those of the indexed transactional store follow in step 2 |
 | `test_indexing.py::test_delete_without_value_removes_the_key_with_all_its_values`, `test_indexing.py::test_delete_with_value_removes_one_occurrence_of_a_duplicate`, `test_indexing.py::test_delete_without_value_of_a_missing_key_raises_key_error` | `test_indexing.rs`, same names, passing `None` where Python passes no value and checking `Err(StoreError::IndexKeyNotFound)` where Python checks the `KeyError` |

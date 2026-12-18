@@ -155,36 +155,41 @@ pub trait Log<V>: fmt::Debug {
     fn records(&self) -> Vec<LogRecord<V>>;
 }
 
-/// A read of a transaction, kept for its validation: the where clause used and, for validation method 1, the
-/// checksum of the result (Python: a `HashableDict` with the keys `where_clause` and `checksum`).
+/// A read of a transaction, kept for its validation: the where clause used, for validation method 1 the checksum of
+/// the result, and the prefix of the object ids read (Python: a `HashableDict` with the keys `where_clause`,
+/// `checksum` and `prefix`).
 pub struct ReadClause<V> {
     /// The where clause of the read; `None` reads all objects.
     pub where_clause: Option<Rc<dyn Clause<V>>>,
     /// The checksum of the read's result in the committed snapshot of the transaction (without its own changes);
     /// `None` unless validation method 1 is used.
     pub checksum: Option<String>,
+    /// The read only saw objects whose id starts with this prefix, e.g. the prefix of a table such as `tpch/part/`;
+    /// `""` for a read of all objects. Validation only looks at these objects.
+    pub prefix: String,
 }
 
 impl<V> ReadClause<V> {
     /// Returns `true` if this read and `other` used the same clause object (or both none) and have the same
-    /// checksum, i.e. if Python's set of read clauses would keep only one of them: Python's clauses compare by
-    /// identity.
+    /// checksum and the same prefix, i.e. if Python's set of read clauses would keep only one of them: Python's
+    /// clauses compare by identity.
     pub fn same_as(&self, other: &ReadClause<V>) -> bool {
         let same_clause: bool = match (&self.where_clause, &other.where_clause) {
             (None, None) => true,
             (Some(mine), Some(theirs)) => Rc::ptr_eq(mine, theirs),
             _ => false,
         };
-        same_clause && self.checksum == other.checksum
+        same_clause && self.checksum == other.checksum && self.prefix == other.prefix
     }
 }
 
 impl<V> fmt::Debug for ReadClause<V> {
-    /// Shows the clause and the checksum; written by hand so that `V` need not implement `Debug`.
+    /// Shows the clause, the checksum and the prefix; written by hand so that `V` need not implement `Debug`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadClause")
             .field("where_clause", &self.where_clause)
             .field("checksum", &self.checksum)
+            .field("prefix", &self.prefix)
             .finish()
     }
 }
@@ -192,7 +197,8 @@ impl<V> fmt::Debug for ReadClause<V> {
 /// An entry of the transaction dictionary: what the store knows about one transaction (Python: `TDEntry`).
 #[derive(Debug)]
 pub struct TdEntry<V> {
-    /// The reads of the transaction, without duplicates (see [`ReadClause::same_as`]).
+    /// The reads of the transaction (see `collect_read_clause` of [`read_objects_default`]), without duplicates (see
+    /// [`ReadClause::same_as`]).
     pub read_clauses: Vec<ReadClause<V>>,
     /// The object ids of the objects the transaction modified.
     pub write_set: BTreeSet<String>,
@@ -202,6 +208,9 @@ pub struct TdEntry<V> {
     /// position on committed while it ran (Python: `last_committed_TA_index_in_TA_trace`, which is this value
     /// minus 1).
     pub committed_transactions_at_begin: usize,
+    /// The object ids the transaction read or inserted one by one ([`read_object_default`],
+    /// [`insert_object_default`]), also those it found absent; not those its own writes answered.
+    pub read_ids: BTreeSet<String>,
 }
 
 /// The result of a read of all objects matching a where clause in a snapshot (Python: the pair returned by
@@ -525,15 +534,18 @@ impl<V> MvccState<V> {
         })
     }
 
-    /// Returns all `(object_id, object)` pairs visible at `timestamp` that match `where_clause` (all objects if it
-    /// is `None`), in the order of the store (Python: `_read_snapshot` and `_read_objects_iterable`).
+    /// Returns all `(object_id, object)` pairs visible at `timestamp` whose id starts with `prefix` and that match
+    /// `where_clause` (all such objects if it is `None`), in the order of the store (Python: `_read_snapshot` and
+    /// `_read_objects_iterable`).
     ///
-    /// The where clause is evaluated once per visible object. With validation method 1, the snapshot also carries
-    /// the [`checksum`] of the objects; with method 2, its checksum is `None`.
+    /// `prefix` is e.g. the prefix of a table such as `tpch/part/`; `""` reads all objects. An object whose id does
+    /// not start with it is skipped before its version is looked up, so the where clause never sees it. The where
+    /// clause is evaluated once per visible object with the prefix. With validation method 1, the snapshot also
+    /// carries the [`checksum`] of the objects; with method 2, its checksum is `None`.
     ///
     /// # Errors
     ///
-    /// The errors of [`MvccState::get_visible_object_version`].
+    /// The errors of [`MvccState::get_visible_object_version`], for objects with the prefix.
     ///
     /// # Panics
     ///
@@ -544,12 +556,17 @@ impl<V> MvccState<V> {
         timestamp: u64,
         where_clause: Option<&dyn Clause<V>>,
         ignore_wip: bool,
+        prefix: &str,
     ) -> Result<Snapshot<V>, StoreError>
     where
         V: Clone + fmt::Debug,
     {
         let mut objects: Vec<(String, V)> = Vec::new();
         for object_id in self.key_value_store.keys() {
+            // objects of other tables are skipped before the where clause sees them:
+            if !object_id.starts_with(prefix) {
+                continue;
+            }
             if let Some(object) =
                 self.get_visible_object_version(object_id, timestamp, ignore_wip)?
                 && selected(where_clause, Some(object))
@@ -638,16 +655,18 @@ fn selected<V>(where_clause: Option<&dyn Clause<V>>, object: Option<&V>) -> bool
 /// [`VersionedStore::key_value_store`] returns, and forwards the operations without a transaction id (see the last
 /// paragraph).
 ///
-/// A store that changes `begin_transaction`, `read_objects`, `update_object`, `delete_object`, `load`,
-/// `validate_transaction`, `commit_transaction`, `commit_transactions` or `abort_transaction` overrides it and can
-/// call the original through
+/// A store that changes `begin_transaction`, `read_objects`, `read_object`, `insert_object`, `update_object`,
+/// `delete_object`, `load`, `validate_transaction`, `commit_transaction`, `commit_transactions` or `abort_transaction`
+/// overrides it and can call the original through
 /// the free function `*_default` of the same name, e.g. [`abort_transaction_default`] or [`load_default`]. These
 /// functions call the other methods of this trait through the trait, as Python's `self.` does, so an override of one of
-/// them is used by the others; `read_objects` and validation also read through the trait methods `read_snapshot` and
-/// `get_visible_object_version`. An override of `read_objects`, `update_object` or `delete_object` hands the
-/// transaction id `None` straight to the `*_default` function, before any lookup of its own: that function runs the
-/// operation in a transaction of its own and calls the override again with the id of that transaction. An override of
-/// `load` changes how `put` and `bulkload` store the initial state.
+/// them is used by the others (e.g. `put` and `bulkload` with autocommit insert through `insert_object`, which writes
+/// through `update_object`); `read_objects`, `read_object`, `insert_object` and validation also read through the trait
+/// methods `read_snapshot` and `get_visible_object_version`. An override of `read_objects`, `read_object`,
+/// `insert_object`, `update_object` or `delete_object` hands the transaction id `None` straight to the `*_default`
+/// function, before any lookup of its own: that function runs the operation in a transaction of its own and calls the
+/// override again with the id of that transaction. An override of `load` changes how `put` and `bulkload` store the
+/// initial state.
 ///
 /// The reads themselves (`read_snapshot` calling `get_visible_object_version`) go through [`MvccState`], so an
 /// override of only `get_visible_object_version` is not seen by `read_snapshot`; no store overrides them in
@@ -664,8 +683,9 @@ fn selected<V>(where_clause: Option<&dyn Clause<V>>, object: Option<&V>) -> bool
 /// - autocommit on: each of these operations runs as a transaction of its own (begin, operation, commit), like a
 ///   statement outside an explicit transaction in SQL. Explicit transactions can still be used.
 ///
-/// The transactional operations `read_objects`, `update_object` and `delete_object` accept the transaction id
-/// `None`, passed explicitly: without autocommit, they then return [`StoreError::AutocommitRequired`]; with
+/// The transactional operations `read_objects`, `read_object`, `insert_object`, `update_object` and `delete_object`
+/// accept the transaction id `None`, passed explicitly: without autocommit, they then return
+/// [`StoreError::AutocommitRequired`]; with
 /// autocommit, they run as a transaction of their own and otherwise do the same as with an explicit id. So the writes
 /// and deletes follow different rules: `put` only inserts ([`StoreError::KeyExists`] if the object is visible), while
 /// `update_object` inserts or overwrites; `delete` returns [`StoreError::KeyNotFound`] if the object is not visible,
@@ -739,9 +759,10 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
         timestamp: u64,
         where_clause: Option<&dyn Clause<Self::Value>>,
         ignore_wip: bool,
+        prefix: &str,
     ) -> Result<Snapshot<Self::Value>, StoreError> {
         self.state()
-            .read_snapshot(timestamp, where_clause, ignore_wip)
+            .read_snapshot(timestamp, where_clause, ignore_wip, prefix)
     }
 
     /// Returns the next transaction id (also used as commit timestamp) and advances the counter (Python:
@@ -762,8 +783,8 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
         begin_transaction_default(self)
     }
 
-    /// Returns all objects visible to transaction `ta_id` (or, for `None`, to a transaction of its own) that match
-    /// `where_clause`, see [`read_objects_default`].
+    /// Returns all objects visible to transaction `ta_id` (or, for `None`, to a transaction of its own) whose id
+    /// starts with `prefix` and that match `where_clause`, see [`read_objects_default`].
     ///
     /// # Errors
     ///
@@ -777,8 +798,38 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
         ta_id: impl Into<Option<u64>>,
         where_clause: Option<Rc<dyn Clause<Self::Value>>>,
         collect_read_clause: bool,
+        prefix: &str,
     ) -> Result<Vec<(String, Self::Value)>, StoreError> {
-        read_objects_default(self, ta_id, where_clause, collect_read_clause)
+        read_objects_default(self, ta_id, where_clause, collect_read_clause, prefix)
+    }
+
+    /// Returns a copy of the version of object `object_id` that transaction `ta_id` (or, for `None`, a transaction of
+    /// its own) sees, or `None` if it sees none, see [`read_object_default`].
+    ///
+    /// # Errors
+    ///
+    /// See [`read_object_default`].
+    fn read_object(
+        &mut self,
+        ta_id: impl Into<Option<u64>>,
+        object_id: &str,
+    ) -> Result<Option<Self::Value>, StoreError> {
+        read_object_default(self, ta_id, object_id)
+    }
+
+    /// Inserts object `object_id` in transaction `ta_id` (or, for `None`, in a transaction of its own), see
+    /// [`insert_object_default`].
+    ///
+    /// # Errors
+    ///
+    /// See [`insert_object_default`].
+    fn insert_object(
+        &mut self,
+        object_id: &str,
+        object: Self::Value,
+        ta_id: impl Into<Option<u64>>,
+    ) -> Result<(), StoreError> {
+        insert_object_default(self, object_id, object, ta_id)
     }
 
     /// Updates or inserts object `object_id` in transaction `ta_id` (or, for `None`, in a transaction of its own), see
@@ -921,18 +972,21 @@ pub fn begin_transaction_default<S: TransactionalStore + ?Sized>(
             write_set: BTreeSet::new(),
             committed_timestamp: None,
             committed_transactions_at_begin,
+            read_ids: BTreeSet::new(),
         },
     );
     Ok(next_ta_id)
 }
 
-/// Returns all objects visible to transaction `ta_id` (its snapshot plus its own changes) that match
-/// `where_clause`, as owned copies, and adds the read to the transaction's reads unless `collect_read_clause` is
-/// `false` (Python: `read_objects`).
+/// Returns all objects visible to transaction `ta_id` (its snapshot plus its own changes) whose id starts with
+/// `prefix` and that match `where_clause`, as owned copies, and adds the read to the transaction's reads unless
+/// `collect_read_clause` is `false` (Python: `read_objects`).
 ///
-/// With validation method 1, the read also gets a checksum, computed over the committed snapshot of `ta_id`
-/// (without its own changes) by a first read; so the where clause is evaluated once per visible object in each of
-/// the two reads, as in Python.
+/// `prefix` is e.g. the prefix of a table such as `tpch/part/`; `""` reads all objects (Python's default). The where
+/// clause never sees an object whose id does not start with it, and the validation of the read only looks at objects
+/// with the prefix. With validation method 1, the read also gets a checksum, computed over the committed snapshot of
+/// `ta_id` (without its own changes) by a first read; so the where clause is evaluated once per visible object with
+/// the prefix in each of the two reads, as in Python.
 ///
 /// The transaction id `None` runs the operation in a transaction of its own and needs autocommit (see
 /// [`TransactionalStore`]): this function then calls the trait method of the same name with the id of that
@@ -946,8 +1000,8 @@ pub fn begin_transaction_default<S: TransactionalStore + ?Sized>(
 ///   `KeyError`);
 /// - [`StoreError::AlreadyCommitted`] if the transaction has committed (Python: `RuntimeError`);
 /// - with the transaction id `None`: [`StoreError::AutocommitRequired`] without autocommit, and the errors of
-///   [`TransactionalStore::commit_transaction`] for the transaction of its own (an error of the validation leaves it
-///   open, as in Python);
+///   [`TransactionalStore::commit_transaction`] for the transaction of its own (an error of the validation aborts
+///   it);
 /// - the errors of [`MvccState::get_visible_object_version`].
 ///
 /// # Panics
@@ -959,6 +1013,7 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
     ta_id: impl Into<Option<u64>>,
     where_clause: Option<Rc<dyn Clause<S::Value>>>,
     collect_read_clause: bool,
+    prefix: &str,
 ) -> Result<Vec<(String, S::Value)>, StoreError> {
     refuse_if_stopped(store.state())?;
 
@@ -966,7 +1021,7 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
     let Some(ta_id) = ta_id.into() else {
         refuse_without_autocommit(store.state(), "read_objects")?;
         return run_as_own_transaction(store, |store: &mut S, own_ta_id: u64| {
-            store.read_objects(own_ta_id, where_clause, collect_read_clause)
+            store.read_objects(own_ta_id, where_clause, collect_read_clause, prefix)
         });
     };
 
@@ -984,7 +1039,7 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
     let read_checksum: Option<String> = match state.validation {
         Validation::BruteForce => {
             store
-                .read_snapshot(ta_id, where_clause.as_deref(), true)?
+                .read_snapshot(ta_id, where_clause.as_deref(), true, prefix)?
                 .checksum
         }
         Validation::WriteSets => None,
@@ -992,7 +1047,7 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
 
     // the returned list includes the wip entries of transaction ta_id:
     let snapshot: Snapshot<S::Value> =
-        store.read_snapshot(ta_id, where_clause.as_deref(), false)?;
+        store.read_snapshot(ta_id, where_clause.as_deref(), false, prefix)?;
 
     if collect_read_clause {
         store.state_mut().add_read_clause(
@@ -1000,6 +1055,7 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
             ReadClause {
                 where_clause,
                 checksum: read_checksum,
+                prefix: prefix.to_string(),
             },
         );
     }
@@ -1029,8 +1085,8 @@ pub fn read_objects_default<S: TransactionalStore + ?Sized>(
 ///   `KeyError`);
 /// - [`StoreError::AlreadyCommitted`] if the transaction has committed (Python: `RuntimeError`);
 /// - with the transaction id `None`: [`StoreError::AutocommitRequired`] without autocommit, and the errors of
-///   [`TransactionalStore::commit_transaction`] for the transaction of its own (an error of the validation leaves it
-///   open, as in Python);
+///   [`TransactionalStore::commit_transaction`] for the transaction of its own (an error of the validation aborts
+///   it);
 /// - [`StoreError::TransactionAborted`] if another transaction holds a work-in-progress version of the object, or,
 ///   under snapshot isolation, if another transaction committed the object after this transaction began; the
 ///   transaction is aborted first, through [`TransactionalStore::abort_transaction`], whose errors are passed on.
@@ -1134,8 +1190,8 @@ pub fn update_object_default<S: TransactionalStore + ?Sized>(
 /// - [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]);
 /// - [`StoreError::AlreadyCommitted`] if the transaction has committed (Python: `RuntimeError`);
 /// - with the transaction id `None`: [`StoreError::AutocommitRequired`] without autocommit, and the errors of
-///   [`TransactionalStore::commit_transaction`] for the transaction of its own (an error of the validation leaves it
-///   open, as in Python);
+///   [`TransactionalStore::commit_transaction`] for the transaction of its own (an error of the validation aborts
+///   it);
 /// - [`StoreError::KeyNotFound`] if the object id is not in the store (Python: `KeyError`);
 /// - [`StoreError::TransactionAborted`] if another transaction holds a work-in-progress version of the object, or,
 ///   under snapshot isolation, if another transaction committed the object after this transaction began; the
@@ -1211,6 +1267,147 @@ pub fn delete_object_default<S: TransactionalStore + ?Sized>(
     Ok(())
 }
 
+/// Returns [`StoreError::TransactionNotFound`] if transaction `ta_id` of the store with the state `state` does not
+/// exist (e.g. it was aborted) and [`StoreError::AlreadyCommitted`] if it has committed already (Python:
+/// `_check_running`, which raises a `RuntimeError` in both cases, with the same messages).
+fn check_running<V>(state: &MvccState<V>, ta_id: u64) -> Result<(), StoreError> {
+    let td_entry: &TdEntry<V> = state
+        .td
+        .get(&ta_id)
+        .ok_or(StoreError::TransactionNotFound(ta_id))?;
+    if td_entry.committed_timestamp.is_some() {
+        return Err(StoreError::AlreadyCommitted(ta_id));
+    }
+    Ok(())
+}
+
+/// Returns the version of object `object_id` that transaction `ta_id` sees (`None` if none) and records the id in the
+/// transaction's `read_ids`, unless the transaction's own write answers (Python: `_seen_and_recorded`). The id is
+/// recorded before the version is looked up, also for an object id the store has no entry for.
+///
+/// # Errors
+///
+/// The errors of [`TransactionalStore::get_visible_object_version`].
+///
+/// # Panics
+///
+/// If the transaction is not in the transaction dictionary (checked by the callers first).
+fn seen_and_recorded<'a, S: TransactionalStore + ?Sized>(
+    store: &'a mut S,
+    object_id: &str,
+    ta_id: u64,
+) -> Result<Option<&'a S::Value>, StoreError> {
+    let entry: Option<&KvStoreEntry<S::Value>> = store.state().key_value_store.get(object_id);
+    let known: bool = entry.is_some();
+    let own_write: bool = entry
+        .and_then(|entry| entry.wip.as_ref())
+        .is_some_and(|wip| wip.start_validity == ta_id);
+
+    // a read that the transaction's own write answers is no read of the store:
+    if !own_write {
+        let Some(td_entry) = store.state_mut().td.get_mut(&ta_id) else {
+            missing_transaction(ta_id)
+        };
+        td_entry.read_ids.insert(object_id.to_string());
+    }
+    if !known {
+        return Ok(None);
+    }
+    let store: &'a S = store;
+    store.get_visible_object_version(object_id, ta_id, false)
+}
+
+/// Returns a copy of the version of object `object_id` that transaction `ta_id` sees, or `None` if it sees none
+/// (Python: `read_object`, which returns a deep copy or `None`).
+///
+/// Records the id in the transaction's `read_ids` (also for an absent object), unless the transaction's own write
+/// answers the read; validation then aborts the transaction if another transaction changed, inserted or deleted the
+/// object and committed meanwhile. Unlike a read with a where clause, it passes over no other object. `object_id` is
+/// e.g. the id of a row of a table, such as `tpch/part/1/` (Python: one of `keys.object_id`).
+///
+/// The transaction id `None` runs the operation in a transaction of its own and needs autocommit (see
+/// [`TransactionalStore`]): this function then calls the trait method of the same name with the id of that
+/// transaction, which runs an override if there is one. So an override must hand `None` straight to this function,
+/// before any lookup of its own, and do its own work in that second call.
+///
+/// # Errors
+///
+/// - [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]);
+/// - [`StoreError::TransactionNotFound`] if the transaction does not exist, e.g. because it was aborted, and
+///   [`StoreError::AlreadyCommitted`] if it has committed already (Python: `RuntimeError` in both cases);
+/// - with the transaction id `None`: [`StoreError::AutocommitRequired`] without autocommit, and the errors of
+///   [`TransactionalStore::commit_transaction`] for the transaction of its own;
+/// - the errors of [`MvccState::get_visible_object_version`]; the id is recorded already.
+pub fn read_object_default<S: TransactionalStore + ?Sized>(
+    store: &mut S,
+    ta_id: impl Into<Option<u64>>,
+    object_id: &str,
+) -> Result<Option<S::Value>, StoreError> {
+    refuse_if_stopped(store.state())?;
+
+    // without a transaction id, read in a transaction of its own (only with autocommit):
+    let Some(ta_id) = ta_id.into() else {
+        refuse_without_autocommit(store.state(), "read_object")?;
+        return run_as_own_transaction(store, |store: &mut S, own_ta_id: u64| {
+            store.read_object(own_ta_id, object_id)
+        });
+    };
+    check_running(store.state(), ta_id)?;
+
+    // only the caller gets a copy; the store keeps its version:
+    Ok(seen_and_recorded(store, object_id, ta_id)?.cloned())
+}
+
+/// Inserts object `object_id` in transaction `ta_id` through [`TransactionalStore::update_object`]; returns
+/// [`StoreError::KeyExists`] if the transaction sees the object already (Python: `insert_object`, which raises
+/// `DuplicateKeyError`, a `KeyError`).
+///
+/// The object is visible to `ta_id` if it exists in its snapshot or if `ta_id` wrote it itself, e.g. an object id
+/// that occurs twice in one bulkload. The id is recorded as by [`read_object_default`] before the check, so two
+/// transactions that insert the same key concurrently cannot both commit, and a transaction that went on after a
+/// `KeyExists` is validated against that object as well.
+///
+/// The transaction id `None` runs the operation in a transaction of its own and needs autocommit (see
+/// [`TransactionalStore`]): this function then calls the trait method of the same name with the id of that
+/// transaction, which runs an override if there is one. So an override must hand `None` straight to this function,
+/// before any lookup of its own, and do its own work in that second call.
+///
+/// # Errors
+///
+/// - [`StoreError::LogWriteFailed`] if the store is stopped (see [`TransactionalStore`]);
+/// - [`StoreError::TransactionNotFound`] if the transaction does not exist, e.g. because it was aborted, and
+///   [`StoreError::AlreadyCommitted`] if it has committed already (Python: `RuntimeError` in both cases);
+/// - with the transaction id `None`: [`StoreError::AutocommitRequired`] without autocommit, and the errors of
+///   [`TransactionalStore::commit_transaction`] for the transaction of its own;
+/// - [`StoreError::KeyExists`] if the object is visible to `ta_id` (Python: `DuplicateKeyError`); nothing is
+///   written, the id is recorded;
+/// - the errors of [`MvccState::get_visible_object_version`]; the id is recorded already;
+/// - the errors of [`TransactionalStore::update_object`], e.g. [`StoreError::TransactionAborted`] if another
+///   transaction holds a work-in-progress version of the object.
+pub fn insert_object_default<S: TransactionalStore + ?Sized>(
+    store: &mut S,
+    object_id: &str,
+    object: S::Value,
+    ta_id: impl Into<Option<u64>>,
+) -> Result<(), StoreError> {
+    refuse_if_stopped(store.state())?;
+
+    // without a transaction id, insert in a transaction of its own (only with autocommit):
+    let Some(ta_id) = ta_id.into() else {
+        refuse_without_autocommit(store.state(), "insert_object")?;
+        return run_as_own_transaction(store, |store: &mut S, own_ta_id: u64| {
+            store.insert_object(object_id, object, own_ta_id)
+        });
+    };
+    check_running(store.state(), ta_id)?;
+
+    // an object the transaction sees already cannot be inserted:
+    if seen_and_recorded(store, object_id, ta_id)?.is_some() {
+        return Err(StoreError::KeyExists(object_id.to_string()));
+    }
+    store.update_object(object_id, object, ta_id)
+}
+
 /// Returns `true` if a transaction other than `ta_id` holds a work-in-progress version of object `object_id`.
 fn written_by_other_transaction<V>(state: &MvccState<V>, object_id: &str, ta_id: u64) -> bool {
     state
@@ -1264,16 +1461,20 @@ fn abort_if_committed_after_begin<S: TransactionalStore + ?Sized>(
 /// `_validate_transaction`).
 ///
 /// Under the isolation level snapshot isolation, always passes, as reads are not validated (conflicting writes are
-/// refused in `update_object` / `delete_object`). Otherwise, a transaction that wrote nothing always passes, and the
-/// others are validated by the store's [`Validation`]:
+/// refused in `update_object` / `delete_object`). Otherwise, a transaction that wrote nothing always passes. For the
+/// others, both methods first check the objects `ta_id` read or inserted one by one (its `read_ids`, see
+/// [`read_object_default`]): if one of them was written by a transaction that committed meanwhile and its newest
+/// committed version differs from the one in the snapshot of `ta_id`, the validation fails. Then the reads with a
+/// where clause are validated by the store's [`Validation`]:
 ///
-/// - Method 1 (brute force): each read of `ta_id` is run again at `commit_timestamp`; if the checksum of its result
-///   differs from the one kept at the read, the validation fails. Method 1 does not look at the write sets of other
-///   transactions.
+/// - Method 1 (brute force): each read of `ta_id` is run again at `commit_timestamp`, with its prefix; if the
+///   checksum of its result differs from the one kept at the read, the validation fails. Apart from the check of the
+///   read ids, method 1 does not look at the write sets of other transactions.
 /// - Method 2 (write sets): the write sets of the transactions that committed meanwhile are combined; for each
-///   object of the combined write set and each read of `ta_id`, the version of the object in the snapshot of `ta_id`
-///   (without its own changes) is compared with the version at `commit_timestamp`; if they differ and either is
-///   selected by the read's where clause, the validation fails.
+///   object of the combined write set whose id starts with the prefix of a read of `ta_id`, the version of the object
+///   in the snapshot of `ta_id` (without its own changes) is compared with the version at `commit_timestamp`; if they
+///   differ and either is selected by the read's where clause, the validation fails. An object without the prefix
+///   (e.g. a row of another table) is skipped before its versions are looked up.
 ///
 /// Method 2 follows the paper: "Our variation of precision locking tests discrete writes (updates, deletions, and
 /// insertions of records) of recently committed transactions against predicate-oriented reads of the transaction
@@ -1282,11 +1483,12 @@ fn abort_if_committed_after_begin<S: TransactionalStore + ?Sized>(
 ///
 /// # Errors
 ///
-/// - method 1: the errors of [`TransactionalStore::read_snapshot`];
-/// - method 2: [`StoreError::TransactionNotFound`] for a transaction in the trace of committed transactions that is
-///   no longer in the transaction dictionary (Python: `KeyError`), and the errors of
-///   [`TransactionalStore::get_visible_object_version`]. The store keeps every committed transaction in the
-///   dictionary and refuses to abort it, so only a state changed directly holds such a transaction.
+/// - [`StoreError::TransactionNotFound`] for a transaction in the trace of committed transactions that is no longer in
+///   the transaction dictionary (Python: `KeyError`): with method 2, and with method 1 if `ta_id` read or inserted an
+///   object one by one. The store keeps every committed transaction in the dictionary and refuses to abort it, so
+///   only a state changed directly holds such a transaction;
+/// - the errors of [`TransactionalStore::get_visible_object_version`];
+/// - method 1: the errors of [`TransactionalStore::read_snapshot`].
 ///
 /// # Panics
 ///
@@ -1316,6 +1518,12 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
         return Ok(true);
     }
 
+    // the objects read or inserted one by one: none of them may have changed since ta_id began (both methods; only
+    // ids written by transactions that committed meanwhile can have changed):
+    if !read_ids_unchanged(store, ta_id, commit_timestamp)? {
+        return Ok(false);
+    }
+
     if state.validation == Validation::BruteForce {
         // method 1 (brute force): run each read of ta_id again, on the committed state at the commit timestamp of
         // ta_id rather than on the snapshot that ta_id read, and compare the checksums. Equal checksums mean the
@@ -1342,6 +1550,7 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
                 commit_timestamp,
                 read_clause.where_clause.as_deref(),
                 false,
+                &read_clause.prefix,
             )?;
             if now.checksum != read_clause.checksum {
                 return Ok(false);
@@ -1351,17 +1560,8 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
     }
 
     // method 2 (write sets):
-    // 1. combine the write sets of all transactions that committed after ta_id began (a transaction of the trace
-    // that is no longer in the dictionary, which only a state changed directly holds, gives TransactionNotFound:
-    // Python raises a KeyError there):
-    let mut combined_write_set: BTreeSet<&String> = BTreeSet::new();
-    for other in &state.committed_transactions_trace[td_entry.committed_transactions_at_begin..] {
-        let other_entry: &TdEntry<S::Value> = state
-            .td
-            .get(other)
-            .ok_or(StoreError::TransactionNotFound(*other))?;
-        combined_write_set.extend(other_entry.write_set.iter());
-    }
+    // 1. combine the write sets of all transactions that committed after ta_id began:
+    let combined_write_set: BTreeSet<&String> = written_after_begin(state, ta_id)?;
 
     // no concurrent writes, no conflict:
     if combined_write_set.is_empty() {
@@ -1372,6 +1572,10 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
     for read_clause in &td_entry.read_clauses {
         let where_clause: Option<&dyn Clause<S::Value>> = read_clause.where_clause.as_deref();
         for object_id in &combined_write_set {
+            // an object outside the prefix of the read was never read by it (e.g. a row of another table):
+            if !object_id.starts_with(&read_clause.prefix) {
+                continue;
+            }
             // the version ta_id read (without its own wip entry) and the version now:
             let as_of_ta_id: Option<&S::Value> =
                 store.get_visible_object_version(object_id, ta_id, true)?;
@@ -1389,17 +1593,99 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
     Ok(true)
 }
 
+/// Returns the ids of the objects written by the transactions that committed after transaction `ta_id` of the store
+/// with the state `state` began (Python: `_written_after_begin`): the union of their write sets, from the trace of
+/// committed transactions.
+///
+/// # Errors
+///
+/// [`StoreError::TransactionNotFound`] for a transaction of the trace that is no longer in the transaction dictionary,
+/// which only a state changed directly holds (Python: `KeyError`).
+///
+/// # Panics
+///
+/// If the transaction `ta_id` is not in the transaction dictionary (Python: `KeyError`).
+fn written_after_begin<V>(
+    state: &MvccState<V>,
+    ta_id: u64,
+) -> Result<BTreeSet<&String>, StoreError> {
+    let Some(td_entry) = state.td.get(&ta_id) else {
+        missing_transaction(ta_id)
+    };
+    let mut combined_write_set: BTreeSet<&String> = BTreeSet::new();
+
+    // alternative without the trace of committed transactions: scan the whole transaction dictionary for the
+    // transactions whose commit timestamp is larger than ta_id. The trace is shorter: the transactions from position
+    // committed_transactions_at_begin on committed after ta_id began
+    for other in &state.committed_transactions_trace[td_entry.committed_transactions_at_begin..] {
+        // for each of them, add the object ids it wrote to the combined write set:
+        let other_entry: &TdEntry<V> = state
+            .td
+            .get(other)
+            .ok_or(StoreError::TransactionNotFound(*other))?;
+        combined_write_set.extend(other_entry.write_set.iter());
+    }
+    Ok(combined_write_set)
+}
+
+/// Returns `true` if every object that transaction `ta_id` read or inserted one by one (its `read_ids`) is unchanged
+/// since `ta_id` began (Python: `_read_ids_unchanged`).
+///
+/// Only objects written by transactions that committed meanwhile can have changed, so only these are compared: the
+/// version `ta_id` saw against the newest committed one at `commit_timestamp` (`None` for an absent object), both
+/// without the transaction's own writes. A concurrent insert of an id `ta_id` found absent changes it, so two
+/// concurrent inserts of one key cannot both commit. Without read ids, the trace of committed transactions is not
+/// looked at.
+///
+/// # Errors
+///
+/// The errors of [`written_after_begin`] and of [`TransactionalStore::get_visible_object_version`].
+///
+/// # Panics
+///
+/// If the transaction `ta_id` is not in the transaction dictionary (Python: `KeyError`).
+fn read_ids_unchanged<S: TransactionalStore + ?Sized>(
+    store: &S,
+    ta_id: u64,
+    commit_timestamp: u64,
+) -> Result<bool, StoreError> {
+    let state: &MvccState<S::Value> = store.state();
+    let Some(td_entry) = state.td.get(&ta_id) else {
+        missing_transaction(ta_id)
+    };
+    let read_ids: &BTreeSet<String> = &td_entry.read_ids;
+    if read_ids.is_empty() {
+        return Ok(true);
+    }
+
+    let written: BTreeSet<&String> = written_after_begin(state, ta_id)?;
+    for object_id in read_ids
+        .iter()
+        .filter(|object_id| written.contains(object_id))
+    {
+        let seen: Option<&S::Value> = store.get_visible_object_version(object_id, ta_id, true)?;
+        let now: Option<&S::Value> =
+            store.get_visible_object_version(object_id, commit_timestamp, true)?;
+        // the same version, or an equal one, is no change:
+        if seen != now {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Commits transaction `ta_id` (Python: `commit_transaction`).
 ///
 /// Refuses a transaction that has committed already, before the counter, the journal or the store are touched.
 /// Otherwise draws a commit timestamp (the counter advances even if the validation fails) and validates the
-/// transaction through [`TransactionalStore::validate_transaction`]; on a conflict the transaction is aborted. On
-/// success, and if the store has a log and the transaction wrote something, its [`LogRecord`] is appended to the log
-/// and forced to disk; from then on the transaction is committed. If the log refuses the record (a value its format
-/// cannot write), nothing reached the disk: the transaction is aborted. If writing or forcing the record to disk
-/// fails, the store is stopped (see [`TransactionalStore`]). Finally a [`JournalEntry::Commit`] is written, if the
-/// journal is kept, and the transaction's work-in-progress versions become committed versions with the commit
-/// timestamp as start of their validity.
+/// transaction through [`TransactionalStore::validate_transaction`]; on a conflict the transaction is aborted, and so
+/// it is if the validation returns an error, which concerns this transaction alone. On success, and if the store has
+/// a log and the transaction wrote something, its [`LogRecord`] is appended to the log and forced to disk; from then
+/// on the transaction is committed. If the log refuses the record (a value its format cannot write), nothing reached
+/// the disk: the transaction is aborted. If writing or forcing the record to disk fails, the store is stopped (see
+/// [`TransactionalStore`]). Finally a [`JournalEntry::Commit`] is written, if the journal is kept, and the
+/// transaction's work-in-progress versions become committed versions with the commit timestamp as start of their
+/// validity.
 ///
 /// This must run serially, otherwise the write skew anomaly can go undetected. E.g., both transactions pass
 /// validation and commit in this schedule, although each one read an object that the other one wrote:
@@ -1432,17 +1718,19 @@ pub fn validate_transaction_default<S: TransactionalStore + ?Sized>(
 ///   `LogWriteFailedError`);
 /// - [`StoreError::AlreadyCommitted`] if the transaction has committed already (Python: `RuntimeError`); nothing
 ///   changes;
-/// - [`StoreError::TransactionAborted`] if the validation finds a conflict, or if the log refuses the record (its
-///   message then ends with the message of the log, Python's cause); the transaction is aborted first, through
-///   [`TransactionalStore::abort_transaction`], whose errors are passed on;
-/// - an error of the validation, without aborting (Python raises it, too).
+/// - [`StoreError::TransactionAborted`] if the validation finds a conflict or returns an error, or if the log refuses
+///   the record (for an error of the validation or of the log, its message ends with the message of that error,
+///   Python's cause); the transaction is aborted first, through [`TransactionalStore::abort_transaction`], whose
+///   errors are passed on.
 ///
 /// # Panics
 ///
 /// If the transaction is not in the transaction dictionary (Python: `assert`), or if an object of its write set has
 /// no work-in-progress version or one of another transaction (Python's `assert` fails, too). Also if the validation
-/// panics, see [`TransactionalStore::validate_transaction`], or the log; a panic of the log leaves the store
-/// stopped, as an interrupt does in Python.
+/// panics, see [`TransactionalStore::validate_transaction`], or the log; a panic of the validation leaves the
+/// transaction open, where Python aborts it on an ordinary exception (e.g. the `KeyError` or `AttributeError` of a
+/// where clause on an object without its attribute); a panic of the log leaves the store stopped, as an interrupt
+/// does in Python.
 pub fn commit_transaction_default<S: TransactionalStore + ?Sized>(
     store: &mut S,
     ta_id: u64,
@@ -1461,8 +1749,20 @@ pub fn commit_transaction_default<S: TransactionalStore + ?Sized>(
     // a unique commit timestamp just for validating and committing this transaction:
     let commit_timestamp: u64 = store.next_ta_id();
 
-    // 1. validation phase:
-    if !store.validate_transaction(ta_id, commit_timestamp)? {
+    // 1. validation phase; an error in it (e.g. an object whose committed versions are out of order) concerns this
+    // transaction alone, so it is aborted:
+    let successful: bool = match store.validate_transaction(ta_id, commit_timestamp) {
+        Ok(successful) => successful,
+        Err(error) => {
+            store.abort_transaction(ta_id)?;
+            return Err(StoreError::TransactionAborted(format!(
+                "Transaction {ta_id} was aborted, as validating it raised an error: {error}"
+            )));
+        }
+    };
+
+    // validation returned a conflict with another transaction:
+    if !successful {
         store.abort_transaction(ta_id)?;
         return Err(StoreError::TransactionAborted(format!(
             "validation failed, Transaction {ta_id} failed the validation phase and therefore was aborted due to a \
@@ -1990,32 +2290,6 @@ fn visible_version<'a, S: TransactionalStore + ?Sized>(
     visible.ok_or_else(|| StoreError::KeyNotFound(object_id.to_string()))
 }
 
-/// Inserts object `object_id` in transaction `ta_id` through [`TransactionalStore::update_object`] (Python:
-/// `_insert`).
-///
-/// The object is visible to `ta_id` if it exists in its snapshot or if `ta_id` wrote it itself, e.g. an object id
-/// that occurs twice in one bulkload.
-///
-/// # Errors
-///
-/// - [`StoreError::KeyExists`] if the object is visible to `ta_id`;
-/// - the errors of [`TransactionalStore::update_object`].
-fn insert<S: TransactionalStore + ?Sized>(
-    store: &mut S,
-    object_id: &str,
-    object: S::Value,
-    ta_id: u64,
-) -> Result<(), StoreError> {
-    if store.state().key_value_store.contains_key(object_id)
-        && store
-            .get_visible_object_version(object_id, ta_id, false)?
-            .is_some()
-    {
-        return Err(StoreError::KeyExists(object_id.to_string()));
-    }
-    store.update_object(object_id, object, ta_id)
-}
-
 /// Stores object `object_id` as part of the initial state, i.e. as a committed version with start timestamp 0, see
 /// [`put_default`] (Python: `_load`). A store that changes how the initial state is stored (e.g. to index it)
 /// overrides [`TransactionalStore::load`] and calls this function for the original behaviour. It does not check the
@@ -2127,7 +2401,7 @@ fn load_with_log_record<S: TransactionalStore + ?Sized>(
 /// [`StoreError::AutocommitRequired`] afterwards, also if the store is stopped. With a log, it first writes one log
 /// record with the object and forces it to disk (see [`TransactionalStore`]): each `put` costs one forced write, so
 /// [`bulkload_transactional`] is the path for loading much data. With autocommit, inserts the object in a transaction
-/// of its own, through [`TransactionalStore::update_object`].
+/// of its own, through [`TransactionalStore::insert_object`].
 ///
 /// # Errors
 ///
@@ -2153,7 +2427,7 @@ pub fn put_transactional<S: TransactionalStore + ?Sized>(
         return store.load(object_id, object);
     }
     run_as_own_transaction(store, |store: &mut S, ta_id: u64| {
-        insert(store, &object_id, object, ta_id)
+        store.insert_object(&object_id, object, ta_id)
     })
 }
 
@@ -2165,8 +2439,8 @@ pub fn put_transactional<S: TransactionalStore + ?Sized>(
 /// also if the store is stopped. Without a log, one `put` per object, as [`bulkload_default`] does: an error ends the
 /// load and keeps the objects loaded before. With a log, all or none: it writes one log record with all objects and
 /// forces it to disk before any of them is loaded (one forced write for the whole load, see [`TransactionalStore`]);
-/// an empty `input_data` writes no record. With autocommit, inserts all objects in one transaction, all or none; an
-/// empty `input_data` still runs an (empty) transaction.
+/// an empty `input_data` writes no record. With autocommit, inserts all objects in one transaction, each through
+/// [`TransactionalStore::insert_object`], all or none; an empty `input_data` still runs an (empty) transaction.
 ///
 /// # Errors
 ///
@@ -2210,7 +2484,7 @@ where
     run_as_own_transaction(store, |store: &mut S, ta_id: u64| {
         for (object_id, object) in input_data {
             let object_id: String = object_id.into();
-            insert(store, &object_id, object, ta_id)?;
+            store.insert_object(&object_id, object, ta_id)?;
         }
         Ok(())
     })

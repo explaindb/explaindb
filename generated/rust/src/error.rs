@@ -26,12 +26,14 @@ use std::fmt;
 /// An error of a store operation. Each variant carries what it is about: an object id, a transaction id, a message
 /// or the key (and value) of an index.
 ///
-/// The Python stores raise an exception in these cases (`KeyError`, `RuntimeError`, `ValueError`,
-/// `TransactionAbortedException` or `LogWriteFailedError`). Rust panics on the programming errors that Python checks
-/// with `assert`.
+/// The Python stores raise an exception in these cases (`KeyError` and its subclass `DuplicateKeyError`,
+/// `RuntimeError`, `ValueError`, `TransactionAbortedException` or `LogWriteFailedError`). Rust panics on the
+/// programming errors that Python checks with `assert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
-    /// The object id is already in the store (Python: `KeyError` in `put`).
+    /// The object id is already in the store (Python: `KeyError` in `put`), or the transaction sees the object
+    /// already (Python: `DuplicateKeyError`, a `KeyError`, in `insert_object`, through which `put` and `bulkload`
+    /// insert with autocommit).
     KeyExists(String),
     /// The object id is not in the store (Python: `KeyError` in `get`, `delete`, `delete_object` and
     /// `_get_visible_object_version`). With autocommit, `get` and `delete` of the MVCC store also return it for an
@@ -45,15 +47,18 @@ pub enum StoreError {
     /// in Python.
     NotVisible(String),
     /// The transaction id is not in the transaction dictionary (Python: `KeyError` in `read_objects` and
-    /// `update_object`, and in validation method 2 for a transaction in the trace of committed transactions that is
-    /// no longer in the dictionary). The store keeps every committed transaction in the dictionary and refuses to
-    /// abort it, so validation method 2 returns it only for a state changed directly.
+    /// `update_object`, `RuntimeError` in `read_object` and `insert_object`, and `KeyError` in the validation for a
+    /// transaction in the trace of committed transactions that is no longer in the dictionary: in validation method 2,
+    /// and in method 1 for a transaction that read or inserted an object one by one). The store keeps every committed
+    /// transaction in the dictionary and refuses to abort it, so the validation returns it only for a state changed
+    /// directly.
     TransactionNotFound(u64),
     /// The transaction has committed already and cannot read, write, commit or abort any more (Python:
     /// `RuntimeError`).
     AlreadyCommitted(u64),
-    /// The store aborted the transaction, because of a conflict with another transaction or because the log refused
-    /// its record; the message says why (Python: `TransactionAbortedException`).
+    /// The store aborted the transaction, because of a conflict with another transaction, because its validation
+    /// returned an error or because the log refused its record; the message says why (Python:
+    /// `TransactionAbortedException`).
     TransactionAborted(String),
     /// The log record of a committing transaction or of a load of the initial state could not be written or forced
     /// to disk, so it is unknown whether the transaction committed or the objects were loaded; also returned by every

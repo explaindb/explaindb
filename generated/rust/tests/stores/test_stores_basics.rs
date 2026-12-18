@@ -554,7 +554,7 @@ where
     let t_3: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 2));
     assert_eq!(
-        store.read_objects(t_3, Some(where_clause), true),
+        store.read_objects(t_3, Some(where_clause), true, ""),
         Ok(vec![("x".to_string(), Stuff { a: 2, b: 2 })])
     );
     store.commit_transaction(t_3).unwrap();
@@ -938,7 +938,7 @@ fn read_all_in_new_transaction<S: TransactionalStore<Value = Stuff>>(
 ) -> BTreeMap<String, Stuff> {
     let ta_id: u64 = store.begin_transaction().unwrap();
     let visible: BTreeMap<String, Stuff> = store
-        .read_objects(ta_id, None, true)
+        .read_objects(ta_id, None, true, "")
         .unwrap()
         .into_iter()
         .collect();
@@ -1035,7 +1035,7 @@ where
     let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(t_1, 1);
     let visible: BTreeMap<String, Stuff> = store
-        .read_objects(t_1, None, true)
+        .read_objects(t_1, None, true, "")
         .unwrap()
         .into_iter()
         .collect();
@@ -1161,7 +1161,7 @@ where
 
         // so is each transactional call with the transaction id None:
         assert_eq!(
-            store.read_objects(None, None, true),
+            store.read_objects(None, None, true, ""),
             refused("read_objects", false),
             "T1 {situation}"
         );
@@ -1229,7 +1229,7 @@ where
     let refused_calls: [(&str, StoreCall<S>); 4] = [
         ("delete", |store: &mut S| store.delete("1")),
         ("read_objects", |store: &mut S| {
-            store.read_objects(None, None, true).map(|_| ())
+            store.read_objects(None, None, true, "").map(|_| ())
         }),
         ("update_object", |store: &mut S| {
             store.update_object("1", Stuff { a: 9, b: 9 }, None)
@@ -1550,7 +1550,7 @@ where
     let where_a_5: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 5));
 
     // on the empty store, the read runs as transaction 1, which commits at timestamp 2:
-    assert_eq!(store.read_objects(None, None, true), Ok(vec![]));
+    assert_eq!(store.read_objects(None, None, true, ""), Ok(vec![]));
     assert_eq!(store.state().ta_id, 3);
     assert_eq!(store.state().committed_transactions_trace, [1]);
 
@@ -1567,7 +1567,7 @@ where
     let counter: u64 = store.state().ta_id;
     let mut trace: Vec<u64> = store.state().committed_transactions_trace.clone();
     assert_eq!(
-        store.read_objects(None, None, true),
+        store.read_objects(None, None, true, ""),
         Ok(vec![
             ("1".to_string(), Stuff { a: 1, b: 1 }),
             ("5".to_string(), Stuff { a: 5, b: 5 }),
@@ -1580,14 +1580,14 @@ where
 
     // a read with a where clause returns only the committed object that matches it:
     assert_eq!(
-        store.read_objects(None, Some(Rc::clone(&where_a_5)), true),
+        store.read_objects(None, Some(Rc::clone(&where_a_5)), true, ""),
         Ok(vec![("5".to_string(), Stuff { a: 5, b: 5 })])
     );
 
     // after the commit of T1, the read returns its versions too:
     store.commit_transaction(t_1).unwrap();
     assert_eq!(
-        store.read_objects(None, Some(where_a_5), true),
+        store.read_objects(None, Some(where_a_5), true, ""),
         Ok(vec![
             ("1".to_string(), Stuff { a: 5, b: 1 }),
             ("5".to_string(), Stuff { a: 5, b: 5 }),
@@ -1836,7 +1836,7 @@ fn check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_
         // T1 reads a == 5:
         let t_1: u64 = store.begin_transaction().unwrap();
         assert_eq!(
-            store.read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 5))), true),
+            store.read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 5))), true, ""),
             Ok(vec![("5".to_string(), Stuff { a: 5, b: 5 })]),
             "{write}"
         );
@@ -1929,7 +1929,7 @@ fn check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_
         // T1 reads a == 5:
         let t_1: u64 = store.begin_transaction().unwrap();
         assert_eq!(
-            store.read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 5))), true),
+            store.read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 5))), true, ""),
             Ok(vec![("5".to_string(), Stuff { a: 5, b: 5 })]),
             "{write}"
         );
@@ -2032,7 +2032,7 @@ where
             }
         };
         assert_eq!(
-            store.read_objects(t_1, None, true),
+            store.read_objects(t_1, None, true, ""),
             Ok(vec![("1".to_string(), Stuff { a: 1, b: 1 })]),
             "{write}"
         );
@@ -2345,7 +2345,7 @@ fn test_store_without_log_commits_as_before() {
     // T2 sees the committed x, writes it and aborts:
     let t_2: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_2, None, true),
+        store.read_objects(t_2, None, true, ""),
         Ok(vec![("x".to_string(), Stuff { a: 1, b: 1 })])
     );
     store.update_object("x", Stuff { a: 2, b: 2 }, t_2).unwrap();
@@ -2478,7 +2478,7 @@ fn test_transactions_that_change_nothing_write_no_record() {
     // T1 reads both objects and commits:
     let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_1, None, true),
+        store.read_objects(t_1, None, true, ""),
         Ok(vec![("x".to_string(), 1), ("y".to_string(), 2)])
     );
     store.commit_transaction(t_1).unwrap();
@@ -2530,7 +2530,7 @@ fn test_transaction_that_fails_validation_writes_no_record() {
     let t_1: u64 = store.begin_transaction().unwrap();
     let t_2: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_1, None, true),
+        store.read_objects(t_1, None, true, ""),
         Ok(vec![("x".to_string(), 1)])
     );
     store.update_object("y", 2, t_1).unwrap();
@@ -2766,7 +2766,7 @@ fn test_failed_flush_of_the_log_stops_the_store() {
             store.begin_transaction().map(|_| ())
         }),
         ("read_objects", |store, t_2| {
-            store.read_objects(t_2, None, true).map(|_| ())
+            store.read_objects(t_2, None, true, "").map(|_| ())
         }),
         ("update_object", |store, t_2| {
             store.update_object("z", 9, t_2)
@@ -2987,7 +2987,7 @@ fn test_record_is_on_disk_before_the_versions_become_committed() {
     assert!(!store.state.stopped, "{scenario}");
     let t_2: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_2, None, true),
+        store.read_objects(t_2, None, true, ""),
         Ok(vec![("x".to_string(), 1)]),
         "{scenario}"
     );
@@ -3022,7 +3022,7 @@ fn test_autocommit_operations_are_refused_after_a_failed_flush() {
         ("delete", |store| store.delete("x")),
         ("bulkload", |store| store.bulkload([("z", 3)])),
         ("read_objects", |store| {
-            store.read_objects(None, None, true).map(|_| ())
+            store.read_objects(None, None, true, "").map(|_| ())
         }),
         ("update_object", |store| store.update_object("x", 4, None)),
         ("delete_object", |store| store.delete_object("x", None)),
@@ -3060,7 +3060,7 @@ fn test_transactions_that_change_nothing_do_not_touch_the_log() {
     // T1 reads x and commits with timestamp 2:
     let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_1, None, true),
+        store.read_objects(t_1, None, true, ""),
         Ok(vec![("x".to_string(), 1)])
     );
     store.commit_transaction(t_1).unwrap();
@@ -3239,7 +3239,7 @@ fn test_commit_after_the_load_appends_its_record_after_the_load_records() {
     // T1 reads the loaded values, updates x and commits:
     let t_1: u64 = store.begin_transaction().unwrap();
     let visible: BTreeMap<String, i64> = store
-        .read_objects(t_1, None, true)
+        .read_objects(t_1, None, true, "")
         .unwrap()
         .into_iter()
         .collect();
@@ -3571,7 +3571,7 @@ fn test_group_commit_has_the_same_effect_as_committing_one_by_one() {
         store.update_object("x", 10, t_1).unwrap();
         store.delete_object("y", t_1).unwrap();
         store.update_object("z", 30, t_2).unwrap();
-        store.read_objects(t_3, None, true).unwrap();
+        store.read_objects(t_3, None, true, "").unwrap();
         store.update_object("w", 40, t_3).unwrap();
 
         // commit them in the order T3, T1, T2:
@@ -3612,8 +3612,8 @@ fn test_group_commit_has_the_same_effect_as_committing_one_by_one() {
     let t_grouped: u64 = grouped.begin_transaction().unwrap();
     let t_single: u64 = single.begin_transaction().unwrap();
     assert_eq!(
-        grouped.read_objects(t_grouped, None, true),
-        single.read_objects(t_single, None, true)
+        grouped.read_objects(t_grouped, None, true, ""),
+        single.read_objects(t_single, None, true, "")
     );
 
     // the disks of both logs hold the same records, two of the initial load and three of the commits:
@@ -3655,7 +3655,7 @@ fn test_group_commit_without_a_log() {
     // T3 sees both values:
     let t_3: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_3, None, true),
+        store.read_objects(t_3, None, true, ""),
         Ok(vec![
             ("x".to_string(), Stuff { a: 1, b: 1 }),
             ("y".to_string(), Stuff { a: 2, b: 2 }),
@@ -3699,7 +3699,7 @@ fn test_read_only_transactions_and_empty_group_need_no_forced_write() {
     let t_2: u64 = store.begin_transaction().unwrap();
     for ta_id in [t_1, t_2] {
         assert_eq!(
-            store.read_objects(ta_id, None, true),
+            store.read_objects(ta_id, None, true, ""),
             Ok(vec![("x".to_string(), 1)])
         );
     }
@@ -3728,7 +3728,7 @@ fn test_read_only_transactions_and_empty_group_need_no_forced_write() {
     store.update_object("x", 2, t_3).unwrap();
     let t_4: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_4, None, true),
+        store.read_objects(t_4, None, true, ""),
         Ok(vec![("x".to_string(), 1)])
     );
     let listed: Vec<(u64, Result<(), StoreError>)> = store
@@ -3760,7 +3760,7 @@ fn begin_write_skew_group(store: &mut TransactionalKeyValueStore<i64>) -> (u64, 
     let t_3: u64 = store.begin_transaction().unwrap();
     for ta_id in [t_1, t_2] {
         assert_eq!(
-            store.read_objects(ta_id, None, true),
+            store.read_objects(ta_id, None, true, ""),
             Ok(vec![("s".to_string(), 1), ("t".to_string(), 2)])
         );
     }
@@ -4070,7 +4070,7 @@ fn test_group_whose_only_writer_is_aborted_needs_no_forced_write() {
     let t_1: u64 = store.begin_transaction().unwrap();
     let t_2: u64 = store.begin_transaction().unwrap();
     store.update_object("x", -7, t_1).unwrap();
-    assert_eq!(store.read_objects(t_2, None, true), Ok(vec![]));
+    assert_eq!(store.read_objects(t_2, None, true, ""), Ok(vec![]));
 
     // T1 is aborted and T2 commits:
     let outcomes: IndexMap<u64, Result<(), StoreError>> =
@@ -4382,20 +4382,21 @@ fn test_commit_entries_of_a_group_follow_the_forced_write() {
 
 /// The error that the validation of [`FailingValidationStore`] returns for its failing transaction; an error the
 /// default validation can return as well.
-fn validation_error() -> StoreError {
+pub(crate) fn validation_error() -> StoreError {
     StoreError::VersionsNotOrdered("x".to_string())
 }
 
 /// A store whose validation returns [`validation_error`] for one transaction, `failing_ta_id`, and validates every
 /// other transaction as [`TransactionalKeyValueStore`] does. It stands for Python's where clause whose evaluation in
 /// the validation raises an ordinary error (`AttributeError` on a value without the attribute), which a Rust where
-/// clause cannot do: it panics instead (compare `StoreWithoutValidation` in `tests/stores/mvcc.rs`).
+/// clause cannot do: it panics instead (compare `StoreWithoutValidation` in `tests/stores/mvcc.rs`). Also used by
+/// `test_table_reads.rs`.
 #[derive(Debug)]
-struct FailingValidationStore<V> {
+pub(crate) struct FailingValidationStore<V> {
     /// The store that does the actual work.
-    store: TransactionalKeyValueStore<V>,
+    pub(crate) store: TransactionalKeyValueStore<V>,
     /// The id of the transaction whose validation returns an error.
-    failing_ta_id: u64,
+    pub(crate) failing_ta_id: u64,
 }
 
 impl<V: Clone + PartialEq + std::fmt::Debug> VersionedStore for FailingValidationStore<V> {
@@ -4470,7 +4471,7 @@ fn begin_group_whose_middle_validation_fails(
     assert_eq!(store.failing_ta_id, t_2);
 
     // T2 reads, while the store is still empty:
-    assert_eq!(store.read_objects(t_2, None, true), Ok(vec![]));
+    assert_eq!(store.read_objects(t_2, None, true, ""), Ok(vec![]));
 
     // each transaction inserts an object of its own:
     store.update_object("x", 1, t_1).unwrap();
@@ -4598,7 +4599,7 @@ fn test_error_in_the_validation_of_a_transaction_aborts_only_that_transaction_of
     // a later transaction reads the values of T1 and T3, and none of T2:
     let t_4: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_4, None, true),
+        store.read_objects(t_4, None, true, ""),
         Ok(vec![("x".to_string(), 1), ("z".to_string(), 3)])
     );
 }
@@ -4698,7 +4699,7 @@ fn test_duplicate_id_in_a_group_without_a_log_leaves_the_earlier_ones_committed(
     // a later transaction reads the value of T1:
     let t_2: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_2, None, true),
+        store.read_objects(t_2, None, true, ""),
         Ok(vec![("x".to_string(), 1)])
     );
 }
@@ -4726,7 +4727,7 @@ fn crash_and_recover<V: Clone + PartialEq + std::fmt::Debug + 'static>(
 fn read_all<S: TransactionalStore>(store: &mut S) -> BTreeMap<String, S::Value> {
     let ta_id: u64 = store.begin_transaction().unwrap();
     let objects: BTreeMap<String, S::Value> = store
-        .read_objects(ta_id, None, true)
+        .read_objects(ta_id, None, true, "")
         .unwrap()
         .into_iter()
         .collect();
@@ -4932,7 +4933,7 @@ fn test_after_commits_the_load_phase_is_over_and_the_counter_follows_the_log() {
     let t_4: u64 = recovered.begin_transaction().unwrap();
     assert_eq!(t_4, 5);
     let visible: BTreeMap<String, i64> = recovered
-        .read_objects(t_4, None, true)
+        .read_objects(t_4, None, true, "")
         .unwrap()
         .into_iter()
         .collect();
@@ -5217,7 +5218,7 @@ fn check_validation_after_recovery_detects_a_conflict_with_a_new_commit(
         crash_and_recover(&log, store_with_settings(validation, isolation_level));
     let t_a: u64 = recovered.begin_transaction().unwrap();
     assert_eq!(
-        recovered.read_objects(t_a, None, true),
+        recovered.read_objects(t_a, None, true, ""),
         Ok(vec![("x".to_string(), 1), ("y".to_string(), 1)])
     );
     let t_b: u64 = recovered.begin_transaction().unwrap();
@@ -5312,7 +5313,7 @@ fn check_replayed_versions_cause_no_conflict(
         crash_and_recover(&log, store_with_settings(validation, isolation_level));
     let t_a: u64 = recovered.begin_transaction().unwrap();
     assert_eq!(
-        recovered.read_objects(t_a, None, true),
+        recovered.read_objects(t_a, None, true, ""),
         Ok(vec![("x".to_string(), 2), ("y".to_string(), 1)])
     );
     recovered.update_object("x", 3, t_a).unwrap();
@@ -5438,7 +5439,7 @@ fn test_object_written_by_two_commits_comes_back_with_both_versions() {
     store.commit_transaction(t_1).unwrap();
     let t_r: u64 = store.begin_transaction().unwrap();
     assert_eq!(
-        store.read_objects(t_r, None, true),
+        store.read_objects(t_r, None, true, ""),
         Ok(vec![("x".to_string(), 1)])
     );
 

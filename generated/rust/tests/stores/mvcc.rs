@@ -19,17 +19,19 @@
 //
 //
 
-//! Rust-specific tests of the transactional (MVCC) store: the exact errors and panics of each operation, the
+//! Rust-specific tests of the transactional (MVCC) store: the exact errors and panics of each operation (also of a
+//! stopped store, and of a read of one table, by id prefix, that passes over a broken object of another table), the
 //! deduplication of the read set, stores that override `abort_transaction`, `validate_transaction`, `load` or the
 //! transactional operations (also with autocommit or a log) and forward `put`, `bulkload`, `get` and `delete`, the
 //! differences between the two validation methods, the behaviour of validation method 1 and the settings of the
 //! isolation level and of autocommit. They have no Python counterpart; the ported Python tests are in
-//! `test_store_anomalies.rs` and `test_stores_basics.rs`. Tests that check the committed state after a transaction
-//! began read it with `get_default`, the `get` of the versioned store, as the transactional `get` refuses once a
-//! transaction has begun.
+//! `test_store_anomalies.rs`, `test_stores_basics.rs` and `test_table_reads.rs`. Tests that check the committed state
+//! after a transaction began read it with `get_default`, the `get` of the versioned store, as the transactional `get`
+//! refuses once a transaction has begun.
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::rc::Rc;
@@ -37,11 +39,12 @@ use std::rc::Rc;
 use crate::common::{CountingWhereClause, Stuff, delete_marker, update};
 use crate::test_stores_basics::TestLog;
 use explaindb::{
-    Clause, IsolationLevel, JournalEntry, KvStoreEntry, LogRecord, MvccState, ReadClause, Snapshot,
-    StoreError, TransactionalKeyValueStore, TransactionalStore, Validation, VersionedStore,
-    WhereClause, abort_transaction_default, bulkload_transactional, checksum,
-    delete_object_default, delete_transactional, get_default, get_transactional, load_default,
-    put_transactional, read_objects_default, update_object_default,
+    Clause, IsolationLevel, JournalEntry, KvStoreEntry, LogError, LogRecord, MvccState, ReadClause,
+    Snapshot, StoreError, TransactionalKeyValueStore, TransactionalStore, Validation,
+    VersionedStore, WhereClause, abort_transaction_default, bulkload_transactional, checksum,
+    delete_object_default, delete_transactional, get_default, get_transactional,
+    insert_object_default, load_default, put_transactional, read_object_default,
+    read_objects_default, update_object_default,
 };
 use indexmap::IndexMap;
 
@@ -67,7 +70,7 @@ where
     let mut store: S = store_with_a_and_b();
 
     assert_eq!(
-        store.read_objects(42, None, true),
+        store.read_objects(42, None, true, ""),
         Err(StoreError::TransactionNotFound(42))
     );
     assert_eq!(
@@ -268,7 +271,7 @@ where
     let ta_id: u64 = store.begin_transaction().unwrap();
 
     assert_eq!(
-        store.read_objects(ta_id, None, true),
+        store.read_objects(ta_id, None, true, ""),
         Err(StoreError::VersionsNotOrdered("A".to_string()))
     );
     assert!(store.state().td[&ta_id].read_clauses.is_empty());
@@ -281,9 +284,63 @@ fn read_of_unordered_versions_fails() {
     check_read_of_unordered_versions_fails::<TransactionalKeyValueStore<Stuff>>();
 }
 
-/// Checks that `commit_transaction` of the store `S` passes [`StoreError::VersionsNotOrdered`] from the validation
-/// on without aborting the transaction, as Python does: the transaction stays in the transaction dictionary,
-/// uncommitted, with its work-in-progress version, and the journal gets neither `Commit` nor `Abort`. The commit
+/// Checks that `read_object` and `insert_object` of the store `S` record the object id in the read ids of the
+/// transaction before they look up the object: if the committed versions of the object are not ordered by the start
+/// of their validity, both return [`StoreError::VersionsNotOrdered`], and the id is recorded all the same. The insert
+/// writes nothing.
+///
+/// The test writes the committed versions (valid from 0, 5 and 4) directly into the store.
+///
+/// Would fail if the id were recorded only after a successful lookup: a transaction that goes on after the error
+/// would then not be validated against the object.
+fn check_read_object_and_insert_object_record_id_before_failed_lookup<S>()
+where
+    S: TransactionalStore<Value = Stuff> + Default,
+{
+    let mut store: S = store_with_a_and_b();
+    store.key_value_store_mut()["A"].committed.extend([
+        update(5, Stuff { a: 5, b: 0 }),
+        update(4, Stuff { a: 4, b: 0 }),
+    ]);
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+
+    // the read of A by t_1 fails, but A is recorded:
+    assert_eq!(
+        store.read_object(t_1, "A"),
+        Err(StoreError::VersionsNotOrdered("A".to_string()))
+    );
+    assert_eq!(
+        store.state().td[&t_1].read_ids,
+        BTreeSet::from(["A".to_string()])
+    );
+
+    // the insert of A by t_2 fails, too; A is recorded, and nothing is written:
+    assert_eq!(
+        store.insert_object("A", Stuff { a: 9, b: 9 }, t_2),
+        Err(StoreError::VersionsNotOrdered("A".to_string()))
+    );
+    assert_eq!(
+        store.state().td[&t_2].read_ids,
+        BTreeSet::from(["A".to_string()])
+    );
+    assert!(store.state().td[&t_2].write_set.is_empty());
+    assert_eq!(store.key_value_store()["A"].wip, None);
+}
+
+/// A [`TransactionalKeyValueStore`] records the id of a read or insert one by one before the lookup fails, see
+/// [`check_read_object_and_insert_object_record_id_before_failed_lookup`].
+#[test]
+fn read_object_and_insert_object_record_id_before_failed_lookup() {
+    check_read_object_and_insert_object_record_id_before_failed_lookup::<
+        TransactionalKeyValueStore<Stuff>,
+    >();
+}
+
+/// Checks that `commit_transaction` of the store `S` aborts the transaction if its validation returns
+/// [`StoreError::VersionsNotOrdered`], as Python does for an error of the validation: the commit returns
+/// [`StoreError::TransactionAborted`] whose message ends with the message of the error, the transaction leaves the
+/// transaction dictionary, its work-in-progress version is removed, and the journal ends with `Abort`. The commit
 /// timestamp was drawn before the validation, so the transaction counter has advanced.
 ///
 /// ```text
@@ -294,19 +351,19 @@ fn read_of_unordered_versions_fails() {
 /// update B
 ///                                     update A
 ///                                     commit (timestamp 3)
-/// commit -> VersionsNotOrdered
+/// commit -> validation returns VersionsNotOrdered -> aborted
 /// ```
 ///
 /// Before the commit of t_1, the test adds a committed version of A valid from 2 directly into the store, after the
 /// version of t_2 valid from 3.
-fn check_commit_with_unordered_versions_fails_without_abort<S>()
+fn check_commit_with_unordered_versions_aborts<S>()
 where
     S: TransactionalStore<Value = Stuff> + Default,
 {
     let mut store: S = store_with_a_and_b();
     let t_1: u64 = store.begin_transaction().unwrap();
     let t_2: u64 = store.begin_transaction().unwrap();
-    assert_eq!(store.read_objects(t_1, None, true).unwrap().len(), 2);
+    assert_eq!(store.read_objects(t_1, None, true, "").unwrap().len(), 2);
     store.update_object("B", Stuff { a: 2, b: 1 }, t_1).unwrap();
     store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
     store.commit_transaction(t_2).unwrap();
@@ -318,15 +375,16 @@ where
 
     assert_eq!(
         store.commit_transaction(t_1),
-        Err(StoreError::VersionsNotOrdered("A".to_string()))
+        Err(StoreError::TransactionAborted(
+            "Transaction 1 was aborted, as validating it raised an error: committed versions of object A are not \
+             ordered by their validity start"
+                .to_string()
+        ))
     );
 
-    // t_1 is neither committed nor aborted:
-    assert_eq!(store.state().td[&t_1].committed_timestamp, None);
-    assert_eq!(
-        store.key_value_store()["B"].wip,
-        Some(update(t_1, Stuff { a: 2, b: 1 }))
-    );
+    // t_1 is aborted: it left the dictionary and its work-in-progress version, and its journal ends with Abort:
+    assert!(!store.state().td.contains_key(&t_1));
+    assert_eq!(store.key_value_store()["B"].wip, None);
     assert_eq!(
         store.state().journal.get(&t_1).unwrap(),
         [
@@ -336,6 +394,7 @@ where
                 object_id: "B".to_string(),
                 new_value: Stuff { a: 2, b: 1 },
             },
+            JournalEntry::Abort { ta_id: t_1 },
         ]
     );
     assert_eq!(store.state().committed_transactions_trace, [t_2]);
@@ -343,17 +402,103 @@ where
     assert_eq!(store.state().ta_id, 5);
 }
 
-/// A [`TransactionalKeyValueStore`] passes an error of the validation on, see
-/// [`check_commit_with_unordered_versions_fails_without_abort`].
+/// A [`TransactionalKeyValueStore`] aborts a transaction whose validation returns an error, see
+/// [`check_commit_with_unordered_versions_aborts`].
 #[test]
-fn commit_with_unordered_versions_fails_without_abort() {
-    check_commit_with_unordered_versions_fails_without_abort::<TransactionalKeyValueStore<Stuff>>();
+fn commit_with_unordered_versions_aborts() {
+    check_commit_with_unordered_versions_aborts::<TransactionalKeyValueStore<Stuff>>();
 }
 
-/// Checks that `commit_transaction` of the store `S` returns [`StoreError::TransactionNotFound`] naming a
-/// transaction that committed while the committing transaction ran and is no longer in the transaction dictionary:
-/// validation method 2 (the default) needs its write set (Python raises a `KeyError`). The committing transaction is
-/// not aborted.
+/// Checks that a read of one table of the store `S` (the object ids with the prefix `tpch/part/`) and its validation
+/// with the validation method `validation` pass over an object of another table whose committed versions are not
+/// ordered by the start of their validity: a read of all objects returns [`StoreError::VersionsNotOrdered`] for that
+/// object, the read of the table returns its row, and t_1, which read the table and wrote, commits, although t_2,
+/// which wrote that object, committed meanwhile.
+///
+/// ```text
+/// t_1                                 t_2
+/// begin
+///                                     begin
+///                                     update orders 1
+///                                     commit (timestamp 3)
+/// read all -> VersionsNotOrdered
+/// read tpch/part/ -> sees part 1
+/// update part 1
+/// commit -> succeeds
+/// ```
+///
+/// Before the reads of t_1, the test adds a committed version of orders 1 valid from 2 directly into the store, after
+/// the version of t_2 valid from 3.
+///
+/// Would fail if the read looked up the version of an object before it checked the prefix (the read fails), if
+/// method 1 ran the read again without its prefix, or if method 2 looked up an object of the combined write set
+/// before it checked the prefix of the read (the commit aborts t_1).
+fn check_prefix_read_passes_over_unordered_versions_of_another_table<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Stuff> + Default,
+{
+    let part_1: &str = "tpch/part/1/";
+    let orders_1: &str = "tpch/orders/1/";
+    let mut store: S = S::default();
+    store.state_mut().validation = validation;
+    store.put(part_1, Stuff { a: 1, b: 0 }).unwrap();
+    store.put(orders_1, Stuff { a: 5, b: 0 }).unwrap();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+
+    // t_2 updates orders 1 and commits:
+    store
+        .update_object(orders_1, Stuff { a: 6, b: 0 }, t_2)
+        .unwrap();
+    store.commit_transaction(t_2).unwrap();
+
+    // destroy the order of the committed versions of orders 1; a read of all objects (not kept for the validation)
+    // runs into them:
+    store.key_value_store_mut()[orders_1]
+        .committed
+        .push(update(2, Stuff { a: 9, b: 9 }));
+    assert_eq!(
+        store.read_objects(t_1, None, false, ""),
+        Err(StoreError::VersionsNotOrdered(orders_1.to_string()))
+    );
+
+    // the read of part passes over orders 1:
+    assert_eq!(
+        store.read_objects(t_1, None, true, "tpch/part/"),
+        Ok(vec![(part_1.to_string(), Stuff { a: 1, b: 0 })])
+    );
+
+    // t_1 writes part 1 and commits, as its validation passes over orders 1, too:
+    store
+        .update_object(part_1, Stuff { a: 1, b: 1 }, t_1)
+        .unwrap();
+    assert_eq!(store.commit_transaction(t_1), Ok(()));
+    assert_eq!(store.state().committed_transactions_trace, [t_2, t_1]);
+    assert_eq!(get_default(&store, part_1), Ok(&Stuff { a: 1, b: 1 }));
+}
+
+/// A [`TransactionalKeyValueStore`] with validation method 1 reads one table and commits past unordered versions of
+/// another table, see [`check_prefix_read_passes_over_unordered_versions_of_another_table`].
+#[test]
+fn prefix_read_passes_over_unordered_versions_of_another_table_with_method_1() {
+    check_prefix_read_passes_over_unordered_versions_of_another_table::<
+        TransactionalKeyValueStore<Stuff>,
+    >(Validation::BruteForce);
+}
+
+/// A [`TransactionalKeyValueStore`] with validation method 2 reads one table and commits past unordered versions of
+/// another table, see [`check_prefix_read_passes_over_unordered_versions_of_another_table`].
+#[test]
+fn prefix_read_passes_over_unordered_versions_of_another_table_with_method_2() {
+    check_prefix_read_passes_over_unordered_versions_of_another_table::<
+        TransactionalKeyValueStore<Stuff>,
+    >(Validation::WriteSets);
+}
+
+/// Checks that `commit_transaction` of the store `S` aborts the committing transaction if a transaction that
+/// committed while it ran is no longer in the transaction dictionary: validation method 2 (the default) needs its
+/// write set and returns [`StoreError::TransactionNotFound`] naming it (Python raises a `KeyError`), so the commit
+/// returns [`StoreError::TransactionAborted`] whose message ends with the message of that error.
 ///
 /// The store keeps every committed transaction in the dictionary and refuses to abort it, so the test removes t_2
 /// from the dictionary directly.
@@ -366,7 +511,7 @@ fn commit_with_unordered_versions_fails_without_abort() {
 ///                                     update B
 ///                                     commit
 ///                                     (removed from the dictionary)
-/// commit -> TransactionNotFound(t_2)
+/// commit -> validation returns TransactionNotFound(t_2) -> aborted
 /// ```
 fn check_validation_against_aborted_committed_transaction_fails<S>()
 where
@@ -382,22 +527,110 @@ where
 
     assert_eq!(
         store.commit_transaction(t_1),
-        Err(StoreError::TransactionNotFound(t_2))
+        Err(StoreError::TransactionAborted(format!(
+            "Transaction {t_1} was aborted, as validating it raised an error: transaction {t_2} not found in the \
+             system"
+        )))
     );
 
-    // t_1 is neither committed nor aborted:
-    assert_eq!(store.state().td[&t_1].committed_timestamp, None);
-    assert_eq!(
-        store.key_value_store()["A"].wip,
-        Some(update(t_1, Stuff { a: 1, b: 1 }))
-    );
+    // t_1 is aborted, and A keeps only its committed version:
+    assert!(!store.state().td.contains_key(&t_1));
+    assert_eq!(store.key_value_store()["A"].wip, None);
 }
 
-/// A [`TransactionalKeyValueStore`] reports a committed transaction that is no longer in the transaction dictionary
-/// during validation, see [`check_validation_against_aborted_committed_transaction_fails`].
+/// A [`TransactionalKeyValueStore`] aborts a transaction whose validation needs a committed transaction that is no
+/// longer in the transaction dictionary, see [`check_validation_against_aborted_committed_transaction_fails`].
 #[test]
 fn validation_against_aborted_committed_transaction_fails() {
     check_validation_against_aborted_committed_transaction_fails::<TransactionalKeyValueStore<Stuff>>(
+    );
+}
+
+/// An operation of a [`TransactionalKeyValueStore`] that a test runs, with the id of a transaction if it needs one,
+/// and whose result it checks only for an error; an operation that returns an object, such as `read_object`, drops
+/// it.
+type OperationWithTransaction =
+    fn(&mut TransactionalKeyValueStore<Stuff>, u64) -> Result<(), StoreError>;
+
+/// A stopped store refuses `read_object` and `insert_object` with [`StoreError::LogWriteFailed`], with the id of an
+/// open transaction and with the transaction id `None`, and changes nothing: the open transaction records no read id
+/// and writes nothing, and no transaction begins. The commit of t_1, whose log record cannot be forced to disk, stops
+/// the store.
+///
+/// ```text
+/// t_1                                 t_2
+/// begin (1)
+///                                     begin (2)
+/// update A
+/// commit -> LogWriteFailed
+///                                     read_object B -> LogWriteFailed
+///                                     insert_object B -> LogWriteFailed
+///                                     insert_object C -> LogWriteFailed
+/// (the same with None instead of t_2)
+/// ```
+///
+/// Would fail if `read_object` or `insert_object` looked at the transaction or the object before they checked whether
+/// the store is stopped: the read of B would return it, the insert of B `KeyExists`, the insert of C would record C,
+/// and the calls with `None`, without autocommit, would return `AutocommitRequired`.
+#[test]
+fn stopped_store_refuses_read_object_and_insert_object() {
+    let refused_calls: [(&str, OperationWithTransaction); 6] = [
+        ("read_object B, t_2", |store, t_2| {
+            store.read_object(t_2, "B").map(|_| ())
+        }),
+        ("insert_object B, t_2", |store, t_2| {
+            store.insert_object("B", Stuff { a: 9, b: 9 }, t_2)
+        }),
+        ("insert_object C, t_2", |store, t_2| {
+            store.insert_object("C", Stuff { a: 3, b: 0 }, t_2)
+        }),
+        ("read_object B, None", |store, _| {
+            store.read_object(None, "B").map(|_| ())
+        }),
+        ("insert_object B, None", |store, _| {
+            store.insert_object("B", Stuff { a: 9, b: 9 }, None)
+        }),
+        ("insert_object C, None", |store, _| {
+            store.insert_object("C", Stuff { a: 3, b: 0 }, None)
+        }),
+    ];
+
+    // a store with a log and the objects A and B, without autocommit:
+    let log: Rc<RefCell<TestLog<Stuff>>> = Rc::new(RefCell::new(TestLog::new()));
+    let mut store: TransactionalKeyValueStore<Stuff> =
+        TransactionalKeyValueStore::new().with_log(log.clone());
+    store.put("A", Stuff { a: 1, b: 0 }).unwrap();
+    store.put("B", Stuff { a: 2, b: 0 }).unwrap();
+
+    // t_1 and t_2 begin; the commit of t_1 cannot force its record to disk, which stops the store:
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    log.borrow_mut().flush_error = Some(LogError::Failed("disk failed".to_string()));
+    assert!(matches!(
+        store.commit_transaction(t_1),
+        Err(StoreError::LogWriteFailed(_))
+    ));
+    assert!(store.state().stopped);
+
+    // each call is refused:
+    let counter_before: u64 = store.state().ta_id;
+    for (case, refused_call) in refused_calls {
+        let result: Result<(), StoreError> = refused_call(&mut store, t_2);
+        assert!(
+            matches!(result, Err(StoreError::LogWriteFailed(_))),
+            "{case}: expected LogWriteFailed, got {result:?}"
+        );
+    }
+
+    // t_2 recorded no read id and wrote nothing, C is not in the store, and no transaction began:
+    assert!(store.state().td[&t_2].read_ids.is_empty());
+    assert!(store.state().td[&t_2].write_set.is_empty());
+    assert!(!store.key_value_store().contains_key("C"));
+    assert_eq!(store.state().ta_id, counter_before);
+    assert_eq!(
+        store.state().td.keys().copied().collect::<Vec<u64>>(),
+        [t_1, t_2]
     );
 }
 
@@ -507,7 +740,7 @@ where
     let t_1: u64 = store.begin_transaction().unwrap();
     for _ in 0..2 {
         store
-            .read_objects(t_1, Some(Rc::clone(&where_clause)), true)
+            .read_objects(t_1, Some(Rc::clone(&where_clause)), true, "")
             .unwrap();
     }
     assert_eq!(store.state().td[&t_1].read_clauses.len(), 1);
@@ -515,26 +748,26 @@ where
     // two equal, but distinct clause objects:
     let t_2: u64 = store.begin_transaction().unwrap();
     store
-        .read_objects(t_2, Some(Rc::clone(&where_clause)), true)
+        .read_objects(t_2, Some(Rc::clone(&where_clause)), true, "")
         .unwrap();
     store
-        .read_objects(t_2, Some(Rc::clone(&equal_clause)), true)
+        .read_objects(t_2, Some(Rc::clone(&equal_clause)), true, "")
         .unwrap();
     assert_eq!(store.state().td[&t_2].read_clauses.len(), 2);
 
     // no where clause twice:
     let t_3: u64 = store.begin_transaction().unwrap();
     for _ in 0..2 {
-        store.read_objects(t_3, None, true).unwrap();
+        store.read_objects(t_3, None, true, "").unwrap();
     }
     assert_eq!(store.state().td[&t_3].read_clauses.len(), 1);
 
     // reads that are not collected:
     let t_4: u64 = store.begin_transaction().unwrap();
     store
-        .read_objects(t_4, Some(Rc::clone(&where_clause)), false)
+        .read_objects(t_4, Some(Rc::clone(&where_clause)), false, "")
         .unwrap();
-    store.read_objects(t_4, None, false).unwrap();
+    store.read_objects(t_4, None, false, "").unwrap();
     assert!(store.state().td[&t_4].read_clauses.is_empty());
 }
 
@@ -544,14 +777,21 @@ fn read_set_keeps_each_read_once() {
     check_read_set_keeps_each_read_once::<TransactionalKeyValueStore<Stuff>>();
 }
 
-/// Two reads are the same if they used the same clause object (or both none) and have the same checksum; a read
-/// with a clause differs from one without, and the checksum, which validation method 1 sets, also counts.
+/// Two reads are the same if they used the same clause object (or both none) and have the same checksum and prefix; a
+/// read with a clause differs from one without, the checksum, which validation method 1 sets, also counts, and so does
+/// the prefix of the object ids read.
 #[test]
-fn read_clause_same_as_compares_clause_identity_and_checksum() {
+fn read_clause_same_as_compares_clause_identity_checksum_and_prefix() {
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
-    let read = |where_clause: Option<&Rc<dyn Clause<Stuff>>>, digest: Option<&str>| ReadClause {
+    let read_with_prefix = |where_clause: Option<&Rc<dyn Clause<Stuff>>>,
+                            digest: Option<&str>,
+                            prefix: &str| ReadClause {
         where_clause: where_clause.map(Rc::clone),
         checksum: digest.map(str::to_string),
+        prefix: prefix.to_string(),
+    };
+    let read = |where_clause: Option<&Rc<dyn Clause<Stuff>>>, digest: Option<&str>| {
+        read_with_prefix(where_clause, digest, "")
     };
 
     assert!(read(Some(&where_clause), Some("x")).same_as(&read(Some(&where_clause), Some("x"))));
@@ -564,6 +804,23 @@ fn read_clause_same_as_compares_clause_identity_and_checksum() {
     // an equal but separate clause object is another clause, as in Python, where clauses compare by identity:
     let equal_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     assert!(!read(Some(&where_clause), None).same_as(&read(Some(&equal_clause), None)));
+
+    // the same clause and checksum with different prefixes are two reads, also without a clause:
+    assert!(
+        read_with_prefix(Some(&where_clause), Some("x"), "tpch/part/").same_as(&read_with_prefix(
+            Some(&where_clause),
+            Some("x"),
+            "tpch/part/"
+        ))
+    );
+    assert!(
+        !read_with_prefix(Some(&where_clause), Some("x"), "tpch/part/").same_as(&read_with_prefix(
+            Some(&where_clause),
+            Some("x"),
+            "tpch/orders/"
+        ))
+    );
+    assert!(!read_with_prefix(None, None, "tpch/part/").same_as(&read(None, None)));
 }
 
 /// A store that counts the calls of `abort_transaction` and otherwise behaves like a [`TransactionalKeyValueStore`].
@@ -830,7 +1087,9 @@ fn failed_validation_calls_overridden_abort() {
     let t_2: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     assert_eq!(
-        store.read_objects(t_1, Some(where_clause), true).unwrap(),
+        store
+            .read_objects(t_1, Some(where_clause), true, "")
+            .unwrap(),
         [("A".to_string(), Stuff { a: 1, b: 0 })]
     );
     store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
@@ -846,6 +1105,55 @@ fn failed_validation_calls_overridden_abort() {
         ))
     );
 
+    assert_eq!(store.aborts, 1);
+    assert!(!store.state().td.contains_key(&t_1));
+    assert_eq!(store.key_value_store()["B"].wip, None);
+}
+
+/// A commit whose validation returns an error calls the overridden `abort_transaction` exactly once, which aborts the
+/// transaction and removes its work-in-progress version.
+///
+/// ```text
+/// t_1                                 t_2
+/// begin
+///                                     begin
+/// read all -> sees A and B
+/// update B
+///                                     update A
+///                                     commit (timestamp 3)
+/// commit -> validation returns VersionsNotOrdered -> aborted
+/// ```
+///
+/// Before the commit of t_1, the test adds a committed version of A valid from 2 directly into the store, after the
+/// version of t_2 valid from 3.
+///
+/// Would fail if `commit_transaction` passed the error of the validation on without aborting t_1, or aborted t_1
+/// through [`abort_transaction_default`] instead of the trait method, which skips the override.
+#[test]
+fn validation_error_calls_overridden_abort() {
+    let mut store: CountingAbortStore<Stuff> = store_with_a_and_b();
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+    assert_eq!(store.read_objects(t_1, None, true, "").unwrap().len(), 2);
+    store.update_object("B", Stuff { a: 2, b: 1 }, t_1).unwrap();
+    store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+
+    // destroy the order of the committed versions of A, which t_1 validates against:
+    store.key_value_store_mut()["A"]
+        .committed
+        .push(update(2, Stuff { a: 9, b: 9 }));
+
+    assert_eq!(
+        store.commit_transaction(t_1),
+        Err(StoreError::TransactionAborted(
+            "Transaction 1 was aborted, as validating it raised an error: committed versions of object A are not \
+             ordered by their validity start"
+                .to_string()
+        ))
+    );
+
+    // the override ran once and aborted t_1:
     assert_eq!(store.aborts, 1);
     assert!(!store.state().td.contains_key(&t_1));
     assert_eq!(store.key_value_store()["B"].wip, None);
@@ -1069,7 +1377,9 @@ fn abort_in_a_group_calls_overridden_abort() {
 
     // t_1 reads A, which t_2 updates; t_3 inserts a value the log refuses:
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
-    store.read_objects(t_1, Some(where_clause), true).unwrap();
+    store
+        .read_objects(t_1, Some(where_clause), true, "")
+        .unwrap();
     store.update_object("A", Stuff { a: 1, b: 2 }, t_2).unwrap();
     store.update_object("B", Stuff { a: 2, b: 1 }, t_1).unwrap();
     store
@@ -1295,10 +1605,10 @@ fn commit_uses_overridden_validation() {
     let where_y: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 2));
     for ta_id in [t_1, t_2] {
         store
-            .read_objects(ta_id, Some(Rc::clone(&where_x)), true)
+            .read_objects(ta_id, Some(Rc::clone(&where_x)), true, "")
             .unwrap();
         store
-            .read_objects(ta_id, Some(Rc::clone(&where_y)), true)
+            .read_objects(ta_id, Some(Rc::clone(&where_y)), true, "")
             .unwrap();
     }
     store
@@ -1316,19 +1626,19 @@ fn commit_uses_overridden_validation() {
     assert_eq!(get_default(&store, "Y"), Ok(&Stuff { a: 2, b: 200 }));
 }
 
-/// A store with autocommit that records the transaction id each call of `read_objects`, `update_object` and
-/// `delete_object` receives and the object id of each call of `load`, and otherwise behaves like a
-/// [`TransactionalKeyValueStore`].
+/// A store with autocommit that records the transaction id each call of `read_objects`, `read_object`,
+/// `insert_object`, `update_object` and `delete_object` receives and the object id of each call of `load`, and
+/// otherwise behaves like a [`TransactionalKeyValueStore`].
 ///
 /// Its overrides record the call and hand the transaction id on unchanged, `None` included, to the original through
-/// [`read_objects_default`], [`update_object_default`] and [`delete_object_default`], as a store that adds work to
-/// these operations must do (Python: an override hands `None` straight to the method of the base class); `load`
-/// hands the object on to [`load_default`].
+/// [`read_objects_default`], [`read_object_default`], [`insert_object_default`], [`update_object_default`] and
+/// [`delete_object_default`], as a store that adds work to these operations must do (Python: an override hands `None`
+/// straight to the method of the base class); `load` hands the object on to [`load_default`].
 #[derive(Debug)]
 struct RecordingStore<V> {
     /// The store that does the actual work.
     store: TransactionalKeyValueStore<V>,
-    /// The operation and the transaction id of every call of the overrides of the three transactional operations so
+    /// The operation and the transaction id of every call of the overrides of the five transactional operations so
     /// far, oldest first.
     calls: Vec<(&'static str, Option<u64>)>,
     /// The object id of every call of `load` so far, oldest first.
@@ -1401,10 +1711,34 @@ impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for RecordingSto
         ta_id: impl Into<Option<u64>>,
         where_clause: Option<Rc<dyn Clause<V>>>,
         collect_read_clause: bool,
+        prefix: &str,
     ) -> Result<Vec<(String, V)>, StoreError> {
         let ta_id: Option<u64> = ta_id.into();
         self.calls.push(("read_objects", ta_id));
-        read_objects_default(self, ta_id, where_clause, collect_read_clause)
+        read_objects_default(self, ta_id, where_clause, collect_read_clause, prefix)
+    }
+
+    /// See [`TransactionalStore::read_object`]. Also records the call.
+    fn read_object(
+        &mut self,
+        ta_id: impl Into<Option<u64>>,
+        object_id: &str,
+    ) -> Result<Option<V>, StoreError> {
+        let ta_id: Option<u64> = ta_id.into();
+        self.calls.push(("read_object", ta_id));
+        read_object_default(self, ta_id, object_id)
+    }
+
+    /// See [`TransactionalStore::insert_object`]. Also records the call.
+    fn insert_object(
+        &mut self,
+        object_id: &str,
+        object: V,
+        ta_id: impl Into<Option<u64>>,
+    ) -> Result<(), StoreError> {
+        let ta_id: Option<u64> = ta_id.into();
+        self.calls.push(("insert_object", ta_id));
+        insert_object_default(self, object_id, object, ta_id)
     }
 
     /// See [`TransactionalStore::update_object`]. Also records the call.
@@ -1437,10 +1771,12 @@ impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for RecordingSto
     }
 }
 
-/// With autocommit, `update_object`, `read_objects` and `delete_object` of a store that overrides them, called with
-/// the transaction id `None`, run each override twice: first with `None` from the caller, then with the id of the
-/// transaction of its own, from the default function. The operation itself runs once, in that transaction, which
-/// commits; every transaction of its own uses up two values of the counter (its begin and its commit).
+/// With autocommit, `update_object`, `read_objects`, `delete_object`, `insert_object` and `read_object` of a store
+/// that overrides them, called with the transaction id `None`, run each override twice: first with `None` from the
+/// caller, then with the id of the transaction of its own, from the default function. The operation itself runs once,
+/// in that transaction, which commits; every transaction of its own uses up two values of the counter (its begin and
+/// its commit). `insert_object` writes through `update_object`, whose override runs once, with the id of that
+/// transaction.
 ///
 /// ```text
 /// caller                              default function
@@ -1456,7 +1792,19 @@ impl<V: Clone + PartialEq + std::fmt::Debug> TransactionalStore for RecordingSto
 ///                                     begin -> 5
 ///                                     delete_object A, 5
 ///                                     commit at 6
+/// insert_object C, None
+///                                     begin -> 7
+///                                     insert_object C, 7
+///                                     update_object C, 7
+///                                     commit at 8
+/// read_object C, None
+///                                     begin -> 9
+///                                     read_object C, 9 -> sees C
+///                                     commit at 10
 /// ```
+///
+/// Would fail if a default function ran the operation in the transaction of its own by calling itself instead of the
+/// trait method, which skips the override for the id of that transaction.
 #[test]
 fn autocommit_calls_overridden_operations_again_with_own_transaction_id() {
     // the store keeps the journal, which this test reads:
@@ -1497,7 +1845,7 @@ fn autocommit_calls_overridden_operations_again_with_own_transaction_id() {
         evaluations: Cell::new(0),
     });
     assert_eq!(
-        store.read_objects(None, Some(counting.clone()), true),
+        store.read_objects(None, Some(counting.clone()), true, ""),
         Ok(vec![("A".to_string(), Stuff { a: 1, b: 0 })])
     );
     assert_eq!(
@@ -1532,24 +1880,53 @@ fn autocommit_calls_overridden_operations_again_with_own_transaction_id() {
         [update(2, Stuff { a: 1, b: 0 }), delete_marker(6)]
     );
 
-    // one transaction per call, and all three committed:
-    assert_eq!(store.state().journal.size(), 3);
-    assert_eq!(store.state().committed_transactions_trace, [1, 3, 5]);
+    // insert_object inserts C once, in transaction 7, which commits at 8; it writes through update_object:
+    store
+        .insert_object("C", Stuff { a: 3, b: 0 }, None)
+        .unwrap();
+    assert_eq!(
+        std::mem::take(&mut store.calls),
+        [
+            ("insert_object", None),
+            ("insert_object", Some(7)),
+            ("update_object", Some(7)),
+        ]
+    );
+    assert_eq!(
+        store.key_value_store()["C"].committed,
+        [update(8, Stuff { a: 3, b: 0 })]
+    );
+
+    // read_object reads C once, in transaction 9, which commits at 10:
+    assert_eq!(store.read_object(None, "C"), Ok(Some(Stuff { a: 3, b: 0 })));
+    assert_eq!(
+        std::mem::take(&mut store.calls),
+        [("read_object", None), ("read_object", Some(9))]
+    );
+    assert_eq!(store.state().td[&9].committed_timestamp, Some(10));
+
+    // one transaction per call, and all five committed:
+    assert_eq!(store.state().journal.size(), 5);
+    assert_eq!(store.state().committed_transactions_trace, [1, 3, 5, 7, 9]);
 }
 
-/// With autocommit, `put`, `bulkload` and `delete` of a store that overrides `update_object` and `delete_object` call
-/// the override once per object, with the id of the transaction of its own, never with `None`; each operation runs
-/// as one transaction, which commits.
+/// With autocommit, `put`, `bulkload` and `delete` of a store that overrides `insert_object`, `update_object` and
+/// `delete_object` call the overrides with the id of the transaction of its own, never with `None`: `put` and
+/// `bulkload` call `insert_object` once per object, which writes through `update_object`, and `delete` calls
+/// `delete_object`. Each operation runs as one transaction, which commits.
 ///
 /// ```text
 /// caller                              transaction of its own
 /// put A
 ///                                     begin -> 1
+///                                     insert_object A, 1
 ///                                     update_object A, 1
 ///                                     commit at 2
 /// bulkload B and C
 ///                                     begin -> 3
+///                                     insert_object B, 3
 ///                                     update_object B, 3
+///                                     insert_object C, 3
 ///                                     update_object C, 3
 ///                                     commit at 4
 /// delete A
@@ -1557,28 +1934,36 @@ fn autocommit_calls_overridden_operations_again_with_own_transaction_id() {
 ///                                     delete_object A, 5
 ///                                     commit at 6
 /// ```
+///
+/// Would fail if `put` or `bulkload` inserted through [`insert_object_default`] or another function instead of the
+/// trait method `insert_object`, which skips its override, or wrote without `update_object`.
 #[test]
 fn autocommit_put_bulkload_and_delete_call_overridden_operations_with_own_transaction_id() {
     let mut store: RecordingStore<Stuff> = RecordingStore::default();
 
-    // put inserts A with one call of update_object in transaction 1:
+    // put inserts A with one call of insert_object in transaction 1, which writes through update_object:
     store.put("A", Stuff { a: 1, b: 0 }).unwrap();
     assert_eq!(
         std::mem::take(&mut store.calls),
-        [("update_object", Some(1))]
+        [("insert_object", Some(1)), ("update_object", Some(1))]
     );
     assert_eq!(
         store.key_value_store()["A"].committed,
         [update(2, Stuff { a: 1, b: 0 })]
     );
 
-    // bulkload inserts B and C with one call each, both in transaction 3:
+    // bulkload inserts B and C with one call of insert_object each, both in transaction 3:
     store
         .bulkload([("B", Stuff { a: 2, b: 0 }), ("C", Stuff { a: 3, b: 0 })])
         .unwrap();
     assert_eq!(
         std::mem::take(&mut store.calls),
-        [("update_object", Some(3)), ("update_object", Some(3))]
+        [
+            ("insert_object", Some(3)),
+            ("update_object", Some(3)),
+            ("insert_object", Some(3)),
+            ("update_object", Some(3)),
+        ]
     );
     assert_eq!(
         store.key_value_store()["B"].committed,
@@ -1865,7 +2250,7 @@ where
     let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
         store
-            .read_objects(t_1, Some(counting.clone()), true)
+            .read_objects(t_1, Some(counting.clone()), true, "")
             .unwrap(),
         [("A".to_string(), Stuff { a: 1, b: 0 })]
     );
@@ -1930,7 +2315,7 @@ where
     let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
         store
-            .read_objects(t_1, Some(counting.clone()), true)
+            .read_objects(t_1, Some(counting.clone()), true, "")
             .unwrap(),
         [("A".to_string(), Stuff { a: 42, b: 0 })]
     );
@@ -1979,19 +2364,19 @@ fn validation_checks_every_read_with_method_1() {
     let t_1: u64 = store.begin_transaction().unwrap();
     assert_eq!(
         store
-            .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 1))), true)
+            .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 1))), true, "")
             .unwrap(),
         [("A".to_string(), Stuff { a: 1, b: 0 })]
     );
     assert_eq!(
         store
-            .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 2))), true)
+            .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 2))), true, "")
             .unwrap(),
         [("B".to_string(), Stuff { a: 2, b: 0 })]
     );
     assert_eq!(
         store
-            .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 3))), true)
+            .read_objects(t_1, Some(Rc::new(WhereClause::new("a", "==", 3))), true, "")
             .unwrap(),
         []
     );
@@ -2009,11 +2394,12 @@ fn validation_checks_every_read_with_method_1() {
     assert_eq!(get_default(&store, "A"), Ok(&Stuff { a: 1, b: 0 }));
 }
 
-/// Checks the commit of a transaction t_1 of the store `S` that read A and wrote, while a transaction t_2 that
-/// changed B committed and is no longer in the transaction dictionary afterwards. With validation method 2, the
-/// commit returns [`StoreError::TransactionNotFound`] naming t_2, as it needs the write set of t_2; t_1 is neither
-/// committed nor aborted. Method 1 does not look at the write sets of other transactions: it runs the read of t_1
-/// again, which still sees only A = (1, 0), so t_1 commits.
+/// Checks the commit of a transaction t_1 of the store `S` that read A with a where clause and wrote, while a
+/// transaction t_2 that changed B committed and is no longer in the transaction dictionary afterwards. With
+/// validation method 2, the validation returns [`StoreError::TransactionNotFound`] naming t_2, as it needs the write
+/// set of t_2, so t_1 is aborted. Method 1 does not look at the write sets of other transactions as long as t_1 read
+/// no object one by one (see [`check_validation_of_read_ids_against_aborted_committed_transaction`]): it runs the read
+/// of t_1 again, which still sees only A = (1, 0), so t_1 commits.
 ///
 /// The store keeps every committed transaction in the dictionary and refuses to abort it, so the test removes t_2
 /// from the dictionary directly.
@@ -2028,7 +2414,8 @@ fn validation_checks_every_read_with_method_1() {
 ///                                     commit
 ///                                     (removed from the dictionary)
 /// commit -> succeeds (method 1)
-///           TransactionNotFound(t_2) (method 2)
+///           validation returns TransactionNotFound(t_2)
+///           -> aborted (method 2)
 /// ```
 fn check_validation_against_aborted_committed_transaction_by_method<S>(validation: Validation)
 where
@@ -2040,7 +2427,9 @@ where
     let t_2: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     assert_eq!(
-        store.read_objects(t_1, Some(where_clause), true).unwrap(),
+        store
+            .read_objects(t_1, Some(where_clause), true, "")
+            .unwrap(),
         [("A".to_string(), Stuff { a: 1, b: 0 })]
     );
     store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
@@ -2057,13 +2446,13 @@ where
         Validation::WriteSets => {
             assert_eq!(
                 store.commit_transaction(t_1),
-                Err(StoreError::TransactionNotFound(t_2))
+                Err(StoreError::TransactionAborted(format!(
+                    "Transaction {t_1} was aborted, as validating it raised an error: transaction {t_2} not found \
+                     in the system"
+                )))
             );
-            assert_eq!(store.state().td[&t_1].committed_timestamp, None);
-            assert_eq!(
-                store.key_value_store()["A"].wip,
-                Some(update(t_1, Stuff { a: 1, b: 1 }))
-            );
+            assert!(!store.state().td.contains_key(&t_1));
+            assert_eq!(store.key_value_store()["A"].wip, None);
         }
     }
 }
@@ -2078,11 +2467,79 @@ fn validation_against_aborted_committed_transaction_by_method_with_method_1() {
     >(Validation::BruteForce);
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 2 reports a transaction that committed meanwhile and is no
-/// longer in the transaction dictionary, see [`check_validation_against_aborted_committed_transaction_by_method`].
+/// A [`TransactionalKeyValueStore`] with validation method 2 aborts a transaction whose validation needs a
+/// transaction that committed meanwhile and is no longer in the transaction dictionary, see
+/// [`check_validation_against_aborted_committed_transaction_by_method`].
 #[test]
 fn validation_against_aborted_committed_transaction_by_method_with_method_2() {
     check_validation_against_aborted_committed_transaction_by_method::<
+        TransactionalKeyValueStore<Stuff>,
+    >(Validation::WriteSets);
+}
+
+/// Checks the commit of a transaction t_1 of the store `S` that read A one by one (`read_object`) and wrote, while a
+/// transaction t_2 that changed B committed and is no longer in the transaction dictionary afterwards. Both validation
+/// methods first check the objects read one by one against the write sets of the transactions that committed
+/// meanwhile, so with either method the validation returns [`StoreError::TransactionNotFound`] naming t_2, and t_1 is
+/// aborted. With a read with a where clause instead, method 1 commits (see
+/// [`check_validation_against_aborted_committed_transaction_by_method`]).
+///
+/// ```text
+/// t_1                                 t_2
+/// begin
+///                                     begin
+/// read_object A -> (1, 0)
+/// update A
+///                                     update B
+///                                     commit
+///                                     (removed from the dictionary)
+/// commit -> validation returns TransactionNotFound(t_2)
+///           -> aborted (both methods)
+/// ```
+fn check_validation_of_read_ids_against_aborted_committed_transaction<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Stuff> + Default,
+{
+    let mut store: S = store_with_a_and_b();
+    store.state_mut().validation = validation;
+    let t_1: u64 = store.begin_transaction().unwrap();
+    let t_2: u64 = store.begin_transaction().unwrap();
+
+    // t_1 reads A one by one and writes it; t_2 writes B, commits and is removed from the dictionary:
+    assert_eq!(store.read_object(t_1, "A"), Ok(Some(Stuff { a: 1, b: 0 })));
+    store.update_object("A", Stuff { a: 1, b: 1 }, t_1).unwrap();
+    store.update_object("B", Stuff { a: 2, b: 2 }, t_2).unwrap();
+    store.commit_transaction(t_2).unwrap();
+    store.state_mut().td.remove(&t_2);
+
+    // the check of the read ids needs the write set of t_2, so t_1 is aborted:
+    assert_eq!(
+        store.commit_transaction(t_1),
+        Err(StoreError::TransactionAborted(format!(
+            "Transaction {t_1} was aborted, as validating it raised an error: transaction {t_2} not found in the \
+             system"
+        )))
+    );
+    assert!(!store.state().td.contains_key(&t_1));
+    assert_eq!(store.key_value_store()["A"].wip, None);
+}
+
+/// A [`TransactionalKeyValueStore`] with validation method 1 aborts a transaction that read an object one by one when
+/// a transaction that committed meanwhile is no longer in the transaction dictionary, see
+/// [`check_validation_of_read_ids_against_aborted_committed_transaction`].
+#[test]
+fn validation_of_read_ids_against_aborted_committed_transaction_with_method_1() {
+    check_validation_of_read_ids_against_aborted_committed_transaction::<
+        TransactionalKeyValueStore<Stuff>,
+    >(Validation::BruteForce);
+}
+
+/// A [`TransactionalKeyValueStore`] with validation method 2 aborts a transaction that read an object one by one when
+/// a transaction that committed meanwhile is no longer in the transaction dictionary, see
+/// [`check_validation_of_read_ids_against_aborted_committed_transaction`].
+#[test]
+fn validation_of_read_ids_against_aborted_committed_transaction_with_method_2() {
+    check_validation_of_read_ids_against_aborted_committed_transaction::<
         TransactionalKeyValueStore<Stuff>,
     >(Validation::WriteSets);
 }
@@ -2115,7 +2572,9 @@ where
     let t_1: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
     assert_eq!(
-        store.read_objects(t_1, Some(where_clause), true).unwrap(),
+        store
+            .read_objects(t_1, Some(where_clause), true, "")
+            .unwrap(),
         [("A".to_string(), Stuff { a: 1, b: 0 })]
     );
     store.update_object("B", Stuff { a: 2, b: 1 }, t_1).unwrap();
@@ -2217,7 +2676,7 @@ fn read_snapshot_has_checksum_only_with_method_1() {
 
     // method 2 (the default):
     assert_eq!(
-        store.read_snapshot(1, None, false),
+        store.read_snapshot(1, None, false, ""),
         Ok(Snapshot {
             objects: expected_objects.clone(),
             checksum: None,
@@ -2227,7 +2686,7 @@ fn read_snapshot_has_checksum_only_with_method_1() {
     // method 1:
     store.state_mut().validation = Validation::BruteForce;
     assert_eq!(
-        store.read_snapshot(1, None, false),
+        store.read_snapshot(1, None, false, ""),
         Ok(Snapshot {
             objects: expected_objects.clone(),
             checksum: Some(checksum(&expected_objects)),
@@ -2235,7 +2694,7 @@ fn read_snapshot_has_checksum_only_with_method_1() {
     );
     // the SHA-256 digest of the text "[]":
     assert_eq!(
-        store.read_snapshot(1, Some(&nothing), false),
+        store.read_snapshot(1, Some(&nothing), false, ""),
         Ok(Snapshot {
             objects: Vec::new(),
             checksum: Some(
@@ -2292,7 +2751,7 @@ fn read_set_keeps_same_clause_with_other_checksum_with_method_1() {
     // the same clause object twice on the same objects:
     for _ in 0..2 {
         store
-            .read_objects(t_1, Some(Rc::clone(&where_clause)), true)
+            .read_objects(t_1, Some(Rc::clone(&where_clause)), true, "")
             .unwrap();
     }
     assert_eq!(store.state().td[&t_1].read_clauses.len(), 1);
@@ -2307,7 +2766,7 @@ fn read_set_keeps_same_clause_with_other_checksum_with_method_1() {
     );
     assert_eq!(
         store
-            .read_objects(t_1, Some(Rc::clone(&where_clause)), true)
+            .read_objects(t_1, Some(Rc::clone(&where_clause)), true, "")
             .unwrap(),
         [
             ("A".to_string(), Stuff { a: 1, b: 0 }),

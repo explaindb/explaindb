@@ -211,7 +211,7 @@ fn read(number_of_objects: u64, validation: Validation, reads: u64) -> Pass {
     for _ in 0..reads {
         let result: Vec<(String, Stuff)> = store
             // false: do not keep the reads in the read set
-            .read_objects(ta_id, where_clause.clone(), false)
+            .read_objects(ta_id, where_clause.clone(), false, "")
             .expect("the transaction is running");
         // black_box keeps the compiler from skipping work whose result is only counted:
         objects_read += black_box(result).len() as u64;
@@ -279,7 +279,7 @@ fn read_only(number_of_objects: u64, validation: Validation, transactions: u64) 
             .begin_transaction()
             .expect("the store has no log, so it is never stopped");
         let result: Vec<(String, Stuff)> = store
-            .read_objects(ta_id, clause("a", "<", 100), true) // true: keep the read for validation
+            .read_objects(ta_id, clause("a", "<", 100), true, "") // true: keep the read for validation
             .expect("the transaction is running");
         // black_box keeps the compiler from skipping work whose result is only counted:
         objects_read += black_box(result).len() as u64;
@@ -313,7 +313,7 @@ fn read_write_disjoint(number_of_objects: u64, validation: Validation, transacti
             .begin_transaction()
             .expect("the store has no log, so it is never stopped");
         let result: Vec<(String, Stuff)> = store
-            .read_objects(ta_id, clause("a", "==", data[index].1.a), true) // true: keep the read for validation
+            .read_objects(ta_id, clause("a", "==", data[index].1.a), true, "") // true: keep the read for validation
             .expect("the transaction is running");
         objects_read += result.len() as u64;
         let (object_id, value): &(String, Stuff) = &result[0];
@@ -347,7 +347,7 @@ fn read_write_disjoint(number_of_objects: u64, validation: Validation, transacti
 /// If the read fails, the object is not in its result, or the update fails.
 fn read_and_increment_b(store: &mut Store, ta_id: u64, object_id: &str) -> u64 {
     let result: Vec<(String, Stuff)> = store
-        .read_objects(ta_id, clause("a", "<", 10), true) // true: keep the read for validation
+        .read_objects(ta_id, clause("a", "<", 10), true, "") // true: keep the read for validation
         .expect("the transaction is running");
     let Some((_, old)) = result.iter().find(|(id, _)| id == object_id) else {
         panic!("the read result contains object {object_id}")
