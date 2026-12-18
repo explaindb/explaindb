@@ -1,0 +1,469 @@
+#
+#    This is ExplainDB, educational database systems materials.
+#
+#    Copyright (C) 2026 Prof. Dr. Jens Dittrich, Saarland University
+#
+#    This program is free software: you can redistribute it and/or modify
+#    it under the terms of the GNU Affero General Public License as
+#    published by the Free Software Foundation, either version 3 of the
+#    License, or (at your option) any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU Affero General Public License for more details.
+#
+#    You should have received a copy of the GNU Affero General Public License
+#    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+#
+
+"""Expression trees for predicates: columns, constants, comparisons and logical connectives."""
+
+from __future__ import annotations
+
+import datetime
+import math
+from abc import ABC, abstractmethod
+from decimal import Decimal
+from typing import Any, ClassVar
+
+from system.query_processing.predicates import Clause
+
+# the exact types a constant may have; a subclass (e.g. bool for int) is refused:
+_CONSTANT_TYPES: tuple[type, ...] = (int, float, str, Decimal, datetime.date)
+
+# the import line the generated code needs for the repr of a constant of the given type:
+_IMPORTS: dict[type, str] = {
+    Decimal: "from decimal import Decimal",
+    datetime.date: "import datetime",
+}
+
+
+class Expression(ABC):
+    """A node of an expression tree, evaluated on a row (a dict from column names to values).
+
+    The same tree serves both ways of running a plan: the interpreter calls :meth:`evaluate` for every row, the code
+    generator writes the result of :meth:`compile` into the generated program. The generated code only ever contains
+    the ``repr`` of a column name or of a constant of a checked type, so no text of a query becomes code. Comparisons
+    follow Python's semantics, e.g. ``None == None`` is true; SQL's three-valued logic for NULL is not modelled yet.
+    """
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Refuse every change: an expression is immutable, as its hash is used in sets and its checks are done once.
+
+        :raises AttributeError: Always; constructors set their checked fields with ``object.__setattr__``.
+        """
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        """Refuse every deletion, see :meth:`__setattr__`.
+
+        :raises AttributeError: Always.
+        """
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def children(self) -> tuple[Expression, ...]:
+        """The direct sub-expressions of this expression; none for a column or a constant.
+
+        :return: The sub-expressions, left to right.
+        """
+        return ()
+
+    @abstractmethod
+    def evaluate(self, _object: Any) -> Any:
+        """Evaluate this expression on a row.
+
+        :param _object: The row, a dict from column names to values.
+        :return: The value of the expression for this row.
+        """
+
+    @abstractmethod
+    def compile(self) -> str:
+        """Python source code that computes this expression on a row named ``tup`` in the generated code.
+
+        :return: The source code, a single Python expression.
+        """
+
+    def columns(self) -> frozenset[str]:
+        """The names of the columns this expression reads.
+
+        :return: The column names.
+        """
+        return frozenset[str]().union(*(child.columns() for child in self.children()))
+
+    def imports(self) -> frozenset[str]:
+        """The import lines the compiled code of this expression needs, e.g. for a ``Decimal`` constant.
+
+        :return: The import lines.
+        """
+        return frozenset[str]().union(*(child.imports() for child in self.children()))
+
+
+class Value(Expression, ABC):
+    """An expression that gives a single value: a column or a constant."""
+
+
+class Column(Value):
+    """The value of a column of the row."""
+
+    def __init__(self, name: str):
+        """Create a reference to a column.
+
+        :param name: The name of the column.
+        """
+        # exactly str: a subclass could change repr and thus the generated code:
+        if type(name) is not str:  # pylint: disable=unidiomatic-typecheck
+            raise TypeError(f"a column name must be a str, not {type(name).__name__}")
+        self.name: str
+        object.__setattr__(self, "name", name)
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`. Raises ``KeyError`` if the row has no such column."""
+        return _object[self.name]
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`."""
+        return f"tup[{self.name!r}]"
+
+    def columns(self) -> frozenset[str]:
+        """See :meth:`Expression.columns`."""
+        return frozenset({self.name})
+
+    def __str__(self) -> str:
+        """The column name, as in SQL."""
+        return self.name
+
+    def __repr__(self) -> str:
+        """E.g. ``Column('price')``."""
+        return f"Column({self.name!r})"
+
+    def __eq__(self, other: object) -> bool:
+        """Two columns are equal if they have the same name."""
+        if not isinstance(other, Column):
+            return NotImplemented
+        return other.name == self.name
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((Column, self.name))
+
+
+class Constant(Value):
+    """A constant value."""
+
+    def __init__(self, value: int | float | str | Decimal | datetime.date):
+        """Create a constant.
+
+        :param value: The value; its type must be exactly int, float, str, Decimal or datetime.date.
+        :raises TypeError: For any other type, including bool, None and datetime.datetime.
+        :raises ValueError: For a float or Decimal that is NaN or infinite.
+        """
+        if type(value) not in _CONSTANT_TYPES:
+            raise TypeError(f"a constant cannot be of type {type(value).__name__}")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"a constant must be finite, not {value}")
+        if isinstance(value, Decimal) and not value.is_finite():
+            raise ValueError(f"a constant must be finite, not {value}")
+        self.value: int | float | str | Decimal | datetime.date
+        object.__setattr__(self, "value", value)
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`."""
+        return self.value
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`."""
+        return repr(self.value)
+
+    def imports(self) -> frozenset[str]:
+        """See :meth:`Expression.imports`."""
+        line: str | None = _IMPORTS.get(type(self.value))
+        return frozenset({line}) if line is not None else frozenset()
+
+    def __str__(self) -> str:
+        """The constant as an SQL literal."""
+        if isinstance(self.value, str):
+            return "'" + self.value.replace("'", "''") + "'"
+        if isinstance(self.value, datetime.date):
+            return f"DATE '{self.value.isoformat()}'"
+        return str(self.value)
+
+    def __repr__(self) -> str:
+        """E.g. ``Constant(10)``."""
+        return f"Constant({self.value!r})"
+
+    def __eq__(self, other: object) -> bool:
+        """Two constants are equal if they have the same type and value, so ``Constant(1) != Constant(1.0)``."""
+        if not isinstance(other, Constant):
+            return NotImplemented
+        return type(other.value) is type(self.value) and other.value == self.value
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((Constant, type(self.value), self.value))
+
+
+def _as_value(operand: Value | int | float | str | Decimal | datetime.date) -> Value:
+    """Wrap a plain value into a constant; a column or constant is returned as it is.
+
+    :param operand: A column, a constant or a plain value.
+    :return: The operand as a value expression.
+    :raises TypeError: If the operand is any other expression, e.g. a predicate.
+    """
+    if isinstance(operand, Value):
+        return operand
+    if isinstance(operand, Expression):
+        raise TypeError(f"{operand!r} cannot be an operand of a comparison")
+    return Constant(operand)
+
+
+class Predicate(Expression, Clause, ABC):
+    """An expression that is true or false for a row.
+
+    A predicate is also a :class:`Clause`, so the key-value store can evaluate it in ``read_objects`` on rows that
+    are dicts. Objects with attributes, such as the dataclasses of ``system/data_classes.py``, are read with
+    :class:`~system.query_processing.predicates.WHERE_Clause` instead. Its validation evaluates the predicate on
+    every object a concurrent transaction wrote, so a store read with predicates holds rows of one shape only: an
+    object without the predicate's column raises a ``KeyError`` in ``commit_transaction``.
+    """
+
+    @abstractmethod
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`; the result is a bool."""
+
+    def __eq__(self, other: object) -> bool:
+        """Two predicates are equal if they are of the same class with equal sub-expressions."""
+        if not isinstance(other, Predicate):
+            return NotImplemented
+        return type(other) is type(self) and other.children() == self.children()
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((type(self), self.children()))
+
+    def __repr__(self) -> str:
+        """E.g. ``Lt(Column('price'), Constant(10))``."""
+        return f"{type(self).__name__}({', '.join(map(repr, self.children()))})"
+
+
+class _Comparison(Predicate, ABC):
+    """A comparison of two values."""
+
+    # the operator in Python and in SQL:
+    python_symbol: ClassVar[str]
+    sql_symbol: ClassVar[str]
+
+    def __init__(
+        self,
+        left: Value | int | float | str | Decimal | datetime.date,
+        right: Value | int | float | str | Decimal | datetime.date,
+    ):
+        """Create the comparison ``left <op> right``; a plain value becomes a constant.
+
+        :param left: The left operand.
+        :param right: The right operand.
+        """
+        self.left: Value
+        self.right: Value
+        object.__setattr__(self, "left", _as_value(left))
+        object.__setattr__(self, "right", _as_value(right))
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.left, self.right)
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`."""
+        return f"{self.left.compile()} {self.python_symbol} {self.right.compile()}"
+
+    def __str__(self) -> str:
+        """The comparison in SQL, e.g. ``price < 10``."""
+        return f"{self.left} {self.sql_symbol} {self.right}"
+
+
+class Eq(_Comparison):
+    """``left = right``."""
+
+    python_symbol = "=="
+    sql_symbol = "="
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return self.left.evaluate(_object) == self.right.evaluate(_object)
+
+
+class Ne(_Comparison):
+    """``left <> right``."""
+
+    python_symbol = "!="
+    sql_symbol = "<>"
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return self.left.evaluate(_object) != self.right.evaluate(_object)
+
+
+class Lt(_Comparison):
+    """``left < right``."""
+
+    python_symbol = "<"
+    sql_symbol = "<"
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return self.left.evaluate(_object) < self.right.evaluate(_object)
+
+
+class Lte(_Comparison):
+    """``left <= right``."""
+
+    python_symbol = "<="
+    sql_symbol = "<="
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return self.left.evaluate(_object) <= self.right.evaluate(_object)
+
+
+class Gt(_Comparison):
+    """``left > right``."""
+
+    python_symbol = ">"
+    sql_symbol = ">"
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return self.left.evaluate(_object) > self.right.evaluate(_object)
+
+
+class Gte(_Comparison):
+    """``left >= right``."""
+
+    python_symbol = ">="
+    sql_symbol = ">="
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return self.left.evaluate(_object) >= self.right.evaluate(_object)
+
+
+class _Connective(Predicate, ABC):
+    """``AND`` or ``OR`` over one or more predicates."""
+
+    python_word: ClassVar[str]
+    sql_word: ClassVar[str]
+
+    def __init__(self, *parts: Predicate):
+        """Connect the given predicates.
+
+        :param parts: One or more predicates.
+        """
+        if not parts:
+            raise ValueError(f"{type(self).__name__} needs at least one predicate")
+        for part in parts:
+            if not isinstance(part, Predicate):
+                raise TypeError(f"{part!r} is no predicate")
+        self.parts: tuple[Predicate, ...]
+        object.__setattr__(self, "parts", parts)
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return self.parts
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; a nested ``and``/``or`` is put in parentheses."""
+        return f" {self.python_word} ".join(
+            f"({part.compile()})" if isinstance(part, _Connective) else part.compile()
+            for part in self.parts
+        )
+
+    def __str__(self) -> str:
+        """The connective in SQL; a nested ``AND``/``OR`` is put in parentheses."""
+        return f" {self.sql_word} ".join(
+            f"({part})" if isinstance(part, _Connective) else str(part)
+            for part in self.parts
+        )
+
+
+class And(_Connective):
+    """True if all parts are true."""
+
+    python_word = "and"
+    sql_word = "AND"
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`; stops at the first false part."""
+        return all(part.evaluate(_object) for part in self.parts)
+
+
+class Or(_Connective):
+    """True if at least one part is true."""
+
+    python_word = "or"
+    sql_word = "OR"
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`; stops at the first true part."""
+        return any(part.evaluate(_object) for part in self.parts)
+
+
+class Not(Predicate):
+    """True if the part is false."""
+
+    def __init__(self, part: Predicate):
+        """Negate a predicate.
+
+        :param part: The predicate to negate.
+        """
+        if not isinstance(part, Predicate):
+            raise TypeError(f"{part!r} is no predicate")
+        self.part: Predicate
+        object.__setattr__(self, "part", part)
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.part,)
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return not self.part.evaluate(_object)
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`."""
+        return f"not ({self.part.compile()})"
+
+    def __str__(self) -> str:
+        """``NOT (…)``."""
+        return f"NOT ({self.part})"
+
+
+class IsNull(Predicate):
+    """True if the value is ``None`` (SQL ``IS NULL``)."""
+
+    def __init__(self, operand: Column):
+        """Test a column for ``None``.
+
+        :param operand: The column to test; a constant is never ``None``.
+        :raises TypeError: If the operand is no column.
+        """
+        if not isinstance(operand, Column):
+            raise TypeError(f"IS NULL needs a column, not {operand!r}")
+        self.operand: Column
+        object.__setattr__(self, "operand", operand)
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.operand,)
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`."""
+        return self.operand.evaluate(_object) is None
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`."""
+        return f"{self.operand.compile()} is None"
+
+    def __str__(self) -> str:
+        """``… IS NULL``."""
+        return f"{self.operand} IS NULL"

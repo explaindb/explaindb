@@ -16,12 +16,15 @@ modern compiling query engines (the "produce/consume" model).
   and runs that code, then compares the running times of both; you can read the emitted program and
   compare it to the interpreted pipeline.
 - **Implementation:** the `compile(...)`/emit methods on the operators in
-  [`system/query_processing/operators.py`](../../../system/query_processing/operators.py).
+  [`system/query_processing/operators.py`](../../../system/query_processing/operators.py); the predicates in
+  [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py).
 - **Tests:**
   [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py) —
   a differential test that asserts the interpreted and the compiled query return the same result;
   [`system/tests/query_processing/test_execution_modes.py`](../../../system/tests/query_processing/test_execution_modes.py)
-  runs random plans interpreted, compiled and vectorized and checks that all of them return the same rows.
+  runs random plans interpreted, compiled and vectorized and checks that all of them return the same rows;
+  [`system/tests/query_processing/test_expressions.py`](../../../system/tests/query_processing/test_expressions.py)
+  checks that every predicate gives the same result interpreted and compiled.
 
 ## The idea in one picture
 
@@ -32,6 +35,22 @@ generate:   emit one specialized loop nest for this exact query:
                     if pred(tup): ht[k] = …     ← predicates & join inlined,
                                                   straight-line, no per-tuple dispatch
 ```
+
+A filter's predicate is an **expression tree**, not a string of code: `Lt(Column("price"), 10)` stands for
+`price < 10`, and `And`, `Or`, `Not`, `IsNull` and the comparisons `Eq`, `Ne`, `Lt`, `Lte`, `Gt`, `Gte` combine such
+nodes. Every node can do two things: `evaluate(tup)` computes its value for one tuple, which the interpreter calls
+for every tuple, and `compile()` returns the Python source of the same computation, which the code generator writes
+into the generated program:
+
+```
+Lt(Column("price"), 10)        evaluate({"price": 8})  →  True
+                               compile()               →  tup['price'] < 10
+```
+
+The generated code only ever contains the `repr` of a column name or of a constant whose type is checked (`int`,
+`float`, `str`, `Decimal`, `date`), so the text of a predicate can never become code. A `Decimal` or `date` constant needs
+an import in the generated program; the sink collects these lines from all filters of the plan and writes them once
+at the top. `columns()` tells which columns a predicate reads, which an optimizer needs to place it in a plan.
 
 A blocking operator ends one loop nest and starts the next. A sort emits a loop that appends every tuple to a
 buffer, then sorts the buffer, then a new loop over the buffer that holds the code of the operators above it.

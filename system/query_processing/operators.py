@@ -25,12 +25,12 @@ import itertools
 import math
 import os
 import pickle
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from system.interfaces.query_processing.operators import Operator
+from system.query_processing.expressions import Predicate
 
 
 class _VariableNumbers:
@@ -200,20 +200,26 @@ class Scan(Operator):
 
 class Filter(Operator):
     """
-    Filter operator to select tuples according to the given predicate.
+    Filter operator to select tuples according to the given predicate, an expression tree of
+    :mod:`system.query_processing.expressions`.
     """
 
     # the list with the one child operator, never None as __init__ always sets it:
     children: list[Operator]
 
-    def __init__(self, child: Operator, pred: str):
+    def __init__(self, child: Operator, predicate: Predicate):
         """Create a filter operator over a single child.
 
         :param child: The child operator supplying the tuples to filter.
-        :param pred: Predicate expression evaluated per tuple.
+        :param predicate: The predicate evaluated per tuple, e.g. ``Lt(Column("price"), 10)``.
+        :raises TypeError: If the predicate is no :class:`Predicate`, e.g. a string.
         """
         super().__init__(None, [child])
-        self.pred = pred
+        if not isinstance(predicate, Predicate):
+            raise TypeError(
+                f"a filter needs a Predicate, e.g. Lt(Column('price'), 10), not {type(predicate).__name__}"
+            )
+        self.predicate: Predicate = predicate
         child.set_parent(self)
 
     def interpret_open(self):
@@ -229,10 +235,8 @@ class Filter(Operator):
 
         Pushes the tuple to the parent only if the predicate evaluates to true.
         """
-        # check predicate for given tuple; eval runs any Python code, so callers must
-        # only pass predicates written in code, never user input:
-        # nosemgrep: python.lang.security.audit.eval-detected.eval-detected
-        if eval(self.pred, {}, tup):
+        # check predicate for given tuple:
+        if self.predicate.evaluate(tup):
             # the operator pushes to its parent, so it cannot be the root of the QEP:
             assert self.parent is not None
             # push current tuple to parent operator
@@ -253,14 +257,13 @@ class Filter(Operator):
         """
         # only a sink at the root of the QEP compiles without code to emit:
         assert emit is not None
-        compiled_pred = re.sub("([a-zA-Z]+)", r"tup['\1']", self.pred)
         return self.children[0].compile(
-            f"if {compiled_pred}:\n    {self.indent_emit_(emit)}"
+            f"if {self.predicate.compile()}:\n    {self.indent_emit_(emit)}"
         )
 
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
-        print(self.indent_(indent) + f"Filter on `{self.pred}`")
+        print(self.indent_(indent) + f"Filter on `{self.predicate}`")
         self.children[0].dump(indent + 2)
 
 
@@ -842,6 +845,31 @@ class GroupBy(Operator):
         self.children[0].dump(indent + 2)
 
 
+def _header(child: Operator) -> str:
+    """The first lines of the code a sink generates: ``import pickle`` and the imports the plan's predicates need.
+
+    The import lines are sorted, so the same plan always gives the same code. They bind their names at the top level
+    of the generated program, where the code of a filter runs.
+
+    :param child: The child of the sink, the root of the rest of the plan.
+    :return: The import lines, followed by an empty line.
+    """
+    imports: list[str] = sorted(_imports_of(child))
+    return "import pickle\n" + "".join(line + "\n" for line in imports) + "\n"
+
+
+def _imports_of(operator: Operator) -> frozenset[str]:
+    """The import lines the predicates of a plan need in the generated code, e.g. for a ``Decimal`` constant.
+
+    :param operator: The root of the plan.
+    :return: The import lines of all filters of the plan.
+    """
+    own: frozenset[str] = (
+        operator.predicate.imports() if isinstance(operator, Filter) else frozenset()
+    )
+    return own.union(*(_imports_of(child) for child in operator.children or []))
+
+
 class Print(Operator):
     """
     Print operator to print tuples to the console.
@@ -894,8 +922,8 @@ class Print(Operator):
         """
         # number the variables of the generated code from 1 again, so the same plan gives the same code:
         _variable_numbers.restart()
-        # import pickle module here s.t. it appears at the beginning of the compiled code
-        return "import pickle\n\n" + self.children[0].compile(
+        # import pickle and the modules of the predicates' constants at the beginning of the compiled code:
+        return _header(self.children[0]) + self.children[0].compile(
             "print(tuple(tup.values()))"
         )
 
@@ -962,9 +990,11 @@ class Collect(Operator):
         """
         # number the variables of the generated code from 1 again, so the same plan gives the same code:
         _variable_numbers.restart()
-        # import pickle module here s.t. it appears at the beginning of the compiled code
-        return "import pickle\n\nresult = list()\n" + self.children[0].compile(
-            "result.append(tuple(tup.values()))"
+        # import pickle and the modules of the predicates' constants at the beginning of the compiled code:
+        return (
+            _header(self.children[0])
+            + "result = list()\n"
+            + self.children[0].compile("result.append(tuple(tup.values()))")
         )
 
     def dump(self):  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -1030,9 +1060,11 @@ class Count(Operator):
         """
         # number the variables of the generated code from 1 again, so the same plan gives the same code:
         _variable_numbers.restart()
-        # import pickle module here s.t. it appears at the beginning of the compiled code
-        return "import pickle\n\nnum_tuples = 0\n" + self.children[0].compile(
-            "num_tuples += 1"
+        # import pickle and the modules of the predicates' constants at the beginning of the compiled code:
+        return (
+            _header(self.children[0])
+            + "num_tuples = 0\n"
+            + self.children[0].compile("num_tuples += 1")
         )
 
     def dump(self):  # pyright: ignore[reportIncompatibleMethodOverride]

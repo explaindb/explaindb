@@ -1,0 +1,917 @@
+#
+#    This is ExplainDB, educational database systems materials.
+#
+#    Copyright (C) 2026 Prof. Dr. Jens Dittrich, Saarland University
+#
+#    This program is free software: you can redistribute it and/or modify
+#    it under the terms of the GNU Affero General Public License as
+#    published by the Free Software Foundation, either version 3 of the
+#    License, or (at your option) any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU Affero General Public License for more details.
+#
+#    You should have received a copy of the GNU Affero General Public License
+#    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+#
+
+# Test modules use self-documenting method/class names, so pylint's naming and
+# docstring checks are relaxed here.
+# pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
+"""Tests for predicates as expression trees and their use in the operator ``Filter``."""
+
+import ast
+import contextlib
+import datetime
+import io
+import itertools
+import os
+import pickle
+import tempfile
+import unittest
+from decimal import Decimal
+from typing import Any, cast
+from unittest import mock
+
+from system.query_processing.expressions import (
+    And,
+    Column,
+    Constant,
+    Eq,
+    Gt,
+    Gte,
+    IsNull,
+    Lt,
+    Lte,
+    Ne,
+    Not,
+    Or,
+    Predicate,
+)
+from system.query_processing.operators import (
+    SHJ,
+    Collect,
+    Count,
+    Filter,
+    Print,
+    Relation,
+    Scan,
+)
+
+# a few line items in the style of TPC-H, used by the end-to-end tests of Filter:
+LINEITEMS: list[dict[str, Any]] = [
+    {
+        "orderkey": 1,
+        "price": Decimal("9.50"),
+        "shipdate": datetime.date(1993, 12, 31),
+        "flag": "R",
+    },
+    {
+        "orderkey": 2,
+        "price": Decimal("12.00"),
+        "shipdate": datetime.date(1994, 1, 1),
+        "flag": "N",
+    },
+    {
+        "orderkey": 3,
+        "price": Decimal("11.00"),
+        "shipdate": datetime.date(1994, 6, 15),
+        "flag": "A",
+    },
+    {
+        "orderkey": 4,
+        "price": Decimal("3.25"),
+        "shipdate": datetime.date(1995, 2, 1),
+        "flag": "R",
+    },
+    {
+        "orderkey": 5,
+        "price": Decimal("20.00"),
+        "shipdate": datetime.date(1992, 3, 3),
+        "flag": "N",
+    },
+]
+
+
+def run_code(code: str) -> list[tuple]:
+    """Run the Python code that a plan with the sink ``Collect`` at its root was compiled into.
+
+    :param code: The generated code; it binds ``result`` to the list of rows.
+    :return: The rows that the code collects.
+    """
+    loc: dict[str, Any] = {"result": None}
+    # the code comes from plans that the tests built themselves:
+    exec(code, {}, loc)  # pylint: disable=exec-used
+    return loc["result"]
+
+
+class TestEvaluate(unittest.TestCase):
+    """Evaluating expressions on a row."""
+
+    def test_column_and_constant(self) -> None:
+        """A column gives the value of the row, a constant gives its own value."""
+        row: dict[str, Any] = {"price": 7, "name": "Ada"}
+        self.assertEqual(Column("price").evaluate(row), 7)
+        self.assertEqual(Constant("Bob").evaluate(row), "Bob")
+
+    def test_comparisons(self) -> None:
+        """Each comparison compares the two operands as Python does."""
+        row: dict[str, Any] = {"price": 10}
+
+        # every comparison of price = 10 with 10 and with 11:
+        expected: list[tuple[Predicate, bool]] = [
+            (Eq(Column("price"), 10), True),
+            (Eq(Column("price"), 11), False),
+            (Ne(Column("price"), 10), False),
+            (Ne(Column("price"), 11), True),
+            (Lt(Column("price"), 10), False),
+            (Lt(Column("price"), 11), True),
+            (Lte(Column("price"), 10), True),
+            (Lte(Column("price"), 9), False),
+            (Gt(Column("price"), 10), False),
+            (Gt(Column("price"), 9), True),
+            (Gte(Column("price"), 10), True),
+            (Gte(Column("price"), 11), False),
+        ]
+        for predicate, result in expected:
+            with self.subTest(predicate=repr(predicate)):
+                self.assertIs(predicate.evaluate(row), result)
+
+    def test_plain_operand_becomes_constant(self) -> None:
+        """A plain value given as operand of a comparison is wrapped into a Constant."""
+        # both sides of a comparison may be plain values:
+        comparison: Lt = Lt(3, Column("price"))
+        self.assertEqual(comparison.left, Constant(3))
+        self.assertEqual(comparison.right, Column("price"))
+
+        # a column stays the very same object:
+        column: Column = Column("price")
+        self.assertIs(Eq(column, "x").left, column)
+
+    def test_connectives_and_is_null(self) -> None:
+        """And, Or, Not and IsNull combine and test values as in Python."""
+        row: dict[str, Any] = {"price": 10, "discount": None}
+        cheap: Lt = Lt(Column("price"), 20)
+        expensive: Gt = Gt(Column("price"), 100)
+
+        # And needs all parts, Or one part:
+        self.assertIs(And(cheap, expensive).evaluate(row), False)
+        self.assertIs(And(cheap, Not(expensive)).evaluate(row), True)
+        self.assertIs(Or(cheap, expensive).evaluate(row), True)
+        self.assertIs(Or(expensive, Not(cheap)).evaluate(row), False)
+
+        # IsNull is true only for None:
+        self.assertIs(IsNull(Column("discount")).evaluate(row), True)
+        self.assertIs(IsNull(Column("price")).evaluate(row), False)
+
+    def test_connectives_of_one_and_three_parts(self) -> None:
+        """And and Or with one part give that part's value; with three parts they combine all three.
+
+        Would fail if a connective with one part compiled into a dangling ``and``/``or``, or ignored a third part.
+        """
+        a: Lt = Lt(Column("a"), 1)
+        b: Gt = Gt(Column("b"), 2)
+        c: Eq = Eq(Column("c"), 3)
+
+        # one part: the compiled code is the part's code, and And and Or give the part's value:
+        self.assertEqual(And(a).compile(), "tup['a'] < 1")
+        self.assertEqual(Or(a).compile(), "tup['a'] < 1")
+
+        # three parts: the compiled code joins all three without parentheses:
+        self.assertEqual(
+            And(a, b, c).compile(), "tup['a'] < 1 and tup['b'] > 2 and tup['c'] == 3"
+        )
+        self.assertEqual(
+            Or(a, b, c).compile(), "tup['a'] < 1 or tup['b'] > 2 or tup['c'] == 3"
+        )
+
+        # evaluated and compiled agree on rows where only the third part decides:
+        cases: list[tuple[Predicate, dict[str, Any], bool]] = [
+            (And(a), {"a": 0}, True),
+            (Or(a), {"a": 5}, False),
+            (And(a, b, c), {"a": 0, "b": 3, "c": 3}, True),
+            (And(a, b, c), {"a": 0, "b": 3, "c": 4}, False),
+            (Or(a, b, c), {"a": 5, "b": 0, "c": 3}, True),
+            (Or(a, b, c), {"a": 5, "b": 0, "c": 4}, False),
+        ]
+        for predicate, row, result in cases:
+            with self.subTest(predicate=str(predicate), row=row):
+                self.assertIs(predicate.evaluate(row), result)
+                # the text comes from the predicate built just above:
+                compiled: bool = eval(  # pylint: disable=eval-used
+                    predicate.compile(), {}, {"tup": row}
+                )
+                self.assertIs(compiled, result)
+
+
+class TestCompile(unittest.TestCase):
+    """The Python source code that expressions compile into."""
+
+    def test_comparison(self) -> None:
+        """A comparison compiles into a column read, the Python operator and the repr of the constant."""
+        self.assertEqual(Lt(Column("price"), 10).compile(), "tup['price'] < 10")
+        self.assertEqual(Eq(Column("flag"), "R").compile(), "tup['flag'] == 'R'")
+        self.assertEqual(Ne(Column("a"), Column("b")).compile(), "tup['a'] != tup['b']")
+        self.assertEqual(IsNull(Column("x")).compile(), "tup['x'] is None")
+
+    def test_nesting_is_parenthesised(self) -> None:
+        """A nested And/Or and the part of a Not are put in parentheses."""
+        a: Lt = Lt(Column("a"), 1)
+        b: Gt = Gt(Column("b"), 2)
+        c: Eq = Eq(Column("c"), 3)
+
+        # And over an Or: only the Or gets parentheses:
+        self.assertEqual(
+            And(Or(a, b), c).compile(),
+            "(tup['a'] < 1 or tup['b'] > 2) and tup['c'] == 3",
+        )
+
+        # Not always wraps its part:
+        self.assertEqual(Not(a).compile(), "not (tup['a'] < 1)")
+        self.assertEqual(
+            Or(Not(And(a, b)), c).compile(),
+            "not (tup['a'] < 1 and tup['b'] > 2) or tup['c'] == 3",
+        )
+
+
+class TestSql(unittest.TestCase):
+    """The SQL text that str() gives, which dump prints."""
+
+    def test_comparisons(self) -> None:
+        """Comparisons use the SQL operators, so Eq is = and Ne is <>."""
+        self.assertEqual(str(Lt(Column("price"), 10)), "price < 10")
+        self.assertEqual(str(Eq(Column("price"), 10)), "price = 10")
+        self.assertEqual(str(Ne(Column("price"), 10)), "price <> 10")
+        self.assertEqual(str(Lte(Column("a"), Column("b"))), "a <= b")
+        self.assertEqual(str(IsNull(Column("x"))), "x IS NULL")
+
+    def test_connectives(self) -> None:
+        """And, Or and Not use the SQL keywords; nested connectives are put in parentheses."""
+        a: Lt = Lt(Column("a"), 1)
+        b: Gt = Gt(Column("b"), 2)
+        self.assertEqual(str(And(a, Or(a, b))), "a < 1 AND (a < 1 OR b > 2)")
+        self.assertEqual(str(Not(b)), "NOT (b > 2)")
+
+    def test_constants(self) -> None:
+        """Constants are SQL literals: strings quoted with '' doubled, dates as DATE '…', Decimals as text."""
+        self.assertEqual(str(Constant("O'Brien")), "'O''Brien'")
+        self.assertEqual(str(Constant(datetime.date(1994, 1, 1))), "DATE '1994-01-01'")
+        self.assertEqual(str(Constant(Decimal("0.05"))), "0.05")
+        self.assertEqual(str(Constant(2.5)), "2.5")
+
+
+class TestColumnsAndImports(unittest.TestCase):
+    """The columns an expression reads and the imports its compiled code needs."""
+
+    def test_columns(self) -> None:
+        """columns() collects the names of all columns in the tree, without constants."""
+        predicate: Predicate = And(
+            Lt(Column("price"), 10),
+            Or(Eq(Column("flag"), "R"), Not(IsNull(Column("discount")))),
+            Gt(Column("price"), Column("tax")),
+        )
+        self.assertEqual(
+            predicate.columns(), frozenset({"price", "flag", "discount", "tax"})
+        )
+        self.assertEqual(Constant(1).columns(), frozenset())
+
+    def test_imports(self) -> None:
+        """Decimal and date constants need an import line; int, float and str constants need none."""
+        # each constant type on its own:
+        self.assertEqual(
+            Constant(Decimal("1.5")).imports(),
+            frozenset({"from decimal import Decimal"}),
+        )
+        self.assertEqual(
+            Constant(datetime.date(1994, 1, 1)).imports(),
+            frozenset({"import datetime"}),
+        )
+        self.assertEqual(Lt(Column("a"), 1).imports(), frozenset())
+
+        # a tree collects the imports of all its constants:
+        predicate: Predicate = Or(
+            Lt(Column("price"), Decimal("10")),
+            Not(Gte(Column("shipdate"), datetime.date(1994, 1, 1))),
+            Eq(Column("flag"), "R"),
+        )
+        self.assertEqual(
+            predicate.imports(),
+            frozenset({"from decimal import Decimal", "import datetime"}),
+        )
+
+
+class TestReprEqualityHash(unittest.TestCase):
+    """repr, equality and hash of expressions."""
+
+    def test_repr(self) -> None:
+        """repr shows the class names and the repr of the operands."""
+        self.assertEqual(
+            repr(Lt(Column("price"), 10)), "Lt(Column('price'), Constant(10))"
+        )
+        self.assertEqual(
+            repr(Not(And(IsNull(Column("x")), Eq(Column("y"), "a")))),
+            "Not(And(IsNull(Column('x')), Eq(Column('y'), Constant('a'))))",
+        )
+
+    def test_equality_and_hash(self) -> None:
+        """Expressions built the same way are equal and hash alike; type and class of the node count."""
+        # the same tree twice is equal and has the same hash:
+        first: Predicate = And(Lt(Column("price"), 10), Not(IsNull(Column("x"))))
+        second: Predicate = And(Lt(Column("price"), 10), Not(IsNull(Column("x"))))
+        self.assertEqual(first, second)
+        self.assertEqual(hash(first), hash(second))
+
+        # a constant of another type, another operator or another column differs:
+        self.assertNotEqual(Constant(1), Constant(1.0))
+        self.assertNotEqual(Lt(Column("price"), 10), Lte(Column("price"), 10))
+        self.assertNotEqual(Lt(Column("price"), 10), Lt(Column("cost"), 10))
+        self.assertNotEqual(And(first), Or(first))
+
+    def test_usable_in_a_set(self) -> None:
+        """Predicates can be kept in a set, where equal predicates count once."""
+        predicates: set[Predicate] = {
+            Lt(Column("price"), 10),
+            Lt(Column("price"), 10),
+            Lt(Column("price"), 10.0),
+            Eq(Column("flag"), "R"),
+        }
+        self.assertEqual(len(predicates), 3)
+        self.assertIn(Eq(Column("flag"), "R"), predicates)
+
+    def test_equal_values_of_one_type(self) -> None:
+        """Constants of the same type are equal if Python's == says so, e.g. 0.0 and -0.0, and hash alike.
+
+        Would fail if the hash of a constant differed for two values that == takes as equal, which breaks sets.
+        """
+        pairs: list[tuple[Constant, Constant]] = [
+            (Constant(0.0), Constant(-0.0)),
+            (Constant(Decimal("1.0")), Constant(Decimal("1.00"))),
+        ]
+        for first, second in pairs:
+            with self.subTest(first=repr(first), second=repr(second)):
+                self.assertEqual(first, second)
+                self.assertEqual(hash(first), hash(second))
+
+    def test_comparison_with_unrelated_types(self) -> None:
+        """Comparing an expression with an object of another type is left to that object.
+
+        Would fail if ``__eq__`` returned False instead of NotImplemented, so that e.g. ``mock.ANY`` never matched.
+        """
+        expressions: list[Any] = [
+            Column("a"),
+            Constant(5),
+            Lt(Column("a"), 5),
+            And(Lt(Column("a"), 5)),
+        ]
+        for expression in expressions:
+            with self.subTest(expression=repr(expression)):
+                # mock.ANY matches every expression, from either side:
+                self.assertTrue(expression == mock.ANY)
+                self.assertTrue(mock.ANY == expression)
+
+                # a plain value is not equal to the expression, even to a constant of that value:
+                self.assertFalse(expression == 5)
+                self.assertTrue(expression != 5)
+
+
+class TestImmutable(unittest.TestCase):
+    """Expressions cannot be changed after they are created."""
+
+    def test_set_and_delete_attribute(self) -> None:
+        """Setting or deleting an attribute of a column, constant, comparison, And, Not or IsNull raises AttributeError.
+
+        Would fail if a predicate could be changed after it was put into a set or a read set, which changes its hash.
+        """
+        cases: list[tuple[Any, str]] = [
+            (Column("price"), "name"),
+            (Constant(10), "value"),
+            (Lt(Column("price"), 10), "left"),
+            (And(Lt(Column("price"), 10)), "parts"),
+            (Not(Lt(Column("price"), 10)), "part"),
+            (IsNull(Column("price")), "operand"),
+        ]
+        for expression, attribute in cases:
+            with self.subTest(expression=repr(expression), attribute=attribute):
+                before: str = repr(expression)
+
+                # an existing attribute can neither be set nor deleted:
+                with self.assertRaises(AttributeError):
+                    setattr(expression, attribute, Constant(1))
+                with self.assertRaises(AttributeError):
+                    delattr(expression, attribute)
+
+                # a new attribute cannot be added either:
+                with self.assertRaises(AttributeError):
+                    setattr(expression, "extra", 1)
+
+                # the expression is unchanged:
+                self.assertEqual(repr(expression), before)
+
+
+class _TempFolderTest(unittest.TestCase):
+    """A test with a temporary folder, in which relations are stored as pickle files for compiled scans."""
+
+    def setUp(self) -> None:
+        """Create the temporary folder, which is deleted after the test."""
+        self.folder: str = self.enterContext(tempfile.TemporaryDirectory())
+
+    def store(self, name: str, rows: list[dict[str, Any]]) -> str:
+        """Store rows as the pickle file of a relation.
+
+        :param name: The name of the relation.
+        :param rows: The rows.
+        :return: The path of the file.
+        """
+        path: str = os.path.join(self.folder, f"{name}.pkl")
+        with open(path, "wb") as f:
+            pickle.dump(rows, f)
+        return path
+
+
+class TestFilter(_TempFolderTest):
+    """The operator Filter with a predicate, interpreted and compiled."""
+
+    def setUp(self) -> None:
+        """Store the line items in a temporary pickle file that a compiled scan can read."""
+        super().setUp()
+        self.file: str = self.store("lineitem", LINEITEMS)
+
+    @staticmethod
+    def interpret(predicate: Predicate) -> list[tuple]:
+        """Run Collect over Filter over the line items in memory with the interpreter.
+
+        :param predicate: The predicate of the filter.
+        :return: The collected rows.
+        """
+        sink: Collect = Collect(Filter(Relation("lineitem", LINEITEMS), predicate))
+        sink.interpret_open()
+        sink.interpret_close()
+        return sink.result
+
+    def test_interpreted_equals_compiled(self) -> None:
+        """A filter with Decimal and date constants and an And/Or/Not mix gives the same rows in both modes."""
+        predicate: Predicate = And(
+            Gte(Column("shipdate"), datetime.date(1994, 1, 1)),
+            Or(Lt(Column("price"), Decimal("10.50")), Not(Eq(Column("flag"), "A"))),
+        )
+
+        # the interpreter keeps the line items 2 and 4; 3 fails on price and on flag 'A':
+        interpreted: list[tuple] = self.interpret(predicate)
+        self.assertEqual([row[0] for row in interpreted], [2, 4])
+
+        # the compiled plan over the same data gives the same rows:
+        code: str = Collect(Filter(Scan(self.file), predicate)).compile()
+        self.assertEqual(run_code(code), interpreted)
+
+    def test_header_has_sorted_imports(self) -> None:
+        """The generated code starts with import pickle, then the sorted import lines the constants need."""
+        predicate: Predicate = And(
+            Lt(Column("price"), Decimal("10")),
+            Gte(Column("shipdate"), datetime.date(1994, 1, 1)),
+        )
+        code: str = Collect(Filter(Scan(self.file), predicate)).compile()
+        header: str = (
+            "import pickle\nfrom decimal import Decimal\nimport datetime\n\nresult = list()\n"
+        )
+        self.assertEqual(code[: len(header)], header)
+
+    def test_header_without_imports(self) -> None:
+        """A plan without Decimal or date constants starts with import pickle and an empty line only."""
+        code: str = Collect(Filter(Scan(self.file), Lt(Column("price"), 10))).compile()
+        header: str = "import pickle\n\nresult = list()\n"
+        self.assertEqual(code[: len(header)], header)
+
+    def test_print_with_decimal_filter(self) -> None:
+        """Print over a Decimal filter imports Decimal once, and the compiled plan prints the interpreted rows.
+
+        Would fail if Print did not write the import lines the predicates need, so that ``Decimal`` were undefined.
+        """
+        predicate: Predicate = Lt(Column("price"), Decimal("11.50"))
+
+        # the header imports pickle and Decimal, each once:
+        code: str = Print(Filter(Scan(self.file), predicate)).compile()
+        header: str = "import pickle\nfrom decimal import Decimal\n\n"
+        self.assertEqual(code[: len(header)], header)
+        self.assertEqual(code.count("from decimal import Decimal"), 1)
+
+        # the interpreter prints the line items 1, 3 and 4:
+        interpreted: io.StringIO = io.StringIO()
+        sink: Print = Print(Filter(Relation("lineitem", LINEITEMS), predicate))
+        with contextlib.redirect_stdout(interpreted):
+            sink.interpret_open()
+            sink.interpret_close()
+        self.assertEqual(
+            [line[:2] for line in interpreted.getvalue().splitlines()],
+            ["(1", "(3", "(4"],
+        )
+
+        # the compiled plan runs and prints the same lines:
+        compiled: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(compiled):
+            # the code comes from a plan built just above:
+            exec(code, {}, {})  # pylint: disable=exec-used
+        self.assertEqual(compiled.getvalue(), interpreted.getvalue())
+
+    def test_count_with_date_filter(self) -> None:
+        """Count over a date filter imports datetime once, and the compiled plan counts as the interpreter does.
+
+        Would fail if Count did not write the import lines the predicates need, so that ``datetime`` were undefined.
+        """
+        predicate: Predicate = Gte(Column("shipdate"), datetime.date(1994, 1, 1))
+
+        # the header imports pickle and datetime, each once:
+        code: str = Count(Filter(Scan(self.file), predicate)).compile()
+        header: str = "import pickle\nimport datetime\n\nnum_tuples = 0\n"
+        self.assertEqual(code[: len(header)], header)
+        self.assertEqual(code.count("import datetime"), 1)
+
+        # the interpreter counts the line items 2, 3 and 4:
+        sink: Count = Count(Filter(Relation("lineitem", LINEITEMS), predicate))
+        sink.interpret_open()
+        sink.interpret_close()
+        self.assertEqual(sink.num_tuples, 3)
+
+        # the compiled plan runs and counts the same:
+        loc: dict[str, Any] = {}
+        # the code comes from a plan built just above:
+        exec(code, {}, loc)  # pylint: disable=exec-used
+        self.assertEqual(loc["num_tuples"], sink.num_tuples)
+
+    def test_refuses_string_predicate(self) -> None:
+        """Filter raises a TypeError for a predicate given as a string."""
+        relation: Relation = Relation("lineitem", LINEITEMS)
+        with self.assertRaises(TypeError):
+            Filter(relation, "price < 10")  # pyright: ignore[reportArgumentType]
+
+
+def interpret_rows(rows: list[dict[str, Any]], predicate: Predicate) -> list[tuple]:
+    """Run Collect over Filter over rows in memory with the interpreter.
+
+    :param rows: The rows.
+    :param predicate: The predicate of the filter.
+    :return: The collected rows.
+    """
+    sink: Collect = Collect(Filter(Relation("r", rows), predicate))
+    sink.interpret_open()
+    sink.interpret_close()
+    return sink.result
+
+
+class TestRefusedInput(unittest.TestCase):
+    """Expressions refuse every input that is no valid column name, constant or predicate."""
+
+    def test_constant_of_wrong_type(self) -> None:
+        """Constant raises a TypeError for bool, None, datetime, a str subclass and a list.
+
+        Would fail if a subclass slipped through an isinstance check, e.g. bool as int, and reached the generated code.
+        """
+
+        class Name(str):
+            """A subclass of str, which could change its repr."""
+
+        refused: list[Any] = [
+            True,
+            None,
+            datetime.datetime(1994, 1, 1, 12, 0),
+            Name("R"),
+            [1, 2],
+        ]
+        for value in refused:
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(TypeError):
+                    Constant(value)
+
+    def test_constant_not_finite(self) -> None:
+        """Constant raises a ValueError for float and Decimal NaN and infinity.
+
+        Would fail if the finiteness check missed a kind of NaN, whose repr ``nan`` or ``inf`` is no valid code.
+        """
+        refused: list[float | Decimal] = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+        ]
+        for value in refused:
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(ValueError):
+                    Constant(value)
+
+    def test_column_name_not_a_str(self) -> None:
+        """Column raises a TypeError for a name that is no str or a subclass of str.
+
+        Would fail if Column accepted a subclass, whose repr could put any text into the generated code.
+        """
+
+        class Name(str):
+            """A subclass of str with a repr that is no string literal."""
+
+            def __repr__(self) -> str:
+                """Code instead of a string literal."""
+                return "__import__('os')"
+
+        for name in [1, None, Name("price")]:
+            with self.subTest(name=type(name).__name__):
+                with self.assertRaises(TypeError):
+                    Column(name)  # pyright: ignore[reportArgumentType]
+
+    def test_empty_connective(self) -> None:
+        """And and Or without a part raise a ValueError.
+
+        Would fail if an empty And compiled into an empty if condition, which is no valid code.
+        """
+        for connective in (And, Or):
+            with self.subTest(connective=connective.__name__):
+                with self.assertRaises(ValueError):
+                    connective()
+
+    def test_part_not_a_predicate(self) -> None:
+        """And, Or and Not raise a TypeError for a part that is no predicate: a string, a column or a bool.
+
+        Would fail if a part were accepted without a check, so that a string reached evaluate or compile.
+        """
+        cmp: Lt = Lt(Column("a"), 1)
+        for part in ["a < 1", Column("a"), True]:
+            with self.subTest(part=repr(part)):
+                with self.assertRaises(TypeError):
+                    And(cmp, part)  # pyright: ignore[reportArgumentType]
+                with self.assertRaises(TypeError):
+                    Or(part, cmp)  # pyright: ignore[reportArgumentType]
+                with self.assertRaises(TypeError):
+                    Not(part)  # pyright: ignore[reportArgumentType]
+
+    def test_predicate_as_operand(self) -> None:
+        """A comparison and IsNull raise a TypeError for a predicate as operand, and for None.
+
+        Would fail if a predicate were wrapped into a Constant, or if ``= NULL`` were silently accepted.
+        """
+        cmp: Lt = Lt(Column("a"), 1)
+
+        # a predicate on either side of a comparison, and inside IsNull:
+        with self.assertRaises(TypeError):
+            Eq(cmp, 1)  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(TypeError):
+            Ne(Column("b"), cmp)  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(TypeError):
+            IsNull(cmp)  # pyright: ignore[reportArgumentType]
+
+        # None as operand, which SQL writes as IS NULL:
+        with self.assertRaises(TypeError):
+            Eq(Column("a"), None)  # pyright: ignore[reportArgumentType]
+
+    def test_is_null_needs_column(self) -> None:
+        """IsNull raises a TypeError for a constant or a plain value as operand.
+
+        Would fail if IsNull accepted a constant, whose test for None is always false and hides a mistake.
+        """
+        for operand in [Constant(5), 5]:
+            with self.subTest(operand=repr(operand)):
+                with self.assertRaises(TypeError):
+                    IsNull(operand)  # pyright: ignore[reportArgumentType]
+
+    def test_filter_refuses_non_predicate(self) -> None:
+        """Filter raises a TypeError for any object that is no predicate, e.g. a column or a plain object.
+
+        Would fail if Filter checked only for str and let other objects reach evaluate.
+        """
+        for predicate in [Column("price"), object(), None]:
+            with self.subTest(predicate=type(predicate).__name__):
+                with self.assertRaises(TypeError):
+                    Filter(
+                        Relation("lineitem", LINEITEMS), predicate
+                    )  # pyright: ignore[reportArgumentType]
+
+
+# a column name and a string constant that would end a string literal in the generated code if it did not use repr:
+NASTY_NAME: str = "x'\"\\\n'); import os; ('"
+NASTY_VALUE: str = "'); import os; ('" + '"' * 3 + "'" * 3 + "\\\n\x00"
+
+
+class TestCodeInjection(_TempFolderTest):
+    """Column names and string constants never become code of their own in the compiled filter."""
+
+    def test_nasty_names_and_constants(self) -> None:
+        """Quotes, backslash, newline and ``'); import os; ('`` in a name or a constant stay data in the code.
+
+        Would fail if a name or a constant were written into the code without repr, so that it ends the literal.
+        """
+        rows: list[dict[str, Any]] = [
+            {NASTY_NAME: NASTY_VALUE, "n": 1},
+            {NASTY_NAME: "other", "n": 2},
+            {NASTY_NAME: NASTY_NAME, "n": 3},
+        ]
+        predicate: Predicate = Or(
+            Eq(Column(NASTY_NAME), NASTY_VALUE), Eq(Column(NASTY_NAME), NASTY_NAME)
+        )
+
+        # the interpreter keeps rows 1 and 3:
+        interpreted: list[tuple] = interpret_rows(rows, predicate)
+        self.assertEqual([row[1] for row in interpreted], [1, 3])
+
+        # the compiled plan runs and keeps the same rows:
+        file: str = self.store("r", rows)
+        code: str = Collect(Filter(Scan(file), predicate)).compile()
+        self.assertEqual(run_code(code), interpreted)
+
+        # the code has as many lines as the code of a harmless filter of the same shape:
+        harmless: Predicate = Or(Eq(Column("x"), "y"), Eq(Column("x"), "z"))
+        harmless_code: str = Collect(Filter(Scan(file), harmless)).compile()
+        self.assertEqual(code.count("\n"), harmless_code.count("\n"))
+
+        # the code imports pickle only, and its statements are those of a filter plan:
+        tree: ast.Module = ast.parse(code)
+        imports: list[str] = [
+            ast.unparse(node)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+        ]
+        self.assertEqual(imports, ["import pickle"])
+        self.assertEqual(
+            [type(statement) for statement in tree.body],
+            [ast.Import, ast.Assign, ast.With],
+        )
+
+    def test_compiled_predicate_is_one_comparison(self) -> None:
+        """The compiled predicate parses into one comparison of the column read with the constant, nothing else.
+
+        Would fail if the text of the name or the constant changed the structure of the expression.
+        """
+        tree: ast.Expression = ast.parse(
+            Eq(Column(NASTY_NAME), NASTY_VALUE).compile(), mode="eval"
+        )
+
+        # one comparison tup[NASTY_NAME] == NASTY_VALUE:
+        self.assertIsInstance(tree.body, ast.Compare)
+        compare: ast.Compare = cast(ast.Compare, tree.body)
+        self.assertIsInstance(compare.left, ast.Subscript)
+        read: ast.Subscript = cast(ast.Subscript, compare.left)
+        self.assertEqual(ast.literal_eval(read.slice), NASTY_NAME)
+        self.assertEqual(
+            [ast.literal_eval(right) for right in compare.comparators],
+            [NASTY_VALUE],
+        )
+
+
+class TestPrecedence(_TempFolderTest):
+    """Nested connectives compute the same in the compiled code as in the interpreter."""
+
+    def test_every_combination(self) -> None:
+        """And, Or and Not over each other give the same truth value compiled and interpreted for every input.
+
+        Would fail if a nested connective or the part of a Not lost its parentheses, e.g. ``not a and b``.
+        """
+        # three parts with negative constants on either side: a < -1, -2 > b, c = -3:
+        a: Predicate = Lt(Column("a"), -1)
+        b: Predicate = Gt(-2, Column("b"))
+        c: Predicate = Eq(Column("c"), -3)
+        trees: list[Predicate] = [
+            And(Or(a, b), c),
+            Or(And(a, b), c),
+            Not(And(a, b)),
+            Not(Or(a, b)),
+            And(a, Not(Or(b, c))),
+            Or(Not(a), And(b, Not(c))),
+        ]
+
+        # every combination of true and false parts: -5 or -3 makes a part true, 0 false:
+        rows: list[dict[str, Any]] = [
+            {"a": -5 if x else 0, "b": -5 if y else 0, "c": -3 if z else 0}
+            for x, y, z in itertools.product([True, False], repeat=3)
+        ]
+        file: str = self.store("r", rows)
+
+        for tree in trees:
+            # the compiled expression, evaluated with tup bound to each row, agrees with evaluate:
+            for row in rows:
+                with self.subTest(tree=str(tree), row=row):
+                    # the text comes from the predicate built just above:
+                    compiled: bool = eval(  # pylint: disable=eval-used
+                        tree.compile(), {}, {"tup": row}
+                    )
+                    self.assertIs(compiled, tree.evaluate(row))
+
+            # the whole compiled plan keeps the same rows as the interpreter:
+            with self.subTest(tree=str(tree)):
+                code: str = Collect(Filter(Scan(file), tree)).compile()
+                self.assertEqual(run_code(code), interpret_rows(rows, tree))
+
+
+class TestImportsInPlans(_TempFolderTest):
+    """The import lines of all filters of a plan, and column names with digits and underscores."""
+
+    def test_two_decimal_filters_import_once(self) -> None:
+        """Two filters with Decimal constants in one plan give one import line, and the plan runs.
+
+        Would fail if the sink wrote the import line once per filter instead of collecting a set.
+        """
+        cheap: Predicate = Lt(Column("price"), Decimal("15.00"))
+        not_too_cheap: Predicate = Gt(Column("price"), Decimal("5"))
+
+        # the import line appears exactly once:
+        file: str = self.store("lineitem", LINEITEMS)
+        code: str = Collect(Filter(Filter(Scan(file), not_too_cheap), cheap)).compile()
+        self.assertEqual(code.count("from decimal import Decimal"), 1)
+
+        # the plan keeps the line items 1, 2 and 3 in both modes:
+        interpreted: Collect = Collect(
+            Filter(Filter(Relation("lineitem", LINEITEMS), not_too_cheap), cheap)
+        )
+        interpreted.interpret_open()
+        interpreted.interpret_close()
+        self.assertEqual([row[0] for row in interpreted.result], [1, 2, 3])
+        self.assertEqual(run_code(code), interpreted.result)
+
+    def test_date_filter_on_build_side_of_join(self) -> None:
+        """A date filter on the build side of a hash join brings its import to the top, and the plan runs.
+
+        Would fail if the sink collected the imports along the probe side only, so that ``datetime`` were undefined.
+        """
+        orders: list[dict[str, Any]] = [
+            {"o_orderkey": 1, "o_orderdate": datetime.date(1993, 5, 1)},
+            {"o_orderkey": 2, "o_orderdate": datetime.date(1995, 7, 1)},
+            {"o_orderkey": 3, "o_orderdate": datetime.date(1996, 1, 1)},
+        ]
+        lines: list[dict[str, Any]] = [
+            {"l_orderkey": key, "l_linenumber": number}
+            for key, number in [(1, 1), (2, 1), (2, 2), (3, 1), (4, 1)]
+        ]
+        late: Predicate = Gte(Column("o_orderdate"), datetime.date(1995, 1, 1))
+
+        # the compiled plan imports datetime:
+        code: str = Collect(
+            SHJ(
+                Filter(Scan(self.store("orders", orders)), late),
+                Scan(self.store("lineitem", lines)),
+                "o_orderkey",
+                "l_orderkey",
+            )
+        ).compile()
+        header: str = "import pickle\nimport datetime\n\n"
+        self.assertEqual(code[: len(header)], header)
+
+        # the same plan over the rows in memory joins the orders 2 (twice) and 3:
+        interpreted: Collect = Collect(
+            SHJ(
+                Filter(Relation("orders", orders), late),
+                Relation("lineitem", lines),
+                "o_orderkey",
+                "l_orderkey",
+            )
+        )
+        interpreted.interpret_open()
+        interpreted.interpret_close()
+        self.assertEqual(sorted(row[0] for row in interpreted.result), [2, 2, 3])
+
+        # the compiled plan gives the same rows:
+        self.assertEqual(run_code(code), interpreted.result)
+
+    def test_column_name_with_digits_and_underscores(self) -> None:
+        """A column name with digits and underscores is read as one column, compiled and interpreted.
+
+        Would fail if the name were split at a digit or an underscore.
+        """
+        rows: list[dict[str, Any]] = [
+            {"l_extendedprice2": 10, "_x_1": "a"},
+            {"l_extendedprice2": 30, "_x_1": "b"},
+        ]
+        predicate: Predicate = And(
+            Gt(Column("l_extendedprice2"), 20), Eq(Column("_x_1"), "b")
+        )
+
+        # the second row is kept in both modes:
+        interpreted: list[tuple] = interpret_rows(rows, predicate)
+        self.assertEqual(interpreted, [(30, "b")])
+        code: str = Collect(Filter(Scan(self.store("r", rows)), predicate)).compile()
+        self.assertEqual(run_code(code), interpreted)
+
+
+class TestMissingColumn(_TempFolderTest):
+    """A filter on a column that a row lacks raises a KeyError."""
+
+    def test_missing_column(self) -> None:
+        """The interpreted and the compiled filter raise a KeyError for a column that is not in the row.
+
+        Would fail if a missing column were read as None or as "does not match", which hides typos.
+        """
+        predicate: Predicate = Lt(Column("pirce"), 10)
+
+        # interpreted:
+        with self.assertRaises(KeyError):
+            interpret_rows(LINEITEMS, predicate)
+
+        # compiled:
+        code: str = Collect(
+            Filter(Scan(self.store("lineitem", LINEITEMS)), predicate)
+        ).compile()
+        with self.assertRaises(KeyError):
+            run_code(code)
+
+
+if __name__ == "__main__":
+    unittest.main()

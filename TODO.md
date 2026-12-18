@@ -37,26 +37,24 @@ the pipenv caching limitation no longer applies because uv installs into the pro
   the interpreted `Filter` crash with a `TypeError` on a predicate such as `price < 10` when `price` is `None`, and
   the simple hash join (`SHJ`) joins a `None` key with a `None` key, whereas in SQL NULL never equals NULL. To be
   fixed with `/fix-bug`.
-- **Predicates should be an expression tree instead of strings.** `Filter` evaluates a predicate string with `eval`,
-  and `Filter.compile` turns every run of letters into `tup['…']`, so a compiled predicate cannot contain string
-  constants, `True`/`False`/`None`, `and`/`or`/`not`/`is`, names with digits or underscores, or numbers in exponent
-  notation (`1e5`). An expression tree (attribute, comparison, constant, AND/OR) used by the interpreter, the compiler
-  and later by vectorized operators would remove `eval` and these limits, and could be unified with
-  `system/query_processing/predicates.py`.
 - **The timing in `notebooks/CodeGen.ipynb` favours the interpreted plan.** `measure_compiler` writes the generated
   code to a file, compiles it with `py_compile` and runs it in a new `python3` process, so its time includes starting
   an interpreter, while the interpreted plan runs in the notebook's own process. Running the generated code in the
   same process (`compile()` and `exec`) and reporting the compile time separately would compare both fairly.
 - **Later: generate Rust code for a plan.** Generate Rust instead of Python source for a query plan. This needs typed
-  schemas for the operators (today a tuple is a dict without a schema), predicates as an expression tree (see above)
-  and a data format Rust can read (not pickle). In CI, the job `py_test` has no `rustc` and `rust_test` has no Python,
-  so the tests would need either Rust in the Python image, a nightly job with both, or to be skipped when `rustc` is
-  missing. Keep this separate from `generated/rust/`, which is a port of the Python classes.
+  schemas for the operators (today a tuple is a dict without a schema) and a data format Rust can read (not
+  pickle). In CI, the job `py_test` has no `rustc` and `rust_test` has no Python, so the tests would need either
+  Rust in the Python image, a nightly job with both, or to be skipped when `rustc` is missing.
+  Keep this separate from `generated/rust/`, which is a port of the Python classes.
 - **Notebook on vectorized execution.** Time the query of `CodeGen.ipynb` interpreted, vectorized (pure Python and
   numpy) and compiled, add a series over batch sizes from 1 to 4096, link the notebook from
   `docs/tutorial/03 Query Processing/Vectorized Execution.md` and add it to the notebook table of the README. Time the
   scan's conversion from rows to columns on its own, or store relations column by column, so that it does not
   dominate the comparison.
+- **SQL extension `SELECT RESULTDB` for result subdatabases.** `notebooks/Result-DB.ipynb` shows the extension only
+  as a rewrite into several `SELECT DISTINCT` queries and as semi-joins in Python. Once ExplainDB reads SQL
+  (sqlglot), it should accept `SELECT RESULTDB …` and return the result subdatabase, the relations reduced by the
+  semi-joins of Yannakakis' algorithm, instead of the joined result.
 - **The type checker should catch a plan that mixes up numpy and Python batches.** `VectorizedOperator` is generic
   in the kind of batch it receives, but the constructors accept any child, so pyright accepts e.g.
   `ToPython(VectorizedScan(...))` or `VectorizedFilter(NumpyScan(...), ...)`, which fail only at run time. Give each

@@ -37,6 +37,7 @@ from faker import Faker
 import unittest
 from unittest import mock
 
+from system.query_processing.expressions import Column, Gt, Lt
 from system.query_processing.operators import (
     Scan,
     Filter,
@@ -85,7 +86,10 @@ class MyTest(unittest.TestCase):
         )
         filter_books = Filter(
             scan_books,
-            f"price < {fake.pyfloat(min_value=0, max_value=100, right_digits=2)}",
+            Lt(
+                Column("price"),
+                fake.pyfloat(min_value=0, max_value=100, right_digits=2),
+            ),
         )
         join = SHJ(scan_persons, filter_books, "name", "author")
         return Collect(join)
@@ -752,7 +756,7 @@ class OperatorTest(unittest.TestCase):
         def make_plan(directory: str) -> Collect:
             """Build the plan project(price, title)(filter(price > 10)) over the books in ``directory``."""
             expensive: Filter = Filter(
-                Scan(os.path.join(directory, "books.pkl")), "price > 10"
+                Scan(os.path.join(directory, "books.pkl")), Gt(Column("price"), 10)
             )
             return Collect(Project(expensive, ["price", "title"]))
 

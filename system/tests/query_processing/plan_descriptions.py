@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
+from system.query_processing.expressions import Column, Eq, Gt, Gte, Lt, Lte, Ne
 from system.query_processing.numpy_operators import NumpyFilter, NumpyScan, ToPython
 from system.query_processing.operators import SHJ, Collect, Filter, Scan
 from system.query_processing.vectorized_operators import (
@@ -56,10 +57,7 @@ class ScanDesc:
 
 @dataclass(frozen=True)
 class FilterDesc:
-    """A filter over ``child`` that keeps the tuples for which ``attribute op constant`` holds, e.g. ``price < 3.5``.
-
-    A str constant only works in the interpreted and the vectorized mode; the compiled filter cannot handle it.
-    """
+    """A filter over ``child`` that keeps the tuples for which ``attribute op constant`` holds, e.g. ``price < 3.5``."""
 
     child: "PlanDesc"
     attribute: str
@@ -79,6 +77,16 @@ class JoinDesc:
     left_attr: str
     right_attr: str
 
+
+# the predicate class of each comparison operator of a FilterDesc:
+COMPARISONS: dict[str, type[Eq | Ne | Lt | Lte | Gt | Gte]] = {
+    "==": Eq,
+    "!=": Ne,
+    "<": Lt,
+    "<=": Lte,
+    ">": Gt,
+    ">=": Gte,
+}
 
 # a plan described as data; every execution mode builds its own operators from it:
 type PlanDesc = ScanDesc | FilterDesc | JoinDesc
@@ -114,9 +122,9 @@ def build_operator(desc: PlanDesc, folder: str) -> Operator:
             bound: int | float = math.inf if num_tuples is None else num_tuples
             return Scan(os.path.join(folder, f"{relation}.pkl"), bound)
         case FilterDesc(child, attribute, op, constant):
-            # the constant is written with repr, so a float keeps its point, e.g. 3.0:
             return Filter(
-                build_operator(child, folder), f"{attribute} {op} {constant!r}"
+                build_operator(child, folder),
+                COMPARISONS[op](Column(attribute), constant),
             )
         case JoinDesc(left, right, left_attr, right_attr):
             return SHJ(

@@ -32,8 +32,10 @@ import unittest
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from system.query_processing.expressions import And, Column, IsNull, Not, Predicate
 from system.query_processing.operators import Collect, Filter, Scan
 from system.tests.query_processing.plan_descriptions import (
+    COMPARISONS,
     FilterDesc,
     JoinDesc,
     PlanDesc,
@@ -110,11 +112,9 @@ MODES: dict[str, Mode] = (
 class RandomData:
     """Generates random relations, attribute names and filter constants from a seed.
 
-    The data respects the limits of the compiled filter, which turns every run of letters in its predicate into an
-    attribute access: attribute names consist of letters only and are no Python keyword (the interpreted filter
-    evaluates its predicate with ``eval``, which fails on a keyword such as ``if``), filter constants are numbers
-    that ``repr`` never writes in exponent notation, and ``None`` appears only in payload columns, which no filter
-    and no join reads.
+    Attribute names consist of lowercase letters and are no Python keyword, filter constants are numbers that
+    ``repr`` never writes in exponent notation, and ``None`` appears only in payload columns, which no filter and no
+    join reads (except in the test of strings and ``None``, whose filters guard against it).
     """
 
     def __init__(self, seed: int) -> None:
@@ -435,12 +435,12 @@ class ExecutionModesAgreeTest(unittest.TestCase):
                             typed_rows(expected),
                         )
 
-    def test_strings_and_null_interpreted_and_vectorized(self) -> None:
-        """Filters on string columns and on columns with ``None`` return the same rows interpreted and vectorized.
+    def test_strings_and_null(self) -> None:
+        """Filters on string columns and on columns with ``None`` return the same rows in every mode.
 
         The vectorized filter drops ``None`` for every comparison, as ``NULL`` in SQL; the tuple filter does not (it
-        keeps ``None`` for ``!=`` and crashes for ``<``), so the interpreter runs the guarded predicate
-        ``a is not None and a op c``. The compiled filter cannot handle strings and ``None``, so it is left out.
+        keeps ``None`` for ``!=`` and crashes for ``<``), so the interpreted and the compiled filter run the guarded
+        predicate ``a is not None and a op c``.
         """
         row_counts: list[int] = []
         for seed in SEEDS:
@@ -467,16 +467,23 @@ class ExecutionModesAgreeTest(unittest.TestCase):
                 store_relations({"r": tuples}, folder)
                 for attr, constant in constants.items():
                     for op in FILTER_OPS:
-                        # the interpreter skips None by the guard in its predicate:
-                        guarded: str = (
-                            f"{attr} is not None and {attr} {op} {constant!r}"
+                        # the guard in the predicate skips None; the interpreted filter gives the expected rows:
+                        guarded: Predicate = And(
+                            Not(IsNull(Column(attr))),
+                            COMPARISONS[op](Column(attr), constant),
                         )
-                        expected: list[Row] = interpret(
-                            Collect(
-                                Filter(Scan(os.path.join(folder, "r.pkl")), guarded)
-                            )
+                        plan: Collect = Collect(
+                            Filter(Scan(os.path.join(folder, "r.pkl")), guarded)
                         )
+                        expected: list[Row] = interpret(plan)
                         row_counts.append(len(expected))
+
+                        # the compiled filter with the same guard returns exactly these rows:
+                        with self.subTest(seed=seed, attr=attr, op=op, mode="compiled"):
+                            self.assertEqual(
+                                typed_rows(run_code(plan.compile())),
+                                typed_rows(expected),
+                            )
 
                         # the vectorized and the numpy filter return exactly these rows for every batch size:
                         desc: FilterDesc = FilterDesc(ScanDesc("r"), attr, op, constant)
