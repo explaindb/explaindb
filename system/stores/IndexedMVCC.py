@@ -366,7 +366,11 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         return self.indexes_by_name[self.indexes_by_properties[index_properties]].index
 
     def _read_objects_iterable(
-        self, timestamp: int, where: Clause | None = None, ignore_wip: bool = False
+        self,
+        timestamp: int,
+        where: Clause | None = None,
+        ignore_wip: bool = False,
+        prefix: str = "",
     ) -> Iterator[tuple[str, object]]:
         """See :meth:`TransactionalKeyValueStore._read_objects_iterable`.
 
@@ -379,7 +383,7 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         index: KeyValueStore[object, str] | None = self._index_for(where)
         if index is None:
             yield from super()._read_objects_iterable(
-                timestamp, where, ignore_wip=ignore_wip
+                timestamp, where, ignore_wip=ignore_wip, prefix=prefix
             )
             return
 
@@ -391,7 +395,13 @@ class IndexedTransactionalKeyValueStore(TransactionalKeyValueStore, IndexedACIDS
         # which the versions entered the index (get is a generator that raises KeyError for a value that no version
         # has, so only this line is guarded):
         try:
-            candidate_ids: list[str] = sorted(set(index.get(where_clause.constant)))
+            candidate_ids: list[str] = sorted(
+                {
+                    object_id
+                    for object_id in index.get(where_clause.constant)
+                    if object_id.startswith(prefix)
+                }
+            )
         except KeyError:
             return
 

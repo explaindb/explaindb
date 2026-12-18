@@ -27,7 +27,7 @@ import copy
 import hashlib
 import pprint
 from abc import ABC
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, Literal, cast
 
 from pydantic import BaseModel
@@ -46,6 +46,10 @@ ISOLATION_LEVELS: tuple[IsolationLevel, ...] = ("serializable", "snapshot isolat
 
 class TransactionAbortedException(Exception):
     """An exception that is raised when a transaction is aborted by the store."""
+
+
+class DuplicateKeyError(KeyError):
+    """Raised by :meth:`TransactionalKeyValueStore.insert_object` for an object id the transaction sees already."""
 
 
 class LogWriteFailedError(Exception):
@@ -166,8 +170,8 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         """Entries used for the transaction dictionary."""
 
         # the recorded reads of the transaction (see collect_read_clause in read_objects; equal reads are kept once),
-        # each as {"where_clause": <where clause>, "checksum": <checksum>} (the checksum is None unless the store uses
-        # brute force validation):
+        # each as {"where_clause": <where clause>, "checksum": <checksum>, "prefix": <prefix>} (the checksum is None
+        # unless the store uses brute force validation; the prefix is "" for a read of all objects):
         read_clauses: set[HashableDict]
 
         # a set of object_ids of objects that were modified by the transaction:
@@ -178,6 +182,10 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
         # the index of the last committed transaction in the committed transactions trace when the transaction started:
         last_committed_TA_index_in_TA_trace: int
+
+        # the object ids the transaction read or inserted one by one (read_object, insert_object), also those it
+        # found absent; not those its own writes answered:
+        read_ids: set[str] = field(default_factory=set[str])
 
     def __init__(
         self,
@@ -415,22 +423,31 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         return last_committed_version_visible_to_TA_id.value
 
     def _read_objects_iterable(
-        self, timestamp: int, where: Clause | None = None, ignore_wip=False
+        self,
+        timestamp: int,
+        where: Clause | None = None,
+        ignore_wip=False,
+        prefix: str = "",
     ) -> Iterator[tuple[str, object]]:
-        """Yields the (object_id, object) pairs of all objects visible at <timestamp> that match the where clause
-        <where>.
+        """Yields the (object_id, object) pairs of all objects visible at <timestamp> whose id starts with <prefix>
+        and that match the where clause <where>.
 
         @param timestamp: the timestamp to use for reading data, typically a transaction ID,
         required for the snapshot read
         @param where: a where clause expression that is evaluated against the actual data (not the object ids);
         None selects all objects
         @param ignore_wip: if set to True, the wip entries are ignored, i.e. only committed versions are considered.
+        @param prefix: only objects whose id starts with it, e.g. the prefix of a table (see keys.table_prefix); the
+        where clause never sees another object
         @return: an iterator over the (object_id, object) pairs that match the given conditions
         """
 
         # TODO: following should be delegated to the query optimizer and make use of indexes:
         object_id: str
         for object_id in self.key_value_store.keys():
+            # objects of other tables are skipped before the where clause sees them:
+            if not object_id.startswith(prefix):
+                continue
             # get the version of the object visible at <timestamp> (None if it does not exist there):
             _object: object = self._get_visible_object_version(
                 object_id, timestamp, ignore_wip=ignore_wip
@@ -440,11 +457,15 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
                 yield object_id, _object
 
     def _read_snapshot(
-        self, timestamp: int, where: Clause | None = None, ignore_wip=False
+        self,
+        timestamp: int,
+        where: Clause | None = None,
+        ignore_wip=False,
+        prefix: str = "",
     ) -> tuple[list[tuple[str, object]], str | None]:
-        """Returns a list with all (object_id,objects)-pairs that match the WHERE_clause for the given snapshot
-        <timestamp> plus the checksum. If the store uses brute force validation, the checksum of the returned list
-        is also computed, otherwise the checksum is None.
+        """Returns a list with all (object_id,objects)-pairs whose id starts with <prefix> and that match the
+        WHERE_clause for the given snapshot <timestamp> plus the checksum. If the store uses brute force validation,
+        the checksum of the returned list is also computed, otherwise the checksum is None.
 
         The checksum is the SHA-256 digest of the repr of the returned list, so it changes whenever the repr of the
         result changes. This requires that the repr of an object shows its full content; otherwise a change of the
@@ -456,6 +477,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         snapshot read
         @param where: a where clause expression that is evaluated against the actual data (not the object ids)
         @param ignore_wip: if set to True, the wip entries are ignored, i.e. only committed versions are considered
+        @param prefix: only objects whose id starts with it (see :meth:`_read_objects_iterable`)
 
         @return: a pair with a list over the (object_id, object)-items in the result, plus the checksum as a hex string
         (None if the store does not use brute force validation)
@@ -463,7 +485,9 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
 
         # materialize the iterable to a list in order to be able to compute checksums:
         ret_list: list[tuple[str, object]] = list(
-            self._read_objects_iterable(timestamp, where, ignore_wip=ignore_wip)
+            self._read_objects_iterable(
+                timestamp, where, ignore_wip=ignore_wip, prefix=prefix
+            )
         )
 
         checksum: str | None = None
@@ -481,13 +505,15 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         TA_id: int | None,
         where: Clause | None = None,
         collect_read_clause: bool = True,
+        prefix: str = "",
     ) -> list[tuple[str, object]]:
-        """Returns a list with all objects that match the WHERE_clause, as deep copies, so a caller that changes one
-        changes neither the store nor its indexes. If the store uses brute force validation, a checksum is also
-        computed over the objects matching the WHERE_clause in the committed snapshot of TA <TA_id>, i.e. without
-        TA <TA_id>'s own work-in-progress changes.
+        """Returns a list with all objects whose id starts with <prefix> and that match the WHERE_clause, as deep
+        copies, so a caller that changes one changes neither the store nor its indexes. If the store uses brute force
+        validation, a checksum is also computed over these objects in the committed snapshot of TA <TA_id>, i.e.
+        without TA <TA_id>'s own work-in-progress changes.
 
-        Unless collect_read_clause is False, the where clause (and checksum) are added to the read set of TA <TA_id>.
+        Unless collect_read_clause is False, the where clause, the checksum and the prefix are added to the read set
+        of TA <TA_id>; validation then only looks at objects whose id starts with the prefix.
 
         @param TA_id: the transaction id reading the data, required for the snapshot read; None reads in a
         transaction of its own and needs autocommit (see the class docstring): this method then calls
@@ -495,17 +521,21 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         @param where: a where clause expression that is evaluated against the actual data (not the object ids)
         @param collect_read_clause: if set to True (the default), the where clause is added to the read set of
         TA <TA_id>; False reads without adding it
+        @param prefix: only objects whose id starts with it, e.g. the prefix of a table (see keys.table_prefix); ""
+        (the default) reads all objects
 
         @return: a list of (object id, object) pairs that match the given conditions, with deep copies of the objects
         """
         self._refuse_if_stopped()
+        if not isinstance(prefix, str):
+            raise TypeError(f"a prefix is a str, not {prefix!r}")
 
         # without a transaction id, read in a transaction of its own (only with autocommit):
         if TA_id is None:
             self._refuse_without_autocommit("read_objects")
             return self._run_as_own_transaction(
                 lambda own_TA_id: self.read_objects(
-                    own_TA_id, where, collect_read_clause
+                    own_TA_id, where, collect_read_clause, prefix
                 )
             )
 
@@ -520,13 +550,17 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
             # only validation method 1 uses a checksum; it is computed over the committed snapshot,
             # i.e. ignoring the wip entries of TA <TA_id>:
             # TODO: this is not efficient, and can be fixed using indexes
-            _, checksum = self._read_snapshot(TA_id, where, ignore_wip=True)
+            _, checksum = self._read_snapshot(
+                TA_id, where, ignore_wip=True, prefix=prefix
+            )
         # the returned list includes the wip entries of TA <TA_id>:
-        ret, _ = self._read_snapshot(TA_id, where)
+        ret, _ = self._read_snapshot(TA_id, where, prefix=prefix)
 
         if collect_read_clause:
             self.TD[TA_id].read_clauses.add(
-                HashableDict({"where_clause": where, "checksum": checksum})
+                HashableDict(
+                    {"where_clause": where, "checksum": checksum, "prefix": prefix}
+                )
             )
 
         # only the caller gets deep copies; the checksum above and the validation at the commit work on the stored
@@ -736,6 +770,102 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # collect the object_id of the modified object for the validation phase in the write_set for TA <TA_id>:
         self.TD[TA_id].write_set.add(object_id)
 
+    def _check_running(self, TA_id: int) -> None:
+        """Refuses a transaction that does not exist or has committed already.
+
+        @param TA_id: the transaction id
+        @raise RuntimeError: if the transaction does not exist or has committed already
+        """
+        if TA_id not in self.TD:
+            raise RuntimeError(f"transaction {TA_id} not found in the system")
+        if self.TD[TA_id].committed_timestamp is not None:
+            raise RuntimeError(f"transaction {TA_id} committed already")
+
+    @staticmethod
+    def _check_object_id(object_id: str) -> None:
+        """Refuses an object id that is no str, before anything is recorded.
+
+        @param object_id: the object id
+        @raise TypeError: if the object id is no str
+        """
+        if not isinstance(object_id, str):
+            raise TypeError(f"an object id is a str, not {object_id!r}")
+
+    def _seen_and_recorded(self, object_id: str, TA_id: int) -> object | None:
+        """Returns the version of object <object_id> that TA <TA_id> sees (None if none) and records the id in the
+        transaction's read ids, unless the transaction's own write answers.
+
+        @param object_id: the object id
+        @param TA_id: the transaction id
+        @return: the visible version, not copied, or None
+        """
+        entry: VersionedKeyValueStore.KVStoreEntry | None = self.key_value_store.get(
+            object_id
+        )
+        own_write: bool = (
+            entry is not None
+            and entry.wip is not None
+            and entry.wip.start_validity == TA_id
+        )
+        if not own_write:
+            self.TD[TA_id].read_ids.add(object_id)
+        if entry is None:
+            return None
+        return self._get_visible_object_version(object_id, TA_id)
+
+    def read_object(self, TA_id: int | None, object_id: str) -> object | None:
+        """Returns a deep copy of the version of object <object_id> that TA <TA_id> sees, or None if it sees none.
+
+        Records the id in the transaction's read ids (also for an absent object), unless the transaction's own write
+        answers the read; validation then aborts the transaction if another transaction changed, inserted or deleted
+        the object and committed meanwhile. Unlike a read with a where clause, it passes over no other object.
+
+        @param TA_id: the transaction id; None reads in a transaction of its own and needs autocommit (see the class
+        docstring), calling ``self.read_object``
+        @param object_id: the object id, e.g. one of keys.object_id
+        @return: a deep copy of the visible version, or None
+        @raise RuntimeError: if the transaction does not exist or has committed already
+        @raise TypeError: if the object id is no str
+        """
+        self._refuse_if_stopped()
+        self._check_object_id(object_id)
+        if TA_id is None:
+            self._refuse_without_autocommit("read_object")
+            return self._run_as_own_transaction(
+                lambda own_TA_id: self.read_object(own_TA_id, object_id)
+            )
+        self._check_running(TA_id)
+        return copy.deepcopy(self._seen_and_recorded(object_id, TA_id))
+
+    def insert_object(self, object_id: str, _object: object, TA_id: int | None) -> None:
+        """Inserts object <object_id> in TA <TA_id>; raises DuplicateKeyError if TA <TA_id> sees the object already.
+
+        The object is visible to TA <TA_id> if it exists in its snapshot or if TA <TA_id> wrote it itself, e.g. an
+        object_id that occurs twice in one bulkload. The id is recorded as by :meth:`read_object` before the check,
+        so two transactions that insert the same key concurrently cannot both commit, and a transaction that went on
+        after a DuplicateKeyError is validated against that object as well.
+
+        @param object_id: the object id of the new object
+        @param _object: the new object
+        @param TA_id: the transaction id of the inserting transaction; None inserts in a transaction of its own and
+        needs autocommit (see the class docstring), calling ``self.insert_object``
+        @raise DuplicateKeyError: if the object is visible to TA <TA_id>
+        @raise RuntimeError: if the transaction does not exist or has committed already
+        @raise TypeError: if the object id is no str
+        """
+        self._refuse_if_stopped()
+        self._check_object_id(object_id)
+        if TA_id is None:
+            self._refuse_without_autocommit("insert_object")
+            self._run_as_own_transaction(
+                lambda own_TA_id: self.insert_object(object_id, _object, own_TA_id)
+            )
+            return
+        self._check_running(TA_id)
+        if self._seen_and_recorded(object_id, TA_id) is not None:
+            raise DuplicateKeyError(f"object {object_id} already exists in the store")
+        self.update_object(object_id, _object, TA_id)
+
     def show_transaction_dictionary(self) -> None:
         """Shows the transaction dictionary (self.TD)."""
 
@@ -806,6 +936,11 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # read-only transactions do not need to be validated, they will always pass validation:
         if len(self.TD[TA_id].write_set) == 0:
             return True
+
+        # the objects read or inserted one by one: none of them may have changed since TA <TA_id> began (both
+        # methods; only ids written by transactions that committed meanwhile can have changed):
+        if not self._read_ids_unchanged(TA_id, commit_timestamp_for_this_TA):
+            return False
 
         if self.use_brute_force_validation:
             # method 1 (brute force re-evaluation of all where-clauses used by TA <TA_id>):
@@ -885,7 +1020,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
                 checksum: str = rc["checksum"]
 
                 _, new_checksum = self._read_snapshot(
-                    commit_timestamp_for_this_TA, where=where
+                    commit_timestamp_for_this_TA, where=where, prefix=rc["prefix"]
                 )
 
                 # checksums must be the same:
@@ -897,25 +1032,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
             # and compare the objects returned without using checksums
 
             # 1. get all committed TAs that committed after TA <TA_id> started and combine their write sets:
-            combined_write_set: set[str] = set[str]()
-
-            TA_id_other: int
-            # alternative without the trace of committed transactions (scans the whole transaction dictionary):
-            # for TA_id_other in filter(
-            #    # all TA_IDs of TAs that committed after TA <TA_id> started
-            #    lambda TA: self.TD[TA].committed_timestamp
-            #    and self.TD[TA].committed_timestamp > TA_id,
-            #    self.TD.keys(),
-            # ):
-            # use the trace of committed transactions: the TAs after position last_committed_TA_index_in_TA_trace
-            # committed after TA <TA_id> started:
-            for TA_id_other in self.committed_transactions_trace[
-                (self.TD[TA_id].last_committed_TA_index_in_TA_trace + 1) :
-            ]:
-                # for each qualifying TA <TA_id_other>, get the write set of that TA
-                # i.e. all object_ids of objects that were written by TA <TA_id_other>
-                # and add them to the combined write set:
-                combined_write_set.update(self.TD[TA_id_other].write_set)
+            combined_write_set: set[str] = self._written_after_begin(TA_id)
 
             # post: we have a combined write set of object_ids modified for all TAs that committed after TA <TA_id>
             # started
@@ -939,9 +1056,13 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
             for rc in self.TD[TA_id].read_clauses:
                 # for each where clause independently:
                 where: Clause | None = rc["where_clause"]
+                prefix: str = rc["prefix"]
 
                 object_id: str
                 for object_id in combined_write_set:
+                    # an object outside the prefix of the read was never read by it (e.g. a row of another table):
+                    if not object_id.startswith(prefix):
+                        continue
                     # for each object_id in the combined write set, we check whether the object was visible by
                     # TA <TA_id>
                     # get the version of the object in the snapshot of TA <TA_id>, i.e. ignoring the wip
@@ -970,6 +1091,62 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
                         return False
 
         # validation was successful:
+        return True
+
+    def _written_after_begin(self, TA_id: int) -> set[str]:
+        """Returns the ids of the objects written by the transactions that committed after TA <TA_id> began.
+
+        @param TA_id: the transaction id
+        @return: the union of the write sets of these transactions
+        """
+        combined_write_set: set[str] = set[str]()
+
+        TA_id_other: int
+        # alternative without the trace of committed transactions (scans the whole transaction dictionary):
+        # for TA_id_other in filter(
+        #    # all TA_IDs of TAs that committed after TA <TA_id> started
+        #    lambda TA: self.TD[TA].committed_timestamp
+        #    and self.TD[TA].committed_timestamp > TA_id,
+        #    self.TD.keys(),
+        # ):
+        # use the trace of committed transactions: the TAs after position last_committed_TA_index_in_TA_trace
+        # committed after TA <TA_id> started:
+        for TA_id_other in self.committed_transactions_trace[
+            (self.TD[TA_id].last_committed_TA_index_in_TA_trace + 1) :
+        ]:
+            # for each qualifying TA <TA_id_other>, get the write set of that TA
+            # i.e. all object_ids of objects that were written by TA <TA_id_other>
+            # and add them to the combined write set:
+            combined_write_set.update(self.TD[TA_id_other].write_set)
+        return combined_write_set
+
+    def _read_ids_unchanged(self, TA_id: int, commit_timestamp: int) -> bool:
+        """Whether every object that TA <TA_id> read or inserted one by one is unchanged since TA <TA_id> began.
+
+        Only objects written by transactions that committed meanwhile can have changed, so only these are compared:
+        the version TA <TA_id> saw against the newest committed one (None for an absent object), without the
+        transaction's own writes. A concurrent insert of an id TA <TA_id> found absent changes it, so two
+        concurrent inserts of one key cannot both commit.
+
+        @param TA_id: the transaction id
+        @param commit_timestamp: the commit timestamp of TA <TA_id>
+        @return: True if none of these objects changed
+        """
+        read_ids: set[str] = self.TD[TA_id].read_ids
+        if len(read_ids) == 0:
+            return True
+
+        object_id: str
+        for object_id in read_ids & self._written_after_begin(TA_id):
+            seen: object | None = self._get_visible_object_version(
+                object_id, TA_id, ignore_wip=True
+            )
+            now: object | None = self._get_visible_object_version(
+                object_id, commit_timestamp, ignore_wip=True
+            )
+            # the same version, or an equal one, is no change:
+            if seen is not now and seen != now:
+                return False
         return True
 
     def _refuse_if_stopped(self) -> None:
@@ -1073,11 +1250,18 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         # get a unique commit timestamp just for validating and committing this TA:
         commit_timestamp_for_this_TA: int = self._get_next_TA_id()
 
-        # 1. validation phase:
+        # 1. validation phase; an error in it (e.g. a where clause that cannot read a row) concerns this transaction
+        # alone, so it is aborted:
         successful: bool
-        successful = self._validate_transaction(
-            TA_id, commit_timestamp_for_this_TA=commit_timestamp_for_this_TA
-        )
+        try:
+            successful = self._validate_transaction(
+                TA_id, commit_timestamp_for_this_TA=commit_timestamp_for_this_TA
+            )
+        except Exception as error:
+            self.abort_transaction(TA_id)
+            raise TransactionAbortedException(
+                f"Transaction {TA_id} was aborted, as validating it raised an error: {error}"
+            ) from error
 
         # validation returned a conflict with another transaction:
         if not successful:
@@ -1447,24 +1631,6 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
             raise KeyError(f"object {object_id} not found in the store")
         return _object
 
-    def _insert(self, object_id: str, _object: object, TA_id: int) -> None:
-        """Inserts object <object_id> in TA <TA_id>; raises KeyError if TA <TA_id> sees the object already.
-
-        The object is visible to TA <TA_id> if it exists in its snapshot or if TA <TA_id> wrote it itself, e.g. an
-        object_id that occurs twice in one bulkload.
-
-        @param object_id: the object id of the new object
-        @param _object: the new object
-        @param TA_id: the transaction id of the inserting transaction
-        @raise KeyError: if the object is visible to TA <TA_id>
-        """
-        if (
-            object_id in self.key_value_store
-            and self._get_visible_object_version(object_id, TA_id) is not None
-        ):
-            raise KeyError(f"object {object_id} already exists in the store")
-        self.update_object(object_id, _object, TA_id)
-
     def _load(self, object_id: str, _object: object) -> None:
         """Stores object <object_id> as part of the initial state, i.e. as a committed version with start timestamp 0
         (see :meth:`VersionedKeyValueStore.put`).
@@ -1568,7 +1734,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
                 self._load(object_id, _object)
             return
         self._run_as_own_transaction(
-            lambda TA_id: self._insert(object_id, _object, TA_id)
+            lambda TA_id: self.insert_object(object_id, _object, TA_id)
         )
 
     def bulkload(self, input_data: Iterator[tuple[str, object]]) -> None:
@@ -1599,7 +1765,7 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         def insert_all(TA_id: int) -> None:
             """Inserts every object of <input_data> in TA <TA_id>."""
             for object_id, _object in input_data:
-                self._insert(object_id, _object, TA_id)
+                self.insert_object(object_id, _object, TA_id)
 
         self._run_as_own_transaction(insert_all)
 

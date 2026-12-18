@@ -88,6 +88,46 @@ update x -> serializable: passes, snapshot isolation: t_i is aborted
 commit   -> succeeds (serializable only)
 ```
 
+## Tables as prefixes
+
+All tables of a database, and later the catalog, live in one store, so that one transaction can span several
+tables. A table is a prefix of the object id: a row has the id `<namespace>/<table>/<key>/`, e.g.
+`tpch/lineitem/1/3/` for the line item with the key (1, 3). A namespace works like a schema in PostgreSQL (`tpch`,
+`mydb`). [`system/stores/keys.py`](../../../system/stores/keys.py) builds these ids. Names hold no `/`, and every
+part ends with `/`, so no table prefix is the prefix of another one (`tpch/part/` is no prefix of `tpch/partsupp/`);
+a `/` or `%` inside a text key is written as `%2F` or `%25`, so that an id splits back into its parts.
+
+`read_objects(TA_id, where, prefix="tpch/part/")` reads only the rows of that table, and the validation of the read
+looks only at objects with that prefix. So a where clause on one table never sees a row of another one, and a write
+to another table never aborts the reader. A new row of the same table that matches is still a phantom:
+
+```text
+t_i                                   t_j
+begin
+                                      begin
+read part where p_size < 10 -> {1}
+                                      insert part 2 (p_size 5)
+                                      insert orders 1
+                                      commit
+update part 1
+commit -> aborts: part 2 is a phantom of the read (orders 1 alone would not abort it)
+```
+
+`read_object(TA_id, object_id)` reads one object, and `insert_object(object_id, row, TA_id)` inserts one and raises
+`DuplicateKeyError` if the transaction sees it already. Both remember the id they looked at, also when the object
+is absent, and the validation aborts the transaction if another one changed, inserted or deleted that object and
+committed meanwhile. So two transactions that insert the same key cannot both commit:
+
+```text
+t_i                                   t_j
+begin
+                                      begin
+insert part 7
+commit -> succeeds
+                                      insert part 7 -> t_j sees no part 7 in its snapshot
+                                      commit -> aborts: part 7 was inserted after t_j began
+```
+
 ## Operations without a transaction id
 
 `put`, `bulkload`, `get` and `delete` take no transaction id. What they do depends on the switch `autocommit`, set

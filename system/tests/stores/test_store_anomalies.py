@@ -1692,7 +1692,11 @@ class StoreTestAnomalies(AbstractUnitTest):
                         tkvs.TD[t_i].read_clauses,
                         {
                             HashableDict(
-                                {"where_clause": where, "checksum": expected_checksum}
+                                {
+                                    "where_clause": where,
+                                    "checksum": expected_checksum,
+                                    "prefix": "",
+                                }
                             )
                         },
                     )
