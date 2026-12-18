@@ -14,11 +14,15 @@ schema itself becomes data.
 
 - **Implementation:** [`system/catalog/types.py`](../../../system/catalog/types.py) (the column types),
   [`system/catalog/schema.py`](../../../system/catalog/schema.py) (`Column`, `PrimaryKey`, `ForeignKey`,
-  `TableSchema`), [`system/catalog/records.py`](../../../system/catalog/records.py) (reading catalog records back)
-  and [`system/stores/keys.py`](../../../system/stores/keys.py) (the ids of rows and the prefixes of tables).
+  `TableSchema`), [`system/catalog/records.py`](../../../system/catalog/records.py) (reading catalog records back),
+  [`system/stores/keys.py`](../../../system/stores/keys.py) (the ids of rows and the prefixes of tables),
+  [`system/catalog/schema_checking_store.py`](../../../system/catalog/schema_checking_store.py) (the store that
+  checks every change) and [`system/catalog/catalog.py`](../../../system/catalog/catalog.py) (creating and listing
+  namespaces and tables).
 - **Tests:** [`system/tests/catalog/`](../../../system/tests/catalog) — every value a type accepts or refuses, every
   malformed schema, row and record.
-- **Design records:** [`docs/changes/catalog-schema/DECISION.md`](../../changes/catalog-schema/DECISION.md) and
+- **Design records:** [`docs/changes/catalog-schema/DECISION.md`](../../changes/catalog-schema/DECISION.md),
+  [`docs/changes/schema-checking-store/DECISION.md`](../../changes/schema-checking-store/DECISION.md) and
   [`docs/changes/table-reads/DECISION.md`](../../changes/table-reads/DECISION.md).
 
 ## Column types
@@ -76,7 +80,8 @@ A schema checks itself when it is built, so a broken schema never exists:
   make it the two columns `"i"` and `"d"`.
 
 A foreign key stays a value in the row, as in SQL: `l_orderkey` holds the number of an order, not a pointer to the
-order's object. A schema does not check whether the target table exists; that needs the catalog in the store.
+order's object. A schema does not check whether the target table exists; that needs the catalog in the store
+(see [the schema-checking store](#the-schema-checking-store)).
 
 ## A row and its id
 
@@ -136,4 +141,56 @@ lineitem.to_record()
 as an enum), and then the checks of a schema described above. A record
 is data that anyone with access to the store could have written, so nothing in it is trusted.
 
-Today the store itself does not yet check rows against their schema: it accepts any object under any id.
+The catalog records live under ids in the namespace `catalog`, built like the ids of rows: one record per namespace,
+`catalog/namespaces/<namespace>/`, and one per table, `catalog/tables/<namespace>/<table>/`. So the catalog is itself
+a group of tables, as `pg_class` is in PostgreSQL.
+
+## The schema-checking store
+
+The MVCC store accepts any object under any id; it knows nothing about tables. Changing it to check rows would tie
+the store to the catalog, and its many tests, which store arbitrary objects, would need a switch. ExplainDB instead
+wraps the store in a **decorator**: an object with the same operations as the store, which holds a reference to the
+store and hands every call on to it, after checking it if it changes data.
+
+```text
+SchemaCheckingStore            same operations as the store
+│   insert_object, update_object, delete_object, put, delete, bulkload  → check against the catalog, then hand on
+│   begin/commit/abort, read_objects, read_object, get, indexes, …      → hand on unchanged
+▼
+IndexedTransactionalKeyValueStore   (the MVCC store, unchanged)
+```
+
+Before the decorator hands on a change of a row, it reads the table's catalog record **in the same transaction**,
+checks the row with `check_row`, checks that the id is the one built from the row's key, and hands on a copy of the
+row with its columns in the order of the schema. As the catalog record is read through the store, it is in the
+read set of the transaction: under the serializable isolation level, a concurrent change of that record aborts the
+transaction. Today a catalog record is only inserted, never updated or deleted, so this matters for a table that a
+concurrent transaction creates, and later for dropping or changing a table. Catalog records are checked as well: a
+table's namespace must exist, and every foreign key must name an existing table (or the table itself), its primary
+key columns in their order, with the same types.
+
+```python
+from system.catalog import catalog
+from system.catalog.schema_checking_store import SchemaCheckingStore
+from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
+
+store = SchemaCheckingStore(IndexedTransactionalKeyValueStore())
+t = store.begin_transaction()
+catalog.create_namespace(store, "shop", t)
+catalog.create_table(store, customer, t)  # a TableSchema shop.customer(c_id INT, c_name VARCHAR)
+store.insert_object("shop/customer/1/", {"c_name": "Ada", "c_id": 1}, t)  # kept as {"c_id": 1, "c_name": "Ada"}
+store.insert_object("shop/customer/2/", {"c_id": 2, "c_name": None}, t)
+# ValueError: column c_name of shop.customer is not nullable
+store.insert_object("shop/order/1/", {"o_id": 1}, t)
+# ValueError: table shop.order does not exist
+store.insert_object("shop/customer/3/", {"c_id": 4, "c_name": "Bob"}, t)
+# ValueError: the row with the key (4,) has the id shop/customer/4/, not shop/customer/3/
+store.update_object("catalog/tables/shop/customer/", {}, t)
+# ValueError: the catalog record catalog/tables/shop/customer/ cannot be changed
+store.commit_transaction(t)
+```
+
+A refused change writes nothing, and the transaction goes on. The schema of a table is read once per transaction
+and kept until it ends, so loading many rows reads the catalog once per table. The decorated store is the one a
+database system uses. Whoever uses the undecorated store directly, as the store's own tests do, can still write
+anything: the check is a layer on top of the store, not a part of it.
