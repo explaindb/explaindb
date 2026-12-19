@@ -2734,3 +2734,39 @@ fn test_index_on_a_string_attribute() {
         )])
     );
 }
+
+/// A store of optional values can have an index: the index lists an object whose value is `Some(stuff)` under the
+/// attribute of `stuff`, and no object whose value is `None` (Python: `None` has no attribute `a`). A read of `a == 1`
+/// through the index returns only the objects with `Some` and a = 1; it never evaluates the where clause on `None`,
+/// which would panic, as `None` has no attribute `a`.
+#[test]
+fn test_index_on_optional_values() {
+    let mut store: IndexedTransactionalKeyValueStore<Option<Stuff>> =
+        IndexedTransactionalKeyValueStore::new();
+    store.put("1", Some(Stuff { a: 1, b: 1 })).unwrap();
+    store.put("2", None).unwrap();
+    store.put("3", Some(Stuff { a: 1, b: 3 })).unwrap();
+    store.put("4", Some(Stuff { a: 2, b: 4 })).unwrap();
+    store.create_index("a_idx", "a", "=").unwrap();
+
+    // the index lists the objects with Some under their a, and the one with None nowhere:
+    let index: &DictionaryIndex<Scalar, String> = &store.indexes_by_name["a_idx"].index;
+    assert_eq!(
+        index.get(&Scalar::Int(1)),
+        Ok(&["1".to_string(), "3".to_string()][..])
+    );
+    assert_eq!(index.get(&Scalar::Int(2)), Ok(&["4".to_string()][..]));
+    assert_eq!(index.size(), 2);
+
+    // a read of a == 1 goes through the index and returns "1" and "3":
+    let ta_id_1: u64 = store.begin_transaction().unwrap();
+    let where_a_1: Rc<dyn Clause<Option<Stuff>>> = Rc::new(WhereClause::new("a", "==", 1));
+    assert!(store.index_for(Some(&*where_a_1)).is_some());
+    assert_eq!(
+        store.read_objects(ta_id_1, Some(where_a_1), true, ""),
+        Ok(vec![
+            ("1".to_string(), Some(Stuff { a: 1, b: 1 })),
+            ("3".to_string(), Some(Stuff { a: 1, b: 3 })),
+        ])
+    );
+}

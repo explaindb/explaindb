@@ -114,6 +114,22 @@ pub trait Attributes {
     fn attribute(&self, name: &str) -> Option<ScalarRef<'_>>;
 }
 
+impl Attributes for i64 {
+    /// See [`Attributes::attribute`]; a number has no attributes (Python: `hasattr(5, "a")` is `False`), so a store of
+    /// numbers can have an index, which then lists no object.
+    fn attribute(&self, _name: &str) -> Option<ScalarRef<'_>> {
+        None
+    }
+}
+
+impl<T: Attributes> Attributes for Option<T> {
+    /// See [`Attributes::attribute`]; `None` has no attributes (Python: `hasattr(None, "a")` is `False`), `Some(value)`
+    /// has those of `value`.
+    fn attribute(&self, name: &str) -> Option<ScalarRef<'_>> {
+        self.as_ref()?.attribute(name)
+    }
+}
+
 /// Interface for a WHERE-clause predicate that can be evaluated against a single object (row) of type `V`.
 ///
 /// Every clause implements `Debug`, so that clauses can be printed, e.g. the clauses of a [`Disjunction`].

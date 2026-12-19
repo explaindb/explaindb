@@ -25,8 +25,8 @@
 //! Python runs each test on the transactional and on the indexed store, with both validation methods (`all_stores()`);
 //! here each test runs once per method (`..._with_method_1`, `..._with_method_2`) and calls its check on
 //! [`TransactionalKeyValueStore`] and on [`IndexedTransactionalKeyValueStore`], which has no index there. The tests of
-//! reads through an index run on the indexed store only, as in Python, and the test of a validation that returns an
-//! error on [`FailingValidationStore`] only.
+//! reads through an index run on the indexed store only, as in Python; the test of a validation that returns an error
+//! runs on both stores, each wrapped in [`FailingValidationStore`].
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -1611,16 +1611,17 @@ fn test_concurrent_delete_after_a_refused_insert_aborts_with_method_2() {
 /// that a commit whose validation returns an error aborts the transaction and that the store keeps working. Errors
 /// of the default validation itself (committed versions out of order) abort as well, see `tests/stores/mvcc.rs`.
 ///
-/// Python also runs the test on the indexed store, which has no index there and so validates as the MVCC store does;
-/// [`FailingValidationStore`] wraps the MVCC store only, so the test runs on that store alone.
+/// As in Python, the test runs on both stores; the indexed store has no index there.
 ///
 /// Would fail if the error of the validation escaped `commit_transaction` and left T1 open, with its work-in-progress
 /// version of part 2 blocking later writers.
-#[test]
-fn test_predicate_on_a_row_without_the_column_aborts() {
+fn check_predicate_on_a_row_without_the_column_aborts<S>()
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
     // only part rows, so the read with the empty prefix can evaluate size on every row:
-    let mut store: FailingValidationStore<Row> = FailingValidationStore {
-        store: TransactionalKeyValueStore::new(),
+    let mut store: FailingValidationStore<S> = FailingValidationStore {
+        store: S::default(),
         failing_ta_id: 1,
     };
     store.put(PART_1.as_str(), part(5, &["small"])).unwrap();
@@ -1663,4 +1664,11 @@ fn test_predicate_on_a_row_without_the_column_aborts() {
     );
     store.update_object(&PART_2, part(22, &[]), t3).unwrap();
     assert_eq!(store.commit_transaction(t3), Ok(()));
+}
+
+/// See [`check_predicate_on_a_row_without_the_column_aborts`], on both transactional stores.
+#[test]
+fn test_predicate_on_a_row_without_the_column_aborts() {
+    check_predicate_on_a_row_without_the_column_aborts::<TransactionalKeyValueStore<Row>>();
+    check_predicate_on_a_row_without_the_column_aborts::<IndexedTransactionalKeyValueStore<Row>>();
 }
