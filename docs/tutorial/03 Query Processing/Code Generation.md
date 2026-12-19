@@ -49,8 +49,8 @@ Lt(Column("price"), 10)        evaluate({"price": 8})  →  True
 
 The generated code only ever contains the `repr` of a column name or of a constant whose type is checked (`int`,
 `float`, `str`, `Decimal`, `date`), so the text of a predicate can never become code. A `Decimal` or `date` constant needs
-an import in the generated program; the sink collects these lines from all filters of the plan and writes them once
-at the top. `columns()` tells which columns a predicate reads, which an optimizer needs to place it in a plan.
+an import in the generated program; the sink collects these lines from all filters and maps of the plan and writes
+them once at the top. `columns()` tells which columns a predicate reads, which an optimizer needs to place it in a plan.
 
 Arithmetic (`Add`, `Sub`, `Mul`, `Div`, `Neg`) compiles into calls of the module `arithmetic`, and the program gets the
 line `from system.query_processing import arithmetic`:
@@ -65,6 +65,18 @@ Python's operators would compute something else than DuckDB: a `Decimal` and a `
 applies depends on the types of the values, which a plan does not know; so the generated code calls the same functions
 as the interpreter, which decide at run time. The generated program thus imports a module of this project, not only
 modules of Python's standard library.
+
+A `Map` computes new columns with such expressions. Its code first checks that no new name is already a column of
+the tuple, then rebinds `tup` to a new dict, as `Project` does; the expressions still read the old `tup`. For
+`Map(Scan("lineitem.pkl"), {"revenue": Mul(Column("l_extendedprice"), Column("l_discount"))})`:
+
+```python
+with open('lineitem.pkl', 'rb') as f:
+    for tup in pickle.load(f):
+        if not tup.keys().isdisjoint(('revenue',)):
+            raise ValueError('a map cannot add columns that exist: ' + ', '.join(sorted(tup.keys() & ('revenue',))))
+        tup = {**tup, 'revenue': arithmetic.mul(tup['l_extendedprice'], tup['l_discount'])}
+```
 
 `Like(Column("label"), "%xyz")` is SQL's `label LIKE '%xyz'`: `%` matches any sequence of characters, also an
 empty one, and `_` exactly one character; `NOT LIKE` is `Not(Like(...))`. The constructor translates the pattern once

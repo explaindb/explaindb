@@ -52,6 +52,14 @@ an integer, with a `Decimal` an exact `Decimal` of at most 38 digits (`1.50 * 0.
 give a `float`. A division by zero, a result that is not finite and a `Decimal` result of more than 38 digits raise a
 `ValueError` (DuckDB gives `inf` or `NaN` for the first two).
 
+**Computed columns.** A `Map` adds new columns to each tuple, one per entry of a dict from names to expressions.
+TPC-H's Q6 sums `l_extendedprice * l_discount`; as an aggregate of `GroupBy` names one attribute, a `Map` computes the
+product first: `GroupBy(Map(scan, {"revenue": Mul(Column("l_extendedprice"), Column("l_discount"))}), [],
+[Aggregate("sum", "revenue", "revenue")])`. All entries of one `Map` are computed from the input tuple, so a column
+computed from another one, such as Q1's `charge` from `disc_price`, needs a second `Map` above the first. A `Map`
+pushes a new dict and never changes its input tuple; a new name that is already a column of the tuple is a
+`ValueError`.
+
 **Vectorized execution.** Engines such as DuckDB push a whole *batch* of rows per call instead of a single
 tuple, so that the cost of a call is paid once per batch. A batch stores its rows column by column, one list per
 column; a filter does not copy the rows that pass, it pushes the same columns with a *selection vector*, the
@@ -66,8 +74,8 @@ columns.
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
-  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Sort`, `GroupBy`, `Print`, `Collect`,
-  `Count`); the predicates of a `Filter` are expression trees from
+  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Map`, `Sort`, `GroupBy`, `Print`,
+  `Collect`, `Count`); the predicates of a `Filter` and the expressions of a `Map` are expression trees from
   [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see [Code
   Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in
   [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized operators

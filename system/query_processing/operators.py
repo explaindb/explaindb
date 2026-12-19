@@ -18,8 +18,8 @@
 #
 #
 
-"""Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, projection, sort, grouping,
-print, collect, count."""
+"""Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, projection, map, sort,
+grouping, print, collect, count."""
 
 import itertools
 import math
@@ -33,7 +33,7 @@ from typing import Any, Literal, cast, get_args
 from system.catalog.schema import CATALOG_NAMESPACE, check_name
 from system.interfaces.query_processing.operators import Operator
 from system.interfaces.query_processing.readable_store import ReadableStore
-from system.query_processing.expressions import Predicate
+from system.query_processing.expressions import Predicate, Value
 from system.stores.keys import table_prefix
 
 
@@ -747,6 +747,138 @@ class Project(Operator):
         self.children[0].dump(indent + 2)
 
 
+# the start of the message of the error a map raises when a new column already is a column of the tuple:
+_MAP_CLASH_MESSAGE: str = "a map cannot add columns that exist: "
+
+
+class Map(Operator):
+    """
+    Map operator to compute new columns: each entry of ``computations`` adds one column, the value of an expression
+    of :mod:`system.query_processing.expressions`, e.g. ``{"revenue": Mul(Column("price"), Column("discount"))}``.
+
+    Every expression is evaluated on the input tuple, like the items of one SQL ``SELECT`` list, so an entry cannot
+    use the column of another entry of the same map: that column is missing, which is a ``KeyError``. A column
+    computed from another one needs a second map above the first. The output tuple is a new dict with the columns of
+    the input tuple followed by the new columns in the order of ``computations``. The input tuple is never changed:
+    :class:`Relation` pushes the dicts of the caller's list, so writing into them would change the caller's data, and
+    opening the plan a second time would find the new columns already there.
+
+    A new column must not have the name of a column of the input tuple. As the operator knows no schema, it checks
+    this for every tuple, before any expression is evaluated, and raises a ``ValueError``; so an empty input never
+    raises.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    def __init__(self, child: Operator, computations: dict[str, Value]) -> None:
+        """Create a map over a single child.
+
+        :param child: The child operator supplying the tuples.
+        :param computations: The new columns: the name of each column with the expression that computes it. The
+            dict is copied, so changing it later does not change the map.
+        :raises TypeError: If ``computations`` is no dict, a name is not exactly a str, or an expression is no
+            :class:`Value`, e.g. a predicate or a plain number.
+        :raises ValueError: If ``computations`` is empty or a name is the empty string.
+        """
+        if not isinstance(computations, dict):
+            raise TypeError(
+                f"a map needs a dict of names and expressions, not {type(computations).__name__}"
+            )
+        # copy first and check the copy, so the checked entries are the entries of the map:
+        copied: dict[str, Value] = dict(computations)
+        if not copied:
+            raise ValueError("a map needs at least one column to compute")
+        for name, expression in copied.items():
+            # exactly str: a subclass could change repr and thus the generated code:
+            if type(name) is not str:  # pylint: disable=unidiomatic-typecheck
+                raise TypeError(
+                    f"a column name must be a str, not {type(name).__name__}"
+                )
+            if not name:
+                raise ValueError("a column name must not be empty")
+            if not isinstance(expression, Value):
+                raise TypeError(
+                    f"a map computes a Value, e.g. Mul(Column('price'), 2) or Constant(1), "
+                    f"not {type(expression).__name__}"
+                )
+        super().__init__(None, [child])
+        self.computations: dict[str, Value] = copied
+        child.set_parent(self)
+
+    def _check_new_names(self, tup: dict[str, Any]) -> None:
+        """Raise if a new column has the name of a column of the tuple.
+
+        :param tup: The input tuple.
+        :raises ValueError: If a new column already is a column of the tuple; the message names these columns.
+        """
+        clashes: list[str] = sorted(tup.keys() & self.computations.keys())
+        if clashes:
+            raise ValueError(_MAP_CLASH_MESSAGE + ", ".join(clashes))
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Opens the single child operator.
+        """
+        self.children[0].interpret_open()
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        Pushes a new tuple with the columns of the given tuple and the new columns.
+        """
+        self._check_new_names(tup)
+        # evaluate every expression on the input tuple, before any new column exists:
+        values: dict[str, Any] = {
+            name: expression.evaluate(tup)
+            for name, expression in self.computations.items()
+        }
+        # the operator pushes to its parent, so it cannot be the root of the QEP:
+        assert self.parent is not None
+        self.parent.interpret_next({**tup, **values})
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Closes the single child operator.
+        """
+        self.children[0].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits the check of the new names, then rebinds ``tup`` to a dict literal with the columns of the input tuple
+        and the new columns, as :class:`Project` does, then the parent's code. For example::
+
+            if not tup.keys().isdisjoint(('revenue',)):
+                raise ValueError('a map cannot add columns that exist: ' + ', '.join(sorted(tup.keys() & ('revenue',))))
+            tup = {**tup, 'revenue': arithmetic.mul(tup['price'], tup['discount'])}
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # the names as a tuple literal; a tuple of one name keeps its trailing comma:
+        names: str = repr(tuple(self.computations))
+        check: str = (
+            f"if not tup.keys().isdisjoint({names}):\n"
+            f"    raise ValueError({_MAP_CLASH_MESSAGE!r} + ', '.join(sorted(tup.keys() & {names})))\n"
+        )
+        # the expressions read the input tuple, as tup is rebound only after the dict literal is built:
+        fields: str = ", ".join(
+            f"{name!r}: {expression.compile()}"
+            for name, expression in self.computations.items()
+        )
+        return self.children[0].compile(f"{check}tup = {{**tup, {fields}}}\n{emit}")
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        computations: str = ", ".join(
+            f"{name} = {expression}" for name, expression in self.computations.items()
+        )
+        print(self.indent_(indent) + f"Map computing `{computations}`")
+        self.children[0].dump(indent + 2)
+
+
 @dataclass(frozen=True)
 class SortKey:
     """One key of a sort: an attribute and its direction."""
@@ -1078,10 +1210,10 @@ class GroupBy(Operator):
 
 
 def _header(child: Operator) -> str:
-    """The first lines of the code a sink generates: ``import pickle`` and the imports the plan's predicates need.
+    """The first lines of the code a sink generates: ``import pickle`` and the imports the plan's expressions need.
 
     The import lines are sorted, so the same plan always gives the same code. They bind their names at the top level
-    of the generated program, where the code of a filter runs.
+    of the generated program, where the code of a filter or a map runs.
 
     :param child: The child of the sink, the root of the rest of the plan.
     :return: The import lines, followed by an empty line.
@@ -1091,14 +1223,16 @@ def _header(child: Operator) -> str:
 
 
 def _imports_of(operator: Operator) -> frozenset[str]:
-    """The import lines the predicates of a plan need in the generated code, e.g. for a ``Decimal`` constant.
+    """The import lines the expressions of a plan need in the generated code, e.g. for a ``Decimal`` constant.
 
     :param operator: The root of the plan.
-    :return: The import lines of all filters of the plan.
+    :return: The import lines of the predicates of all filters and the expressions of all maps of the plan.
     """
-    own: frozenset[str] = (
-        operator.predicate.imports() if isinstance(operator, Filter) else frozenset()
-    )
+    own: frozenset[str] = frozenset()
+    if isinstance(operator, Filter):
+        own = operator.predicate.imports()
+    elif isinstance(operator, Map):
+        own = own.union(*(e.imports() for e in operator.computations.values()))
     return own.union(*(_imports_of(child) for child in operator.children or []))
 
 
@@ -1154,7 +1288,7 @@ class Print(Operator):
         """
         # number the variables of the generated code from 1 again, so the same plan gives the same code:
         _variable_numbers.restart()
-        # import pickle and the modules of the predicates' constants at the beginning of the compiled code:
+        # import pickle and the modules the plan's expressions need at the beginning of the compiled code:
         return _header(self.children[0]) + self.children[0].compile(
             "print(tuple(tup.values()))"
         )
@@ -1222,7 +1356,7 @@ class Collect(Operator):
         """
         # number the variables of the generated code from 1 again, so the same plan gives the same code:
         _variable_numbers.restart()
-        # import pickle and the modules of the predicates' constants at the beginning of the compiled code:
+        # import pickle and the modules the plan's expressions need at the beginning of the compiled code:
         return (
             _header(self.children[0])
             + "result = list()\n"
@@ -1292,7 +1426,7 @@ class Count(Operator):
         """
         # number the variables of the generated code from 1 again, so the same plan gives the same code:
         _variable_numbers.restart()
-        # import pickle and the modules of the predicates' constants at the beginning of the compiled code:
+        # import pickle and the modules the plan's expressions need at the beginning of the compiled code:
         return (
             _header(self.children[0])
             + "num_tuples = 0\n"
