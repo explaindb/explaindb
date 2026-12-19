@@ -109,13 +109,15 @@ with open('books.pkl', 'rb') as f:
         group_1['n_count'] += 1
         if tup['price'] is not None:
             group_1['avg_price_count'] += 1
-            group_1['avg_price_value'] = tup['price'] if group_1['avg_price_count'] == 1 else group_1['avg_price_value'] + tup['price']
+            group_1['avg_price_value'] = arithmetic.add_to_sum(group_1['avg_price_value'], tup['price'])
 for key_1, group_1 in groups_1.items():
-    tup = {'author': key_1[0], 'n': group_1['n_count'], 'avg_price': group_1['avg_price_value'] / group_1['avg_price_count'] if group_1['avg_price_count'] else None}
+    tup = {'author': key_1[0], 'n': group_1['n_count'], 'avg_price': arithmetic.average(group_1['avg_price_value'], group_1['avg_price_count']) if group_1['avg_price_count'] else None}
 ```
 
 `count(*)` counts every tuple, the other aggregates skip `None`, as in SQL; the second loop pushes one tuple per
-group to the operators above.
+group to the operators above. A sum or an average checks and adds every value, the first too, with `arithmetic.add_to_sum`,
+and a sum is produced by `arithmetic.sum_result`, as the interpreter does, so the generated code imports the module
+`arithmetic`.
 
 ## Try it
 

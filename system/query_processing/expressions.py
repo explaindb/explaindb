@@ -294,7 +294,7 @@ class _Arithmetic(Value, ABC):
 
     def imports(self) -> frozenset[str]:
         """See :meth:`Expression.imports`; adds the import of the module ``arithmetic``."""
-        return super().imports() | {"from system.query_processing import arithmetic"}
+        return super().imports() | {arithmetic.ARITHMETIC_IMPORT}
 
     def __eq__(self, other: object) -> bool:
         """Two arithmetic expressions are equal if they are of the same class with equal operands."""

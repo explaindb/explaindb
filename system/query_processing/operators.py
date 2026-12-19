@@ -33,6 +33,7 @@ from typing import Any, Literal, cast, get_args
 from system.catalog.schema import CATALOG_NAMESPACE, check_name
 from system.interfaces.query_processing.operators import Operator
 from system.interfaces.query_processing.readable_store import ReadableStore
+from system.query_processing import arithmetic
 from system.query_processing.expressions import Predicate, Value
 from system.stores.keys import table_prefix
 
@@ -1114,6 +1115,12 @@ class GroupBy(Operator):
     for empty input, as ``SELECT count(*) FROM t`` does; with grouping attributes, empty input gives no tuple.
     ``None`` in a grouping attribute forms a group of its own. The grouping blocks like :class:`Sort`.
 
+    sum and avg compute with DuckDB's types by :mod:`~system.query_processing.arithmetic`: every value, the first of
+    a group too, is checked and added by :func:`~system.query_processing.arithmetic.add_to_sum`, so a sum of ints is
+    an exact int and a running sum of Decimals is exact and bounded like DuckDB's 128-bit sum. A sum is produced by
+    :func:`~system.query_processing.arithmetic.sum_result`, so a sum of Decimals has the values' scale and at most 38
+    digits; avg is a ``float``, see :func:`~system.query_processing.arithmetic.average`.
+
     Each group keeps a dict of intermediate values by name, see :meth:`Aggregate.state`.
     """
 
@@ -1168,7 +1175,13 @@ class GroupBy(Operator):
                     tup[aggregate.name] = count
                 elif aggregate.function == "avg":
                     value = state[f"{aggregate.name}_value"]
-                    tup[aggregate.name] = value / count if count else None
+                    tup[aggregate.name] = (
+                        arithmetic.average(value, count) if count else None
+                    )
+                elif aggregate.function == "sum":
+                    tup[aggregate.name] = arithmetic.sum_result(
+                        state[f"{aggregate.name}_value"]
+                    )
                 else:
                     tup[aggregate.name] = state[f"{aggregate.name}_value"]
             self.parent.interpret_next(tup)
@@ -1193,10 +1206,10 @@ class GroupBy(Operator):
             state[count] += 1
             if aggregate.function == "count":
                 continue
-            if state[count] == 1:
+            if aggregate.function in ("sum", "avg"):
+                state[value] = arithmetic.add_to_sum(state[value], new)
+            elif state[count] == 1:
                 state[value] = new
-            elif aggregate.function in ("sum", "avg"):
-                state[value] += new
             elif aggregate.function == "min":
                 state[value] = min(state[value], new)
             else:
@@ -1238,12 +1251,10 @@ class GroupBy(Operator):
             update += f"if {attribute} is not None:\n    {count} += 1\n"
             if aggregate.function == "count":
                 continue
-            combine: str = {
-                "sum": f"{value} + {attribute}",
-                "avg": f"{value} + {attribute}",
-                "min": f"min({value}, {attribute})",
-                "max": f"max({value}, {attribute})",
-            }[aggregate.function]
+            if aggregate.function in ("sum", "avg"):
+                update += f"    {value} = arithmetic.add_to_sum({value}, {attribute})\n"
+                continue
+            combine: str = f"{aggregate.function}({value}, {attribute})"
             update += f"    {value} = {attribute} if {count} == 1 else {combine}\n"
 
         # the output tuple per group:
@@ -1257,8 +1268,11 @@ class GroupBy(Operator):
                 fields.append(f"{aggregate.name!r}: {count}")
             elif aggregate.function == "avg":
                 fields.append(
-                    f"{aggregate.name!r}: {value} / {count} if {count} else None"
+                    f"{aggregate.name!r}: arithmetic.average({value}, {count}) "
+                    f"if {count} else None"
                 )
+            elif aggregate.function == "sum":
+                fields.append(f"{aggregate.name!r}: arithmetic.sum_result({value})")
             else:
                 fields.append(f"{aggregate.name!r}: {value}")
         # without grouping attributes, the whole input is one group, even if it is empty:
@@ -1307,13 +1321,18 @@ def _imports_of(operator: Operator) -> frozenset[str]:
     """The import lines the expressions of a plan need in the generated code, e.g. for a ``Decimal`` constant.
 
     :param operator: The root of the plan.
-    :return: The import lines of the predicates of all filters and the expressions of all maps of the plan.
+    :return: The import lines of the predicates of all filters, the expressions of all maps and the module
+        ``arithmetic`` for every grouping with a sum or an average of the plan.
     """
     own: frozenset[str] = frozenset()
     if isinstance(operator, Filter):
         own = operator.predicate.imports()
     elif isinstance(operator, Map):
         own = own.union(*(e.imports() for e in operator.computations.values()))
+    elif isinstance(operator, GroupBy) and any(
+        a.function in ("sum", "avg") for a in operator.aggregates
+    ):
+        own = frozenset({arithmetic.ARITHMETIC_IMPORT})
     return own.union(*(_imports_of(child) for child in operator.children or []))
 
 

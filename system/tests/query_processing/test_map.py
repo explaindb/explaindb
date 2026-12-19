@@ -65,12 +65,12 @@ from system.query_processing.operators import (
     SortKey,
     _imports_of,
 )
+from system.tests.duckdb_rows import DuckDBRowsTestCase, query_dicts
 from system.tests.query_processing.plan_descriptions import (
     interpret,
     run_code,
     store_relations,
 )
-from system.tests.query_processing.test_arithmetic import ArithmeticTestCase
 
 # a table of TPC-H's shape with DuckDB's types; small values, so no sum leaves the precision of Python's Decimal:
 _CREATE_LINEITEM: str = (
@@ -86,7 +86,7 @@ _INSERT_LINEITEM: str = (
 _DISC_PRICE: Value = Mul(Column("l_extendedprice"), Sub(1, Column("l_discount")))
 
 
-class MapTest(ArithmeticTestCase):
+class MapTest(DuckDBRowsTestCase):
     """The operator ``Map``: its results against DuckDB, its checks, its generated code and its dump."""
 
     def setUp(self) -> None:
@@ -96,20 +96,9 @@ class MapTest(ArithmeticTestCase):
         )
         self.connection.execute(_CREATE_LINEITEM)
         self.connection.execute(_INSERT_LINEITEM)
-        self.rows: list[dict[str, Any]] = self._query_dicts(
-            "SELECT * FROM lineitem ORDER BY rowid"
+        self.rows: list[dict[str, Any]] = query_dicts(
+            self.connection, "SELECT * FROM lineitem ORDER BY rowid"
         )
-
-    def _query_dicts(self, sql: str) -> list[dict[str, Any]]:
-        """Runs a query in DuckDB and returns its rows as dicts from column names to values.
-
-        :param sql: The query.
-        :return: The rows, in the order of the query.
-        """
-        cursor: duckdb.DuckDBPyConnection = self.connection.execute(sql)
-        assert cursor.description is not None
-        names: list[str] = [column[0] for column in cursor.description]
-        return [dict(zip(names, row)) for row in cursor.fetchall()]
 
     def _run_both(
         self,
@@ -117,19 +106,14 @@ class MapTest(ArithmeticTestCase):
         rows: list[dict[str, Any]],
         orders: list[dict[str, Any]] | None = None,
     ) -> list[tuple[str, list[tuple[Any, ...]]]]:
-        """Runs a plan over the stored rows once interpreted and once compiled.
+        """Runs a plan over the relations ``lineitem`` and ``orders`` once interpreted and once compiled.
 
         :param make_plan: Builds a fresh plan whose scans read ``<relation>.pkl`` in the given folder.
         :param rows: The rows of the relation ``lineitem``.
         :param orders: The rows of the relation ``orders``, if the plan reads it.
         :return: The mode with its rows, for both modes.
         """
-        with tempfile.TemporaryDirectory() as folder:
-            store_relations({"lineitem": rows, "orders": orders or []}, folder)
-            return [
-                ("interpreted", interpret(make_plan(folder))),
-                ("compiled", run_code(make_plan(folder).compile())),
-            ]
+        return self.run_both(make_plan, {"lineitem": rows, "orders": orders or []})
 
     def _errors_of_both(
         self,
@@ -137,41 +121,14 @@ class MapTest(ArithmeticTestCase):
         rows: list[dict[str, Any]],
         error: type[Exception],
     ) -> list[tuple[str, str]]:
-        """Runs a plan over the stored rows once interpreted and once compiled, and asserts that each run raises.
+        """Runs a plan over the relation ``lineitem`` in both modes, and asserts that each run raises.
 
         :param make_plan: Builds a fresh plan whose scan reads ``lineitem.pkl`` in the given folder.
         :param rows: The rows of the relation ``lineitem``.
         :param error: The exception each run must raise.
         :return: The mode with the message of its exception, for both modes.
         """
-        with tempfile.TemporaryDirectory() as folder:
-            store_relations({"lineitem": rows}, folder)
-            with self.assertRaises(error) as interpreted:
-                interpret(make_plan(folder))
-            with self.assertRaises(error) as compiled:
-                run_code(make_plan(folder).compile())
-        return [
-            ("interpreted", str(interpreted.exception)),
-            ("compiled", str(compiled.exception)),
-        ]
-
-    def _assertSameRows(
-        self, actual: list[tuple[Any, ...]], expected: list[tuple[Any, ...]]
-    ) -> None:
-        """Asserts the same rows: numbers by value, type, exponent and sign, other values by value and type.
-
-        :param actual: The rows of a plan.
-        :param expected: DuckDB's rows.
-        """
-        self.assertEqual(len(actual), len(expected))
-        for actual_row, expected_row in zip(actual, expected):
-            self.assertEqual(len(actual_row), len(expected_row))
-            for actual_value, expected_value in zip(actual_row, expected_row):
-                if isinstance(expected_value, (int, float, Decimal)):
-                    self.assertSameNumber(actual_value, expected_value)
-                else:
-                    self.assertIs(type(actual_value), type(expected_value))
-                    self.assertEqual(actual_value, expected_value)
+        return self.errors_of_both(make_plan, {"lineitem": rows}, error)
 
     def test_q6_shaped_map_then_sum_gives_duckdbs_typed_values(self) -> None:
         """A map computing ``l_extendedprice * l_discount`` (Q6) and an integer product, then summed, gives
@@ -205,7 +162,7 @@ class MapTest(ArithmeticTestCase):
         # each mode gives DuckDB's sums:
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_map_then_collect_keeps_the_input_columns_and_appends_the_new_one(
         self,
@@ -224,7 +181,7 @@ class MapTest(ArithmeticTestCase):
         # each mode gives DuckDB's rows, column by column:
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_a_map_above_a_map_computes_a_column_from_a_computed_one(self) -> None:
         """Q1's ``charge`` is computed from ``disc_price`` by a second map above the one that computes it."""
@@ -247,7 +204,7 @@ class MapTest(ArithmeticTestCase):
         # each mode gives DuckDB's rows:
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_an_entry_cannot_use_a_sibling(self) -> None:
         """An entry that uses the column of another entry of the same map fails like a missing column, in both
@@ -349,7 +306,7 @@ class MapTest(ArithmeticTestCase):
         ).fetchall()
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_construction_refuses_bad_computations(self) -> None:
         """A map needs a non-empty dict from exact, non-empty str names to values."""
@@ -394,7 +351,7 @@ class MapTest(ArithmeticTestCase):
         ).fetchall()
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_changing_the_callers_dict_later_does_not_change_the_map(self) -> None:
         """The map copies its dict, so an entry added to the caller's dict afterwards is not computed."""
@@ -487,8 +444,8 @@ class MapTest(ArithmeticTestCase):
         expected: list[tuple[Any, ...]] = [
             (*self.rows[0].values(), *orders[0].values(), Decimal("95.0000"))
         ]
-        self._assertSameRows(interpreted, expected)
-        self._assertSameRows(compiled, expected)
+        self.assertSameRows(interpreted, expected)
+        self.assertSameRows(compiled, expected)
 
     def test_names_with_quotes_and_a_backslash(self) -> None:
         """Names with quotes and a backslash compile; a clash on such a name is named in the message."""
@@ -505,7 +462,7 @@ class MapTest(ArithmeticTestCase):
         ]
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
         # an input column with that name is a clash in each mode, and the message names it:
         clashing: list[dict[str, Any]] = [dict(row, **{name: 0}) for row in self.rows]
@@ -541,7 +498,7 @@ class MapTest(ArithmeticTestCase):
         # each mode gives DuckDB's rows:
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_a_division_by_zero_is_the_same_value_error_in_both_modes(self) -> None:
         """A division by a zero discount, which only the third tuple has, raises the same ValueError in both
@@ -581,7 +538,7 @@ class MapTest(ArithmeticTestCase):
         expected: list[tuple[Any, ...]] = [(*row.values(), cutoff) for row in self.rows]
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_a_filter_over_a_map_gives_duckdbs_rows_and_imports_once(self) -> None:
         """A filter on the computed column gives DuckDB's rows; the filter and the map both need ``Decimal`` and
@@ -614,7 +571,7 @@ class MapTest(ArithmeticTestCase):
         expected = [(*row, Decimal("1.50")) for row in expected]
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def test_project_and_sort_over_a_map_give_duckdbs_rows(self) -> None:
         """A projection to the computed column and a sort by it give DuckDB's rows, in both modes."""
@@ -641,7 +598,7 @@ class MapTest(ArithmeticTestCase):
             # each mode gives DuckDB's rows:
             for mode, rows in self._run_both(make_plan, self.rows):
                 with self.subTest(sql=sql, mode=mode):
-                    self._assertSameRows(rows, expected)
+                    self.assertSameRows(rows, expected)
 
     def test_a_map_over_a_group_by_computes_from_the_aggregates(self) -> None:
         """A map above a grouping computes a column from a sum, as DuckDB does, in both modes."""
@@ -661,7 +618,7 @@ class MapTest(ArithmeticTestCase):
         # each mode gives DuckDB's row:
         for mode, rows in self._run_both(make_plan, self.rows):
             with self.subTest(mode=mode):
-                self._assertSameRows(rows, expected)
+                self.assertSameRows(rows, expected)
 
     def _join_cases(
         self, orders: list[dict[str, Any]], semi: bool
@@ -738,7 +695,7 @@ class MapTest(ArithmeticTestCase):
             # each mode gives the joined rows:
             for mode, rows in self._run_both(make_plan, self.rows, orders):
                 with self.subTest(name, mode=mode):
-                    self._assertSameRows(rows, expected)
+                    self.assertSameRows(rows, expected)
 
     def test_a_map_below_either_side_of_a_semi_join(self) -> None:
         """A map on the probe or the build side of a semi-join gives the matching rows; the semi-join does not
@@ -757,7 +714,7 @@ class MapTest(ArithmeticTestCase):
                     )
 
                     # the interpreter gives the matching rows:
-                    self._assertSameRows(interpret(plan), expected)
+                    self.assertSameRows(interpret(plan), expected)
 
     def test_print_over_a_map(self) -> None:
         """``Print`` over a map compiles to code that imports the module arithmetic, which the map needs, and that
@@ -818,8 +775,8 @@ class MapTest(ArithmeticTestCase):
         self.connection.execute(
             "INSERT INTO orders VALUES (14, '2-HIGH'), (6, '1-URGENT'), (5, '3-MEDIUM')"
         )
-        orders: list[dict[str, Any]] = self._query_dicts(
-            "SELECT * FROM orders ORDER BY rowid"
+        orders: list[dict[str, Any]] = query_dicts(
+            self.connection, "SELECT * FROM orders ORDER BY rowid"
         )
 
         # per case: the join of the map and the scan of orders, and DuckDB's rows with the probe side's columns
@@ -855,7 +812,7 @@ class MapTest(ArithmeticTestCase):
             self.assertEqual(len(expected), 2)
             for mode, rows in self._run_both(make_plan, self.rows, orders):
                 with self.subTest(name, mode=mode):
-                    self._assertSameRows(rows, expected)
+                    self.assertSameRows(rows, expected)
 
     def test_a_map_that_names_a_column_of_a_map_below_is_a_value_error(self) -> None:
         """An outer map that computes a column the inner map already computed raises a ValueError in both modes."""

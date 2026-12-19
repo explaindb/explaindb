@@ -64,6 +64,12 @@ computed from another one, such as Q1's `charge` from `disc_price`, needs a seco
 pushes a new dict and never changes its input tuple; a new name that is already a column of the tuple is a
 `ValueError`.
 
+**Aggregates.** `GroupBy` sums and averages with DuckDB's types, by the same module: the sum of integers is an exact
+integer, the sum of `Decimal`s a `Decimal` that keeps the scale of the values (`sum` of `DECIMAL(15,2)` values is
+`DECIMAL(38,2)` in DuckDB), and more than 38 digits are a `ValueError`; the average is always a `float` (DuckDB's
+DOUBLE), the `float` nearest to the exact quotient. `count` gives an integer, `min` and `max` keep the type of the
+values. A value that is no number, such as a string or `NaN`, makes a sum or an average fail.
+
 **Vectorized execution.** Engines such as DuckDB push a whole *batch* of rows per call instead of a single
 tuple, so that the cost of a call is paid once per batch. A batch stores its rows column by column, one list per
 column; a filter does not copy the rows that pass, it pushes the same columns with a *selection vector*, the

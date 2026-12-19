@@ -25,6 +25,7 @@
 
 import datetime
 import decimal
+import math
 import os
 import tempfile
 import unittest
@@ -190,6 +191,197 @@ class FunctionsTest(ArithmeticTestCase):
             with self.subTest(name):
                 with self.assertRaises(ValueError):
                     computation()
+
+    def test_check_number_accepts_finite_numbers_and_refuses_the_rest(self) -> None:
+        """``check_number`` accepts a finite int, Decimal or float; it refuses other types with a TypeError and a NaN
+        or an infinity with a ValueError."""
+        # finite numbers of the three types pass:
+        for number in (0, -(2**70), Decimal("-1.50"), 2.5):
+            with self.subTest(number=number):
+                arithmetic.check_number(number)
+
+        # other types and values that are not finite raise:
+        cases: list[tuple[Any, type[Exception]]] = [
+            (True, TypeError),
+            ("1", TypeError),
+            (datetime.date(2024, 1, 1), TypeError),
+            (None, TypeError),
+            (float("nan"), ValueError),
+            (float("-inf"), ValueError),
+            (Decimal("NaN"), ValueError),
+            (Decimal("Infinity"), ValueError),
+        ]
+        for value, error in cases:
+            with self.subTest(value=value):
+                with self.assertRaises(error):
+                    arithmetic.check_number(value)
+
+    def test_average_is_the_correctly_rounded_float_as_duckdbs_avg(self) -> None:
+        """``average`` gives a float, the nearest to the exact quotient, for an int, a Decimal and a float sum; it
+        is DuckDB's avg of values with that sum, up to the last bits."""
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+
+        # each case: values of a column, as DuckDB's literals, and their sum:
+        cases: list[tuple[str, Number, int]] = [
+            ("(7), (2)", 9, 2),
+            ("(1::BIGINT), (2::BIGINT), (4::BIGINT)", 7, 3),
+            (
+                "(39105.09::DECIMAL(15,2)), (57998.91::DECIMAL(15,2)), (38732.98::DECIMAL(15,2))",
+                Decimal("135836.98"),
+                3,
+            ),
+            ("(0.5::DOUBLE), (0.25::DOUBLE)", 0.75, 2),
+        ]
+        for values, total, count in cases:
+            with self.subTest(values=values):
+                row: tuple[Any, ...] | None = connection.execute(
+                    f"SELECT avg(v) FROM (VALUES {values}) t(v)"
+                ).fetchone()
+                assert row is not None
+                # DuckDB divides in C++'s long double, which may be wider than a float, so its last bits may differ:
+                mean: float = arithmetic.average(total, count)
+                self.assertIs(type(mean), float)
+                self.assertTrue(math.isclose(mean, row[0], rel_tol=1e-12, abs_tol=0.0))
+
+        # an int beyond 2**53 and a Decimal are divided exactly, not first rounded to a float:
+        self.assertEqual(
+            arithmetic.average(1274374738433053245, 9), 1.4159719315922814e17
+        )
+        self.assertNotEqual(float(1274374738433053245) / 9, 1.4159719315922814e17)
+        self.assertEqual(arithmetic.average(Decimal("135836.98"), 3), 45278.99333333333)
+        self.assertNotEqual(float(Decimal("135836.98")) / 3, 45278.99333333333)
+
+    def test_average_refuses_bad_operands_and_results_too_large_for_a_float(
+        self,
+    ) -> None:
+        """``average`` refuses a total that is no finite number, a Decimal beyond DuckDB's 128-bit sum or with more
+        than 38 digits after the point, a count that is no int or below 1, and an int quotient too large for a float;
+        a huge Decimal fails at once.
+        """
+        # each case: the total, the count and the expected error:
+        cases: list[tuple[Any, Any, type[Exception]]] = [
+            ("1", 1, TypeError),
+            (True, 1, TypeError),
+            (float("nan"), 1, ValueError),
+            (Decimal("Infinity"), 1, ValueError),
+            (1, 1.0, TypeError),
+            (1, True, TypeError),
+            (1, 0, ValueError),
+            (1, -2, ValueError),
+            (10**309, 1, ValueError),
+            (Decimal("1" * 40), 1, ValueError),
+            (Decimal("1E+99999999"), 1, ValueError),
+            (Decimal("1E-39"), 1, ValueError),
+        ]
+        for total, count, error in cases:
+            with self.subTest(total=total, count=count):
+                with self.assertRaises(error):
+                    arithmetic.average(total, count)
+
+    def test_add_to_sum_starts_at_zero_and_keeps_the_type(self) -> None:
+        """``add_to_sum`` adds the first value to 0: an int stays an int, a Decimal keeps its scale but gets
+        DuckDB's form, a float stays a float; a later value is added to the sum so far.
+        """
+        # each case: the sum so far, the value and the new sum:
+        cases: list[tuple[Number | None, Number, Number]] = [
+            (None, 5, 5),
+            (None, Decimal("1.50"), Decimal("1.50")),
+            (None, Decimal("1E+2"), Decimal("100")),
+            (None, Decimal("-0.00"), Decimal("0.00")),
+            (None, 2.5, 2.5),
+            (None, -0.0, 0.0),
+            (Decimal("1.50"), 2, Decimal("3.50")),
+        ]
+        for total, value, expected in cases:
+            with self.subTest(total=total, value=value):
+                self.assertSameNumber(arithmetic.add_to_sum(total, value), expected)
+
+        # a float zero equals -0.0, so its sign is checked apart: positive, as DuckDB's sum:
+        self.assertEqual(math.copysign(1, arithmetic.add_to_sum(None, -0.0)), 1)
+
+        # a first value without a form of DuckDB, or no number, fails:
+        for value, error in [
+            (Decimal("1" * 39), ValueError),
+            (Decimal("1E+99999999"), ValueError),
+            ("7", TypeError),
+        ]:
+            with self.subTest(value=value):
+                with self.assertRaises(error):
+                    arithmetic.add_to_sum(None, value)
+
+    def test_a_running_decimal_sum_is_exact_within_128_bits(self) -> None:
+        """``add_to_sum`` adds Decimals exactly, as DuckDB's 128-bit sum: the running sum may need 39 digits, and
+        only an unscaled value beyond ±(2**127 - 1) fails, also when the sum needs more digits than 39.
+        """
+        six: Decimal = Decimal(6 * 10**37)
+
+        # 6E37 + 6E37 - 6E37 passes 1.2E38, which has 39 digits, and ends at 6E37:
+        total: Number | None = None
+        for value in [six, six, -six]:
+            total = arithmetic.add_to_sum(total, value)
+        self.assertSameNumber(total, six)
+
+        # a running sum reaches ±(2**127 - 1) from 38-digit values, but not one unit more:
+        nines: int = 10**38 - 1
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                top: Number = arithmetic.add_to_sum(
+                    Decimal(sign * nines),
+                    Decimal(sign * (arithmetic.SUM_LIMIT - nines)),
+                )
+                self.assertSameNumber(top, Decimal(sign * arithmetic.SUM_LIMIT))
+                with self.assertRaises(ValueError) as caught:
+                    arithmetic.add_to_sum(top, Decimal(sign))
+                self.assertIn("overflows DuckDB's 128-bit sum", str(caught.exception))
+
+        # a sum of more than 39 digits fails too, here after an int sum so far:
+        with self.assertRaises(ValueError):
+            arithmetic.add_to_sum(10**50, Decimal(1))
+
+    def test_a_running_decimal_sum_of_mixed_scales_counts_at_the_larger_scale(
+        self,
+    ) -> None:
+        """Values of different scales are added at the larger scale, so its unscaled value must stay within the
+        128-bit bound: 17014118346046923173168730371588410573 fits at scale 0, but not at scale 1.
+        """
+        tenth: Decimal = Decimal(arithmetic.SUM_LIMIT // 10 + 1)
+
+        # plus 0, at scale 0 the unscaled value is the sum itself:
+        self.assertSameNumber(arithmetic.add_to_sum(tenth, Decimal("0")), tenth)
+
+        # plus 0.0, at scale 1 the unscaled value is ten times the sum, beyond 2**127 - 1:
+        with self.assertRaises(ValueError):
+            arithmetic.add_to_sum(tenth, Decimal("0.0"))
+
+    def test_sum_result_checks_the_38_digits_of_a_decimal_sum(self) -> None:
+        """``sum_result`` gives a Decimal sum of at most 38 digits in DuckDB's form and refuses one of 39 digits;
+        an int, a float and None are given as they are.
+        """
+        # each case: the running sum and the result:
+        cases: list[tuple[Number | None, Number | None]] = [
+            (Decimal("9" * 38), Decimal("9" * 38)),
+            (Decimal("-0.00"), Decimal("0.00")),
+            (10**40, 10**40),
+            (2.5, 2.5),
+            (None, None),
+        ]
+        for total, expected in cases:
+            with self.subTest(total=total):
+                self.assertSameNumber(arithmetic.sum_result(total), expected)
+
+        # a Decimal sum of 39 digits fails:
+        with self.assertRaises(ValueError) as caught:
+            arithmetic.sum_result(Decimal(12 * 10**37))
+        self.assertIn("needs more than 38 digits", str(caught.exception))
+
+    def test_average_of_a_decimal_total_beyond_38_digits(self) -> None:
+        """``average`` takes a Decimal total of 39 digits within the 128-bit sum, as DuckDB's avg, and a total with
+        a positive exponent; DuckDB's avg of 6E37 and 6E37 is 6E37.
+        """
+        self.assertEqual(arithmetic.average(Decimal(12 * 10**37), 2), 6e37)
+        self.assertEqual(arithmetic.average(Decimal("1E+2"), 4), 25.0)
 
     def test_decimal_results_of_exactly_38_digits_are_kept(self) -> None:
         """A Decimal result of exactly 38 digits, or 38 after the point, is exact and no error."""
