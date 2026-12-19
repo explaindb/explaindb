@@ -26,7 +26,7 @@ from abc import ABC, abstractmethod
 
 from system.interfaces.cost_functions import CostFunction
 from system.query_optimization.cardinality_table import CardinalityTable
-from system.query_optimization.join_graph import JoinGraph
+from system.query_optimization.query_graph import QueryGraph
 from system.query_optimization.problems import Problem
 
 
@@ -38,19 +38,19 @@ class PlanTable(ABC):
 
     def _create_base_entries(
         self,
-        join_graph: JoinGraph,
+        query_graph: QueryGraph,
         cost_function: CostFunction,
         cardinality_table: CardinalityTable,
     ):
         """
         Initialize the plan table with the entries for singleton problems.
-        :param join_graph: The underlying join graph.
+        :param query_graph: The underlying query graph.
         :param cost_function: The cost function to be used.
         :param cardinality_table: The cardinality table.
         """
-        for relation_id in join_graph:
+        for relation_id in query_graph:
             relation_problem: Problem = Problem.get_problem_for_relation(
-                relation_id, len(join_graph)
+                relation_id, len(query_graph)
             )
             self._create_base_entry(
                 relation_problem,
@@ -137,24 +137,24 @@ class PlanTable(ABC):
 
 class PlanEnumerator(ABC):
     """
-    Abstract enumerator class to enumerate the join plans for a given join graph.
+    Abstract enumerator class to enumerate the join plans for a given query graph.
     """
 
     @abstractmethod
     def enumerate(
         self,
-        join_graph: JoinGraph,
+        query_graph: QueryGraph,
         cardinality_table: CardinalityTable,
         cost_function: CostFunction,
         print_info: bool = False,
     ) -> tuple[int, tuple | int, int]:
-        """Computes and returns the best join plan (a join tree without cross products) for the given join graph.
+        """Computes and returns the best join plan (a join tree without cross products) for the given query graph.
 
-        @param join_graph: A connected join graph.
+        @param query_graph: A connected query graph.
         @param cardinality_table: The cardinality table to be used.
         @param cost_function: A cost function determining the cost of different operations.
         @param print_info: A flag indicating whether additional info should be printed during enumeration.
         @return: A tuple, consisting of the costs of the best plan, the best plan and the number of pairs that were
-        enumerated. The plan is a nested tuple (left, right) of relation ids, or a single relation id for a join graph
+        enumerated. The plan is a nested tuple (left, right) of relation ids, or a single relation id for a query graph
         with one relation.
         """

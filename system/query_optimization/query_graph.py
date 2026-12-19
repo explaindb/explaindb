@@ -17,16 +17,18 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 #
-"""The query graph: the relations of a query with their filters, the joins between them and the output columns."""
+"""The query graph: relations, filters, joins and output columns; factories for chain, star, cycle and clique queries."""
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
-from typing import Any
-from dataclasses import dataclass, field
+import itertools
+from abc import ABC, abstractmethod
+from collections import deque
+from collections.abc import Collection, Iterable, Iterator
+from typing import Any, Deque
+from dataclasses import dataclass
 
 from system.catalog.schema import TableSchema, check_name
-from system.query_optimization.join_graph import JoinGraph
 from system.query_optimization.problems import Problem
 from system.query_processing.expressions import (
     Column,
@@ -267,85 +269,276 @@ class OutputColumn:
             )
 
 
-@dataclass(frozen=True)
 class QueryGraph:
-    """A query as a graph: the relations as nodes, the joins between two relations as edges, and the output columns.
+    """A query as a graph: the relations as nodes and the joins between two relations as edges.
 
-    Node ``i`` is relation id ``i`` of the bitset :class:`JoinGraph` that the plan enumerators read, i.e. bit ``i`` of
-    a :class:`Problem`. A graph may be disconnected; then a plan needs a cross product.
+    The plan enumerators read only the relation ids ``0`` to ``n - 1`` and the joins between them, stored as one
+    :class:`Problem` (a bitset of relation ids) per relation in ``adjacency_matrix``. Relation id ``i`` is bit ``i``
+    of a :class:`Problem`. A graph may be disconnected; then a plan needs a cross product.
+
+    There are two ways to build a graph:
+
+    * a graph of numbered relations, e.g. for a chain query R0 - R1 - R2 to try the enumerators on; it has no names,
+      filters or outputs, so ``nodes``, ``edges``, ``join_predicates`` and ``outputs`` are empty::
+
+          graph = QueryGraph(3)
+          graph.add_join(0, 1)
+          graph.add_join(1, 2)
+
+    * the graph of a query, with a named node per relation, its filters, the joins as edges and join predicates, and
+      the output columns; node ``i`` is relation id ``i``, and every pair joined by an edge or a join predicate is
+      one join of ``adjacency_matrix``::
+
+          graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs)
+
+    The methods that take or give names (:meth:`node`, :meth:`relation_id`, :meth:`name_of`,
+    :meth:`edges_between`, :meth:`predicates_between`) need the graph of a query.
+
+    The parts of a graph are read-only, so its joins always match its edges and join predicates; a rewrite of a
+    query builds a new graph.
     """
 
-    #: the relations; the position of a node is its relation id:
-    nodes: tuple[RelationNode, ...]
-    #: the equalities between two relations, at most one edge per pair:
-    edges: tuple[JoinEdge, ...]
-    #: the other predicates between two relations:
-    join_predicates: tuple[JoinPredicate, ...]
-    #: the columns of the result, in order:
-    outputs: tuple[OutputColumn, ...]
-    # the relation id of every node name, built once:
-    _ids: dict[RelationName, int] = field(init=False, repr=False, compare=False)
+    def __init__(self, number_of_relations: int) -> None:
+        """Create a graph of numbered relations without any join.
 
-    def __post_init__(self) -> None:
-        """Checks that the parts fit together.
+        :param number_of_relations: The number of relations (nodes) in the graph.
+        """
+        # the parts are private behind read-only properties, so the joins below cannot get out of step with them:
+        self._number_of_relations: int = number_of_relations
+        self._adjacency_matrix: list[Problem] = [
+            Problem.create_all_false_bit_sequence(number_of_relations)
+            for _ in range(number_of_relations)
+        ]
+        self._nodes: tuple[RelationNode, ...] = ()
+        self._edges: tuple[JoinEdge, ...] = ()
+        self._join_predicates: tuple[JoinPredicate, ...] = ()
+        self._outputs: tuple[OutputColumn, ...] = ()
+        # the relation id of every node name:
+        self._ids: dict[RelationName, int] = {}
 
+    @property
+    def number_of_relations(self) -> int:
+        """The number of relations (nodes) in the graph."""
+        return self._number_of_relations
+
+    @property
+    def adjacency_matrix(self) -> tuple[Problem, ...]:
+        """The joins: entry ``i`` holds the relation ids that relation ``i`` is joined with.
+
+        A copy, so changing it leaves the graph as it is; :meth:`add_join` adds a join.
+        """
+        return tuple(
+            Problem(problem.number, len(problem)) for problem in self._adjacency_matrix
+        )
+
+    @property
+    def nodes(self) -> tuple[RelationNode, ...]:
+        """The relations of a query; the position of a node is its relation id; empty for numbered relations."""
+        return self._nodes
+
+    @property
+    def edges(self) -> tuple[JoinEdge, ...]:
+        """The equalities between two relations, at most one edge per pair."""
+        return self._edges
+
+    @property
+    def join_predicates(self) -> tuple[JoinPredicate, ...]:
+        """The other predicates between two relations."""
+        return self._join_predicates
+
+    @property
+    def outputs(self) -> tuple[OutputColumn, ...]:
+        """The columns of the result, in order."""
+        return self._outputs
+
+    @classmethod
+    def of_query(
+        cls,
+        nodes: Iterable[RelationNode],
+        edges: Iterable[JoinEdge],
+        join_predicates: Iterable[JoinPredicate],
+        outputs: Iterable[OutputColumn],
+    ) -> QueryGraph:
+        """Builds the graph of a query and checks that its parts fit together.
+
+        :param nodes: The relations; the position of a node is its relation id.
+        :param edges: The equalities between two relations, at most one edge per pair.
+        :param join_predicates: The other predicates between two relations.
+        :param outputs: The columns of the result, in order.
+        :return: The graph; a pair that an edge and a join predicate (or several join predicates) connect is joined
+            once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
             predicate names an unknown relation or has ``right`` before ``left`` in node order, two edges join the
             same pair, or a column is not in the schema of its relation.
         :raises TypeError: If a part has the wrong type.
         """
-        for name in ("nodes", "edges", "join_predicates", "outputs"):
-            object.__setattr__(
-                self, name, _tuple_of(f"the {name}", getattr(self, name))
-            )
+        node_tuple: tuple[Any, ...] = _tuple_of("the nodes", nodes)
+        edge_tuple: tuple[Any, ...] = _tuple_of("the edges", edges)
+        predicate_tuple: tuple[Any, ...] = _tuple_of(
+            "the join_predicates", join_predicates
+        )
+        output_tuple: tuple[Any, ...] = _tuple_of("the outputs", outputs)
         for parts, kind in (
-            (self.nodes, RelationNode),
-            (self.edges, JoinEdge),
-            (self.join_predicates, JoinPredicate),
-            (self.outputs, OutputColumn),
+            (node_tuple, RelationNode),
+            (edge_tuple, JoinEdge),
+            (predicate_tuple, JoinPredicate),
+            (output_tuple, OutputColumn),
         ):
             for part in parts:
                 if not isinstance(part, kind):
                     raise TypeError(f"expected {kind.__name__}, not {part!r}")
 
         # the nodes: at least one, no name twice:
-        if len(self.nodes) == 0:
+        if len(node_tuple) == 0:
             raise ValueError("a query graph has at least one node")
-        ids: dict[RelationName, int] = {
-            node.name: position for position, node in enumerate(self.nodes)
-        }
-        if len(ids) != len(self.nodes):
+        graph: QueryGraph = cls(len(node_tuple))
+        graph._nodes = node_tuple
+        graph._edges = edge_tuple
+        graph._join_predicates = predicate_tuple
+        graph._outputs = output_tuple
+        graph._ids = {node.name: position for position, node in enumerate(graph.nodes)}
+        if len(graph._ids) != len(graph.nodes):
             raise ValueError(
-                f"a node name occurs twice: {[node.name for node in self.nodes]}"
+                f"a node name occurs twice: {[node.name for node in graph.nodes]}"
             )
-        object.__setattr__(self, "_ids", ids)
 
         # the edges and join predicates: at most one edge per pair (in either direction), known ends, left before
         # right, columns in the schemas:
         pairs: list[frozenset[RelationName]] = [
-            frozenset((edge.left, edge.right)) for edge in self.edges
+            frozenset((edge.left, edge.right)) for edge in graph.edges
         ]
         if len(set(pairs)) != len(pairs):
             raise ValueError(
                 "two edges join the same pair of relations: "
-                f"{[(edge.left, edge.right) for edge in self.edges]}"
+                f"{[(edge.left, edge.right) for edge in graph.edges]}"
             )
-        for join in (*self.edges, *self.join_predicates):
-            if self.relation_id(join.left) > self.relation_id(join.right):
+        for join in (*graph.edges, *graph.join_predicates):
+            if graph.relation_id(join.left) > graph.relation_id(join.right):
                 raise ValueError(f"{join.left} comes after {join.right} in the nodes")
-        for edge in self.edges:
+        for edge in graph.edges:
             for pair in edge.column_pairs:
-                self._check_columns(list(pair))
-        for predicate in self.join_predicates:
-            self._check_columns(_qualified_columns(predicate.predicate))
+                graph._check_columns(list(pair))
+        for predicate in graph.join_predicates:
+            graph._check_columns(_qualified_columns(predicate.predicate))
 
         # the outputs: at least one, no name twice, columns in the schemas:
-        if len(self.outputs) == 0:
+        if len(graph.outputs) == 0:
             raise ValueError("a query graph has at least one output column")
-        names: list[str] = [output.name for output in self.outputs]
+        names: list[str] = [output.name for output in graph.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"an output name occurs twice: {names}")
-        self._check_columns([output.column for output in self.outputs])
+        graph._check_columns([output.column for output in graph.outputs])
+
+        # the joins: one per pair connected by an edge or a join predicate:
+        joined: set[tuple[int, int]] = {
+            (graph.relation_id(join.left), graph.relation_id(join.right))
+            for join in (*graph.edges, *graph.join_predicates)
+        }
+        for left, right in sorted(joined):
+            graph._join(left, right)
+        return graph
+
+    def __len__(self) -> int:
+        """Returns the number of relations (nodes) in the graph."""
+        return len(self._adjacency_matrix)
+
+    def __iter__(self) -> Iterator[int]:
+        """Iterates over the relation ids (0 to n-1) of the graph."""
+        return iter(range(len(self)))
+
+    def add_join(self, left_relation: int, right_relation: int) -> None:
+        """Adds a join between the left and the right relation of a graph of numbered relations.
+
+        A relation may be joined with itself.
+
+        :param left_relation: The id of the left relation.
+        :param right_relation: The id of the right relation.
+        :raises TypeError: If this is the graph of a query, whose joins come from its edges and join predicates.
+        :raises ValueError: If a relation id is not part of the graph.
+        """
+        if self.nodes:
+            raise TypeError(
+                "the joins of the graph of a query come from its edges and join predicates"
+            )
+        self._join(left_relation, right_relation)
+
+    def _join(self, left_relation: int, right_relation: int) -> None:
+        """Joins two relations in ``adjacency_matrix``.
+
+        :param left_relation: The id of the left relation.
+        :param right_relation: The id of the right relation.
+        :raises ValueError: If a relation id is not part of the graph.
+        """
+        if any(
+            size >= len(self._adjacency_matrix)
+            for size in [left_relation, right_relation]
+        ):
+            raise ValueError("A relation is not part of the join graph!")
+        left_problem = Problem.get_problem_for_relation(left_relation, len(self))
+        right_problem = Problem.get_problem_for_relation(right_relation, len(self))
+
+        self._adjacency_matrix[left_relation] += right_problem
+        self._adjacency_matrix[right_relation] += left_problem
+
+    def are_connected(self, left: Problem, right: Problem) -> bool:
+        """
+        Checks whether the left and right problem are connected.
+        :param left: The left problem.
+        :param right: The right problem.
+        :return: True, if the problems are connected, False if not.
+        """
+        # Get all problems that are connected with the left problem
+        connected_with_left: Problem = left
+        for problem in left:
+            connected_with_left |= self._adjacency_matrix[problem.get_relation_id()]
+        return (connected_with_left & right) != Problem()
+
+    def is_connected(self, problem: Problem | None = None) -> bool:
+        """Checks whether the relations of a problem are reachable from each other over the joins of the graph.
+
+        :param problem: The problem to be checked; None for all relations of the graph.
+        :return: True, if the problem is connected (a plan needs no cross product), False if not.
+        :raises ValueError: If the problem is empty, e.g. all relations of a graph of no relation.
+        """
+        if problem is None:
+            problem = Problem.get_problem_with_all_relations(self.number_of_relations)
+
+        # Starting Singleton for the DFS
+        visited: Problem = problem.get_least_significant_bit()
+
+        # Use stack
+        to_be_checked: Deque[int] = deque([visited.get_relation_id()])
+
+        # Perform regular DFS
+        while to_be_checked:
+            next_relation: int = to_be_checked.pop()
+
+            # Each neighbor is a singleton problem
+            for neighbor in self._adjacency_matrix[next_relation] & problem:
+                if not neighbor.intersects(visited):
+                    visited |= neighbor
+                    to_be_checked.append(neighbor.get_relation_id())
+
+        # If all problems were visited, we know that the entire problem is connected
+        return visited == problem
+
+    def get_neighbors(self, s: Problem) -> Problem:
+        """
+        Get all neighbors of a given problem s (excluding s).
+        :param s: The set whose neighbors are of interest.
+        :return: The neighbors as problem.
+        """
+        # Start with empty problem
+        neighbors: Problem = Problem.create_all_false_bit_sequence(
+            self.number_of_relations
+        )
+
+        # Add each connected neighbor from all relations in S
+        for problem in s:
+            neighbors += self._adjacency_matrix[problem.get_relation_id()]
+
+        # Remove S from neighbors given that they are already included
+        return neighbors - s
 
     def _check_columns(self, columns: list[QualifiedColumn]) -> None:
         """Checks that every column names a node of this graph and a column of its schema.
@@ -361,16 +554,16 @@ class QueryGraph:
 
         :param name: The name of the relation.
         :return: The node.
-        :raises ValueError: If the graph has no relation of this name.
+        :raises ValueError: If the graph has no relation of this name; a graph of numbered relations has none.
         """
         return self.nodes[self.relation_id(name)]
 
     def relation_id(self, name: RelationName) -> int:
-        """The relation id of a relation name in the bitset :class:`JoinGraph`, i.e. the position of its node.
+        """The relation id of a relation name, i.e. the position of its node.
 
         :param name: The name of the relation.
         :return: The relation id.
-        :raises ValueError: If the graph has no relation of this name.
+        :raises ValueError: If the graph has no relation of this name; a graph of numbered relations has none.
         """
         if name not in self._ids:
             raise ValueError(f"the query graph has no relation {name!r}")
@@ -381,36 +574,14 @@ class QueryGraph:
 
         :param relation_id: The relation id.
         :return: The name of the relation.
+        :raises ValueError: If this is a graph of numbered relations, which have no names.
         :raises IndexError: If there is no node at this position.
         """
+        if not self.nodes:
+            raise ValueError("the relations of this graph have no names")
         if not 0 <= relation_id < len(self.nodes):
             raise IndexError(f"the query graph has no relation id {relation_id}")
         return self.nodes[relation_id].name
-
-    def join_graph(self) -> JoinGraph:
-        """The bitset join graph for the plan enumerators: one join per pair connected by an edge or join predicate.
-
-        A pair that an edge and a join predicate (or several join predicates) connect is joined once.
-
-        :return: The join graph over the relation ids of the nodes.
-        """
-        graph: JoinGraph = JoinGraph(len(self.nodes))
-        pairs: set[tuple[int, int]] = {
-            (self.relation_id(join.left), self.relation_id(join.right))
-            for join in (*self.edges, *self.join_predicates)
-        }
-        for left, right in sorted(pairs):
-            graph.add_join(left, right)
-        return graph
-
-    def is_connected(self) -> bool:
-        """Whether every relation is reachable from every other one over edges and join predicates.
-
-        :return: True if a plan needs no cross product.
-        """
-        return self.join_graph().is_connected(
-            Problem.get_problem_with_all_relations(len(self.nodes))
-        )
 
     def _check_cut(
         self, left: Iterable[RelationName], right: Iterable[RelationName]
@@ -450,7 +621,8 @@ class QueryGraph:
         :param right: The names of the relations of the other side.
         :return: The edges that cross between the two sides, in the order of the graph.
         :raises TypeError: If a side is a single string instead of a collection of names.
-        :raises ValueError: If a side names an unknown relation, or a relation is on both sides.
+        :raises ValueError: If a side names an unknown relation, or a relation is on both sides. A graph of numbered
+            relations knows no name, so it refuses every side that is not empty and gives ``()`` for two empty sides.
         """
         left_set, right_set = self._check_cut(left, right)
         return tuple(
@@ -468,7 +640,8 @@ class QueryGraph:
         :param right: The names of the relations of the other side.
         :return: The join predicates that cross between the two sides, in the order of the graph.
         :raises TypeError: If a side is a single string instead of a collection of names.
-        :raises ValueError: If a side names an unknown relation, or a relation is on both sides.
+        :raises ValueError: If a side names an unknown relation, or a relation is on both sides. A graph of numbered
+            relations knows no name, so it refuses every side that is not empty and gives ``()`` for two empty sides.
         """
         left_set, right_set = self._check_cut(left, right)
         return tuple(
@@ -478,19 +651,31 @@ class QueryGraph:
         )
 
     def __str__(self) -> str:
-        """The graph as text, one line per node, filter, edge, join predicate and output, e.g.::
+        """The graph as text.
 
-        nodes:
-          0 n1: shop.nation AS n1
-            filter: n1.name = 'FRANCE'
-          1 c: shop.customer AS c
-        edges:
-          n1 - c: n1.id = c.nation_id
-        join predicates:
-          (none)
-        outputs:
-          c.name AS customer
+        A graph of numbered relations shows its relation ids and its joins, one line per pair ``i - j`` with
+        ``i <= j`` (a relation joined with itself included), e.g.::
+
+            relations: 0, 1, 2
+            joins:
+              0 - 1
+              1 - 2
+
+        The graph of a query shows one line per node, filter, edge, join predicate and output, e.g.::
+
+            nodes:
+              0 n1: shop.nation AS n1
+                filter: n1.name = 'FRANCE'
+              1 c: shop.customer AS c
+            edges:
+              n1 - c: n1.id = c.nation_id
+            join predicates:
+              (none)
+            outputs:
+              c.name AS customer
         """
+        if not self.nodes:
+            return self._numbered_as_text()
         lines: list[str] = ["nodes:"]
         for position, node in enumerate(self.nodes):
             lines.append(
@@ -512,6 +697,23 @@ class QueryGraph:
         lines.extend(f"  {output.column} AS {output.name}" for output in self.outputs)
         return "\n".join(lines)
 
+    def _numbered_as_text(self) -> str:
+        """The relation ids and the joins of a graph of numbered relations as text, see :meth:`__str__`.
+
+        :return: The text; ``(none)`` stands for no relation and for no join.
+        """
+        relations: str = ", ".join(str(relation_id) for relation_id in self) or "(none)"
+        lines: list[str] = [f"relations: {relations}", "joins:"]
+        lines.extend(
+            f"  {left} - {right}"
+            for left in self
+            for right in sorted(self._adjacency_matrix[left].as_set())
+            if left <= right
+        )
+        if len(lines) == 2:
+            lines.append("  (none)")
+        return "\n".join(lines)
+
 
 def _crosses(
     first: RelationName,
@@ -528,3 +730,99 @@ def _crosses(
     :return: True if one end is in ``left`` and the other in ``right``.
     """
     return (first in left and second in right) or (first in right and second in left)
+
+
+class QueryGraphFactory(ABC):
+    """
+    A simple, abstract factory class to create graphs of numbered relations following certain schemes.
+    """
+
+    @staticmethod
+    @abstractmethod
+    def construct_query_graph(num_nodes: int) -> QueryGraph:
+        """
+        Construct a graph of numbered relations following this factory's scheme.
+        :param num_nodes: The number of relations in the graph.
+        :return: The constructed graph.
+        """
+
+
+class ChainQueryFactory(QueryGraphFactory):
+    """
+    Creates a chain query of the given size.
+    """
+
+    @staticmethod
+    def construct_query_graph(num_nodes: int) -> QueryGraph:
+        """See :meth:`QueryGraphFactory.construct_query_graph`.
+
+        Builds a chain query, joining each relation ``i`` with relation ``i + 1``.
+        """
+
+        chain_query = QueryGraph(num_nodes)
+
+        for i in range(num_nodes - 1):
+            chain_query.add_join(i, i + 1)
+
+        return chain_query
+
+
+class StarQueryFactory(QueryGraphFactory):
+    """
+    Creates a star query of the given size.
+    """
+
+    @staticmethod
+    def construct_query_graph(num_nodes: int) -> QueryGraph:
+        """See :meth:`QueryGraphFactory.construct_query_graph`.
+
+        Builds a star query, joining the fact table (relation ``0``) with every
+        other relation.
+        """
+
+        star_query = QueryGraph(num_nodes)
+
+        for i in range(1, num_nodes):
+            star_query.add_join(0, i)  # 0 is the fact table
+
+        return star_query
+
+
+class CycleQueryFactory(QueryGraphFactory):
+    """
+    Creates a cycle query of the given size.
+    """
+
+    @staticmethod
+    def construct_query_graph(num_nodes: int) -> QueryGraph:
+        """See :meth:`QueryGraphFactory.construct_query_graph`.
+
+        Builds a cycle query, i.e., a chain query with an additional edge closing
+        the last relation back to the first.
+        """
+        cycle_query = ChainQueryFactory.construct_query_graph(num_nodes)
+
+        # A cycle is just a chain with an additional edge
+        cycle_query.add_join(num_nodes - 1, 0)
+        return cycle_query
+
+
+class CliqueQueryFactory(QueryGraphFactory):
+    """
+    Creates a clique query of the given size.
+    """
+
+    @staticmethod
+    def construct_query_graph(num_nodes: int) -> QueryGraph:
+        """See :meth:`QueryGraphFactory.construct_query_graph`.
+
+        Builds a clique query, joining every relation with every relation
+        (self-joins included).
+        """
+
+        clique_query = QueryGraph(num_nodes)
+
+        for tup in itertools.product(range(num_nodes), range(num_nodes)):
+            clique_query.add_join(tup[0], tup[1])
+
+        return clique_query

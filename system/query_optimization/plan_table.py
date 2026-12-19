@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from system.interfaces.query_optimization.planning import PlanTable
 from system.query_optimization.problems import Problem
-from system.query_optimization.join_graph import JoinGraph
+from system.query_optimization.query_graph import QueryGraph
 from system.interfaces.cost_functions import CostFunction
 from system.query_optimization.cardinality_table import CardinalityTable
 import itertools
@@ -37,19 +37,19 @@ class StandardPlanTable(PlanTable):
 
     def __init__(
         self,
-        join_graph: JoinGraph,
+        query_graph: QueryGraph,
         cost_function: CostFunction,
         cardinality_table: CardinalityTable,
     ):
         """
         Create a standard plan table and initialize it with the singleton base entries.
-        :param join_graph: The underlying join graph.
+        :param query_graph: The underlying query graph.
         :param cost_function: The cost function used to estimate costs.
         :param cardinality_table: The cardinality table used for estimations.
         """
         # A mapping from each problem to a tuple storing the costs and plan for the problem
         self.entries: dict[Problem, tuple] = {}
-        self._create_base_entries(join_graph, cost_function, cardinality_table)
+        self._create_base_entries(query_graph, cost_function, cardinality_table)
 
     def _create_base_entry(self, entry: Problem, cost: int):
         """See :meth:`PlanTable._create_base_entry`."""
@@ -89,25 +89,25 @@ class SizeBasedPlanTable(PlanTable):
 
     def __init__(
         self,
-        join_graph: JoinGraph,
+        query_graph: QueryGraph,
         cost_function: CostFunction,
         cardinality_table: CardinalityTable,
     ):
         """
         Create a size-based plan table and initialize it with the singleton base entries.
-        :param join_graph: The underlying join graph.
+        :param query_graph: The underlying query graph.
         :param cost_function: The cost function used to estimate costs.
         :param cardinality_table: The cardinality table used for estimations.
         """
         # Store problems ordered by their size
         # Sizes of k can then be accessed via the index k-1
         self.entries: list[dict[Problem, tuple]] = [
-            {} for _ in join_graph.adjacency_matrix
+            {} for _ in query_graph.adjacency_matrix
         ]
         self.size_lists = [
-            [] for _ in join_graph.adjacency_matrix
+            [] for _ in query_graph.adjacency_matrix
         ]  # Used to avoid having to create iterators multiple times
-        self._create_base_entries(join_graph, cost_function, cardinality_table)
+        self._create_base_entries(query_graph, cost_function, cardinality_table)
 
     def _create_base_entry(self, entry: Problem, cost: int):
         """See :meth:`PlanTable._create_base_entry`.

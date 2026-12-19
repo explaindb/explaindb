@@ -35,8 +35,8 @@ from system.query_optimization.plan_table import (
 )
 from system.interfaces.query_optimization.planning import PlanEnumerator, PlanTable
 from system.query_optimization.cardinality_table import CardinalityTable
-from system.query_optimization.join_graph import (
-    JoinGraph,
+from system.query_optimization.query_graph import (
+    QueryGraph,
     ChainQueryFactory,
     CycleQueryFactory,
     StarQueryFactory,
@@ -49,7 +49,10 @@ from system.query_optimization.plan_enumeration import (
     generate_connected_problems,
     generate_ccp_pairs,
 )
-from system.query_optimization.utils import randomize_cardinalities
+from system.query_optimization.utils import (
+    randomize_cardinalities,
+    randomize_cardinalities_and_enumerate_query_graph,
+)
 
 
 class PlanEnumerationTests(unittest.TestCase):
@@ -166,12 +169,12 @@ class PlanEnumerationTests(unittest.TestCase):
 
     def test_enumeration_utilities(self):
         """
-        Join-graph connectivity, C_out costs, and plan tables for a chain query: both implementations keep the
+        Query-graph connectivity, C_out costs, and plan tables for a chain query: both implementations keep the
         cheaper plan, agree on costs and best plans, and the size-based one lists its entries by size.
         """
         # a chain query R0 - R1 - R2 with cardinalities for the three base relations, for the join of R1 and R2, and
         # for the join of all three relations; there is no entry for the join of R0 and R1:
-        chain_query: JoinGraph = ChainQueryFactory.construct_join_graph(3)
+        chain_query: QueryGraph = ChainQueryFactory.construct_query_graph(3)
         card_table: CardinalityTable = CardinalityTable()
         card_table.update_cardinality_estimation(Problem(0b1, 3), 20)
         card_table.update_cardinality_estimation(Problem(0b10, 3), 30)
@@ -281,9 +284,9 @@ class PlanEnumerationTests(unittest.TestCase):
 
     def test_chain_query(self):
         """
-        Neighbours of every relation in a chain join graph.
+        Neighbours of every relation in a chain query graph.
         """
-        chain_query: JoinGraph = ChainQueryFactory.construct_join_graph(5)
+        chain_query: QueryGraph = ChainQueryFactory.construct_query_graph(5)
 
         # in the chain R0 - R1 - R2 - R3 - R4, the two ends have one neighbour and every inner relation has two:
         self.assertEqual(chain_query.get_neighbors(Problem(0b1, 5)), Problem(0b10))
@@ -298,9 +301,9 @@ class PlanEnumerationTests(unittest.TestCase):
 
     def test_cycle_query(self):
         """
-        Neighbours of every relation in a cycle join graph.
+        Neighbours of every relation in a cycle query graph.
         """
-        cycle_query: JoinGraph = CycleQueryFactory.construct_join_graph(5)
+        cycle_query: QueryGraph = CycleQueryFactory.construct_query_graph(5)
 
         # the cycle is the chain R0 - R1 - R2 - R3 - R4 plus the join of R4 and R0,
         # so every relation has two neighbours:
@@ -316,9 +319,9 @@ class PlanEnumerationTests(unittest.TestCase):
 
     def test_star_query(self):
         """
-        Neighbours of every relation in a star join graph.
+        Neighbours of every relation in a star query graph.
         """
-        star_query: JoinGraph = StarQueryFactory.construct_join_graph(5)
+        star_query: QueryGraph = StarQueryFactory.construct_query_graph(5)
 
         # R0 is the centre of the star (the fact table) and is joined with all other relations, each of which is
         # joined with R0 only:
@@ -330,9 +333,9 @@ class PlanEnumerationTests(unittest.TestCase):
 
     def test_clique_query(self):
         """
-        Neighbours of every relation in a clique join graph.
+        Neighbours of every relation in a clique query graph.
         """
-        clique_query: JoinGraph = CliqueQueryFactory.construct_join_graph(5)
+        clique_query: QueryGraph = CliqueQueryFactory.construct_query_graph(5)
 
         # every relation is joined with every relation, itself included,
         # but get_neighbors() never returns the relation itself:
@@ -353,7 +356,7 @@ class PlanEnumerationTests(unittest.TestCase):
         DPsize, DPsub and DPccp find the same best plan with the same costs on a chain of five relations, and
         enumerate 73, 42 and 20 pairs.
         """
-        join_graph: JoinGraph = ChainQueryFactory.construct_join_graph(5)
+        query_graph: QueryGraph = ChainQueryFactory.construct_query_graph(5)
         cardinality_table: CardinalityTable = CardinalityTable()
         # set the cardinalities of the connected problems, by size; size 1:
         cardinality_table.update_cardinality_estimation(Problem(0b1, 5), 5000)
@@ -395,7 +398,7 @@ class PlanEnumerationTests(unittest.TestCase):
         def _test_plan_costs(enumeration_algorithm: PlanEnumerator) -> None:
             """Runs the given enumerator on the chain query and checks its best plan, costs and number of pairs."""
             costs, plan, enumerated_pairs = enumeration_algorithm.enumerate(
-                join_graph, cardinality_table, C_Out(), False
+                query_graph, cardinality_table, C_Out(), False
             )
             self.assertEqual(plan, best_plan)
             self.assertEqual(costs, best_costs)
@@ -413,7 +416,7 @@ class PlanEnumerationTests(unittest.TestCase):
         generate_connected_problems yields every connected problem of a chain of five relations exactly once,
         starting from the highest relation.
         """
-        chain_query: JoinGraph = ChainQueryFactory.construct_join_graph(5)
+        chain_query: QueryGraph = ChainQueryFactory.construct_query_graph(5)
         # each singleton from the highest relation down, followed by the connected problems it is extended to:
         correct_csgs: list[Problem] = [
             Problem(0b10000, 5),
@@ -444,7 +447,7 @@ class PlanEnumerationTests(unittest.TestCase):
         generate_ccp_pairs yields every csg-cmp pair of a chain of five relations exactly once, grouped by csg in the
         order in which generate_connected_problems yields the csgs.
         """
-        chain_query: JoinGraph = ChainQueryFactory.construct_join_graph(5)
+        chain_query: QueryGraph = ChainQueryFactory.construct_query_graph(5)
 
         # the pairs grouped by their csg, in the order generate_connected_problems yields the csgs:
         correct_ccps: list[tuple[Problem, Problem]] = [
@@ -478,7 +481,7 @@ class PlanEnumerationTests(unittest.TestCase):
         generate_connected_problems yields every connected problem of the cycle R0 - R1 - R2 - R3 - R0 (the example
         of the notebook) exactly once, also where a problem can grow in two directions.
         """
-        cycle_query: JoinGraph = CycleQueryFactory.construct_join_graph(4)
+        cycle_query: QueryGraph = CycleQueryFactory.construct_query_graph(4)
 
         # the connected problems: {0} grows by {1}, by {3} and by both at once:
         self.assertListEqual(
@@ -505,7 +508,7 @@ class PlanEnumerationTests(unittest.TestCase):
         generate_ccp_pairs yields every csg-cmp pair of the cycle R0 - R1 - R2 - R3 - R0 exactly once, grouped by
         csg in the order in which generate_connected_problems yields the csgs.
         """
-        cycle_query: JoinGraph = CycleQueryFactory.construct_join_graph(4)
+        cycle_query: QueryGraph = CycleQueryFactory.construct_query_graph(4)
 
         # the csg-cmp pairs, grouped by csg; for the csg {0}, the cmps start with {3} and then {1}:
         self.assertListEqual(
@@ -537,7 +540,7 @@ class PlanEnumerationTests(unittest.TestCase):
         DPsize, DPsub and DPccp find the same best plan with the same costs on the cycle R0 - R1 - R2 - R3 - R0 with
         the notebook's random cardinalities, enumerate 44, 23 and 18 pairs, and print nothing without print_info.
         """
-        cycle_query: JoinGraph = CycleQueryFactory.construct_join_graph(4)
+        cycle_query: QueryGraph = CycleQueryFactory.construct_query_graph(4)
 
         # with the notebook's random cardinalities (seed 42), all three enumerators find the plan (3⋈((1⋈0)⋈2)) with
         # costs 2011; DPsize enumerates 44 pairs, DPsub 23 and DPccp only the 18 valid ones:
@@ -555,12 +558,29 @@ class PlanEnumerationTests(unittest.TestCase):
                 # print_info is off by default, so nothing is printed:
                 self.assertEqual(output.getvalue(), "")
 
+    def test_enumerate_query_graph_with_random_cardinalities(self):
+        """
+        The helper of the notebooks enumerates a query graph with the random cardinalities of seed 42 and C_out, and
+        gives the same result as calling the enumerator with them directly.
+        """
+        cycle_query: QueryGraph = CycleQueryFactory.construct_query_graph(4)
+
+        # the helper takes the graph by its keyword, as the notebooks pass it, and finds the plan of the cycle test:
+        for plan_enumerator, pairs in ((DP_Size(), 44), (DP_Sub(), 23), (DP_CCP(), 18)):
+            with self.subTest(plan_enumerator=plan_enumerator.__class__.__name__):
+                result: tuple[int, tuple | int, int] = (
+                    randomize_cardinalities_and_enumerate_query_graph(
+                        query_graph=cycle_query, plan_enumerator=plan_enumerator
+                    )
+                )
+                self.assertEqual(result, (2011, (3, ((1, 0), 2)), pairs))
+
     def test_plan_enumerators_on_one_relation(self):
         """
-        On a join graph with a single relation, DPsize, DPsub and DPccp return the costs of that relation, the
+        On a query graph with a single relation, DPsize, DPsub and DPccp return the costs of that relation, the
         relation id 0 as the plan (an int, not a tuple) and no enumerated pairs.
         """
-        join_graph: JoinGraph = ChainQueryFactory.construct_join_graph(1)
+        query_graph: QueryGraph = ChainQueryFactory.construct_query_graph(1)
 
         for plan_enumerator in (DP_Size(), DP_Sub(), DP_CCP()):
             with self.subTest(plan_enumerator=plan_enumerator.__class__.__name__):
@@ -573,7 +593,7 @@ class PlanEnumerationTests(unittest.TestCase):
 
                 # the result is the cost of R0, the plain relation id 0 and no enumerated pairs:
                 result: tuple[int, tuple | int, int] = plan_enumerator.enumerate(
-                    join_graph, cardinality_table, C_Out()
+                    query_graph, cardinality_table, C_Out()
                 )
                 self.assertEqual(result, (expected_cost, 0, 0))
                 self.assertIs(type(result[1]), int)
@@ -586,9 +606,9 @@ class PlanEnumerationTests(unittest.TestCase):
         :param plan_enumerator: The enumerator to run.
         :return: A tuple, consisting of the number of enumerated pairs the enumerator returns and its printed lines.
         """
-        # random cardinalities with a fixed seed and C_out; the printed pairs depend only on the join graph, not on
+        # random cardinalities with a fixed seed and C_out; the printed pairs depend only on the query graph, not on
         # the cardinalities:
-        chain_query: JoinGraph = ChainQueryFactory.construct_join_graph(3)
+        chain_query: QueryGraph = ChainQueryFactory.construct_query_graph(3)
         cardinality_table: CardinalityTable = CardinalityTable()
         randomize_cardinalities(cardinality_table, 3, 42)
         cost_function: CostFunction = C_Out()

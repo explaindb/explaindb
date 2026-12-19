@@ -1,5 +1,7 @@
 # Join Graphs & Problems
 
+A **join graph** and a **query graph** are the same concept; this repo has one class for it, `QueryGraph`.
+
 A query that joins several relations is modeled as a **join graph**: one node per relation, one edge per
 join predicate between two relations. The *shape* of this graph — chain, cycle, star, clique — determines
 how many valid join orders exist and which enumeration algorithm is efficient.
@@ -13,14 +15,12 @@ enumeration algorithms need.
 ## In this repo
 
 - **Implementation:**
-  [`system/query_optimization/join_graph.py`](../../../system/query_optimization/join_graph.py)
-  (`JoinGraph` and the `ChainQueryFactory` / `CycleQueryFactory` / `StarQueryFactory` /
+  [`system/query_optimization/query_graph.py`](../../../system/query_optimization/query_graph.py)
+  (`QueryGraph` and the `ChainQueryFactory` / `CycleQueryFactory` / `StarQueryFactory` /
   `CliqueQueryFactory` topologies) and
   [`system/query_optimization/problems.py`](../../../system/query_optimization/problems.py) (the bit-set
   `Problem` and its subset enumeration).
 - **Notebook:** [`PlanEnumeration.ipynb`](../../../notebooks/PlanEnumeration.ipynb).
-- **Query graph:**
-  [`system/query_optimization/query_graph.py`](../../../system/query_optimization/query_graph.py).
 - **Tests:**
   [`system/tests/query_optimization/test_plan_enumeration.py`](../../../system/tests/query_optimization/test_plan_enumeration.py),
   [`system/tests/query_optimization/test_query_graph.py`](../../../system/tests/query_optimization/test_query_graph.py).
@@ -40,12 +40,40 @@ Set operations on subsets become plain bit operations: union is `|`, intersectio
 subset contain relation *i*?" is a single bit test — which is exactly what the enumeration and
 connectivity checks need.
 
-## The query graph
+## Two ways to build a graph
 
-The join graph above knows only relation numbers. A real query needs more: which table each relation reads, the
-conditions on a single relation, the conditions between two relations, and the columns of the result. The **query
-graph** in [`system/query_optimization/query_graph.py`](../../../system/query_optimization/query_graph.py) holds
-exactly that, and maps onto the bitset `JoinGraph` for the enumeration algorithms:
+To try the enumeration algorithms on a shape, a graph of **numbered relations** is enough: `QueryGraph(n)` has the
+relations `0` to `n - 1`, and `add_join(i, j)` joins two of them. The factories build the usual shapes this way:
+
+```python
+from system.query_optimization.query_graph import ChainQueryFactory, QueryGraph
+
+graph = QueryGraph(4)
+for i in range(3):
+    graph.add_join(i, i + 1)
+print(graph)
+print(graph.is_connected())
+# the same chain, built by the factory:
+print(ChainQueryFactory.construct_query_graph(4))
+```
+
+```text
+relations: 0, 1, 2, 3
+joins:
+  0 - 1
+  1 - 2
+  2 - 3
+True
+relations: 0, 1, 2, 3
+joins:
+  0 - 1
+  1 - 2
+  2 - 3
+```
+
+A real query needs more than numbers: which table each relation reads, the conditions on a single relation, the
+conditions between two relations, and the columns of the result. `QueryGraph.of_query(...)` builds the graph of
+such a query from these parts:
 
 - a `RelationNode` per relation of the query, with a name that is unique in the whole query, the alias as written,
   the table's schema from the catalog and its **filters** (the conditions that read only this relation);
@@ -61,7 +89,11 @@ its relation's schema, a predicate over three or more relations is refused. For 
 France and the dates of their orders" over three relations:
 
 ```python
-graph = QueryGraph(
+from system.query_optimization.query_graph import JoinEdge, OutputColumn, QueryGraph, RelationNode
+from system.query_processing.expressions import Constant, Eq, QualifiedColumn
+
+# nation, customer and orders are the TableSchemas of the three tables, e.g. from the catalog:
+graph = QueryGraph.of_query(
     nodes=(
         RelationNode("n", "n", nation, (Eq(QualifiedColumn("n", "name"), Constant("FRANCE")),)),
         RelationNode("c", "c", customer),
@@ -97,13 +129,18 @@ outputs:
 ```
 
 Node *i* is relation *i* of the bitset graph: `graph.relation_id("o")` is `2`, `graph.name_of(1)` is `"c"`, and
-`graph.join_graph()` connects two relations if an edge or a join predicate links them. `graph.is_connected()` is
-false if a plan of the query needs a cross product.
+two relations are joined if an edge or a join predicate links them, so the enumeration algorithms read this graph
+just like a graph of numbered relations. `graph.is_connected()` is false if a plan of the query needs a cross
+product. The names belong to the graph of a query: a graph of numbered relations refuses `relation_id`, `name_of`
+and the other lookups by name, and the graph of a query refuses `add_join`, as its joins come from its edges and
+join predicates.
 
 Names come from `RelationNames`: the first relation with an alias keeps it, a later one with the same alias gets a
 number. That matters once subqueries are unnested and the same table appears several times in one graph:
 
 ```python
+from system.query_optimization.query_graph import RelationNames
+
 names = RelationNames()
 [names.fresh(alias) for alias in ["lineitem", "orders", "lineitem", "lineitem"]]
 # ['lineitem', 'orders', 'lineitem_1', 'lineitem_2']

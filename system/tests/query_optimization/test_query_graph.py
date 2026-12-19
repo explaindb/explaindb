@@ -20,7 +20,7 @@
 # Test modules use self-documenting method/class names, so pylint's naming and
 # docstring checks are relaxed here.
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
-"""Tests for the query graph: names of relations, nodes, edges, join predicates and the mapping to the join graph."""
+"""Tests for the query graph: names of relations, nodes, edges, join predicates and the joins for the plan enumerators."""
 
 import unittest
 from collections.abc import Callable
@@ -29,9 +29,13 @@ from typing import Any
 
 from system.catalog.schema import Column, PrimaryKey, TableSchema
 from system.catalog.types import DATE, INT, VARCHAR, decimal
-from system.query_optimization.join_graph import JoinGraph
+from system.query_optimization.cardinality_table import CardinalityTable
+from system.query_optimization.cost_function import C_Out
+from system.query_optimization.plan_enumeration import DP_CCP, DP_Size, DP_Sub
 from system.query_optimization.problems import Problem
 from system.query_optimization.query_graph import (
+    ChainQueryFactory,
+    CliqueQueryFactory,
     JoinEdge,
     JoinPredicate,
     OutputColumn,
@@ -40,6 +44,7 @@ from system.query_optimization.query_graph import (
     RelationNode,
     relations_of,
 )
+from system.query_optimization.utils import randomize_cardinalities
 from system.query_processing.expressions import Column as PlainColumn
 from system.query_processing.expressions import (
     And,
@@ -92,7 +97,7 @@ def col(relation: str, column: str) -> QualifiedColumn:
     return QualifiedColumn(relation, column)
 
 
-def self_join_graph() -> QueryGraph:
+def self_join_query_graph() -> QueryGraph:
     """The graph of a query with a self-join of nation, built by hand::
 
         SELECT c.name AS customer, n2.name AS other_nation
@@ -102,7 +107,7 @@ def self_join_graph() -> QueryGraph:
 
     :return: The query graph.
     """
-    return QueryGraph(
+    return QueryGraph.of_query(
         nodes=(
             RelationNode("n1", "n1", NATION, (Eq(col("n1", "name"), "FRANCE"),)),
             RelationNode("n2", "n2", NATION),
@@ -123,10 +128,10 @@ def self_join_graph() -> QueryGraph:
     )
 
 
-def neighbours(graph: JoinGraph, relation_id: int) -> set[int]:
-    """The relation ids that the join graph joins with a relation.
+def neighbours(graph: QueryGraph, relation_id: int) -> set[int]:
+    """The relation ids that the query graph joins with a relation.
 
-    :param graph: The join graph.
+    :param graph: The query graph.
     :param relation_id: The relation id.
     :return: The ids of its neighbours.
     """
@@ -162,7 +167,7 @@ class TestRelationNames(unittest.TestCase):
 
 
 class TestQueryGraph(unittest.TestCase):
-    """Building query graphs by hand and mapping them onto the bitset join graph."""
+    """Building query graphs by hand and mapping them onto the joins for the plan enumerators."""
 
     def test_relations_of(self) -> None:
         """relations_of collects the relations of all qualified columns of a predicate."""
@@ -178,7 +183,7 @@ class TestQueryGraph(unittest.TestCase):
     def test_self_join_as_text(self) -> None:
         """The text form lists the nodes with their filters, the edges, the join predicates and the outputs."""
         self.assertEqual(
-            str(self_join_graph()),
+            str(self_join_query_graph()),
             "nodes:\n"
             "  0 n1: shop.nation AS n1\n"
             "    filter: n1.name = 'FRANCE'\n"
@@ -196,9 +201,9 @@ class TestQueryGraph(unittest.TestCase):
             "  n2.name AS other_nation",
         )
 
-    def test_self_join_maps_to_join_graph(self) -> None:
+    def test_self_join_maps_to_relation_ids(self) -> None:
         """Node i is relation id i; edges and join predicates both become joins of the bitset graph."""
-        graph: QueryGraph = self_join_graph()
+        graph: QueryGraph = self_join_query_graph()
 
         # names and relation ids map onto each other in node order:
         for relation_id, name in enumerate(("n1", "n2", "c", "o")):
@@ -207,17 +212,16 @@ class TestQueryGraph(unittest.TestCase):
             self.assertEqual(graph.node(name).name, name)
 
         # n1 is joined with c by an edge and with n2 by a join predicate; c is joined with o:
-        join_graph: JoinGraph = graph.join_graph()
-        self.assertEqual(len(join_graph), 4)
-        self.assertEqual(neighbours(join_graph, 0), {1, 2})
-        self.assertEqual(neighbours(join_graph, 1), {0})
-        self.assertEqual(neighbours(join_graph, 2), {0, 3})
-        self.assertEqual(neighbours(join_graph, 3), {2})
+        self.assertEqual(len(graph), 4)
+        self.assertEqual(neighbours(graph, 0), {1, 2})
+        self.assertEqual(neighbours(graph, 1), {0})
+        self.assertEqual(neighbours(graph, 2), {0, 3})
+        self.assertEqual(neighbours(graph, 3), {2})
         self.assertTrue(graph.is_connected())
 
     def test_edges_and_predicates_between(self) -> None:
         """edges_between and predicates_between give the joins that cross between two sets of relations."""
-        graph: QueryGraph = self_join_graph()
+        graph: QueryGraph = self_join_query_graph()
 
         # between {n1, n2} and {c, o} only the edge n1 - c crosses:
         self.assertEqual(
@@ -237,7 +241,7 @@ class TestQueryGraph(unittest.TestCase):
     def test_composite_edge_with_join_predicate(self) -> None:
         """An edge holds all equalities of one pair; a join predicate on the same pair adds no second join."""
         # orders of the same customer on the same day, the earlier one first:
-        graph: QueryGraph = QueryGraph(
+        graph: QueryGraph = QueryGraph.of_query(
             nodes=(RelationNode("o1", "o1", ORDERS), RelationNode("o2", "o2", ORDERS)),
             edges=(
                 JoinEdge(
@@ -263,14 +267,13 @@ class TestQueryGraph(unittest.TestCase):
         )
 
         # the pair o1 - o2 is one join of the bitset graph:
-        join_graph: JoinGraph = graph.join_graph()
-        self.assertEqual(neighbours(join_graph, 0), {1})
-        self.assertEqual(neighbours(join_graph, 1), {0})
+        self.assertEqual(neighbours(graph, 0), {1})
+        self.assertEqual(neighbours(graph, 1), {0})
         self.assertTrue(graph.is_connected())
 
     def test_join_predicate_connects(self) -> None:
         """A join predicate alone connects its two relations."""
-        graph: QueryGraph = QueryGraph(
+        graph: QueryGraph = QueryGraph.of_query(
             nodes=(RelationNode("n1", "n1", NATION), RelationNode("n2", "n2", NATION)),
             edges=(),
             join_predicates=(
@@ -278,12 +281,12 @@ class TestQueryGraph(unittest.TestCase):
             ),
             outputs=(OutputColumn("name", col("n1", "name")),),
         )
-        self.assertEqual(neighbours(graph.join_graph(), 0), {1})
+        self.assertEqual(neighbours(graph, 0), {1})
         self.assertTrue(graph.is_connected())
 
     def test_disconnected_graph(self) -> None:
         """A graph without a join between two relations is allowed and reported as disconnected."""
-        graph: QueryGraph = QueryGraph(
+        graph: QueryGraph = QueryGraph.of_query(
             nodes=(RelationNode("n", "n", NATION), RelationNode("c", "c", CUSTOMER)),
             edges=(),
             join_predicates=(),
@@ -294,23 +297,58 @@ class TestQueryGraph(unittest.TestCase):
         )
 
         # no join in the bitset graph, so a plan needs a cross product:
-        join_graph: JoinGraph = graph.join_graph()
-        self.assertEqual(join_graph.adjacency_matrix[0], Problem(0, 2))
-        self.assertEqual(join_graph.adjacency_matrix[1], Problem(0, 2))
+        self.assertEqual(graph.adjacency_matrix[0], Problem(0, 2))
+        self.assertEqual(graph.adjacency_matrix[1], Problem(0, 2))
         self.assertFalse(graph.is_connected())
         self.assertIn("edges:\n  (none)\njoin predicates:\n  (none)\n", str(graph))
 
+    def test_parts_are_read_only(self) -> None:
+        """The parts of a graph cannot be replaced or changed, so its joins always match its edges and join predicates.
+
+        Would fail if a new edge could be set after building while the joins of the plan enumerators kept the old
+        ones, or if a join could be added by changing an entry of ``adjacency_matrix``.
+        """
+        graph: QueryGraph = QueryGraph.of_query(
+            nodes=(RelationNode("n", "n", NATION), RelationNode("c", "c", CUSTOMER)),
+            edges=(),
+            join_predicates=(),
+            outputs=(OutputColumn("nation", col("n", "name")),),
+        )
+
+        # every part refuses a new value, on the graph of a query and on numbered relations:
+        for built in (graph, QueryGraph(2)):
+            for part in (
+                "number_of_relations",
+                "adjacency_matrix",
+                "nodes",
+                "edges",
+                "join_predicates",
+                "outputs",
+            ):
+                with self.subTest(graph=len(built.nodes), part=part):
+                    with self.assertRaises(AttributeError):
+                        setattr(built, part, getattr(built, part))
+
+        # changing the bits of an entry of adjacency_matrix changes only a copy, not the joins of the graph:
+        joins: tuple[Problem, ...] = graph.adjacency_matrix
+        joins[0][1] = True
+        joins[1][0] = True
+        self.assertEqual(graph.adjacency_matrix, (Problem(0, 2), Problem(0, 2)))
+
+        # the joins still match the edges, none:
+        self.assertEqual(graph.edges, ())
+        self.assertFalse(graph.is_connected())
+
     def test_single_node(self) -> None:
-        """A graph of one relation without joins is connected; its join graph has one relation.
+        """A graph of one relation without joins is connected and has one relation.
 
         Would fail if a graph without joins counted as disconnected even when no cross product is needed.
         """
         graph: QueryGraph = build_graph((RelationNode("n", "n", NATION),))
 
         # one relation, which needs no join and no cross product:
-        join_graph: JoinGraph = graph.join_graph()
-        self.assertEqual(len(join_graph), 1)
-        self.assertEqual(neighbours(join_graph, 0), set())
+        self.assertEqual(len(graph), 1)
+        self.assertEqual(neighbours(graph, 0), set())
         self.assertTrue(graph.is_connected())
         self.assertEqual(graph.name_of(0), "n")
 
@@ -361,7 +399,7 @@ def build_graph(
     """
     if outputs is None:
         outputs = (OutputColumn("id", col(nodes[0].name, "id")),)
-    return QueryGraph(nodes, edges, join_predicates, outputs)
+    return QueryGraph.of_query(nodes, edges, join_predicates, outputs)
 
 
 #: the nodes n1, n2 (both nation) and c (customer), in this order:
@@ -549,22 +587,22 @@ class TestRefusals(unittest.TestCase):
             (
                 "nodes",
                 "expected RelationNode, not 'n1'",
-                lambda: QueryGraph((text,), (), (), (output,)),
+                lambda: QueryGraph.of_query((text,), (), (), (output,)),
             ),
             (
                 "edges",
                 "expected JoinEdge, not 'n1'",
-                lambda: QueryGraph((node,), (text,), (), (output,)),
+                lambda: QueryGraph.of_query((node,), (text,), (), (output,)),
             ),
             (
                 "join_predicates",
                 "expected JoinPredicate, not 'n1'",
-                lambda: QueryGraph((node,), (), (text,), (output,)),
+                lambda: QueryGraph.of_query((node,), (), (text,), (output,)),
             ),
             (
                 "outputs",
                 "expected OutputColumn, not 'n1'",
-                lambda: QueryGraph((node,), (), (), (text,)),
+                lambda: QueryGraph.of_query((node,), (), (), (text,)),
             ),
         ]
         for case, message, build in cases:
@@ -733,7 +771,7 @@ class TestRefusals(unittest.TestCase):
         self.assert_refused(
             TypeError,
             "the nodes are a collection, not the string 'n1'",
-            lambda: QueryGraph(text, (), (), ()),
+            lambda: QueryGraph.of_query(text, (), (), ()),
         )
 
     def test_join_edge_pair_of_three_columns(self) -> None:
@@ -772,7 +810,9 @@ class TestRefusals(unittest.TestCase):
         self.assert_refused(
             ValueError,
             "at least one node",
-            lambda: QueryGraph((), (), (), (OutputColumn("id", col("n1", "id")),)),
+            lambda: QueryGraph.of_query(
+                (), (), (), (OutputColumn("id", col("n1", "id")),)
+            ),
         )
         self.assert_refused(
             ValueError,
@@ -955,7 +995,7 @@ class TestRefusals(unittest.TestCase):
 
         Would fail if a string side were read as a set of its characters, or a bad cut silently gave no joins.
         """
-        graph: QueryGraph = self_join_graph()
+        graph: QueryGraph = self_join_query_graph()
         name: Any = "n1"
         cases: list[tuple[str, type[Exception], str, Any, Any]] = [
             (
@@ -1000,7 +1040,7 @@ class TestRefusals(unittest.TestCase):
 
 
 class TestJoinsOfQueryGraph(unittest.TestCase):
-    """Edge cases of the mapping onto the join graph and of the joins that cross a cut."""
+    """Edge cases of the joins for the plan enumerators and of the joins that cross a cut."""
 
     def test_several_join_predicates_on_one_pair(self) -> None:
         """Two join predicates on the same pair are allowed and give one join of the bitset graph."""
@@ -1011,9 +1051,8 @@ class TestJoinsOfQueryGraph(unittest.TestCase):
                 JoinPredicate("n1", "n2", Lt(col("n1", "name"), col("n2", "name"))),
             ),
         )
-        join_graph: JoinGraph = graph.join_graph()
-        self.assertEqual(neighbours(join_graph, 0), {1})
-        self.assertEqual(neighbours(join_graph, 1), {0})
+        self.assertEqual(neighbours(graph, 0), {1})
+        self.assertEqual(neighbours(graph, 1), {0})
         self.assertEqual(
             graph.predicates_between({"n1"}, {"n2"}), graph.join_predicates
         )
@@ -1044,11 +1083,8 @@ class TestJoinsOfQueryGraph(unittest.TestCase):
         self.assertEqual(graph.edges_between({"a", "c"}, set()), ())
 
         # every relation is joined with both others:
-        join_graph: JoinGraph = graph.join_graph()
         for relation_id in range(3):
-            self.assertEqual(
-                neighbours(join_graph, relation_id), {0, 1, 2} - {relation_id}
-            )
+            self.assertEqual(neighbours(graph, relation_id), {0, 1, 2} - {relation_id})
         self.assertTrue(graph.is_connected())
 
     def test_cut_sides_as_iterators(self) -> None:
@@ -1064,7 +1100,7 @@ class TestJoinsOfQueryGraph(unittest.TestCase):
 
         Would fail if a relation not in one side were taken to be in the other one.
         """
-        graph: QueryGraph = self_join_graph()
+        graph: QueryGraph = self_join_query_graph()
 
         # the cut {n1} | {c} leaves out n2 and o: only the edge n1 - c crosses, in either order of the sides:
         self.assertEqual(graph.edges_between({"n1"}, {"c"}), (graph.edges[0],))
@@ -1073,6 +1109,231 @@ class TestJoinsOfQueryGraph(unittest.TestCase):
         # the join predicate n1 - n2 and the edge c - o have an end outside the cut:
         self.assertEqual(graph.predicates_between({"n1"}, {"c"}), ())
         self.assertEqual(graph.edges_between({"n1", "n2"}, {"o"}), ())
+
+
+class TestNumberedGraph(unittest.TestCase):
+    """A graph of numbered relations, built join by join as the plan enumerators read it, and what it shares with
+    the graph of a query: joins added one by one only on numbered relations, equality by identity.
+    """
+
+    def test_joins_added_after_construction(self) -> None:
+        """Joins, also a relation joined with itself, can be added at any time and change the connectivity."""
+        # three relations, R0 - R1 and a self-loop on R2:
+        graph: QueryGraph = QueryGraph(3)
+        graph.add_join(0, 1)
+        graph.add_join(2, 2)
+        self.assertEqual(len(graph), 3)
+        self.assertEqual(list(graph), [0, 1, 2])
+        self.assertEqual(neighbours(graph, 0), {1})
+        self.assertEqual(neighbours(graph, 1), {0})
+        self.assertEqual(neighbours(graph, 2), {2})
+
+        # {R0, R1} is connected, all three are not, as R2 is only joined with itself:
+        self.assertTrue(graph.is_connected(Problem(0b011, 3)))
+        self.assertFalse(graph.is_connected(Problem(0b111, 3)))
+
+        # a join added later connects R2:
+        graph.add_join(1, 2)
+        self.assertTrue(graph.is_connected(Problem(0b111, 3)))
+        self.assertEqual(neighbours(graph, 2), {1, 2})
+
+    def test_join_with_unknown_relation(self) -> None:
+        """A join with a relation id outside the graph is refused."""
+        graph: QueryGraph = QueryGraph(2)
+        with self.assertRaisesRegex(
+            ValueError, "A relation is not part of the join graph!"
+        ):
+            graph.add_join(0, 2)
+
+    def test_is_connected_without_problem(self) -> None:
+        """Without a problem, is_connected checks all relations of the graph."""
+        # one relation needs no join:
+        self.assertTrue(QueryGraph(1).is_connected())
+
+        # two relations are connected once they are joined:
+        graph: QueryGraph = QueryGraph(2)
+        self.assertFalse(graph.is_connected())
+        graph.add_join(0, 1)
+        self.assertTrue(graph.is_connected())
+
+        # a graph of no relation has no relation to start from:
+        with self.assertRaisesRegex(ValueError, "The problem must be a singleton."):
+            QueryGraph(0).is_connected()
+
+    def test_as_text(self) -> None:
+        """The text form lists the relation ids and every join once, a relation joined with itself included."""
+        # a chain and a clique, whose relations are also joined with themselves:
+        self.assertEqual(
+            str(ChainQueryFactory.construct_query_graph(3)),
+            "relations: 0, 1, 2\njoins:\n  0 - 1\n  1 - 2",
+        )
+        self.assertEqual(
+            str(CliqueQueryFactory.construct_query_graph(2)),
+            "relations: 0, 1\njoins:\n  0 - 0\n  0 - 1\n  1 - 1",
+        )
+
+        # no join, and no relation at all:
+        self.assertEqual(str(QueryGraph(3)), "relations: 0, 1, 2\njoins:\n  (none)")
+        self.assertEqual(str(QueryGraph(0)), "relations: (none)\njoins:\n  (none)")
+
+    def test_names_refused(self) -> None:
+        """The relations of a graph of numbered relations have no names, so every lookup by name is refused."""
+        graph: QueryGraph = ChainQueryFactory.construct_query_graph(2)
+
+        # a name is unknown, and an id has no name:
+        for lookup in (graph.node, graph.relation_id):
+            with self.subTest(method=lookup.__name__):
+                with self.assertRaisesRegex(
+                    ValueError, "the query graph has no relation 'a'"
+                ):
+                    lookup("a")
+        with self.assertRaisesRegex(
+            ValueError, "the relations of this graph have no names"
+        ):
+            graph.name_of(0)
+
+        # a cut with a name is refused; a cut of two empty sides is crossed by no join:
+        for between in (graph.edges_between, graph.predicates_between):
+            with self.subTest(method=between.__name__):
+                with self.assertRaisesRegex(
+                    ValueError, "the query graph has no relation 'a'"
+                ):
+                    between({"a"}, {"b"})
+                self.assertEqual(between(set(), set()), ())
+
+    def test_add_join_refused_on_graph_of_query(self) -> None:
+        """The joins of the graph of a query come only from its edges and join predicates."""
+        graph: QueryGraph = build_graph(
+            (RelationNode("n", "n", NATION), RelationNode("c", "c", CUSTOMER))
+        )
+        with self.assertRaisesRegex(
+            TypeError,
+            "the joins of the graph of a query come from its edges and join predicates",
+        ):
+            graph.add_join(0, 1)
+
+        # the refused join left the joins unchanged:
+        self.assertEqual(graph.adjacency_matrix, (Problem(0, 2), Problem(0, 2)))
+        self.assertFalse(graph.is_connected())
+
+    def test_equality_is_identity(self) -> None:
+        """Two graphs built from the same parts are two different graphs."""
+        # two graphs of the same query:
+        first: QueryGraph = build_graph((RelationNode("n", "n", NATION),))
+        second: QueryGraph = build_graph((RelationNode("n", "n", NATION),))
+        self.assertNotEqual(first, second)
+
+        # the hash follows the identity too, so a set keeps both graphs:
+        self.assertEqual(len({first, second}), 2)
+        self.assertEqual(len({first, first}), 1)
+
+        # two graphs of numbered relations:
+        self.assertNotEqual(QueryGraph(2), QueryGraph(2))
+
+
+def chain_with_double_join() -> QueryGraph:
+    """The graph of a chain n - c - o1 - o2 whose last pair is joined by an edge and a join predicate::
+
+        SELECT o2.id AS later
+        FROM shop.nation n, shop.customer c, shop.orders o1, shop.orders o2
+        WHERE n.id = c.nation_id AND c.id = o1.customer_id AND o1.customer_id = o2.customer_id AND o1.id < o2.id
+
+    :return: The query graph.
+    """
+    return build_graph(
+        (
+            RelationNode("n", "n", NATION),
+            RelationNode("c", "c", CUSTOMER),
+            RelationNode("o1", "o1", ORDERS),
+            RelationNode("o2", "o2", ORDERS),
+        ),
+        edges=(
+            JoinEdge("n", "c", ((col("n", "id"), col("c", "nation_id")),)),
+            JoinEdge("c", "o1", ((col("c", "id"), col("o1", "customer_id")),)),
+            JoinEdge(
+                "o1", "o2", ((col("o1", "customer_id"), col("o2", "customer_id")),)
+            ),
+        ),
+        join_predicates=(
+            JoinPredicate("o1", "o2", Lt(col("o1", "id"), col("o2", "id"))),
+        ),
+    )
+
+
+def cycle_of_four() -> QueryGraph:
+    """The graph of four customers a, b, c, d of the same nation, joined in a cycle a - b - c - d - a.
+
+    :return: The query graph.
+    """
+    names: tuple[str, ...] = ("a", "b", "c", "d")
+    return build_graph(
+        tuple(RelationNode(name, name, CUSTOMER) for name in names),
+        edges=tuple(
+            JoinEdge(left, right, ((col(left, "nation_id"), col(right, "nation_id")),))
+            for left, right in (("a", "b"), ("b", "c"), ("c", "d"), ("a", "d"))
+        ),
+    )
+
+
+def numbered_graph(
+    number_of_relations: int, joins: list[tuple[int, int]]
+) -> QueryGraph:
+    """Builds a graph of numbered relations by hand.
+
+    :param number_of_relations: The number of relations.
+    :param joins: The joined pairs of relation ids.
+    :return: The graph.
+    """
+    graph: QueryGraph = QueryGraph(number_of_relations)
+    for left, right in joins:
+        graph.add_join(left, right)
+    return graph
+
+
+class TestPlansOfQueryGraph(unittest.TestCase):
+    """The plan enumerators read the graph of a query like a graph of numbered relations with the same joins."""
+
+    def assert_same_plans(self, graph: QueryGraph, expected: QueryGraph) -> None:
+        """Checks that DPsize, DPsub and DPccp give the same plan, cost and number of pairs on both graphs.
+
+        :param graph: The graph of a query.
+        :param expected: The graph of numbered relations with the expected joins.
+        """
+        # the same joins, relation by relation:
+        self.assertEqual(graph.adjacency_matrix, expected.adjacency_matrix)
+
+        # the same results of every enumerator, with random cardinalities (seed 42):
+        for enumerator in (DP_Size(), DP_Sub(), DP_CCP()):
+            with self.subTest(enumerator=enumerator.__class__.__name__):
+                cardinality_table: CardinalityTable = CardinalityTable()
+                randomize_cardinalities(cardinality_table, len(expected), 42)
+                self.assertEqual(
+                    enumerator.enumerate(graph, cardinality_table, C_Out()),
+                    enumerator.enumerate(expected, cardinality_table, C_Out()),
+                )
+
+    def test_pair_joined_by_edge_and_join_predicate(self) -> None:
+        """A pair joined by an edge and a join predicate is one join of a chain of four relations."""
+        self.assert_same_plans(
+            chain_with_double_join(), numbered_graph(4, [(0, 1), (1, 2), (2, 3)])
+        )
+
+    def test_cycle(self) -> None:
+        """A cycle of four relations gives the four joins of the cycle."""
+        self.assert_same_plans(
+            cycle_of_four(), numbered_graph(4, [(0, 1), (1, 2), (2, 3), (0, 3)])
+        )
+
+    def test_disconnected(self) -> None:
+        """A graph of a query without joins is disconnected, like a graph of numbered relations without joins."""
+        # n and c without a join:
+        graph: QueryGraph = build_graph(
+            (RelationNode("n", "n", NATION), RelationNode("c", "c", CUSTOMER))
+        )
+        expected: QueryGraph = numbered_graph(2, [])
+        self.assertFalse(graph.is_connected())
+        self.assertFalse(expected.is_connected(Problem(0b11, 2)))
+        self.assertEqual(graph.adjacency_matrix, expected.adjacency_matrix)
 
 
 if __name__ == "__main__":

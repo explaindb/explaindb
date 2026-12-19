@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 from system.query_optimization.problems import Problem
-from system.query_optimization.join_graph import JoinGraph
+from system.query_optimization.query_graph import QueryGraph
 from system.query_optimization.cardinality_table import CardinalityTable
 from system.query_optimization.cost_function import C_Out
 from system.interfaces.cost_functions import CostFunction
@@ -52,14 +52,14 @@ def randomize_cardinalities(
         next_problem = next_problem.get_next(complete_problem)
 
 
-def randomize_cardinalities_and_enumerate_join_graph(
-    join_graph: JoinGraph,
+def randomize_cardinalities_and_enumerate_query_graph(
+    query_graph: QueryGraph,
     plan_enumerator: PlanEnumerator,
     print_info: bool = False,
 ) -> tuple[int, tuple | int, int]:
     """
-    Fills a cardinality table with random cardinalities (seed 42) and enumerates the given join graph with C_out.
-    :param join_graph: The join_graph to use.
+    Fills a cardinality table with random cardinalities (seed 42) and enumerates the given query graph with C_out.
+    :param query_graph: The query_graph to use.
     :param plan_enumerator: The Plan enumerator to be used.
     :param print_info: A flag to indicate whether to print additional information during enumeration.
     :return: A tuple, consisting of the costs of the best plan, the best plan and the number of pairs that were enumerated.
@@ -67,14 +67,14 @@ def randomize_cardinalities_and_enumerate_join_graph(
 
     # Define cardinalities of problems
     cardinality_table: CardinalityTable = CardinalityTable()
-    randomize_cardinalities(cardinality_table, len(join_graph), 42)
+    randomize_cardinalities(cardinality_table, len(query_graph), 42)
 
     # Define C_out CostFunction
     cost_function: CostFunction = C_Out()
 
     # Enumerate all plans to find the cheapest costs and best plan
     join_costs, join_plan, enumerated_pairs = plan_enumerator.enumerate(
-        join_graph, cardinality_table, cost_function, print_info
+        query_graph, cardinality_table, cost_function, print_info
     )
 
     results: tuple[int, tuple | int, int] = (

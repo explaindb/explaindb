@@ -85,3 +85,18 @@ longer (`n1.n_name`).
   relations will need a node kind without a catalog schema.
 - The allocator above replaces the one-shot `unique_names(aliases)` of the decision: the first relation with an alias
   keeps it even if the alias occurs again later.
+
+### One query graph instead of two classes (2026-12-19)
+
+MR: https://gitlab.cs.uni-saarland.de/bigdata/dbsys/explaindb/-/merge_requests/398
+
+- On 2026-12-19 the user lifted the separation of "Alternatives rejected" ("Extending the bitset `JoinGraph` with
+  names and predicates …"): a join graph and a query graph are one concept, and two classes for it duplicate code
+  and words.
+- The two classes are now one, `QueryGraph` in `query_graph.py`; `join_graph.py`, `JoinGraph` and `join_graph()`
+  are gone. `QueryGraph(n)` with `add_join` builds a graph of numbered relations (factories, notebooks, tests of the
+  enumerators); `QueryGraph.of_query(nodes, edges, join_predicates, outputs)` builds the graph of a query with the
+  checks above and one join per connected pair. The enumerators read both alike.
+- A `QueryGraph` is a plain class and compares by identity, also the graph of a query (no frozen dataclass any
+  more); no code and no test relied on comparing two graphs by value. Its parts are read-only properties, so the
+  joins always match the edges and join predicates; a rewrite builds a new graph.
