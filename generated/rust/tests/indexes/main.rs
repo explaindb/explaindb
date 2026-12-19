@@ -19,6 +19,8 @@
 //
 //
 
-//! The tests of the package `indexes`, one module per Python test file in `system/tests/indexes/`.
+//! The tests of the package `indexes`, one module per Python test file in `system/tests/indexes/`, and the Rust-only
+//! tests of the B+-tree in `btree`.
 
+mod btree;
 mod test_indexing;

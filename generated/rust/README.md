@@ -54,6 +54,7 @@ The port is built in steps (see
 | 1b | MVCC store (`TransactionalKeyValueStore`) with optional journal, both validation methods, both isolation levels, log, recovery and group commit, reads of one table and of one object, object ids of table rows | done |
 | 2 | indexed MVCC store, serializability test | in progress: the indexed store (`IndexedTransactionalKeyValueStore`) with the tests that Python runs on it, except those that the table of tests below lists as not ported; the serializability test follows |
 | 3 | benchmarks: Python against Rust | done: workloads, results and HTML report |
+| 4 | B+-tree index (`BPlusTree`) with its invariant check | in progress: the tree with the tests of `test_indexing.py`; the tests of `test_btree_invariants.py` and `test_btree_counting_leaves.py` follow |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -163,14 +164,16 @@ committed results.
 | [`system/stores/keys.py`](../../system/stores/keys.py) (object ids of table rows) | [`src/stores/keys.rs`](src/stores/keys.rs) |
 | [`system/stores/IndexedMVCC.py`](../../system/stores/IndexedMVCC.py) (indexed MVCC store) and the interface `IndexedACIDStore` of [`system/interfaces/stores.py`](../../system/interfaces/stores.py) | [`src/stores/indexed_mvcc.rs`](src/stores/indexed_mvcc.rs) (`IndexedTransactionalKeyValueStore`, trait `IndexedStore`) |
 | [`system/indexes/indexes.py`](../../system/indexes/indexes.py) (`PythonDictionaryIndex`) and `IndexProperties` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/indexes.rs`](src/indexes/indexes.rs) (`DictionaryIndex`, `IndexProperties`) |
-| exceptions raised by the stores and by `system/stores/keys.py` (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
+| [`system/indexes/btree.py`](../../system/indexes/btree.py) (B+-tree) and `PutInfo` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/btree.rs`](src/indexes/btree.rs) (`BPlusTree`, `Node`, `Inner`, `Leaf`, `CountingLeaf`, `PutInfo`, `SplitHappens`) |
+| exceptions raised by the stores, by the indexes and by `system/stores/keys.py` (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
 | [`system/tests/stores/test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/stores/test_store_anomalies.rs`](tests/stores/test_store_anomalies.rs) |
 | [`system/tests/stores/test_table_reads.py`](../../system/tests/stores/test_table_reads.py) | [`tests/stores/test_table_reads.rs`](tests/stores/test_table_reads.rs) |
 | [`system/tests/stores/test_keys.py`](../../system/tests/stores/test_keys.py) | [`tests/stores/test_keys.rs`](tests/stores/test_keys.rs) |
-| [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (the tests of the dictionary index and of the indexed transactional store) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
+| [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (the tests of the dictionary index, of the indexed transactional store and of the B+-tree) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
+| (no Python test file; tests of [`system/indexes/btree.py`](../../system/indexes/btree.py)) | [`tests/indexes/btree.rs`](tests/indexes/btree.rs): the order of insert and split, the errors of the B+-tree |
 | (no Python test file; tests of [`system/stores/MVCC.py`](../../system/stores/MVCC.py), with `StoreWithoutValidation` of [`system/playground/mvcc_playground.py`](../../system/playground/mvcc_playground.py)) | [`tests/stores/mvcc.rs`](tests/stores/mvcc.rs): error paths, the read set without duplicates, reads of one table past broken objects of other tables, overriding of the MVCC store (also of the transactional operations under autocommit), what tells the two validation methods apart, the behaviour of method 1, the settings of the isolation level and of autocommit |
 | [`system/tests/abstract_unit_test.py`](../../system/tests/abstract_unit_test.py), `Named` (stands in for the `Stuff` with a string attribute in [`test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py)) and the value type `Account` of [`test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/common/mod.rs`](tests/common/mod.rs) |
 
@@ -222,6 +225,18 @@ includes the test files of that folder and, where they need them, the shared tes
 | `isinstance(where_clause, WHERE_Clause)` in `_index_for` | `Clause::as_where_clause` returns `Some` for a `WhereClause` | a clause is a trait object (`dyn Clause`), which cannot be asked for its type without `Any` |
 | the indexed store overrides `_read_objects_iterable` | it overrides `TransactionalStore::read_snapshot` | Rust's `read_snapshot` does what `_read_snapshot` and `_read_objects_iterable` do together |
 | `KeyError` and `NotImplementedError` of `create_index` and `drop_index` | `Err(StoreError::IndexNameExists)`, `IndexOnAttributeExists`, `IndexNameNotFound`, `OperatorNotSupported` | errors are values in Rust |
+| the classes `AbstractNode`, `Inner`, `Leaf` and `CountingLeaf`, nested in `BPlusTree` | the enum [`Node`](src/indexes/btree.rs) with the structs `Inner`, `Leaf` and `CountingLeaf`, in the module `explaindb::indexes::btree` | Rust has no nested classes; an enum lists all kinds of nodes in one place |
+| a node is an object that its parent and the links of its neighbouring leaves refer to | a `Node` holds an `Rc<RefCell<..>>` of the node: the parent owns its children (`Rc`), and the links `previous` and `next` of a leaf are `Weak` and own nothing | Rust allows several owners only through `Rc`, and changes of a shared node only through `RefCell`; with `Weak` links the tree has no cycle of owners, so it is freed when it is dropped |
+| `is` and `id(node)` | `Node::ptr_eq`, `Rc::ptr_eq` and the address of the node | identity is the address of the node in Rust |
+| the protocol `_OrderedKey` of the keys (`<`, `>`, `>=`) | the bound `K: Ord + Clone` | `Ord` orders the keys for sorting and binary search; `Clone`, as the pivot of a leaf split stays in the right leaf and also moves up into the parent |
+| `bisect.bisect_left` / `bisect.bisect` | `partition_point` with the condition `stored < key` / `stored <= key` on each stored key | the binary search of the standard library: the first position where the condition fails |
+| `PutInfo` of `Index.py` and its subclasses `NoSplit` and `SplitHappens` | the enum `PutInfo` with `NoSplit` and `SplitHappens(SplitHappens)` | an enum lists all kinds of results in one place |
+| `get` and `get_all_in_range` of the B+-tree return iterators over the stored values | `get` returns `Result<V, StoreError>` with a copy of the value, `get_all_in_range` a `Vec<V>` of copies | a reference cannot leave the `RefCell` of a leaf, so the values are `Clone` |
+| `raise NotImplementedError` in `CountingLeaf` | a panic whose message names the operation, e.g. `a counting leaf does not support split` | a counting leaf supports only `put`, `size`, `dot` and `show`; another operation on it is a programming error |
+| `ValueError` of `convert_to_counting_leaf_tree` | `Err(StoreError::RootNotInner)` | errors are values in Rust |
+| `show` of `BPlusTree` draws the tree with graphviz in the notebook; `__str__` | `show` prints the DOT text; `Display` | the crate has no graphviz |
+| the class variable `_ids = count(0)` of `AbstractNode` | the static counter `NODE_IDS` (an `AtomicUsize`) | Rust has no class variables |
+| `BPlusTree()` with the default capacities 3 and 4 | `BPlusTree::default()` | Rust has no default arguments |
 
 ## Deviations from Python
 
@@ -288,6 +303,25 @@ includes the test files of that folder and, where they need them, the shared tes
   a body that does nothing.
 - `with_log` of the indexed store panics if the store has an index already, as the replayed versions would bypass
   it; Python's constructor replays the log before any index exists, so the case cannot occur there.
+- The keys of the B+-tree implement `Ord`: floating-point numbers, which Python accepts as keys, have only `PartialOrd`
+  and cannot be keys.
+- `get` of the B+-tree returns a copy of the value and reports a missing key at once with `IndexKeyNotFound`, whose
+  message names the key; Python's iterator raises a `KeyError` without a message when it is advanced.
+  `get_all_in_range` returns a `Vec` of copies at once; Python returns a generator.
+- `split` of a node moves its keys and values (or children) into the two new nodes and leaves it empty; Python copies
+  them and leaves the node as it was. The tree discards the node either way.
+- The B+-tree and its nodes have no `delete` and `flush`, and the nodes no `bulkload`: a call does not compile. Python's
+  `delete` and `flush` raise `NotImplementedError` in every case, as the interface `Index` requires them.
+- The operations that a counting leaf does not support (`split`, `get`, `get_all_in_range`, `is_full`,
+  `is_at_least_half_full`, `consistency_check`) panic with a message that names them, and the consistency check of a
+  tree with counting leaves panics with Python's message; Python raises `NotImplementedError`. The put of a counting
+  leaf returns `PutInfo::NoSplit`, where Python returns `None`.
+- The links of the chain of leaves do not keep a leaf alive: a leaf that only a link refers to is freed, and the link
+  then leads nowhere. The consistency check reports such a link (Inv5), a range scan ends there, and `dot` draws no edge
+  for it. Python keeps the leaf alive. In a tree built by `put`, every leaf has a parent.
+- The links of a leaf point to leaves only, so Python's two assertions that a neighbour is a leaf are not ported.
+- The messages of the consistency check of the B+-tree write keys as `Debug` text: the same as Python's for integers,
+  but `"a"` with quotes for a `String` key (Python: `a`, and `['a']` in a list).
 
 ## Which Python test became which Rust test
 
@@ -339,7 +373,7 @@ includes the test files of that folder and, where they need them, the shared tes
 | `test_keys.py::test_key_parts_of_other_types_are_refused`, `..._split_refuses_an_id_that_is_no_str` | not ported: a key part of another kind than `KeyPart` and an id that is no `&str` do not compile |
 | (no Python test file) | `tests/stores/mvcc.rs`: Rust-only tests of the MVCC store (`system/stores/MVCC.py`, with `StoreWithoutValidation` of `system/playground/mvcc_playground.py`): the errors and panics of each operation (also of `read_object` and `insert_object` on a stopped store or after a failed lookup, which records the id first), the read set without duplicates, reads of one table (prefix) past objects of other tables whose versions are out of order, stores that override `abort_transaction` (also called once when the validation returns an error) or `validate_transaction`, stores that override the transactional operations under autocommit or `load` in the load phase, what tells the two validation methods apart, the behaviour of validation method 1, and the settings of the isolation level and of autocommit |
 | (no Python test file) | `tests/stores/mvcc.rs::refused_log_record_calls_overridden_abort`, `..._abort_in_a_group_calls_overridden_abort`, `..._panicking_abort_in_a_group_keeps_the_store_stopped_while_records_wait`, `..._failing_overridden_load_after_the_forced_write_stops_the_store`: paths of the log that only a store with an overridden method reaches: a refused log record and an abort inside a group (validation conflict or refused record) go through the overridden `abort_transaction` of `CountingAbortStore`; an overridden abort that panics inside a group leaves the store stopped while a record of the group waits for the forced write, and not otherwise; an overridden `load` that fails after the record of a load was forced to disk (`FailingLoadStore`) leaves the store stopped |
-| `test_indexing.py::test_indexing_basics_with_duplicates` | `test_indexing.rs::test_indexing_basics_with_duplicates`, passing the value as `Some(..)`; the other tests of `test_indexing.py` (B-trees, radix tries, ...) are not ported, except those of the indexed transactional store (see below) |
+| `test_indexing.py::test_indexing_basics_with_duplicates` | `test_indexing.rs::test_indexing_basics_with_duplicates`, passing the value as `Some(..)`; the other tests of `test_indexing.py` (radix tries, Christmas trees) are not ported, except those of the indexed transactional store and of the B+-tree (see below) |
 | `test_indexing.py::test_delete_without_value_removes_the_key_with_all_its_values`, `test_indexing.py::test_delete_with_value_removes_one_occurrence_of_a_duplicate`, `test_indexing.py::test_delete_without_value_of_a_missing_key_raises_key_error` | `test_indexing.rs`, same names, passing `None` where Python passes no value and checking `Err(StoreError::IndexKeyNotFound)` where Python checks the `KeyError` |
 | `test_indexing.py::test_delete_without_value_removes_a_key_that_holds_the_value_none` | not ported: Rust tells "no value given" (`None`) apart from "the stored value is None" (`Some(&None)`), so a stored `None` can be deleted individually and the limitation exists in Python only |
 | `test_indexing.py`: the tests of the indexed transactional store not listed below | `test_indexing.rs`, same names; this test program does not include `tests/common/`, so the file has test values of its own: `Stuff`, and `Row`, which may lack the attribute `a` (Python: `OnlyB`) and whose attribute read can be made to panic once |
@@ -354,6 +388,10 @@ includes the test files of that folder and, where they need them, the shared tes
 | `test_store_reads_return_copies.py` | not ported: the reads of the Rust stores return copies (`read_objects`, `read_object`) or a shared reference (`get`), through which the caller cannot change the stored value; the compiler checks this |
 | `test_catalog.py`, `test_schema_checking_store.py`, `test_tpch.py`, `test_table_scan.py` (use the indexed store) | not ported: the catalog, the schema-checking store, the TPC-H loader and the table scan are not part of the port |
 | `test_DBMS.py` (uses the versioned store) | not ported: the DBMS is not part of the port |
+| `test_indexing.py::test_btree_get`, `..._btree_update_and_get`, `..._btree_get_all_in_range` | `test_indexing.rs`, same names; a `SplitMix64` with a fixed seed per test stands for Python's module `random`, which `test_indexing.py` seeds once with 42, so the random keys differ from Python's; in `test_btree_update_and_get` the value differs from put to put (Python: always the key * 2), so that the test sees whether a put of a stored key replaces its value; `get` returns the value where Python's iterator yields it |
+| `test_indexing.py::test_counting_leaf_raises_not_implemented_error` | `test_indexing.rs`, same name, on the counting leaf as a `Node`: each unsupported operation panics (Python: `NotImplementedError`), `is_at_least_half_full` included, which Python's test leaves out, and the test catches the panic with `catch_unwind` and checks its message |
+| `system/tests/repo/test_btree_notebook.py`, `test_b_tree_page_data.py`, the B+-tree tests of `test_visualizations.py` | not ported: they check the B-tree notebook and the visualization page against the Python tree, and both are Python and HTML only |
+| (no Python test file) | `tests/indexes/btree.rs`: Rust-only tests of the B+-tree: the exact shapes after a few puts, which pin the order insert-then-split (an insert into the low half of a full leaf tells it from split-then-insert), `convert_to_counting_leaf_tree` on a root leaf, and `get` of a missing key |
 | `test_store_benchmark.py` (tests of the benchmarks) | the tests at the end of `examples/benchmarks/workloads.rs`: the same fingerprints of the same small runs, plus the Rust program's own argument parsing and the fingerprints of the runs the runner measures, with 1 000 objects and 100 reads or 1 000 transactions (`fingerprints_of_realistic_runs`, Rust only, too slow for the Python tests); the runner (`system/benchmarks/run.py`) is tested in Python only |
 | `test_benchmark_report.py`, `test_benchmark_charts.py` (tests of the HTML report and its charts) | none: the report is Python only |
 

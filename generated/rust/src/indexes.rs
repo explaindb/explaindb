@@ -21,6 +21,7 @@
 
 //! Indexes (Python: the package `system/indexes/`).
 
+pub mod btree;
 // The module has the name of its package, as `system/indexes/indexes.py` has; clippy would report this.
 #[allow(clippy::module_inception)]
 pub mod indexes;

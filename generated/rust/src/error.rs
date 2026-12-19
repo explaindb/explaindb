@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -24,11 +24,11 @@
 
 use std::fmt;
 
-/// An error of a store operation, or of building or splitting an object id. Each variant carries what it is about: an
-/// object id, a transaction id, a message or the key (and value) of an index.
+/// An error of a store operation, of an index, or of building or splitting an object id. Each variant carries what it
+/// is about: an object id, a transaction id, a message or the key (and value) of an index.
 ///
-/// The Python stores and `system/stores/keys.py` raise an exception in these cases (`KeyError` and its subclass
-/// `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException` or
+/// The Python stores, indexes and `system/stores/keys.py` raise an exception in these cases (`KeyError` and its
+/// subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException` or
 /// `LogWriteFailedError`). Rust panics on the programming errors that Python checks with `assert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
@@ -86,7 +86,8 @@ pub enum StoreError {
         /// `true` if the operation is refused only because a transaction has begun already.
         transaction_begun: bool,
     },
-    /// The key is not in the index (Python: `KeyError` of `PythonDictionaryIndex`).
+    /// The key is not in the index (Python: `KeyError` of `PythonDictionaryIndex` and of `get` of `BPlusTree`, which
+    /// has no message there).
     IndexKeyNotFound(String),
     /// The value is not stored for the key in the index (Python: `KeyError` of `PythonDictionaryIndex.delete`).
     IndexValueNotFound {
@@ -117,6 +118,9 @@ pub enum StoreError {
     /// The indexed store supports no index for this operator, only `"="` (Python: `NotImplementedError` in
     /// `create_index`).
     OperatorNotSupported(String),
+    /// The root of the B+-tree is not an inner node, so it has no leaves to replace by counting leaves (Python:
+    /// `ValueError` in `convert_to_counting_leaf_tree` of `BPlusTree`).
+    RootNotInner,
 }
 
 impl fmt::Display for StoreError {
@@ -186,6 +190,7 @@ impl fmt::Display for StoreError {
             StoreError::OperatorNotSupported(operator) => {
                 write!(f, "operator {operator} not supported")
             }
+            StoreError::RootNotInner => write!(f, "root is not an inner node"),
         }
     }
 }

@@ -19,18 +19,20 @@
 //
 //
 
-//! Tests for the indexes and the indexed transactional store (Python: `system/tests/indexes/test_indexing.py`).
+//! Tests for the indexes, the indexed transactional store and the B+-tree (Python:
+//! `system/tests/indexes/test_indexing.py`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
+use explaindb::indexes::btree::{CountingLeaf, Node};
 use explaindb::{
-    Attributes, Clause, DictionaryIndex, IndexCatalogueEntry, IndexProperties, IndexedStore,
-    IndexedTransactionalKeyValueStore, IsolationLevel, Log, LogError, LogRecord, Scalar, ScalarRef,
-    StoreError, TransactionalStore, TrueClause, Validation, Version, VersionEntry, VersionedStore,
-    WhereClause, checksum,
+    Attributes, BPlusTree, Clause, DictionaryIndex, IndexCatalogueEntry, IndexProperties,
+    IndexedStore, IndexedTransactionalKeyValueStore, IsolationLevel, Log, LogError, LogRecord,
+    Scalar, ScalarRef, StoreError, TransactionalStore, TrueClause, Validation, Version,
+    VersionEntry, VersionedStore, WhereClause, checksum,
 };
 use indexmap::IndexMap;
 
@@ -1557,6 +1559,23 @@ impl SplitMix64 {
         }
         unreachable!("the ticket is below the total weight")
     }
+
+    /// Returns a number in `a..=b` (Python: `randint(a, b)`).
+    fn randint(&mut self, a: usize, b: usize) -> usize {
+        a + self.randrange(b - a + 1)
+    }
+
+    /// Returns `k` distinct elements of `population`, in random order (Python: `sample(population, k)`).
+    fn sample<T: Clone>(&mut self, population: &[T], k: usize) -> Vec<T> {
+        // a partial shuffle (Fisher-Yates): position i takes an element drawn from those not drawn yet:
+        let mut pool: Vec<T> = population.to_vec();
+        for i in 0..k {
+            let j: usize = i + self.randrange(pool.len() - i);
+            pool.swap(i, j);
+        }
+        pool.truncate(k);
+        pool
+    }
 }
 
 /// Asserts that every read of a == v for v from 0 to 4 goes through the index on a and returns the same
@@ -2330,6 +2349,167 @@ fn test_abort_after_writes_without_the_indexed_attribute_ends_the_transaction() 
     assert_eq!(a_idx(&store).size(), 2);
     assert_eq!(listed(a_idx(&store), 1), Ok(vec!["1"]));
     assert_eq!(listed(a_idx(&store), 3), Ok(vec!["1"]));
+}
+
+// Tests of the B+-tree (Python: the class `BPlusTreeTest`). Python draws the keys from its module `random`, seeded
+// once with 42 for the whole file; here each test has a `SplitMix64` with a fixed seed of its own, so every run puts
+// the same keys, but other ones than Python:
+
+/// The number of random trees a test builds (Python: `num_runs`).
+const NUM_RUNS: usize = 10;
+/// The largest number of keys of a random tree (Python: `max_num_keys`).
+const MAX_NUM_KEYS: usize = 400;
+/// The least key of a random tree (Python: `lower_bound`).
+const LOWER_BOUND: i64 = 0;
+/// The keys of a random tree lie below this bound (Python: `upper_bound`).
+const UPPER_BOUND: i64 = 1000;
+/// The number of range queries per random tree (Python: `num_range_queries`).
+const NUM_RANGE_QUERIES: usize = 200;
+// the range of the keys is not empty (Python: an `assert` in `create_btree`), checked when the tests are compiled:
+const _: () = assert!(UPPER_BOUND > LOWER_BOUND);
+
+/// Creates a B+-tree with the default capacities and random keys and values, and checks that it is valid.
+///
+/// The keys are distinct numbers in `LOWER_BOUND..UPPER_BOUND` drawn by `rng`, sorted before inserting if
+/// `gen_sorted` holds; the values are 0, 1, 2, ... in the order of the keys. Returns the tree, the keys, the values
+/// and the number of keys.
+fn create_btree(
+    rng: &mut SplitMix64,
+    gen_sorted: bool,
+) -> (BPlusTree<i64, i64>, Vec<i64>, Vec<i64>, usize) {
+    let num_keys: usize = rng.randint(2, MAX_NUM_KEYS);
+    assert!((UPPER_BOUND - LOWER_BOUND) as usize > num_keys);
+    let population: Vec<i64> = (LOWER_BOUND..UPPER_BOUND).collect();
+    // keys without duplicates:
+    let mut keys: Vec<i64> = rng.sample(&population, num_keys);
+    if gen_sorted {
+        keys.sort();
+    }
+    let values: Vec<i64> = (0..num_keys as i64).collect();
+    let mut btree: BPlusTree<i64, i64> = BPlusTree::default();
+    for (key, value) in keys.iter().zip(&values) {
+        btree.put(*key, *value);
+    }
+
+    btree.consistency_check();
+
+    (btree, keys, values, num_keys)
+}
+
+/// Every key of a random tree is found with its value.
+#[test]
+fn test_btree_get() {
+    let mut rng: SplitMix64 = SplitMix64::new(1);
+    for _ in 0..NUM_RUNS {
+        let (btree, keys, values, num_keys) = create_btree(&mut rng, false);
+        assert_eq!(btree.size(), num_keys);
+        for (key, value) in keys.iter().zip(&values) {
+            let v: i64 = btree.get(key).unwrap();
+            assert_eq!(v, *value, "k={key} | got={v} | expected={value}");
+        }
+    }
+}
+
+/// Tests the update of the b-tree varying the inner and leaf capacity: a put of an existing key replaces its value,
+/// and every key is found with its last value.
+#[test]
+fn test_btree_update_and_get() {
+    let mut rng: SplitMix64 = SplitMix64::new(2);
+    for inner_capacity in [2, 5, 100] {
+        for leaf_capacity in [2, 5, 100] {
+            let mut btree: BPlusTree<i64, i64> = BPlusTree::new(inner_capacity, leaf_capacity);
+
+            // a map for comparing results (Python: a dict):
+            let mut d: IndexMap<i64, i64> = IndexMap::new();
+            for i in 0..1000 {
+                let next_int: i64 = rng.randint(1, 400) as i64;
+                let next_key: i64 = next_int;
+                // the value differs from put to put (Python: always `next_int * 2`), so a put of a key that is stored
+                // already has to replace its value:
+                let next_value: i64 = next_int * 2 + 1000 * i;
+                btree.put(next_key, next_value);
+                d.insert(next_key, next_value);
+
+                // test get:
+                assert_eq!(btree.get(&next_key), Ok(next_value));
+            }
+
+            assert_eq!(btree.size(), d.len());
+            for (key, value) in &d {
+                assert_eq!(btree.get(key), Ok(*value));
+            }
+        }
+    }
+}
+
+/// A range query on a random tree returns the values of exactly the keys in the range, both bounds included, in the
+/// order of the keys.
+#[test]
+fn test_btree_get_all_in_range() {
+    let mut rng: SplitMix64 = SplitMix64::new(3);
+    let population: Vec<i64> = (LOWER_BOUND..UPPER_BOUND).collect();
+    for _ in 0..NUM_RUNS {
+        // use sorted `keys` to check correctness:
+        let (btree, keys, values, num_keys) = create_btree(&mut rng, true);
+        assert_eq!(btree.size(), num_keys);
+        for _ in 0..NUM_RANGE_QUERIES {
+            // create random range query:
+            let mut bounds: Vec<i64> = rng.sample(&population, 2);
+            bounds.sort();
+            let (min, max): (i64, i64) = (bounds[0], bounds[1]);
+
+            // query the b-tree:
+            let values_got: Vec<i64> = btree.get_all_in_range(&min, &max);
+            let values_expected: Vec<i64> = keys
+                .iter()
+                .zip(&values)
+                .filter(|(k, _)| min <= **k && **k <= max)
+                .map(|(_, v)| *v)
+                .collect();
+            if values_expected != values_got {
+                btree.show();
+            }
+            assert_eq!(values_expected, values_got);
+        }
+    }
+}
+
+/// A counting leaf counts its puts; the operations it does not support panic with a message that names them (Python:
+/// they raise `NotImplementedError`).
+#[test]
+fn test_counting_leaf_raises_not_implemented_error() {
+    let leaf: Node<i64, i64> = Node::from(CountingLeaf::new());
+
+    // supported operations keep working:
+    leaf.put(1, 1);
+    leaf.put(2, 2);
+    assert_eq!(leaf.size(), 2);
+
+    // unsupported operations panic, each with its own message:
+    assert_eq!(
+        panic_message(|| leaf.split()),
+        Some("a counting leaf does not support split".to_string())
+    );
+    assert_eq!(
+        panic_message(|| leaf.get(&1)),
+        Some("a counting leaf does not support get".to_string())
+    );
+    assert_eq!(
+        panic_message(|| leaf.get_all_in_range(&0, &10)),
+        Some("a counting leaf does not support get_all_in_range".to_string())
+    );
+    assert_eq!(
+        panic_message(|| leaf.is_full()),
+        Some("a counting leaf does not support is_full".to_string())
+    );
+    assert_eq!(
+        panic_message(|| leaf.is_at_least_half_full()),
+        Some("a counting leaf does not support is_at_least_half_full".to_string())
+    );
+    assert_eq!(
+        panic_message(|| leaf.consistency_check()),
+        Some("a counting leaf does not support consistency_check".to_string())
+    );
 }
 
 // Rust-only tests of the indexed transactional store, for what Python checks only in tests not ported yet or not at
