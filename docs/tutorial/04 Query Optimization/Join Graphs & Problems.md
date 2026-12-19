@@ -21,6 +21,8 @@ enumeration algorithms need.
   [`system/query_optimization/problems.py`](../../../system/query_optimization/problems.py) (the bit-set
   `Problem` and its subset enumeration).
 - **Notebook:** [`PlanEnumeration.ipynb`](../../../notebooks/PlanEnumeration.ipynb).
+- **From SQL:** [From SQL to the Query Graph](<From SQL to the Query Graph.md>) builds the graph from a query's
+  SQL text.
 - **Tests:**
   [`system/tests/query_optimization/test_plan_enumeration.py`](../../../system/tests/query_optimization/test_plan_enumeration.py),
   [`system/tests/query_optimization/test_query_graph.py`](../../../system/tests/query_optimization/test_query_graph.py).
@@ -134,6 +136,9 @@ just like a graph of numbered relations. `graph.is_connected()` is false if a pl
 product. The names belong to the graph of a query: a graph of numbered relations refuses `relation_id`, `name_of`
 and the other lookups by name, and the graph of a query refuses `add_join`, as its joins come from its edges and
 join predicates.
+
+Instead of building a graph by hand, `sql_to_query_graph` builds it from a query's SQL text; see
+[From SQL to the Query Graph](<From SQL to the Query Graph.md>).
 
 Names come from `RelationNames`: the first relation with an alias keeps it, a later one with the same alias gets a
 number. That matters once subqueries are unnested and the same table appears several times in one graph:

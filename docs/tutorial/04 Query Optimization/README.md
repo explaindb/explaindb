@@ -7,6 +7,8 @@ twist.
 
 - [**Join Graphs & Problems**](<Join Graphs & Problems.md>) — modeling the relations and their join
   predicates as a graph, and subsets of relations as bit-set "problems".
+- [**From SQL to the Query Graph**](<From SQL to the Query Graph.md>) — translating a select-project-join query
+  into its query graph: filters, join edges and join predicates.
 - [**Plan Enumeration**](<Plan Enumeration.md>) — dynamic-programming enumeration of join orders (DPsize,
   DPsub, DPccp).
 - [**Cost & Cardinality**](<Cost & Cardinality.md>) — estimating how big intermediate results are and

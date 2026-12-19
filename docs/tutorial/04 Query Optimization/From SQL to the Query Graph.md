@@ -1,0 +1,213 @@
+# From SQL to the Query Graph
+
+The optimizer does not work on SQL text but on a **query graph**: one node per relation with its filters, one edge per
+pair of relations joined by equalities, and join predicates for any other condition between two relations (see
+[Join Graphs & Problems](<Join Graphs & Problems.md#two-ways-to-build-a-graph>)). Before a query can be optimized, its text has
+to become such a graph. For a **select-project-join query**
+
+```sql
+SELECT columns FROM t1 a, t2 b, … WHERE condition
+```
+
+this takes four steps:
+
+1. **Parse** the text into a tree and resolve every column to the relation it belongs to (`name` → `n.name`).
+2. **Split** the condition into its **conjuncts**, the parts joined by `AND`. Each conjunct can be checked on its own,
+   so each can go to its own place in the graph.
+3. **Normalize** each conjunct into the few predicates the expression trees know: `x BETWEEN 1 AND 5` becomes two
+   conjuncts `x >= 1` and `x <= 5`, `x IN (1, 2)` becomes `x = 1 OR x = 2`, and arithmetic on constants is computed
+   once (`2 + 3` becomes `5`).
+4. **Sort** each conjunct by the relations it reads: one relation — a filter of that node; two relations and an
+   equality of two columns — a column pair of the edge between them; two relations otherwise — a join predicate.
+
+One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
+every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
+`c.id = o.customer_id`: inside the `OR` it is just part of a join predicate, outside it is a join edge, which the
+enumeration algorithms can use.
+
+## In this repo
+
+- **Implementation:**
+  [`system/query_optimization/sql_to_query_graph.py`](../../../system/query_optimization/sql_to_query_graph.py)
+  (`sql_to_query_graph` and `UnsupportedSQLError`). The SQL parser [sqlglot](https://github.com/tobymao/sqlglot)
+  parses the text, lower-cases the names as DuckDB does and resolves the columns; the translation into the graph is
+  written out in the module.
+- **Tests:**
+  [`system/tests/query_optimization/test_sql_to_query_graph.py`](../../../system/tests/query_optimization/test_sql_to_query_graph.py).
+- **Design decisions:** [`docs/changes/sql-query-graph/DECISION.md`](../../changes/sql-query-graph/DECISION.md).
+
+`sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
+a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
+tables written without one (`orders` means `shop.orders` with `namespace="shop"`).
+
+What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
+`construct` names the reason: explicit `JOIN … ON`, `GROUP BY`, aggregates, `ORDER BY`, `LIMIT`, `DISTINCT`,
+subqueries and `EXISTS`, `LIKE`, `CASE`, other functions, and expressions other than columns in the `SELECT` list.
+The checks run in a fixed order, so a query is always refused for the same reason. Invalid SQL is a `ValueError`:
+an unknown table or column, an ambiguous column, a repeated alias, or a comparison of values that cannot be compared.
+A date has to be written as a date (with `store` and `t` of "Try it" below):
+
+```python
+sql_to_query_graph("SELECT o.id FROM orders o WHERE o.order_date < '2024-03-15'", store, t, "shop")
+# ValueError: o.order_date is a DATE, the literal '2024-03-15' is a string: write DATE '2024-03-15'
+```
+
+Arithmetic on constants is computed with **DuckDB's types**, so that a computed constant equals what DuckDB computes
+for the same text: `+ - *` of integers give an integer, with a number like `1.5` an exact `Decimal`; `/` and a number
+with an exponent such as `1e2` give a `float`, as DuckDB's `DOUBLE`. So `10 / 3 * 3` is `10.0`, not `9.99…9`.
+A `Decimal` result that needs more than 38 digits, also after the point, is refused, as DuckDB fails on it rather
+than rounding. A `float` compared with a DECIMAL column or constant becomes the `Decimal` of its shortest form (`1 / 10`
+becomes `0.1`): DuckDB compares the two as `DOUBLE`, so `0.10 = 1 / 10` holds, which an exact comparison of `0.10` with
+the `float` `0.1` would miss.
+Arithmetic over a column (`o.total * 2 > 10`) and date arithmetic (`DATE '2024-01-01' + 1`) are refused.
+
+## The idea in one picture
+
+Two queries derived from TPC-H show the graphs the translation builds. TPC-H's query texts are not part of this
+repository; the tests fetch them from DuckDB at run time and keep their select-project-join part: they drop
+`GROUP BY`, `ORDER BY`, `LIMIT` and conditions with `LIKE` or `EXISTS`, and keep only the columns of the `SELECT`
+list. The output below is printed by `print(graph)` on these parts, with one change made afterwards: every constant
+of the queries (names, dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
+To see the constants, load TPC-H and run the tests' helpers yourself:
+
+```python
+from system.catalog.schema_checking_store import SchemaCheckingStore
+from system.datasets.tpch import load_tpch
+from system.query_optimization.sql_to_query_graph import sql_to_query_graph
+from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
+from system.tests.query_optimization.test_sql_to_query_graph import spj_part, tpch_texts
+
+store = SchemaCheckingStore(IndexedTransactionalKeyValueStore())
+t = store.begin_transaction()
+load_tpch(store, t)
+print(sql_to_query_graph(spj_part(tpch_texts()[5]), store, t, "tpch"))
+```
+
+This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this
+implementation does not comply with all requirements of the TPC-H Benchmark.
+
+**Q5, derived from TPC-H**, asks for the revenue of the suppliers of one region in one year. It joins six relations;
+the conditions on the order date and the region's name become filters, the six equalities become six edges, which form
+a cycle (customer – orders – lineitem – supplier – customer):
+
+```text
+nodes:
+  0 customer: tpch.customer AS customer
+  1 orders: tpch.orders AS orders
+    filter: orders.o_orderdate >= <constant>
+    filter: orders.o_orderdate < <constant>
+  2 lineitem: tpch.lineitem AS lineitem
+  3 supplier: tpch.supplier AS supplier
+  4 nation: tpch.nation AS nation
+  5 region: tpch.region AS region
+    filter: region.r_name = <constant>
+edges:
+  customer - orders: customer.c_custkey = orders.o_custkey
+  orders - lineitem: orders.o_orderkey = lineitem.l_orderkey
+  lineitem - supplier: lineitem.l_suppkey = supplier.s_suppkey
+  customer - supplier: customer.c_nationkey = supplier.s_nationkey
+  supplier - nation: supplier.s_nationkey = nation.n_nationkey
+  nation - region: nation.n_regionkey = region.r_regionkey
+join predicates:
+  (none)
+outputs:
+  nation.n_name AS n_name
+  lineitem.l_extendedprice AS l_extendedprice
+  lineitem.l_discount AS l_discount
+```
+
+**Q7, derived from TPC-H**, asks for the goods shipped between two nations, in both directions, over two years. It
+reads `nation` twice, as `n1` for the supplier's nation and `n2` for the customer's. The `BETWEEN` on the ship date
+becomes two filters; the `OR` that names the two nations reads both `n1` and `n2` but has no common conjunct, so it
+stays whole as a join predicate between them:
+
+```text
+nodes:
+  0 supplier: tpch.supplier AS supplier
+  1 lineitem: tpch.lineitem AS lineitem
+    filter: lineitem.l_shipdate >= <constant>
+    filter: lineitem.l_shipdate <= <constant>
+  2 orders: tpch.orders AS orders
+  3 customer: tpch.customer AS customer
+  4 n1: tpch.nation AS n1
+  5 n2: tpch.nation AS n2
+edges:
+  supplier - lineitem: supplier.s_suppkey = lineitem.l_suppkey
+  lineitem - orders: lineitem.l_orderkey = orders.o_orderkey
+  orders - customer: orders.o_custkey = customer.c_custkey
+  supplier - n1: supplier.s_nationkey = n1.n_nationkey
+  customer - n2: customer.c_nationkey = n2.n_nationkey
+join predicates:
+  n1 - n2: (n1.n_name = <constant> AND n2.n_name = <constant>) OR (n1.n_name = <constant> AND n2.n_name = <constant>)
+outputs:
+  n1.n_name AS supp_nation
+  n2.n_name AS cust_nation
+  lineitem.l_shipdate AS l_shipdate
+  lineitem.l_extendedprice AS l_extendedprice
+  lineitem.l_discount AS l_discount
+```
+
+Without the join predicate, `n1` and `n2` would only be connected through the long path over supplier, lineitem,
+orders and customer; with it, the graph also joins them directly.
+
+## Try it
+
+Create the tables of a small shop in the catalog (no rows are needed) and translate a query of your own:
+
+```python
+from system.catalog import catalog
+from system.catalog.schema import Column, PrimaryKey, TableSchema
+from system.catalog.schema_checking_store import SchemaCheckingStore
+from system.catalog.types import DATE, INT, VARCHAR, decimal
+from system.query_optimization.sql_to_query_graph import sql_to_query_graph
+from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
+
+store = SchemaCheckingStore(IndexedTransactionalKeyValueStore())
+t = store.begin_transaction()
+catalog.create_namespace(store, "shop", t)
+for schema in (
+    TableSchema("shop", "nation", (Column("id", INT), Column("name", VARCHAR)), PrimaryKey(("id",))),
+    TableSchema(
+        "shop", "customer",
+        (Column("id", INT), Column("name", VARCHAR), Column("nation_id", INT)), PrimaryKey(("id",)),
+    ),
+    TableSchema(
+        "shop", "orders",
+        (Column("id", INT), Column("customer_id", INT), Column("order_date", DATE), Column("total", decimal(15, 2))),
+        PrimaryKey(("id",)),
+    ),
+):
+    catalog.create_table(store, schema, t)
+
+graph = sql_to_query_graph(
+    """SELECT c.name, o.total
+       FROM customer c, orders o, nation n
+       WHERE c.id = o.customer_id AND c.nation_id = n.id
+         AND n.name IN ('SPAIN', 'ITALY') AND o.total > 1000 / 8""",
+    store, t, "shop",
+)
+print(graph)
+```
+
+```text
+nodes:
+  0 c: shop.customer AS c
+  1 o: shop.orders AS o
+    filter: o.total > 125.0
+  2 n: shop.nation AS n
+    filter: n.name = 'SPAIN' OR n.name = 'ITALY'
+edges:
+  c - o: c.id = o.customer_id
+  c - n: c.nation_id = n.id
+join predicates:
+  (none)
+outputs:
+  c.name AS name
+  o.total AS total
+```
+
+`1000 / 8` is the `float` `125.0`; compared with the DECIMAL column `o.total` it has become the `Decimal` `125.0`.
+
+Then change the query: add `LIKE`, `GROUP BY` or a third relation to the `OR`, and read the message that refuses it.
+In the tests, `EvaluationTest` checks that the filters, edges and join predicates of a graph select exactly the rows
+that DuckDB selects with the original condition — a good place to try a rewrite of your own.
