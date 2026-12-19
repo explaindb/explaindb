@@ -23,4 +23,6 @@
 //! tests of the B+-tree in `btree`.
 
 mod btree;
+mod test_btree_counting_leaves;
+mod test_btree_invariants;
 mod test_indexing;

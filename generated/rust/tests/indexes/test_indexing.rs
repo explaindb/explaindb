@@ -1508,15 +1508,15 @@ fn test_index_read_returns_the_same_results_as_the_scan() {
 
 /// A small pseudo-random generator (SplitMix64) that starts from a seed, so that a random workload is the same in
 /// every run (Python: `random.Random`; the crate has no dependency for random numbers, so it draws other numbers than
-/// Python).
-struct SplitMix64 {
+/// Python). The tests of the B+-tree invariants share it.
+pub(crate) struct SplitMix64 {
     /// The state, advanced by every draw.
     state: u64,
 }
 
 impl SplitMix64 {
     /// Returns a generator that starts from `seed`.
-    fn new(seed: u64) -> SplitMix64 {
+    pub(crate) fn new(seed: u64) -> SplitMix64 {
         SplitMix64 { state: seed }
     }
 
@@ -1575,6 +1575,15 @@ impl SplitMix64 {
         }
         pool.truncate(k);
         pool
+    }
+
+    /// Puts the elements of `items` into a random order (Python: `shuffle`).
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        // Fisher-Yates: from the back, each position takes an element drawn from those before it or itself:
+        for i in (1..items.len()).rev() {
+            let j: usize = self.randrange(i + 1);
+            items.swap(i, j);
+        }
     }
 }
 

@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:16f0b2f1d59937e7",
+      "sha256": "sha256:d20c93a6ce4f5fc1",
       "sources": [],
       "path": "README.md"
     },
@@ -207,12 +207,32 @@
       "path": "tests/indexes/btree.rs"
     },
     {
-      "sha256": "sha256:175d918ae2b3c155",
+      "sha256": "sha256:29a30c7a01e3801a",
       "sources": [],
       "path": "tests/indexes/main.rs"
     },
     {
-      "sha256": "sha256:029238706ef69a5f",
+      "sha256": "sha256:e8eba8b8d431ba77",
+      "sources": [
+        {
+          "sha256": "sha256:f29baa782d2441bf",
+          "path": "system/tests/indexes/test_btree_counting_leaves.py"
+        }
+      ],
+      "path": "tests/indexes/test_btree_counting_leaves.rs"
+    },
+    {
+      "sha256": "sha256:923bcf236c5c8d99",
+      "sources": [
+        {
+          "sha256": "sha256:7e950a44c851facc",
+          "path": "system/tests/indexes/test_btree_invariants.py"
+        }
+      ],
+      "path": "tests/indexes/test_btree_invariants.rs"
+    },
+    {
+      "sha256": "sha256:0a9ec9750f443d09",
       "sources": [
         {
           "sha256": "sha256:31a81e3510fde83f",
