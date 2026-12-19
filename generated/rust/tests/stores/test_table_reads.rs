@@ -30,10 +30,12 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use crate::common::Stuff;
 use crate::test_stores_basics::{FailingValidationStore, validation_error};
 use explaindb::{
-    Attributes, Clause, KeyPart, ScalarRef, StoreError, TransactionalKeyValueStore,
-    TransactionalStore, Validation, VersionedStore, WhereClause, object_id, table_prefix,
+    Attributes, Clause, IndexedStore, IndexedTransactionalKeyValueStore, KeyPart, ScalarRef,
+    StoreError, TransactionalKeyValueStore, TransactionalStore, Validation, VersionedStore,
+    WhereClause, object_id, table_prefix,
 };
 
 // the prefix of table part and the ids of the rows that most tests use; they are statics computed on first use
@@ -232,6 +234,161 @@ fn test_predicate_is_not_evaluated_on_rows_of_another_table_with_method_1() {
 #[test]
 fn test_predicate_is_not_evaluated_on_rows_of_another_table_with_method_2() {
     check_predicate_is_not_evaluated_on_rows_of_another_table(Validation::WriteSets);
+}
+
+/// Returns an indexed store with the validation method `validation` and an equality index on `a`, for the reads of
+/// one table through an index; its rows are `Stuff`, as in Python's tests of the index.
+fn new_indexed_store(validation: Validation) -> IndexedTransactionalKeyValueStore<Stuff> {
+    let mut store: IndexedTransactionalKeyValueStore<Stuff> =
+        IndexedTransactionalKeyValueStore::with_validation(validation);
+    store.create_index("a_idx", "a", "=").unwrap();
+    store
+}
+
+/// A read of `a == 1` through an equality index returns only the rows of the table of the prefix.
+///
+/// Would fail if the candidates of the index were not filtered by the prefix, so that the row of the other table with
+/// a = 1 were returned too.
+fn check_read_through_an_index_keeps_to_the_prefix(validation: Validation) {
+    // rows with a = 1 in two tables, and an index on a:
+    let mut store: IndexedTransactionalKeyValueStore<Stuff> = new_indexed_store(validation);
+    store.put(PART_1.as_str(), Stuff { a: 1, b: 1 }).unwrap();
+    store.put(PART_2.as_str(), Stuff { a: 2, b: 2 }).unwrap();
+    store.put(ORDERS_1.as_str(), Stuff { a: 1, b: 3 }).unwrap();
+
+    // the read of part through the index returns part row 1 only:
+    let ta: u64 = store.begin_transaction().unwrap();
+    let where_a_1: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 1));
+    assert!(store.index_for(Some(&*where_a_1)).is_some());
+    assert_eq!(
+        store.read_objects(ta, Some(where_a_1), true, &PART),
+        Ok(vec![(PART_1.to_string(), Stuff { a: 1, b: 1 })])
+    );
+    store.commit_transaction(ta).unwrap();
+}
+
+/// See [`check_read_through_an_index_keeps_to_the_prefix`], with validation method 1.
+#[test]
+fn test_read_through_an_index_keeps_to_the_prefix_with_method_1() {
+    check_read_through_an_index_keeps_to_the_prefix(Validation::BruteForce);
+}
+
+/// See [`check_read_through_an_index_keeps_to_the_prefix`], with validation method 2.
+#[test]
+fn test_read_through_an_index_keeps_to_the_prefix_with_method_2() {
+    check_read_through_an_index_keeps_to_the_prefix(Validation::WriteSets);
+}
+
+/// A read of `a == 2` through an equality index with the prefix of orders returns no row, as the only row with a = 2
+/// is a part row.
+///
+/// Would fail if the rows the index names were returned without checking their prefix.
+fn check_read_through_an_index_whose_candidates_are_all_in_other_tables(validation: Validation) {
+    // an index on a; the only row with a = 2 is part row 2:
+    let orders: &str = &table_prefix("tpch", "orders").unwrap();
+    let mut store: IndexedTransactionalKeyValueStore<Stuff> = new_indexed_store(validation);
+    store.put(PART_2.as_str(), Stuff { a: 2, b: 2 }).unwrap();
+    store.put(ORDERS_1.as_str(), Stuff { a: 1, b: 3 }).unwrap();
+
+    // the read of orders through the index finds nothing:
+    let ta: u64 = store.begin_transaction().unwrap();
+    assert_eq!(
+        store.read_objects(
+            ta,
+            Some(Rc::new(WhereClause::new("a", "==", 2))),
+            true,
+            orders
+        ),
+        Ok(vec![])
+    );
+    store.commit_transaction(ta).unwrap();
+}
+
+/// See [`check_read_through_an_index_whose_candidates_are_all_in_other_tables`], with validation method 1.
+#[test]
+fn test_read_through_an_index_whose_candidates_are_all_in_other_tables_with_method_1() {
+    check_read_through_an_index_whose_candidates_are_all_in_other_tables(Validation::BruteForce);
+}
+
+/// See [`check_read_through_an_index_whose_candidates_are_all_in_other_tables`], with validation method 2.
+#[test]
+fn test_read_through_an_index_whose_candidates_are_all_in_other_tables_with_method_2() {
+    check_read_through_an_index_whose_candidates_are_all_in_other_tables(Validation::WriteSets);
+}
+
+/// A writing reader of part through an equality index on a commits if another transaction committed a matching row
+/// of orders meanwhile, and aborts if it committed a matching row of part.
+///
+/// ```text
+/// T1                                  T2
+/// begin
+///                                     begin
+/// read part: a == 1 (via index)
+///                                     insert orders 2 or part 3 with a = 1
+///                                     commit
+/// update part 2
+/// commit -> succeeds for orders 2, aborted for part 3
+/// ```
+///
+/// Would fail if the validation of a read through the index, by checksum (method 1) or by write sets (method 2),
+/// looked at rows outside the prefix, or skipped the rows inside it.
+fn check_validation_of_a_read_through_an_index_keeps_to_the_prefix(validation: Validation) {
+    let orders_2: &str = &object_id("tpch", "orders", &[KeyPart::Int(2)]).unwrap();
+    let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
+    for inserted in [orders_2, part_3] {
+        // rows with a = 1 in both tables, and an index on a:
+        let mut store: IndexedTransactionalKeyValueStore<Stuff> = new_indexed_store(validation);
+        store.put(PART_1.as_str(), Stuff { a: 1, b: 1 }).unwrap();
+        store.put(PART_2.as_str(), Stuff { a: 2, b: 2 }).unwrap();
+        store.put(ORDERS_1.as_str(), Stuff { a: 1, b: 3 }).unwrap();
+        let t1: u64 = store.begin_transaction().unwrap();
+        let t2: u64 = store.begin_transaction().unwrap();
+
+        // T1 reads the part rows with a = 1 through the index:
+        assert_eq!(
+            store.read_objects(
+                t1,
+                Some(Rc::new(WhereClause::new("a", "==", 1))),
+                true,
+                &PART
+            ),
+            Ok(vec![(PART_1.to_string(), Stuff { a: 1, b: 1 })]),
+            "{inserted}"
+        );
+
+        // T2 inserts a row with a = 1 and commits:
+        store
+            .insert_object(inserted, Stuff { a: 1, b: 4 }, t2)
+            .unwrap();
+        store.commit_transaction(t2).unwrap();
+
+        // T1 writes; it aborts only if the new row is a part row:
+        store
+            .update_object(&PART_2, Stuff { a: 2, b: 5 }, t1)
+            .unwrap();
+        if inserted == part_3 {
+            assert_aborted(store.commit_transaction(t1), inserted);
+            assert!(!store.state.td.contains_key(&t1), "{inserted}");
+        } else {
+            store.commit_transaction(t1).unwrap();
+            assert!(
+                store.state.td[&t1].committed_timestamp.is_some(),
+                "{inserted}"
+            );
+        }
+    }
+}
+
+/// See [`check_validation_of_a_read_through_an_index_keeps_to_the_prefix`], with validation method 1.
+#[test]
+fn test_validation_of_a_read_through_an_index_keeps_to_the_prefix_with_method_1() {
+    check_validation_of_a_read_through_an_index_keeps_to_the_prefix(Validation::BruteForce);
+}
+
+/// See [`check_validation_of_a_read_through_an_index_keeps_to_the_prefix`], with validation method 2.
+#[test]
+fn test_validation_of_a_read_through_an_index_keeps_to_the_prefix_with_method_2() {
+    check_validation_of_a_read_through_an_index_keeps_to_the_prefix(Validation::WriteSets);
 }
 
 /// A writing reader of part, without a predicate or with size < 10, commits although another transaction committed

@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -19,7 +19,8 @@
 //
 //
 
-//! Errors returned by the stores and by the object ids of table rows where the Python original raises an exception.
+//! Errors returned by the stores, their indexes and the object ids of table rows where the Python original raises an
+//! exception.
 
 use std::fmt;
 
@@ -27,8 +28,8 @@ use std::fmt;
 /// object id, a transaction id, a message or the key (and value) of an index.
 ///
 /// The Python stores and `system/stores/keys.py` raise an exception in these cases (`KeyError` and its subclass
-/// `DuplicateKeyError`, `RuntimeError`, `ValueError`, `TransactionAbortedException` or `LogWriteFailedError`). Rust
-/// panics on the programming errors that Python checks with `assert`.
+/// `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException` or
+/// `LogWriteFailedError`). Rust panics on the programming errors that Python checks with `assert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// The object id is already in the store (Python: `KeyError` in `put`), or the transaction sees the object
@@ -99,6 +100,23 @@ pub enum StoreError {
     /// `ValueError` in `system/stores/keys.py`). The message says why; it shows names and ids as Rust's `Debug` text,
     /// e.g. `"a/b"` with double quotes (Python: `'a/b'`), and calls a key a slice (Python: a tuple).
     InvalidObjectId(String),
+    /// An index with this name exists already (Python: `KeyError` in `create_index` of the indexed store).
+    IndexNameExists(String),
+    /// An index on the same attribute with the same operator exists already, under the name `index_name` (Python:
+    /// `KeyError` in `create_index` of the indexed store).
+    IndexOnAttributeExists {
+        /// The name of the existing index.
+        index_name: String,
+        /// The indexed attribute.
+        attribute: String,
+        /// The operator of the index.
+        operator: String,
+    },
+    /// No index with this name exists (Python: `KeyError` in `drop_index` of the indexed store).
+    IndexNameNotFound(String),
+    /// The indexed store supports no index for this operator, only `"="` (Python: `NotImplementedError` in
+    /// `create_index`).
+    OperatorNotSupported(String),
 }
 
 impl fmt::Display for StoreError {
@@ -151,6 +169,23 @@ impl fmt::Display for StoreError {
                 write!(f, "Value {value} not found for key {key}")
             }
             StoreError::InvalidObjectId(message) => write!(f, "{message}"),
+            StoreError::IndexNameExists(index_name) => {
+                write!(f, "index {index_name} already exists")
+            }
+            StoreError::IndexOnAttributeExists {
+                index_name,
+                attribute,
+                operator,
+            } => write!(
+                f,
+                "index {index_name} on {attribute} with operator {operator} already exists"
+            ),
+            StoreError::IndexNameNotFound(index_name) => {
+                write!(f, "index {index_name} does not exist")
+            }
+            StoreError::OperatorNotSupported(operator) => {
+                write!(f, "operator {operator} not supported")
+            }
         }
     }
 }

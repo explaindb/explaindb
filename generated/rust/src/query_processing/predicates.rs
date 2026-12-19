@@ -50,6 +50,17 @@ pub enum ScalarRef<'a> {
     Str(&'a str),
 }
 
+impl fmt::Display for Scalar {
+    /// Writes an integer as its digits and a string as its text, as Python's f-string does; an index whose keys are
+    /// scalars names its key this way in its errors.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scalar::Int(value) => write!(formatter, "{value}"),
+            Scalar::Str(value) => write!(formatter, "{value}"),
+        }
+    }
+}
+
 impl Scalar {
     /// Returns this scalar as a borrowed [`ScalarRef`].
     pub fn as_scalar_ref(&self) -> ScalarRef<'_> {
@@ -113,6 +124,14 @@ pub trait Clause<V>: fmt::Debug {
     ///
     /// Implementations may panic if the object does not fit the clause, see [`WhereClause`].
     fn evaluate(&self, object: &V) -> bool;
+
+    /// Returns this clause as a single comparison [`WhereClause`] if it is one, otherwise `None` (the default). An
+    /// indexed store asks this to find reads that an index can answer (Python: `isinstance(where_clause,
+    /// WHERE_Clause)`). A clause that wraps a [`WhereClause`] may return the wrapped one, but only if it selects
+    /// exactly the objects the wrapped one selects, as the index takes its candidates from the returned clause.
+    fn as_where_clause(&self) -> Option<&WhereClause> {
+        None
+    }
 }
 
 /// A comparison operator of a [`WhereClause`].
@@ -269,6 +288,11 @@ impl<V: Attributes> Clause<V> for WhereClause {
             Operator::Gt => compare_same_type(self.operator, value, constant) == Ordering::Greater,
             Operator::Ge => compare_same_type(self.operator, value, constant) != Ordering::Less,
         }
+    }
+
+    /// See [`Clause::as_where_clause`]; a [`WhereClause`] returns itself.
+    fn as_where_clause(&self) -> Option<&WhereClause> {
+        Some(self)
     }
 }
 

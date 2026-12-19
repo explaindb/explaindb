@@ -147,3 +147,14 @@ impl<K: Hash + Eq, V> Default for DictionaryIndex<K, V> {
         DictionaryIndex::new()
     }
 }
+
+/// The properties of an index: the attribute it indexes and the comparison operator it supports, e.g. `"="` for an
+/// equality index (Python: the frozen dataclass `IndexProperties` of `system/interfaces/indexing/Index.py`). Equal
+/// properties hash equally, so they can be a key of the index catalogue of a store.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IndexProperties {
+    /// The attribute of the objects that the index indexes.
+    pub attribute: String,
+    /// The comparison operator that the index supports.
+    pub operator: String,
+}

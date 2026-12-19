@@ -574,15 +574,24 @@ impl<V> MvccState<V> {
                 objects.push((object_id.clone(), object.clone()));
             }
         }
+        Ok(self.snapshot_of(objects))
+    }
+
+    /// Returns the snapshot of the read result `objects`: with validation method 1 it carries their [`checksum`],
+    /// with method 2 no checksum (Python: the end of `_read_snapshot`).
+    pub fn snapshot_of(&self, objects: Vec<(String, V)>) -> Snapshot<V>
+    where
+        V: fmt::Debug,
+    {
         // a checksum only for validation method 1, which needs it:
         let objects_checksum: Option<String> = match self.validation {
             Validation::BruteForce => Some(checksum(&objects)),
             Validation::WriteSets => None,
         };
-        Ok(Snapshot {
+        Snapshot {
             objects,
             checksum: objects_checksum,
-        })
+        }
     }
 
     /// Adds `read_clause` to the reads of transaction `ta_id`, unless the same read is there already (see
@@ -612,7 +621,7 @@ impl<V> Default for MvccState<V> {
 
 /// Stops the program because transaction `ta_id` is not in the transaction dictionary (Python: `assert` or
 /// `KeyError` where this is a programming error).
-fn missing_transaction(ta_id: u64) -> ! {
+pub(crate) fn missing_transaction(ta_id: u64) -> ! {
     panic!("transaction {ta_id} not found in the system")
 }
 
@@ -669,8 +678,9 @@ fn selected<V>(where_clause: Option<&dyn Clause<V>>, object: Option<&V>) -> bool
 /// initial state.
 ///
 /// The reads themselves (`read_snapshot` calling `get_visible_object_version`) go through [`MvccState`], so an
-/// override of only `get_visible_object_version` is not seen by `read_snapshot`; no store overrides them in
-/// Python.
+/// override of only `get_visible_object_version` is not seen by the default `read_snapshot`. The indexed store
+/// ([`crate::IndexedTransactionalKeyValueStore`]) overrides `read_snapshot` to read through its indexes (Python:
+/// `_read_objects_iterable`).
 ///
 /// The operations without a transaction id ([`VersionedStore::put`], [`VersionedStore::bulkload`],
 /// [`VersionedStore::get`] and [`VersionedStore::delete`]) depend on the switch `autocommit` of [`MvccState`], set
@@ -838,6 +848,11 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
     /// # Errors
     ///
     /// See [`update_object_default`].
+    ///
+    /// # Panics
+    ///
+    /// An override may panic, e.g. the indexed store if [`crate::Attributes::attribute`] of the new value panics
+    /// while it is indexed; see the implementations.
     fn update_object(
         &mut self,
         object_id: &str,
@@ -872,6 +887,11 @@ pub trait TransactionalStore: VersionedStore<Value: Clone + PartialEq + fmt::Deb
     /// # Errors
     ///
     /// See [`load_default`].
+    ///
+    /// # Panics
+    ///
+    /// An override may panic, e.g. the indexed store if [`crate::Attributes::attribute`] of the new value panics
+    /// while it is indexed; see the implementations.
     fn load(&mut self, object_id: String, object: Self::Value) -> Result<(), StoreError> {
         load_default(self, object_id, object)
     }
@@ -1849,7 +1869,7 @@ pub fn commit_transaction_default<S: TransactionalStore + ?Sized>(
 /// of the initial state failed or panicked while it wrote to the log or installed its versions (Python:
 /// `_refuse_if_stopped`). Main memory and log may then disagree, so the store is of no use until it is rebuilt from
 /// the log.
-fn refuse_if_stopped<V>(state: &MvccState<V>) -> Result<(), StoreError> {
+pub(crate) fn refuse_if_stopped<V>(state: &MvccState<V>) -> Result<(), StoreError> {
     if state.stopped {
         return Err(StoreError::LogWriteFailed(
             "the store is stopped: a commit or a load failed while writing to the log, so it is unknown whether its \

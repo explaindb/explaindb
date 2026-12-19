@@ -29,9 +29,10 @@ use std::rc::Rc;
 
 use crate::common::{Named, Stuff, create_fake_data, delete_marker, update};
 use explaindb::{
-    Clause, IsolationLevel, JournalEntry, KvStoreEntry, Log, LogError, LogRecord, MvccState,
-    StoreError, TdEntry, TransactionalKeyValueStore, TransactionalStore, Validation, Version,
-    VersionEntry, VersionedKeyValueStore, VersionedStore, WhereClause, bulkload_transactional,
+    Clause, IndexProperties, IndexedStore, IndexedTransactionalKeyValueStore, IsolationLevel,
+    JournalEntry, KvStoreEntry, Log, LogError, LogRecord, MvccState, StoreError, TdEntry,
+    TransactionalKeyValueStore, TransactionalStore, Validation, Version, VersionEntry,
+    VersionedKeyValueStore, VersionedStore, WhereClause, bulkload_transactional,
     delete_transactional, get_transactional, put_transactional, validate_transaction_default,
 };
 use indexmap::IndexMap;
@@ -894,6 +895,39 @@ fn kv_store_entry_iterates_without_wip_or_without_committed_versions() {
         .map(|version| version.start_validity)
         .collect();
     assert_eq!(start_validities, [7]);
+}
+
+/// A new indexed store has no indexes; `create_index` adds an index to both catalogues, `drop_index` removes it from
+/// both.
+#[test]
+fn test_indexed_transactional_key_value_store_basics() {
+    // a new store has no indexes: both index catalogues, by name and by (attribute, operator), are empty:
+    let mut itkvs: IndexedTransactionalKeyValueStore<Stuff> =
+        IndexedTransactionalKeyValueStore::new();
+    assert!(itkvs.indexes_by_name.is_empty());
+    assert!(itkvs.indexes_by_properties.is_empty());
+
+    // create an index for equality predicates on attribute "a"; it is listed in both catalogues:
+    itkvs.create_index("a_idx", "a", "=").unwrap();
+    assert_eq!(
+        itkvs.indexes_by_name.keys().collect::<Vec<&String>>(),
+        ["a_idx"]
+    );
+    assert_eq!(
+        itkvs.indexes_by_properties,
+        IndexMap::from([(
+            IndexProperties {
+                attribute: "a".to_string(),
+                operator: "=".to_string(),
+            },
+            "a_idx".to_string()
+        )])
+    );
+
+    // dropping it removes it from both catalogues again:
+    itkvs.drop_index("a_idx").unwrap();
+    assert!(itkvs.indexes_by_name.is_empty());
+    assert!(itkvs.indexes_by_properties.is_empty());
 }
 
 /// The messages of the store errors name the object; the messages of `KeyExists`, `KeyNotFound` and `NotVisible` are

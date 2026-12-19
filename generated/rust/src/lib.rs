@@ -20,7 +20,7 @@
 //
 
 //! The store core of ExplainDB in Rust: WHERE-clause predicates, a versioned key-value store, a transactional (MVCC)
-//! store and the object ids of the rows of tables in a store.
+//! store, an indexed transactional store and the object ids of the rows of tables in a store.
 
 pub mod error;
 pub mod indexes;
@@ -28,10 +28,13 @@ pub mod query_processing;
 pub mod stores;
 
 pub use error::StoreError;
-pub use indexes::indexes::DictionaryIndex;
+pub use indexes::indexes::{DictionaryIndex, IndexProperties};
 pub use query_processing::predicates::{
     Attributes, Clause, Disjunction, FalseClause, Operator, Scalar, ScalarRef, TrueClause,
     WhereClause,
+};
+pub use stores::indexed_mvcc::{
+    IndexCatalogueEntry, IndexedStore, IndexedTransactionalKeyValueStore,
 };
 pub use stores::keys::{KeyPart, object_id, split_object_id, table_prefix};
 pub use stores::mvcc::{
