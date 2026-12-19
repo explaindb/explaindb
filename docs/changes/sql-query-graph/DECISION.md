@@ -120,3 +120,10 @@ name with three or more parts is refused anywhere in the query.
 
 The mapping deferred above is done in MR `sql-like` (`docs/changes/sql-like/DECISION.md`): `LIKE` and `NOT LIKE`
 become `Like` and `Not(Like)`; `ILIKE` and `ESCAPE` stay refused.
+
+### Folding moved to query processing (2026-12-19)
+
+Constant folding now uses the functions of `system/query_processing/arithmetic.py` (MR `arithmetic-expressions`,
+`docs/changes/arithmetic-expressions/DECISION.md`), which the arithmetic expressions over columns share, so folding,
+interpreter and generated code compute alike. One result changes: a `Decimal` zero is never negative, so
+`-1 * 0.00` folds to `0.00`, as in DuckDB, instead of `-0.00`.

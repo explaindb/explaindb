@@ -44,6 +44,14 @@ pushes them on; a grouping (`GroupBy`) keeps the aggregates of every group in a 
 group at the end; the build side of a join must be complete before the first probe. Such an operator splits the
 plan into **pipelines**: one runs up to the blocking operator, a new one starts from it.
 
+**Arithmetic.** A filter can compare computed values: `Lt(Mul(Column("price"), Column("quantity")), 100)` is
+`price * quantity < 100`. The expressions `Add`, `Sub`, `Mul`, `Div` and `Neg` compute with DuckDB's types, by the
+functions of
+[`system/query_processing/arithmetic.py`](../../../system/query_processing/arithmetic.py): `+ - *` of two integers give
+an integer, with a `Decimal` an exact `Decimal` of at most 38 digits (`1.50 * 0.95` is `1.4250`), `/` and any `float`
+give a `float`. A division by zero, a result that is not finite and a `Decimal` result of more than 38 digits raise a
+`ValueError` (DuckDB gives `inf` or `NaN` for the first two).
+
 **Vectorized execution.** Engines such as DuckDB push a whole *batch* of rows per call instead of a single
 tuple, so that the cost of a call is paid once per batch. A batch stores its rows column by column, one list per
 column; a filter does not copy the rows that pass, it pushes the same columns with a *selection vector*, the

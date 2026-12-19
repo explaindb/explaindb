@@ -18,7 +18,7 @@
 #
 #
 
-"""Expression trees for predicates: columns, constants, comparisons, LIKE and logical connectives."""
+"""Expression trees for predicates: columns, constants, arithmetic, comparisons, LIKE and logical connectives."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from decimal import Decimal
 from typing import Any, ClassVar
 
 from system.catalog.schema import check_name
+from system.query_processing import arithmetic
 from system.query_processing.predicates import Clause
 
 # the exact types a constant may have; a subclass (e.g. bool for int) is refused:
@@ -47,7 +48,8 @@ class Expression(ABC):
 
     The same tree serves both ways of running a plan: the interpreter calls :meth:`evaluate` for every row, the code
     generator writes the result of :meth:`compile` into the generated program. The generated code only ever contains
-    the ``repr`` of a column name or of a constant of a checked type, so no text of a query becomes code. Comparisons
+    the ``repr`` of a column name or of a constant of a checked type, besides fixed operators and calls of the module
+    :mod:`~system.query_processing.arithmetic`, so no text of a query becomes code. Comparisons
     follow Python's semantics, e.g. ``None == None`` is true; SQL's three-valued logic for NULL is not modelled yet.
     """
 
@@ -103,7 +105,7 @@ class Expression(ABC):
 
 
 class Value(Expression, ABC):
-    """An expression that gives a single value: a column or a constant."""
+    """An expression that gives a single value: a column, a constant or arithmetic over values."""
 
 
 class Column(Value):
@@ -251,6 +253,182 @@ def _as_value(operand: Value | int | float | str | Decimal | datetime.date) -> V
     return Constant(operand)
 
 
+def _as_number(operand: Value | int | float | Decimal) -> Value:
+    """Wrap a plain number into a constant; a value expression is returned as it is.
+
+    :param operand: A value expression or a plain number.
+    :return: The operand as a value expression.
+    :raises TypeError: If the operand is a predicate, a constant that is no number, or a plain value that is not
+        exactly an ``int``, a ``float`` or a ``Decimal`` (e.g. a ``bool``, a ``str`` or ``None``).
+    :raises ValueError: For a ``float`` or ``Decimal`` that is NaN or infinite, see :class:`Constant`.
+    """
+    if (
+        isinstance(operand, Constant)
+        and type(operand.value) not in arithmetic.NUMBER_TYPES
+    ):
+        raise TypeError(f"{operand!r} cannot be an operand of arithmetic")
+    if isinstance(operand, Value):
+        return operand
+    # a predicate is no number either:
+    if type(operand) not in arithmetic.NUMBER_TYPES:
+        raise TypeError(f"{operand!r} cannot be an operand of arithmetic")
+    return Constant(operand)
+
+
+class _Arithmetic(Value, ABC):
+    """Arithmetic over one or two values, computed with DuckDB's types by :mod:`~system.query_processing.arithmetic`.
+
+    Interpreter and generated code call the same functions of that module, as the types of the values are known only
+    at run time: ``+ - *`` of two ``int`` give an ``int``, with a ``Decimal`` a ``Decimal`` of at most 38 digits,
+    ``/`` and any ``float`` give a ``float``; an operand that is no number is a ``TypeError``, a division by zero or a
+    result that is not finite a ``ValueError``.
+    """
+
+    # the name of the function of the module arithmetic that computes it:
+    function_name: ClassVar[str]
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; a call of the function of the module ``arithmetic``."""
+        arguments: str = ", ".join(child.compile() for child in self.children())
+        return f"arithmetic.{self.function_name}({arguments})"
+
+    def imports(self) -> frozenset[str]:
+        """See :meth:`Expression.imports`; adds the import of the module ``arithmetic``."""
+        return super().imports() | {"from system.query_processing import arithmetic"}
+
+    def __eq__(self, other: object) -> bool:
+        """Two arithmetic expressions are equal if they are of the same class with equal operands."""
+        if not isinstance(other, _Arithmetic):
+            return NotImplemented
+        return type(other) is type(self) and other.children() == self.children()
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((type(self), self.children()))
+
+    def __repr__(self) -> str:
+        """E.g. ``Mul(Column('price'), Constant(2))``."""
+        return f"{type(self).__name__}({', '.join(map(repr, self.children()))})"
+
+
+def _sql_operand(operand: Value) -> str:
+    """An operand of a binary arithmetic operator in SQL, in parentheses if needed.
+
+    Nested arithmetic is always put in parentheses, so the order of the computation never depends on SQL's
+    precedence; so is an operand that starts with ``-``, so ``--`` (an SQL comment) never appears.
+
+    :param operand: The operand.
+    :return: Its SQL text.
+    """
+    text: str = str(operand)
+    return (
+        f"({text})"
+        if isinstance(operand, _Arithmetic) or text.startswith("-")
+        else text
+    )
+
+
+class _BinaryArithmetic(_Arithmetic, ABC):
+    """Arithmetic over two values: ``left <op> right``."""
+
+    sql_symbol: ClassVar[str]
+
+    def __init__(
+        self, left: Value | int | float | Decimal, right: Value | int | float | Decimal
+    ):
+        """Create ``left <op> right``; a plain number becomes a constant.
+
+        :param left: The left operand, a value expression or a number.
+        :param right: The right operand, a value expression or a number.
+        :raises TypeError: If an operand is a predicate or not a number, see :func:`_as_number`.
+        :raises ValueError: If an operand is a number that is NaN or infinite.
+        """
+        self.left: Value
+        self.right: Value
+        object.__setattr__(self, "left", _as_number(left))
+        object.__setattr__(self, "right", _as_number(right))
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.left, self.right)
+
+    def __str__(self) -> str:
+        """The arithmetic in SQL, e.g. ``price * (1 - discount)``."""
+        return f"{_sql_operand(self.left)} {self.sql_symbol} {_sql_operand(self.right)}"
+
+
+class Add(_BinaryArithmetic):
+    """``left + right``."""
+
+    function_name = "add"
+    sql_symbol = "+"
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`."""
+        return arithmetic.add(self.left.evaluate(_object), self.right.evaluate(_object))
+
+
+class Sub(_BinaryArithmetic):
+    """``left - right``."""
+
+    function_name = "sub"
+    sql_symbol = "-"
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`."""
+        return arithmetic.sub(self.left.evaluate(_object), self.right.evaluate(_object))
+
+
+class Mul(_BinaryArithmetic):
+    """``left * right``."""
+
+    function_name = "mul"
+    sql_symbol = "*"
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`."""
+        return arithmetic.mul(self.left.evaluate(_object), self.right.evaluate(_object))
+
+
+class Div(_BinaryArithmetic):
+    """``left / right``, always a ``float``, as DuckDB's ``/`` gives a DOUBLE."""
+
+    function_name = "div"
+    sql_symbol = "/"
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`."""
+        return arithmetic.div(self.left.evaluate(_object), self.right.evaluate(_object))
+
+
+class Neg(_Arithmetic):
+    """``-operand``."""
+
+    function_name = "neg"
+
+    def __init__(self, operand: Value | int | float | Decimal):
+        """Create ``-operand``; a plain number becomes a constant.
+
+        :param operand: The operand, a value expression or a number.
+        :raises TypeError: If the operand is a predicate or not a number, see :func:`_as_number`.
+        :raises ValueError: If the operand is a number that is NaN or infinite.
+        """
+        self.operand: Value
+        object.__setattr__(self, "operand", _as_number(operand))
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.operand,)
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`."""
+        return arithmetic.neg(self.operand.evaluate(_object))
+
+    def __str__(self) -> str:
+        """``-(…)``: the operand is always put in parentheses, so ``--`` (an SQL comment) never appears."""
+        return f"-({self.operand})"
+
+
 class Predicate(Expression, Clause, ABC):
     """An expression that is true or false for a row.
 
@@ -306,8 +484,45 @@ class _Comparison(Predicate, ABC):
         """See :meth:`Expression.children`."""
         return (self.left, self.right)
 
+    def _has_arithmetic(self) -> bool:
+        """Whether an operand is arithmetic; then the comparison follows DuckDB's rule, see
+        :func:`~system.query_processing.arithmetic.compare`.
+
+        :return: True if the left or the right operand is an arithmetic expression.
+        """
+        return isinstance(self.left, _Arithmetic) or isinstance(self.right, _Arithmetic)
+
+    @staticmethod
+    @abstractmethod
+    def _compare(left: Any, right: Any) -> bool:
+        """Compares two values with the operator of Python.
+
+        :param left: The value of the left operand.
+        :param right: The value of the right operand.
+        :return: Whether ``left <op> right`` holds.
+        """
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`; with an arithmetic operand a ``Decimal`` meets a ``float`` as a ``float``.
+
+        A comparison with an arithmetic operand compares as DuckDB, by
+        :func:`~system.query_processing.arithmetic.compare`: DuckDB casts a DECIMAL to DOUBLE when it compares it
+        with a DOUBLE. Other comparisons use the operator of Python.
+        """
+        left: Any = self.left.evaluate(_object)
+        right: Any = self.right.evaluate(_object)
+        if self._has_arithmetic():
+            return arithmetic.compare(self.python_symbol, left, right)
+        return self._compare(left, right)
+
     def compile(self) -> str:
-        """See :meth:`Expression.compile`."""
+        """See :meth:`Expression.compile`; with an arithmetic operand a call of
+        :func:`~system.query_processing.arithmetic.compare`."""
+        if self._has_arithmetic():
+            return (
+                f"arithmetic.compare({self.python_symbol!r}, "
+                f"{self.left.compile()}, {self.right.compile()})"
+            )
         return f"{self.left.compile()} {self.python_symbol} {self.right.compile()}"
 
     def __str__(self) -> str:
@@ -321,9 +536,10 @@ class Eq(_Comparison):
     python_symbol = "=="
     sql_symbol = "="
 
-    def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`."""
-        return self.left.evaluate(_object) == self.right.evaluate(_object)
+    @staticmethod
+    def _compare(left: Any, right: Any) -> bool:
+        """See :meth:`_Comparison._compare`."""
+        return left == right
 
 
 class Ne(_Comparison):
@@ -332,9 +548,10 @@ class Ne(_Comparison):
     python_symbol = "!="
     sql_symbol = "<>"
 
-    def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`."""
-        return self.left.evaluate(_object) != self.right.evaluate(_object)
+    @staticmethod
+    def _compare(left: Any, right: Any) -> bool:
+        """See :meth:`_Comparison._compare`."""
+        return left != right
 
 
 class Lt(_Comparison):
@@ -343,9 +560,10 @@ class Lt(_Comparison):
     python_symbol = "<"
     sql_symbol = "<"
 
-    def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`."""
-        return self.left.evaluate(_object) < self.right.evaluate(_object)
+    @staticmethod
+    def _compare(left: Any, right: Any) -> bool:
+        """See :meth:`_Comparison._compare`."""
+        return left < right
 
 
 class Lte(_Comparison):
@@ -354,9 +572,10 @@ class Lte(_Comparison):
     python_symbol = "<="
     sql_symbol = "<="
 
-    def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`."""
-        return self.left.evaluate(_object) <= self.right.evaluate(_object)
+    @staticmethod
+    def _compare(left: Any, right: Any) -> bool:
+        """See :meth:`_Comparison._compare`."""
+        return left <= right
 
 
 class Gt(_Comparison):
@@ -365,9 +584,10 @@ class Gt(_Comparison):
     python_symbol = ">"
     sql_symbol = ">"
 
-    def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`."""
-        return self.left.evaluate(_object) > self.right.evaluate(_object)
+    @staticmethod
+    def _compare(left: Any, right: Any) -> bool:
+        """See :meth:`_Comparison._compare`."""
+        return left > right
 
 
 class Gte(_Comparison):
@@ -376,9 +596,10 @@ class Gte(_Comparison):
     python_symbol = ">="
     sql_symbol = ">="
 
-    def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`."""
-        return self.left.evaluate(_object) >= self.right.evaluate(_object)
+    @staticmethod
+    def _compare(left: Any, right: Any) -> bool:
+        """See :meth:`_Comparison._compare`."""
+        return left >= right
 
 
 class _Connective(Predicate, ABC):

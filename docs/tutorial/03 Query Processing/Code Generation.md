@@ -52,6 +52,20 @@ The generated code only ever contains the `repr` of a column name or of a consta
 an import in the generated program; the sink collects these lines from all filters of the plan and writes them once
 at the top. `columns()` tells which columns a predicate reads, which an optimizer needs to place it in a plan.
 
+Arithmetic (`Add`, `Sub`, `Mul`, `Div`, `Neg`) compiles into calls of the module `arithmetic`, and the program gets the
+line `from system.query_processing import arithmetic`:
+
+```
+Mul(Column("price"), Sub(1, Column("discount")))
+    compile()  →  arithmetic.mul(tup['price'], arithmetic.sub(1, tup['discount']))
+```
+
+Python's operators would compute something else than DuckDB: a `Decimal` and a `float` cannot be mixed, `/` of two
+`Decimal`s gives a `Decimal`, and Python's default decimal context rounds after 28 digits. Which of DuckDB's rules
+applies depends on the types of the values, which a plan does not know; so the generated code calls the same functions
+as the interpreter, which decide at run time. The generated program thus imports a module of this project, not only
+modules of Python's standard library.
+
 `Like(Column("label"), "%xyz")` is SQL's `label LIKE '%xyz'`: `%` matches any sequence of characters, also an
 empty one, and `_` exactly one character; `NOT LIKE` is `Not(Like(...))`. The constructor translates the pattern once
 into a regular expression that must match the whole value, and the generated code calls `re.fullmatch` with it:

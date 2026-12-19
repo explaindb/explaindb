@@ -583,6 +583,8 @@ class ConstantFoldingTest(ShopTestCase):
             "0.1 + 1e0",
             "-(1 + 2)",
             "-0.0",
+            # a Decimal zero is never negative:
+            "-1 * 0.00",
             # 38 digits are a DECIMAL, 39 digits a DOUBLE; leading zeros count:
             "1234567890123456789012345678901234567.8",
             "12345678901234567890123456789012345678.9",

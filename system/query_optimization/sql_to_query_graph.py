@@ -31,7 +31,6 @@ integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` an
 from __future__ import annotations
 
 import datetime
-import decimal
 import math
 import re
 from dataclasses import dataclass
@@ -58,6 +57,8 @@ from system.query_optimization.query_graph import (
     RelationNode,
     relations_of,
 )
+from system.query_processing import arithmetic
+from system.query_processing.arithmetic import DECIMAL_DIGITS, Number
 from system.query_processing.expressions import (
     And,
     Constant,
@@ -108,20 +109,8 @@ _ARGUMENT_WORDS: dict[str, str] = {
     "columns": "column aliases of a table",
 }
 
-# the most digits of a DECIMAL in DuckDB; a literal with more digits is a DOUBLE:
-_DECIMAL_DIGITS: int = 38
-
 # the largest integer literal of DuckDB (HUGEINT); a larger one is a DOUBLE:
 _LARGEST_INTEGER: int = 2**127 - 1
-
-# the decimal arithmetic of constant folding: 38 digits (DuckDB's widest DECIMAL), independent of the context of the
-# caller. DuckDB never rounds a DECIMAL result but fails, so a result that needs more digits raises a signal
-# (Rounded) instead of being rounded, as does a NaN or an infinity:
-_FOLDING_CONTEXT: decimal.Context = decimal.Context(
-    prec=_DECIMAL_DIGITS,
-    rounding=decimal.ROUND_HALF_EVEN,
-    traps=[decimal.InvalidOperation, decimal.Overflow, decimal.Rounded],
-)
 
 # the date arithmetic DuckDB accepts, as (operator, kind of left, kind of right); see _date_operand_kind:
 _DATE_ARITHMETIC: frozenset[tuple[str, str, str]] = frozenset(
@@ -141,11 +130,16 @@ _DATE_ARITHMETIC: frozenset[tuple[str, str, str]] = frozenset(
 # a date literal as DuckDB writes it; DuckDB's CAST accepts a few more forms (e.g. 2024-1-5), which are refused here:
 _DATE_PATTERN: re.Pattern[str] = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
-#: a number of SQL: INTEGER, DECIMAL or DOUBLE:
-type _Number = int | Decimal | float
-
 #: the value of a constant of SQL:
 type _ConstantValue = int | Decimal | float | str | datetime.date
+
+# the folding of each arithmetic operator of SQL:
+_FOLDINGS: dict[str, Callable[[Number, Number], Number]] = {
+    "+": arithmetic.add,
+    "-": arithmetic.sub,
+    "*": arithmetic.mul,
+    "/": arithmetic.div,
+}
 
 
 class UnsupportedSQLError(ValueError):
@@ -792,7 +786,8 @@ def _constant(expression: exp.Expr) -> _ConstantValue:
     """Computes the value of a literal or of arithmetic on numeric literals, with DuckDB's types.
 
     A number with an exponent (``1e2``) is a ``float``, as DuckDB's DOUBLE; any other number with a point a
-    ``Decimal``, any other number an ``int``. Arithmetic is folded by :func:`_fold`.
+    ``Decimal``, any other number an ``int``. Arithmetic is folded by the functions of
+    :mod:`~system.query_processing.arithmetic`.
 
     :param expression: The literal or arithmetic, without columns.
     :return: The value.
@@ -812,7 +807,7 @@ def _constant(expression: exp.Expr) -> _ConstantValue:
         except ValueError as error:
             raise ValueError(f"{text!r} is no date of the form yyyy-mm-dd") from error
     if isinstance(expression, exp.Neg):
-        return _negate(_number(expression.this))
+        return arithmetic.neg(_number(expression.this))
     # a division of sqlglot may carry flags of other dialects (typed, safe); DuckDB's / sets none of them, and a
     # division with a flag is refused below:
     if isinstance(expression, (exp.Add, exp.Sub, exp.Mul, exp.Div)) and set(
@@ -824,7 +819,9 @@ def _constant(expression: exp.Expr) -> _ConstantValue:
         # DuckDB adds days or intervals to dates and subtracts dates; the expression trees have no such arithmetic:
         if operator in ("+", "-"):
             _check_date_arithmetic(operator, expression)
-        return _fold(operator, _number(expression.this), _number(expression.expression))
+        return _FOLDINGS[operator](
+            _number(expression.this), _number(expression.expression)
+        )
     if isinstance(expression, exp.IntDiv):
         raise UnsupportedSQLError(
             f"the integer division {_sql(expression)}", "write / for a division"
@@ -900,7 +897,7 @@ def _literal(literal: exp.Literal) -> _ConstantValue:
     if "e" in text.lower():
         is_double = True
     elif "." in text:
-        is_double = sum(character.isdigit() for character in text) > _DECIMAL_DIGITS
+        is_double = sum(character.isdigit() for character in text) > DECIMAL_DIGITS
     else:
         # the length first, as Python refuses to convert a text of more than 4300 digits to an int:
         significant: str = text.lstrip("0")
@@ -917,7 +914,7 @@ def _literal(literal: exp.Literal) -> _ConstantValue:
     return int(text.lstrip("0") or "0")
 
 
-def _number(expression: exp.Expr) -> _Number:
+def _number(expression: exp.Expr) -> Number:
     """The value of an operand of arithmetic, which must be a number.
 
     :param expression: The operand.
@@ -934,90 +931,6 @@ def _number(expression: exp.Expr) -> _Number:
     if isinstance(value, (str, datetime.date)):
         raise ValueError(f"arithmetic needs numbers, not {Constant(value)}")
     return value
-
-
-def _negate(number: _Number) -> _Number:
-    """Computes ``-number`` exactly.
-
-    A ``Decimal`` is negated with ``copy_negate``, which never rounds; ``-number`` would round to the precision of the
-    caller's decimal context. A ``Decimal`` zero stays positive, as in DuckDB (``-0.0`` is ``0.0``).
-
-    :param number: The number.
-    :return: The number with the opposite sign, of the same type.
-    """
-    if isinstance(number, Decimal):
-        return number.copy_negate() if number else number
-    return -number
-
-
-def _fold(operator: str, left: _Number, right: _Number) -> _Number:
-    """Computes ``left <operator> right`` with the types of DuckDB.
-
-    ``/`` and any ``float`` operand give a ``float``, as DuckDB computes in DOUBLE then: ``10 / 3 * 3`` is ``10.0``.
-    ``+ - *`` of two ``int`` give an ``int``; with a ``Decimal`` operand they give the exact ``Decimal``, which must fit
-    into 38 digits, as DuckDB's DECIMAL: DuckDB fails rather than round. Integers are not limited to DuckDB's 32, 64
-    and 128 bits, so a query on which DuckDB fails with an overflow of an integer gets the exact result here.
-
-    :param operator: One of ``+ - * /``.
-    :param left: The left operand.
-    :param right: The right operand.
-    :return: The result.
-    :raises ValueError: For a division by zero, a result that is not finite or a ``Decimal`` result that needs more
-        than 38 digits, or more than 38 digits after the point.
-    """
-    if operator == "/" or isinstance(left, float) or isinstance(right, float):
-        return _fold_floats(operator, left, right)
-    if isinstance(left, int) and isinstance(right, int):
-        return {"+": left + right, "-": left - right, "*": left * right}[operator]
-    computations: dict[str, Callable[[Decimal, Decimal], Decimal]] = {
-        "+": _FOLDING_CONTEXT.add,
-        "-": _FOLDING_CONTEXT.subtract,
-        "*": _FOLDING_CONTEXT.multiply,
-    }
-    try:
-        result: Decimal = computations[operator](Decimal(left), Decimal(right))
-    except decimal.DecimalException as error:
-        raise ValueError(
-            f"{left} {operator} {right} needs more than {_DECIMAL_DIGITS} digits, as DuckDB's DECIMAL"
-        ) from error
-    # the digits after the point count too: 1e-20 * 1e-20 has one significant digit but 40 after the point:
-    exponent: int | str = result.as_tuple().exponent
-    if isinstance(exponent, int) and -exponent > _DECIMAL_DIGITS:
-        raise ValueError(
-            f"{left} {operator} {right} needs more than {_DECIMAL_DIGITS} digits after the point, as DuckDB's DECIMAL"
-        )
-    return result
-
-
-def _fold_floats(operator: str, left: _Number, right: _Number) -> float:
-    """Computes ``left <operator> right`` in ``float``, as DuckDB computes in DOUBLE.
-
-    :param operator: One of ``+ - * /``.
-    :param left: The left operand, converted to ``float``.
-    :param right: The right operand, converted to ``float``.
-    :return: The result.
-    :raises ValueError: For a division by zero or a result that is not finite; DuckDB would give an infinity.
-    """
-    try:
-        a: float = float(left)
-        b: float = float(right)
-    except OverflowError as error:  # an int too large for a float
-        raise ValueError(f"{left} {operator} {right} has no finite result") from error
-    result: float
-    if operator == "+":
-        result = a + b
-    elif operator == "-":
-        result = a - b
-    elif operator == "*":
-        result = a * b
-    else:
-        if b == 0:
-            raise ValueError(f"{left} / {right} divides by zero")
-        result = a / b
-    # a float operation does not fail but gives an infinity, e.g. 1e308 * 10:
-    if not math.isfinite(result):
-        raise ValueError(f"{left} {operator} {right} has no finite result")
-    return result
 
 
 def _comparison(
