@@ -40,7 +40,8 @@ from system.catalog.types import DATE, INT, VARCHAR, decimal
 from system.datasets.tpch import load_tpch
 from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_processing.expressions import Column as Col
-from system.query_processing.expressions import Eq, Gte, Lt
+from system.interfaces.query_processing.operators import Operator
+from system.query_processing.expressions import Eq, Gte, Lt, QualifiedColumn
 from system.query_processing.operators import (
     SHJ,
     Collect,
@@ -218,6 +219,66 @@ def recorded_batches(
     return recorder.batches
 
 
+class RowRecorder(Operator):
+    """A sink that keeps every row pushed to it as the dict it is, to check the keys of a tuple-at-a-time scan."""
+
+    def __init__(self, child: Operator) -> None:
+        """Creates the sink over a single child.
+
+        @param child: the operator whose rows are kept
+        """
+        super().__init__(None, [child])
+        self.rows: list[dict[str, Any]] = []
+        child.set_parent(self)
+
+    def interpret_open(self) -> None:
+        """Forgets the rows of a former run and opens the child."""
+        self.rows = []
+        assert self.children is not None
+        self.children[0].interpret_open()
+
+    def interpret_next(self, tup: dict[str, Any]) -> None:
+        """Keeps the row."""
+        self.rows.append(tup)
+
+    def interpret_close(self) -> None:
+        """Closes the child."""
+        assert self.children is not None
+        self.children[0].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """Not supported, as the tests only interpret.
+
+        @raise NotImplementedError: always
+        """
+        raise NotImplementedError
+
+    def dump(self, indent: int = 0) -> None:
+        """Prints the name of the sink and its child."""
+        print(self.indent_(indent) + "RowRecorder")
+        assert self.children is not None
+        self.children[0].dump(indent + 2)
+
+
+class FixedRowsStore:
+    """A store whose prefix read returns the very same row dicts every time, without copying them, so that a test
+    can see whether a scan changes the rows it reads."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        """Creates the store over the rows.
+
+        @param rows: the rows every read returns
+        """
+        self.rows: list[dict[str, Any]] = rows
+
+    def read_objects(self, TA_id: int, *, prefix: str) -> list[tuple[str, object]]:
+        """Returns the rows, each under a made-up key, whatever the transaction and the prefix.
+
+        @return: pairs (key, row) with the row dicts themselves
+        """
+        return [(f"{prefix}{i}/", row) for i, row in enumerate(self.rows)]
+
+
 class UnreadableStore:
     """A store whose prefix read fails the test, to show that a scan refuses its arguments before reading."""
 
@@ -344,6 +405,80 @@ class TableScanTest(unittest.TestCase):
         vectorized.interpret_open()
         vectorized.interpret_close()
         self.assertCountEqual(vectorized.result, expected)
+
+    def test_self_join_under_two_relation_names_keeps_both_sides(self) -> None:
+        """A self-join of orders as o1 and o2 keeps the values of both sides, in both models."""
+        # every pair of orders of the same customer, o2's columns (probe side) followed by o1's (build side); the
+        # pairs are symmetric, so the order of the sides does not change the multiset:
+        expected: list[tuple] = [
+            o2 + o1 for o2 in ORDERS for o1 in ORDERS if o1[1] == o2[1]
+        ]
+
+        # the tuple-at-a-time plan, joining on the qualified customer columns:
+        plan: Collect = Collect(
+            SHJ(
+                TableScan(self.store, "shop", "orders", self.TA_id, relation="o1"),
+                TableScan(self.store, "shop", "orders", self.TA_id, relation="o2"),
+                "o1.o_c_id",
+                "o2.o_c_id",
+            )
+        )
+        plan.interpret_open()
+        plan.interpret_close()
+        self.assertCountEqual(plan.result, expected)
+
+        # the same join, recording its rows as dicts: every row has the qualified columns of o2, then those of o1,
+        # and both sides belong to the same customer:
+        rows_recorder: RowRecorder = RowRecorder(
+            SHJ(
+                TableScan(self.store, "shop", "orders", self.TA_id, relation="o1"),
+                TableScan(self.store, "shop", "orders", self.TA_id, relation="o2"),
+                "o1.o_c_id",
+                "o2.o_c_id",
+            )
+        )
+        rows_recorder.interpret_open()
+        rows_recorder.interpret_close()
+        self.assertEqual(len(rows_recorder.rows), len(expected))
+        for row in rows_recorder.rows:
+            self.assertEqual(
+                list(row),
+                ["o2.o_id", "o2.o_c_id", "o2.o_total"]
+                + ["o1.o_id", "o1.o_c_id", "o1.o_total"],
+            )
+            self.assertEqual(row["o1.o_c_id"], row["o2.o_c_id"])
+
+        # the vectorized plan, with batches of 2 rows, recording the batches of the join:
+        recorder: BatchRecorder = BatchRecorder(
+            VectorizedSHJ(
+                VectorizedTableScan(
+                    self.store, "shop", "orders", self.TA_id, 2, relation="o1"
+                ),
+                VectorizedTableScan(
+                    self.store, "shop", "orders", self.TA_id, 2, relation="o2"
+                ),
+                "o1.o_c_id",
+                "o2.o_c_id",
+            )
+        )
+        recorder.interpret_open()
+        recorder.interpret_close()
+
+        # every batch has the qualified columns of o2, then those of o1:
+        for batch in recorder.batches:
+            self.assertEqual(
+                list(batch.columns),
+                ["o2.o_id", "o2.o_c_id", "o2.o_total"]
+                + ["o1.o_id", "o1.o_c_id", "o1.o_total"],
+            )
+
+        # the rows of all batches are the expected pairs:
+        rows: list[tuple] = [
+            tuple(batch.columns[name][i] for name in batch.columns)
+            for batch in recorder.batches
+            for i in range(batch.length)
+        ]
+        self.assertCountEqual(rows, expected)
 
     def test_own_uncommitted_writes_are_seen(self) -> None:
         """Both scans see the inserts, updates and deletes of their own transaction before it commits."""
@@ -711,6 +846,350 @@ class TableScanArgumentsTest(unittest.TestCase):
                 for i in range(batch.length)
             )
         self.assertEqual(rows, scanned(store, "shop", "orders", TA_id))
+
+
+class TableScanRelationTest(unittest.TestCase):
+    """With ``relation`` both scans key every column ``relation.column``; without it they key plain column names."""
+
+    def setUp(self) -> None:
+        """Creates the small store and begins the transaction the scans read in."""
+        self.store: SchemaCheckingStore = small_store()
+        self.TA_id: int = self.store.begin_transaction()
+
+    def test_rows_are_keyed_by_the_relation_in_the_order_of_the_stored_row(
+        self,
+    ) -> None:
+        """TableScan with ``relation="o"`` pushes rows keyed ``o.o_id``, ``o.o_c_id``, ``o.o_total`` in this order;
+        without ``relation``, or with ``relation=None``, the keys are the plain column names.
+        """
+        for relation, keys in (
+            ("o", ["o.o_id", "o.o_c_id", "o.o_total"]),
+            (None, ["o_id", "o_c_id", "o_total"]),
+        ):
+            with self.subTest(relation=relation):
+                # record the rows the scan pushes, as dicts:
+                recorder: RowRecorder = RowRecorder(
+                    TableScan(
+                        self.store, "shop", "orders", self.TA_id, relation=relation
+                    )
+                )
+                recorder.interpret_open()
+                recorder.interpret_close()
+
+                # every row has the keys in the order of the schema, and the values are those inserted:
+                self.assertEqual([list(row) for row in recorder.rows], [keys] * 5)
+                self.assertCountEqual(
+                    [tuple(row.values()) for row in recorder.rows], ORDERS
+                )
+
+        # a scan built without the argument pushes the same rows as one with relation=None:
+        recorder = RowRecorder(TableScan(self.store, "shop", "orders", self.TA_id))
+        recorder.interpret_open()
+        recorder.interpret_close()
+        self.assertEqual(
+            [list(row) for row in recorder.rows],
+            [["o_id", "o_c_id", "o_total"]] * 5,
+        )
+
+    def test_batches_are_keyed_by_the_relation_in_the_order_of_the_stored_row(
+        self,
+    ) -> None:
+        """VectorizedTableScan with ``relation="o"`` keys the columns of every batch ``o.o_id``, ``o.o_c_id``,
+        ``o.o_total`` in this order; with ``relation=None`` the keys are the plain column names.
+        """
+        for relation, keys in (
+            ("o", ["o.o_id", "o.o_c_id", "o.o_total"]),
+            (None, ["o_id", "o_c_id", "o_total"]),
+        ):
+            with self.subTest(relation=relation):
+                # record the batches of 2 rows the scan pushes:
+                recorder: BatchRecorder = BatchRecorder(
+                    VectorizedTableScan(
+                        self.store, "shop", "orders", self.TA_id, 2, relation=relation
+                    )
+                )
+                recorder.interpret_open()
+                recorder.interpret_close()
+
+                # all three batches have the keys in the order of the schema:
+                self.assertEqual(
+                    [list(batch.columns) for batch in recorder.batches], [keys] * 3
+                )
+
+                # read row by row across all columns, the batches hold exactly the orders:
+                rows: list[tuple] = [
+                    tuple(batch.columns[key][i] for key in keys)
+                    for batch in recorder.batches
+                    for i in range(batch.length)
+                ]
+                self.assertCountEqual(rows, ORDERS)
+
+    def test_stored_rows_are_not_changed(self) -> None:
+        """Neither scan changes the row dicts it reads from the store when it keys them by a relation."""
+        # a store that hands out its own row dicts, and a copy of them to compare with:
+        rows: list[dict[str, Any]] = [{"id": 1, "a": "x"}, {"id": 2, "a": "y"}]
+        store: FixedRowsStore = FixedRowsStore(rows)
+        before: list[dict[str, Any]] = [dict(row) for row in rows]
+
+        # run both scans with a relation:
+        recorder: RowRecorder = RowRecorder(
+            TableScan(store, "shop", "t", 1, relation="t")
+        )
+        recorder.interpret_open()
+        recorder.interpret_close()
+        batches: BatchRecorder = BatchRecorder(
+            VectorizedTableScan(store, "shop", "t", 1, relation="t")
+        )
+        batches.interpret_open()
+        batches.interpret_close()
+
+        # both pushed qualified keys, and the stored rows still have their plain keys and values:
+        self.assertEqual([list(row) for row in recorder.rows], [["t.id", "t.a"]] * 2)
+        self.assertEqual(list(batches.batches[0].columns), ["t.id", "t.a"])
+        self.assertEqual(rows, before)
+
+    def test_empty_table_with_a_relation_pushes_nothing(self) -> None:
+        """A scan with a relation of an empty table pushes no row and no batch."""
+        # a namespace with one table without rows:
+        empty: TableSchema = TableSchema(
+            "shop", "empty", (Column("id", INT),), PrimaryKey(("id",))
+        )
+        store: SchemaCheckingStore = store_with([(empty, [])])
+        TA_id: int = store.begin_transaction()
+
+        # neither model pushes anything:
+        recorder: RowRecorder = RowRecorder(
+            TableScan(store, "shop", "empty", TA_id, relation="e")
+        )
+        recorder.interpret_open()
+        recorder.interpret_close()
+        self.assertEqual(recorder.rows, [])
+        batches: BatchRecorder = BatchRecorder(
+            VectorizedTableScan(store, "shop", "empty", TA_id, 4, relation="e")
+        )
+        batches.interpret_open()
+        batches.interpret_close()
+        self.assertEqual(batches.batches, [])
+
+    def test_vectorized_scan_with_a_relation_refuses_rows_with_different_columns(
+        self,
+    ) -> None:
+        """VectorizedTableScan with a relation still raises ValueError before pushing any batch if the plain column
+        names of the stored rows differ."""
+        # an undecorated store, which checks no schema, with two rows of different columns:
+        store: IndexedTransactionalKeyValueStore = IndexedTransactionalKeyValueStore()
+        TA_id: int = store.begin_transaction()
+        store.insert_object(object_id("shop", "t", (1,)), {"id": 1, "a": "x"}, TA_id)
+        store.insert_object(object_id("shop", "t", (2,)), {"id": 2, "b": "y"}, TA_id)
+
+        # the scan refuses them, with batch size 1 so that a batch could be pushed before the second row:
+        recorder: BatchRecorder = BatchRecorder(
+            VectorizedTableScan(store, "shop", "t", TA_id, 1, relation="t")
+        )
+        with self.assertRaises(ValueError):
+            recorder.interpret_open()
+        self.assertEqual(recorder.batches, [])
+
+    def test_filter_on_a_qualified_column(self) -> None:
+        """A filter on ``o.o_id`` over a scan with ``relation="o"`` keeps the orders from 12 on, in both models."""
+        # the tuple-at-a-time filter with a QualifiedColumn:
+        plan: Collect = Collect(
+            Filter(
+                TableScan(self.store, "shop", "orders", self.TA_id, relation="o"),
+                Gte(QualifiedColumn("o", "o_id"), 12),
+            )
+        )
+        plan.interpret_open()
+        plan.interpret_close()
+        self.assertCountEqual(plan.result, ORDERS[2:])
+
+        # the vectorized filter names the column by its qualified name:
+        vectorized: VectorizedCollect = VectorizedCollect(
+            VectorizedFilter(
+                VectorizedTableScan(
+                    self.store, "shop", "orders", self.TA_id, 2, relation="o"
+                ),
+                "o.o_id",
+                ">=",
+                12,
+            )
+        )
+        vectorized.interpret_open()
+        vectorized.interpret_close()
+        self.assertCountEqual(vectorized.result, ORDERS[2:])
+
+    def test_filter_over_a_self_join(self) -> None:
+        """Filters on the qualified columns of both sides of a self-join of orders as o1 and o2 see the value of
+        the side they name, in both models."""
+
+        def interpreted(predicate: Lt | Gte) -> list[tuple]:
+            """Returns the rows of the self-join of orders on the customer, filtered by the predicate.
+
+            @param predicate: the predicate over the qualified columns of o1 and o2
+            @return: the rows, o2's columns (probe side) followed by o1's (build side)
+            """
+            plan: Collect = Collect(
+                Filter(
+                    SHJ(
+                        TableScan(
+                            self.store, "shop", "orders", self.TA_id, relation="o1"
+                        ),
+                        TableScan(
+                            self.store, "shop", "orders", self.TA_id, relation="o2"
+                        ),
+                        "o1.o_c_id",
+                        "o2.o_c_id",
+                    ),
+                    predicate,
+                )
+            )
+            plan.interpret_open()
+            plan.interpret_close()
+            return plan.result
+
+        # the pairs of different orders of one customer with the smaller o_id on the o1 side, o2's columns first:
+        smaller_on_o1: list[tuple] = [
+            (11, 1, Decimal("20.00"), 10, 1, Decimal("9.99")),
+            (14, 3, Decimal("7.00"), 12, 3, Decimal("5.50")),
+        ]
+        # the pairs whose o2 side is an order from 11 on; customer 1's orders 10 and 11 make this set differ from
+        # the one with o1 from 11 on, so a filter that read the wrong side would give other rows:
+        o2_from_11: list[tuple] = [
+            o2 + o1 for o2 in ORDERS[1:] for o1 in ORDERS if o1[1] == o2[1]
+        ]
+        o1_from_11: list[tuple] = [
+            o2 + o1 for o2 in ORDERS for o1 in ORDERS[1:] if o1[1] == o2[1]
+        ]
+        self.assertNotEqual(sorted(o2_from_11), sorted(o1_from_11))
+
+        with self.subTest("interpreted, o1.o_id < o2.o_id"):
+            # a column of o1 compared with one of o2:
+            self.assertCountEqual(
+                interpreted(
+                    Lt(QualifiedColumn("o1", "o_id"), QualifiedColumn("o2", "o_id"))
+                ),
+                smaller_on_o1,
+            )
+
+        with self.subTest("interpreted, o2.o_id >= 11"):
+            # a filter on o2's o_id alone:
+            self.assertCountEqual(
+                interpreted(Gte(QualifiedColumn("o2", "o_id"), 11)), o2_from_11
+            )
+
+        with self.subTest("vectorized, o2.o_id >= 11"):
+            # the same filter in the vectorized model, with batches of 2 rows:
+            vectorized: VectorizedCollect = VectorizedCollect(
+                VectorizedFilter(
+                    VectorizedSHJ(
+                        VectorizedTableScan(
+                            self.store, "shop", "orders", self.TA_id, 2, relation="o1"
+                        ),
+                        VectorizedTableScan(
+                            self.store, "shop", "orders", self.TA_id, 2, relation="o2"
+                        ),
+                        "o1.o_c_id",
+                        "o2.o_c_id",
+                    ),
+                    "o2.o_id",
+                    ">=",
+                    11,
+                )
+            )
+            vectorized.interpret_open()
+            vectorized.interpret_close()
+            self.assertCountEqual(vectorized.result, o2_from_11)
+
+    def test_self_join_without_relation_keeps_one_value_per_shared_column(
+        self,
+    ) -> None:
+        """A self-join of two scans without ``relation`` merges two rows with the same keys, so each result row
+        holds the three columns once, with the values of the build side: ``SHJ`` merges the probe row ``tup`` with
+        the build row ``tup2`` into ``tup | tup2``, where the values of ``tup2`` win."""
+        # the build side holds the orders from 11 on, the probe side all orders; customer 1's orders 10 and 11 make
+        # the build side's rows of the pairs differ from the probe side's:
+        build_rows: list[tuple] = [
+            o1 for o2 in ORDERS for o1 in ORDERS[1:] if o1[1] == o2[1]
+        ]
+        probe_rows: list[tuple] = [
+            o2 for o2 in ORDERS for o1 in ORDERS[1:] if o1[1] == o2[1]
+        ]
+        self.assertNotEqual(sorted(build_rows), sorted(probe_rows))
+
+        # join the filtered orders (build) with all orders (probe) on the plain customer column:
+        plan: Collect = Collect(
+            SHJ(
+                Filter(
+                    TableScan(self.store, "shop", "orders", self.TA_id),
+                    Gte(Col("o_id"), 11),
+                ),
+                TableScan(self.store, "shop", "orders", self.TA_id),
+                "o_c_id",
+                "o_c_id",
+            )
+        )
+        plan.interpret_open()
+        plan.interpret_close()
+
+        # every result row has three values, those of the build side's row:
+        self.assertCountEqual(plan.result, build_rows)
+
+    def test_dump_prints_the_relation(self) -> None:
+        """dump prints ``AS relation`` after the table if the scan has a relation, also if it equals the table
+        name, and nothing more without one."""
+        for relation, label in (
+            (None, "shop.orders"),
+            ("o1", "shop.orders AS o1"),
+            ("orders", "shop.orders AS orders"),
+        ):
+            with self.subTest(relation=relation):
+                # dump one scan of each model:
+                output: io.StringIO = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    TableScan(
+                        UnreadableStore(), "shop", "orders", 1, relation=relation
+                    ).dump()
+                    VectorizedTableScan(
+                        UnreadableStore(), "shop", "orders", 1, 16, relation=relation
+                    ).dump()
+
+                # each names the table, with the relation if there is one:
+                self.assertEqual(
+                    output.getvalue(),
+                    f"TableScan({label})\n"
+                    f"VectorizedTableScan({label}, batch_size=16)\n",
+                )
+
+    def test_bad_relation_names_are_refused_before_any_read(self) -> None:
+        """A relation name that is no str or does not match ``[a-z_][a-z0-9_]*`` raises ValueError when the scan
+        is built, before it reads."""
+        bad: list[Any] = ["n.1", "N1", "", "1n", "n-1", 1, b"n1", ["n1"]]
+        for relation in bad:
+            with self.subTest(relation=relation):
+                with self.assertRaises(ValueError):
+                    TableScan(UnreadableStore(), "shop", "orders", 1, relation=relation)
+                with self.assertRaises(ValueError):
+                    VectorizedTableScan(
+                        UnreadableStore(), "shop", "orders", 1, relation=relation
+                    )
+
+        # names at the edge of the pattern are taken, and nothing is read before the plan is opened:
+        for relation in ("_", "n1", "a_9"):
+            with self.subTest(relation=relation):
+                TableScan(UnreadableStore(), "shop", "orders", 1, relation=relation)
+                VectorizedTableScan(
+                    UnreadableStore(), "shop", "orders", 1, relation=relation
+                )
+
+    def test_relation_cannot_be_passed_by_position(self) -> None:
+        """``relation`` is a keyword-only parameter: passing it by position raises TypeError."""
+        # the arguments after the store, the relation last, for the scan without and the one with a batch size:
+        scan_arguments: list[Any] = ["shop", "orders", 1, "n1"]
+        vectorized_arguments: list[Any] = ["shop", "orders", 1, 16, "n1"]
+        with self.assertRaises(TypeError):
+            TableScan(UnreadableStore(), *scan_arguments)
+        with self.assertRaises(TypeError):
+            VectorizedTableScan(UnreadableStore(), *vectorized_arguments)
 
 
 class TableScanStoreKindsTest(unittest.TestCase):

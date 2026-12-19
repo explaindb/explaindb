@@ -229,6 +229,18 @@ def table_scan_prefix(namespace: str, table: str, TA_id: int) -> str:
     return table_prefix(namespace, table)
 
 
+def table_scan_label(namespace: str, table: str, relation: str | None) -> str:
+    """Return the table of a store scan for ``dump``, with ``AS relation`` if the scan names its columns by one.
+
+    :param namespace: The namespace of the table.
+    :param table: The name of the table.
+    :param relation: The relation name of the scan, or ``None``.
+    :return: E.g. ``tpch.nation`` or ``tpch.nation AS n1``.
+    """
+    label: str = f"{namespace}.{table}"
+    return label if relation is None else f"{label} AS {relation}"
+
+
 class TableScan(Operator):
     """
     Scan operator that reads all rows of one table of a store in a transaction and pushes them one by one.
@@ -238,10 +250,22 @@ class TableScan(Operator):
     the transaction. The rows come in the order of the store; the scan does not promise any order. A table that
     does not exist has no rows: the scan pushes nothing, as checking a table's existence is the task of the layer
     that builds the plan.
+
+    Without ``relation`` every row is keyed by the plain column names of the table, e.g. ``n_name``. With
+    ``relation="n1"`` every row is keyed ``n1.n_name`` and so on, the names of
+    :class:`~system.query_processing.expressions.QualifiedColumn`: in a self-join such as ``nation n1, nation n2``
+    the two scans then push different keys, and the join keeps the values of both sides. Without ``relation`` the
+    join merges two rows with the same keys, so only one value per shared column survives.
     """
 
     def __init__(
-        self, store: ReadableStore, namespace: str, table: str, TA_id: int
+        self,
+        store: ReadableStore,
+        namespace: str,
+        table: str,
+        TA_id: int,
+        *,
+        relation: str | None = None,
     ) -> None:
         """Create a scan over one table of a store.
 
@@ -249,28 +273,39 @@ class TableScan(Operator):
         :param namespace: The namespace of the table, e.g. ``tpch``; not ``catalog``.
         :param table: The name of the table, e.g. ``orders``.
         :param TA_id: The id of the open transaction that the scan reads in.
+        :param relation: If given, the name of the relation in the query, e.g. ``n1``: every row is then keyed
+            ``n1.<column>`` instead of ``<column>``.
         :raises TypeError: If ``TA_id`` is no int.
-        :raises ValueError: If a name does not match ``[a-z_][a-z0-9_]*``, or the namespace is ``catalog``.
+        :raises ValueError: If a name, including ``relation``, is no str or does not match ``[a-z_][a-z0-9_]*``, or
+            the namespace is ``catalog``.
         """
         super().__init__(None, None)
         self.prefix: str = table_scan_prefix(namespace, table, TA_id)
+        if relation is not None:
+            check_name("relation", relation)
         self.store: ReadableStore = store
         self.namespace: str = namespace
         self.table: str = table
         self.TA_id: int = TA_id
+        self.relation: str | None = relation
 
     def interpret_open(self):
         """See :meth:`Operator.interpret_open`.
 
         Source operator: reads the rows of the table in the transaction and pushes each row (a dict from column name
-        to value) to the parent.
+        to value) to the parent; with ``relation`` a new dict whose keys are ``relation.column``, in the column order
+        of the stored row.
         """
         # the store returns deep copies, so the rows can be pushed as they are:
         for _, row in self.store.read_objects(self.TA_id, prefix=self.prefix):
             # the operator pushes to its parent, so it cannot be the root of the QEP:
             assert self.parent is not None
             # every row of a table is a dict from column name to value (the store types it as an object):
-            self.parent.interpret_next(cast(dict[str, Any], row))
+            tup: dict[str, Any] = cast(dict[str, Any], row)
+            if self.relation is not None:
+                # key every column by the relation, in the order of the stored row:
+                tup = {f"{self.relation}.{name}": value for name, value in tup.items()}
+            self.parent.interpret_next(tup)
 
     def interpret_next(self, tup):
         """See :meth:`Operator.interpret_next`.
@@ -296,7 +331,10 @@ class TableScan(Operator):
 
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
-        print(self.indent_(indent) + f"TableScan({self.namespace}.{self.table})")
+        print(
+            self.indent_(indent)
+            + f"TableScan({table_scan_label(self.namespace, self.table, self.relation)})"
+        )
 
 
 class Filter(Operator):

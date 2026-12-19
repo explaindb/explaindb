@@ -38,11 +38,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from system.catalog.schema import check_name
 from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_processing.operators import (
     JoinKey,
     join_key_columns,
     join_key_text,
+    table_scan_label,
     table_scan_prefix,
 )
 
@@ -352,7 +354,9 @@ class VectorizedTableScan(VectorizedOperator[PythonBatch]):
     It reads the rows that :class:`~system.query_processing.operators.TableScan` reads, in the same order: with one
     prefix read when it is opened, in the given transaction, which it never begins, commits or aborts. All rows must
     have the same columns in the same order, as the schema-checking store writes them; otherwise opening raises
-    ``ValueError`` before any batch is pushed.
+    ``ValueError`` before any batch is pushed. With ``relation="n1"`` the columns of every batch are keyed
+    ``n1.<column>``, as the rows of ``TableScan`` with the same ``relation``; the check of the columns above still
+    compares the plain names of the stored rows.
     """
 
     def __init__(
@@ -362,6 +366,8 @@ class VectorizedTableScan(VectorizedOperator[PythonBatch]):
         table: str,
         TA_id: int,
         batch_size: int = 1024,
+        *,
+        relation: str | None = None,
     ) -> None:
         """Create a vectorized scan over one table of a store.
 
@@ -370,13 +376,18 @@ class VectorizedTableScan(VectorizedOperator[PythonBatch]):
         :param table: The name of the table, e.g. ``orders``.
         :param TA_id: The id of the open transaction that the scan reads in.
         :param batch_size: Maximum number of rows per batch.
+        :param relation: If given, the name of the relation in the query, e.g. ``n1``: every column of a batch is
+            then keyed ``n1.<column>`` instead of ``<column>``.
         :raises TypeError: If ``TA_id`` or ``batch_size`` is no int.
-        :raises ValueError: If a name does not match ``[a-z_][a-z0-9_]*``, the namespace is ``catalog``, or
-            ``batch_size`` is 0 or less.
+        :raises ValueError: If a name, including ``relation``, is no str or does not match ``[a-z_][a-z0-9_]*``, the
+            namespace is ``catalog``, or ``batch_size`` is 0 or less.
         """
         super().__init__(None, None)
         self.prefix: str = table_scan_prefix(namespace, table, TA_id)
         _check_batch_size(batch_size)
+        if relation is not None:
+            check_name("relation", relation)
+        self.relation: str | None = relation
         self.store: ReadableStore = store
         self.namespace: str = namespace
         self.table: str = table
@@ -387,7 +398,8 @@ class VectorizedTableScan(VectorizedOperator[PythonBatch]):
         """See :meth:`VectorizedOperator.interpret_open`.
 
         Source operator: reads the rows of the table in the transaction, cuts them into batches of ``batch_size``
-        rows (the last one may be smaller) and pushes each batch to the parent. An empty table pushes no batch.
+        rows (the last one may be smaller) and pushes each batch to the parent; with ``relation`` the columns of the
+        batches are keyed ``relation.column``. An empty table pushes no batch.
 
         :raises ValueError: If a row does not have the same columns in the same order as the first one; the check
             runs over all rows before the first batch is pushed.
@@ -400,13 +412,19 @@ class VectorizedTableScan(VectorizedOperator[PythonBatch]):
         # the schema-checking store writes every row with its columns in the order of the schema; rows of an
         # undecorated store must agree as well, so that both scans give the same tuples:
         names: list[str] = VectorizedScan._column_names(rows)
+        # the key of each stored column in the batches: the plain name, or relation.name:
+        keys: dict[str, str] = {
+            name: name if self.relation is None else f"{self.relation}.{name}"
+            for name in names
+        }
         for start in range(0, len(rows), self.batch_size):
             # the operator pushes to its parent, so it cannot be the root of the QEP:
             assert self.parent is not None
             # the rows of this batch; the last batch may hold fewer than batch_size of them:
             chunk: list[dict[str, Any]] = rows[start : start + self.batch_size]
+            # the columns of the batch, keyed by the relation if the scan has one:
             columns: dict[str, list[Any]] = {
-                name: [row[name] for row in chunk] for name in names
+                key: [row[name] for row in chunk] for name, key in keys.items()
             }
             self.parent.interpret_next(PythonBatch(columns, len(chunk)))
 
@@ -428,7 +446,7 @@ class VectorizedTableScan(VectorizedOperator[PythonBatch]):
         """See :meth:`VectorizedOperator.dump`."""
         print(
             self.indent_(indent)
-            + f"VectorizedTableScan({self.namespace}.{self.table}, batch_size={self.batch_size})"
+            + f"VectorizedTableScan({table_scan_label(self.namespace, self.table, self.relation)}, batch_size={self.batch_size})"
         )
 
 

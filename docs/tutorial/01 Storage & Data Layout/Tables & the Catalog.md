@@ -274,3 +274,52 @@ plan.dump()
 
 A scan does not check that its table exists: a scan of a missing table pushes nothing. Checking names against the
 catalog is the job of the layer that builds the plan from SQL, a later step of the optimizer.
+
+A scan keys every row by the plain column names of its table (`e_name`). A query that reads a table twice, as
+`FROM employee e, employee b` for each employee and their boss, needs to keep both rows apart: the join merges two
+rows into one dict, and a key that both sides share would keep only one value. The keyword parameter `relation` of
+both scans keys every column by the name of the relation in the query instead, `e.e_name`, the name of
+`QualifiedColumn("e", "e_name")` in filters and of the join attributes. A small made-up table and the employees whose
+boss is Ada:
+
+```python
+t = store.begin_transaction()
+employee = TableSchema(
+    "shop",
+    "employee",
+    [Column("e_id", INT), Column("e_name", VARCHAR), Column("e_boss", INT)],
+    PrimaryKey(["e_id"]),
+)
+catalog.create_namespace(store, "shop", t)
+catalog.create_table(store, employee, t)
+for e_id, e_name, e_boss in [(1, "Ada", 1), (2, "Bob", 1), (3, "Cy", 1), (4, "Dee", 2)]:
+    store.insert_object(f"shop/employee/{e_id}/", {"e_id": e_id, "e_name": e_name, "e_boss": e_boss}, t)
+
+plan = Collect(
+    Project(
+        SHJ(
+            Filter(
+                TableScan(store, "shop", "employee", t, relation="b"),
+                Eq(QualifiedColumn("b", "e_name"), Constant("Ada")),
+            ),
+            TableScan(store, "shop", "employee", t, relation="e"),
+            "b.e_id",
+            "e.e_boss",
+        ),
+        ["e.e_name", "b.e_name"],
+    )
+)
+plan.interpret_open()
+plan.interpret_close()
+sorted(plan.result)
+# [('Ada', 'Ada'), ('Bob', 'Ada'), ('Cy', 'Ada')]
+plan.dump()
+# Collect
+#   Project on `e.e_name, b.e_name`
+#     SHJ on `b.e_id=e.e_boss`
+#       Filter on `b.e_name = 'Ada'`
+#         TableScan(shop.employee AS b)
+#       TableScan(shop.employee AS e)
+```
+
+The stored rows keep their plain names; only the rows of the plan carry the relation.
