@@ -35,6 +35,25 @@ input, then probes it with every batch of its right input. A probe batch of 1024
 join pushes its output in new batches of at most `batch_size` rows. An output row holds the columns of the probe
 row, followed by the columns that only the build row has.
 
+Like `SHJ`, it also joins on a key of several columns, given as a list or tuple of names per side:
+
+```python
+from system.query_processing.vectorized_operators import VectorizedScan, VectorizedSHJ
+
+VectorizedSHJ(
+    VectorizedScan("partsupp.pkl"),
+    VectorizedScan("lineitem.pkl"),
+    ("ps_partkey", "ps_suppkey"),
+    ("l_partkey", "l_suppkey"),
+).dump()
+```
+
+```
+VectorizedSHJ on `ps_partkey=l_partkey AND ps_suppkey=l_suppkey`, batch_size=1024
+  VectorizedScan(partsupp.pkl, batch_size=1024)
+  VectorizedScan(lineitem.pkl, batch_size=1024)
+```
+
 ## Scan and filter with numpy
 
 The pure-Python batches still compare value by value in the interpreter. The operators of

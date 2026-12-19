@@ -69,13 +69,14 @@ class FilterDesc:
 class JoinDesc:
     """A simple hash join that builds its hash table from ``left`` and probes it with ``right``.
 
-    It joins the tuples whose ``left_attr`` on the left equals ``right_attr`` on the right.
+    It joins the tuples whose ``left_attr`` on the left equals ``right_attr`` on the right; each is one column name
+    or a tuple of column names, a key of several columns.
     """
 
     left: "PlanDesc"
     right: "PlanDesc"
-    left_attr: str
-    right_attr: str
+    left_attr: str | tuple[str, ...]
+    right_attr: str | tuple[str, ...]
 
 
 # the predicate class of each comparison operator of a FilterDesc:

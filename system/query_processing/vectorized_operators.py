@@ -39,7 +39,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from system.interfaces.query_processing.readable_store import ReadableStore
-from system.query_processing.operators import table_scan_prefix
+from system.query_processing.operators import (
+    JoinKey,
+    join_key_columns,
+    join_key_text,
+    table_scan_prefix,
+)
 
 if TYPE_CHECKING:
     # for the type checker only: numpy_operators imports this module, so an import at run time would be circular
@@ -607,13 +612,31 @@ class VectorizedCount(VectorizedOperator[PythonBatch]):
         self.children[0].dump(indent + 2)
 
 
+def _key_values(batch: PythonBatch, attrs: tuple[str, ...]) -> list[Any]:
+    """Return the hash key of every row of a batch, alive or not, in the order of the rows.
+
+    The key of one column is its bare value, so the column itself is the list of keys; the key of several columns is
+    the tuple of their values.
+
+    :param batch: The batch whose keys to compute.
+    :param attrs: The column names of the key, at least one.
+    :return: One key per row of the batch.
+    """
+    if len(attrs) == 1:
+        return batch.columns[attrs[0]]
+    return list(zip(*(batch.columns[a] for a in attrs)))
+
+
 class VectorizedSHJ(VectorizedOperator[PythonBatch]):
     """
     Simple-hash join operator that joins the batches of its two children, exactly as
     :class:`~system.query_processing.operators.SHJ` joins their tuples.
 
-    The left child is the build side: its alive rows go into a hash table, keyed by ``left_attr``. The right child
-    is the probe side: for every alive row of a probe batch, the join looks up its ``right_attr`` in the hash table.
+    The left child is the build side: its alive rows go into a hash table, keyed by the build key ``left_attrs``.
+    The right child is the probe side: for every alive row of a probe batch, the join looks up its probe key
+    ``right_attrs`` in the hash table. As in ``SHJ``, ``__init__`` stores each key as a tuple of one or more column
+    names; the hash table is keyed by the bare value for a key of one column and by the tuple of the values for a
+    key of several columns.
 
     The result agrees with ``SHJ``, which merges a probe tuple ``tup`` with a build tuple ``tup2`` into
     ``tup | tup2``:
@@ -623,8 +646,8 @@ class VectorizedSHJ(VectorizedOperator[PythonBatch]):
       from the build side.
     - **Order.** The rows come in probe order, and the rows of one probe row in the order in which the build side
       pushed its matches.
-    - **NULL.** ``None`` joins ``None``, as in ``SHJ``; in SQL, ``NULL`` joins nothing. This is a known difference
-      to SQL, kept so that the vectorized mode agrees with the tuple modes.
+    - **NULL.** ``None`` joins ``None``, and ``(None, 1)`` joins ``(None, 1)``, as in ``SHJ``; in SQL, ``NULL`` joins
+      nothing. This is a known difference to SQL, kept so that the vectorized mode agrees with the tuple modes.
 
     The join collects the joined rows of one probe batch and pushes them in chunks of at most ``batch_size`` rows,
     with all rows alive (no selection vector). One probe batch can match many more rows than it has, so it may push
@@ -647,24 +670,28 @@ class VectorizedSHJ(VectorizedOperator[PythonBatch]):
         self,
         left_child: VectorizedOperator,
         right_child: VectorizedOperator,
-        left_attr: str,
-        right_attr: str,
+        left_attr: JoinKey,
+        right_attr: JoinKey,
         batch_size: int = 1024,
     ) -> None:
         """Create a vectorized simple-hash join over a left (build) and a right (probe) child.
 
         :param left_child: Build-side child operator.
         :param right_child: Probe-side child operator.
-        :param left_attr: Join attribute on the build side.
-        :param right_attr: Join attribute on the probe side.
+        :param left_attr: Join key on the build side: a column name, or a list or tuple of column names.
+        :param right_attr: Join key on the probe side, with as many columns as ``left_attr``.
         :param batch_size: Maximum number of rows per pushed batch.
-        :raises TypeError: If ``batch_size`` is no int, e.g. a bool or a float.
-        :raises ValueError: If ``batch_size`` is 0 or less.
+        :raises TypeError: If ``batch_size`` is no int, e.g. a bool or a float, if a key is no column name or list or
+            tuple of them, or if a name is not exactly a str.
+        :raises ValueError: If ``batch_size`` is 0 or less, if a key has no column, or if the two keys have different
+            numbers of columns.
         """
         super().__init__(None, [left_child, right_child])
         _check_batch_size(batch_size)
-        self.left_attr = left_attr
-        self.right_attr = right_attr
+        # the column names of the build key and of the probe key, as tuples of the same length:
+        self.left_attrs: tuple[str, ...]
+        self.right_attrs: tuple[str, ...]
+        self.left_attrs, self.right_attrs = join_key_columns(left_attr, right_attr)
         self.batch_size = batch_size
         # the hash table: every key maps to the build rows with this key, in build order:
         self._hash_table: dict[Any, list[Row]] = {}
@@ -710,7 +737,7 @@ class VectorizedSHJ(VectorizedOperator[PythonBatch]):
         """
         # all batches of one child have the same columns (see the class docstring), so the names of any batch will do:
         self._build_names = list(batch.columns)
-        keys: list[Any] = batch.columns[self.left_attr]
+        keys: list[Any] = _key_values(batch, self.left_attrs)
         positions: list[int] = list(batch.selected())
         rows: list[Row] = rows_from_columns(batch.columns, positions)
         for i, row in zip(positions, rows):
@@ -721,7 +748,7 @@ class VectorizedSHJ(VectorizedOperator[PythonBatch]):
 
         :param batch: A batch pushed by the right child.
         """
-        keys: list[Any] = batch.columns[self.right_attr]
+        keys: list[Any] = _key_values(batch, self.right_attrs)
         # the matches found so far and not yet pushed: pairs (position of the probe row, build row):
         matches: list[tuple[int, Row]] = []
         for i in batch.selected():
@@ -774,7 +801,7 @@ class VectorizedSHJ(VectorizedOperator[PythonBatch]):
         """See :meth:`VectorizedOperator.dump`."""
         print(
             self.indent_(indent)
-            + f"VectorizedSHJ on `{self.left_attr}={self.right_attr}`, batch_size={self.batch_size}"
+            + f"VectorizedSHJ on `{join_key_text(self.left_attrs, self.right_attrs)}`, batch_size={self.batch_size}"
         )
         self.children[0].dump(indent + 2)
         self.children[1].dump(indent + 2)

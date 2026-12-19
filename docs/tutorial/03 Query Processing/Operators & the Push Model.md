@@ -13,6 +13,30 @@ Each operator implements three phases: `interpret_open` (start; leaves run their
 simple-hash join (`SHJ`), for example, builds a hash table from one input, then probes it with the
 other.
 
+The join key of each side is a column name or a list or tuple of column names; a key of several columns joins only
+the tuples that agree in all of them, here a part supplied by one supplier:
+
+```python
+from system.query_processing.operators import SHJ, Collect, Relation
+
+partsupp = Relation("partsupp", [{"ps_partkey": 1, "ps_suppkey": 7, "ps_supplycost": 2.5},
+                                 {"ps_partkey": 1, "ps_suppkey": 8, "ps_supplycost": 3.0}])
+lineitem = Relation("lineitem", [{"l_partkey": 1, "l_suppkey": 8, "l_quantity": 4}])
+plan = Collect(SHJ(partsupp, lineitem, ("ps_partkey", "ps_suppkey"), ("l_partkey", "l_suppkey")))
+plan.dump()
+plan.interpret_open()
+print(plan.result)
+plan.interpret_close()
+```
+
+```
+Collect
+  SHJ on `ps_partkey=l_partkey AND ps_suppkey=l_suppkey`
+    Relation(partsupp)
+    Relation(lineitem)
+[(1, 8, 4, 1, 8, 3.0)]
+```
+
 Most operators push each tuple on as soon as it arrives: a filter, a projection (`Project`, which keeps only
 some attributes), the probe side of a join. Some operators **block** the stream: they must see all of their
 input before they push the first tuple. A sort (`Sort`) collects every tuple in memory, sorts them, and only then

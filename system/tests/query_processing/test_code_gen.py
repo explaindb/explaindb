@@ -435,6 +435,162 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(fresh, first)
 
+    def test_compiled_join_on_columns_whose_names_contain_quotes_and_a_backslash(
+        self,
+    ) -> None:
+        """The compiled code of a join runs and returns the rows of the interpreter even if the names of the join
+        columns contain quotes and a backslash.
+
+        As for the path of a scan, the double quote and the backslash are there because code that only escaped the
+        single quote or used double quotes would still break on them.
+        """
+        # one name per side, each with a single quote; the probe side's also with a double quote and a backslash:
+        build_key: str = "it's"
+        probe_key: str = 'o\'k "x" \\n'
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{build_key: 1, "av": "a1"}, {build_key: 2, "av": "a2"}],
+            "b": [{probe_key: 2, "bv": "b2"}, {probe_key: 3, "bv": "b3"}],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build the plan A join B on the two quoted names over the relations in ``directory``."""
+            return Collect(
+                SHJ(
+                    Scan(os.path.join(directory, "a.pkl")),
+                    Scan(os.path.join(directory, "b.pkl")),
+                    build_key,
+                    probe_key,
+                )
+            )
+
+        # only the key 2 matches; each row is the probe tuple B followed by the build tuple A:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [(2, "b2", 2, "a2")]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertEqual(result, expected)
+
+    def test_join_on_a_key_given_as_a_list_of_two_columns(self) -> None:
+        """A join key given as a list of two names joins on both columns, in compiled code as in the
+        interpreter, and the generated code builds the key as a tuple of both values."""
+        # the second build tuple matches the probe tuple on x only, the first on both x and y:
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"x": 1, "y": 1, "av": "a11"}, {"x": 1, "y": 2, "av": "a12"}],
+            "b": [{"u": 1, "v": 1, "bv": "b11"}],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build the plan A join B on (x, y) = (u, v) over the relations in ``directory``."""
+            return Collect(
+                SHJ(
+                    Scan(os.path.join(directory, "a.pkl")),
+                    Scan(os.path.join(directory, "b.pkl")),
+                    ["x", "y"],
+                    ["u", "v"],
+                )
+            )
+
+        # only a11 matches; each row is the probe tuple B followed by the build tuple A:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertEqual(result, [(1, 1, "b11", 1, 1, "a11")])
+
+        # build and probe compute the key as a tuple of the values of both columns:
+        code: str = make_plan("data").compile()
+        self.assertIn("ht_1.setdefault((tup['x'], tup['y']), list())", code)
+        self.assertIn("ht_1.get((probe_1['u'], probe_1['v']), list())", code)
+
+    def test_key_of_one_name_in_a_tuple_or_list_compiles_like_the_bare_name(
+        self,
+    ) -> None:
+        """A key given as a tuple or a list of one name compiles into exactly the code of the bare name, which
+        hashes by ``tup['x']``, not by a tuple."""
+
+        def make_plan(left: Any, right: Any) -> Collect:
+            """Build the plan A join B on the given keys; compiling does not read the files."""
+            return Collect(SHJ(Scan("a.pkl"), Scan("b.pkl"), left, right))
+
+        # the bare names give the reference code, which hashes by the bare values:
+        reference: str = make_plan("x", "y").compile()
+        self.assertIn("ht_1.setdefault(tup['x'], list())", reference)
+        self.assertIn("ht_1.get(probe_1['y'], list())", reference)
+
+        # every form with one-element tuples or lists gives the same code, character for character:
+        for left, right in (
+            (("x",), ("y",)),
+            (["x"], ["y"]),
+            ("x", ("y",)),
+            (["x"], "y"),
+        ):
+            with self.subTest(left=left, right=right):
+                self.assertEqual(make_plan(left, right).compile(), reference)
+
+    def test_compiled_join_on_a_composite_key_whose_names_contain_quotes_and_a_backslash(
+        self,
+    ) -> None:
+        """The compiled code of a join on a key of two columns runs and returns the rows of the interpreter even if
+        the names of the key columns contain quotes and a backslash."""
+        # two key columns per side, with single and double quotes and a backslash in their names:
+        build_keys: tuple[str, str] = ("it's", 'a "b"')
+        probe_keys: tuple[str, str] = ("o'k \\n", "\\'")
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [
+                {build_keys[0]: 1, build_keys[1]: 1, "av": "a11"},
+                {build_keys[0]: 1, build_keys[1]: 2, "av": "a12"},
+            ],
+            "b": [
+                {probe_keys[0]: 1, probe_keys[1]: 2, "bv": "b12"},
+                {probe_keys[0]: 2, probe_keys[1]: 1, "bv": "b21"},
+            ],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build the plan A join B on the two quoted keys over the relations in ``directory``."""
+            return Collect(
+                SHJ(
+                    Scan(os.path.join(directory, "a.pkl")),
+                    Scan(os.path.join(directory, "b.pkl")),
+                    build_keys,
+                    probe_keys,
+                )
+            )
+
+        # only (1, 2) matches; each row is the probe tuple B followed by the build tuple A:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [(1, 2, "b12", 1, 2, "a12")]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertEqual(result, expected)
+
+    def test_dump_of_joins_on_keys_of_one_and_of_two_columns(self) -> None:
+        """``dump`` prints the join condition of a key of one column as before and that of a key of
+        two columns as the pairs of columns in order, joined by ``AND``."""
+        plan: Collect = Collect(
+            SHJ(
+                Scan("c.pkl"),
+                SHJ(Scan("a.pkl"), Scan("b.pkl"), ("x", "y"), ("u", "v")),
+                "z",
+                "x",
+            )
+        )
+
+        # capture what dump prints:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            plan.dump()
+        self.assertListEqual(
+            output.getvalue().splitlines(),
+            [
+                "Collect",
+                "  SHJ on `z=x`",
+                "    Scan(c.pkl)",
+                "    SHJ on `x=u AND y=v`",
+                "      Scan(a.pkl)",
+                "      Scan(b.pkl)",
+            ],
+        )
+
     @staticmethod
     def _books() -> list[dict[str, Any]]:
         """Return a small hand-made relation of books with a tie on the author."""

@@ -25,8 +25,9 @@ import itertools
 import math
 import os
 import pickle
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import Any, Literal, cast, get_args
 
 from system.catalog.schema import CATALOG_NAMESPACE, check_name
@@ -367,9 +368,92 @@ class Filter(Operator):
         self.children[0].dump(indent + 2)
 
 
+# the join key of one side of a hash join: one column name, or a list or tuple of column names:
+type JoinKey = str | list[str] | tuple[str, ...]
+
+
+def join_key_columns(
+    left_attr: JoinKey, right_attr: JoinKey
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Check the join keys of both sides of a hash join and return each as a tuple of column names.
+
+    Both :class:`SHJ` and the vectorized hash join check their keys with this function. A single string is a key of
+    one column, a list or tuple a key of its columns in their order.
+
+    :param left_attr: The join key of the build side.
+    :param right_attr: The join key of the probe side.
+    :return: The column names of the build key and of the probe key, as tuples of the same length.
+    :raises TypeError: If a key is neither a str nor a list or tuple, or a column name is not exactly a str.
+    :raises ValueError: If a key has no column, or the two keys have different numbers of columns.
+    """
+    sides: list[tuple[str, ...]] = []
+    for side, key in (("left", left_attr), ("right", right_attr)):
+        # a str is one name; checked first, as a str is also a sequence of its characters:
+        names: tuple[Any, ...]
+        if isinstance(key, str):
+            names = (key,)
+        elif isinstance(key, (list, tuple)):
+            names = tuple(key)
+        else:
+            raise TypeError(
+                f"the {side} join key must be a column name or a list or tuple of them, not {key!r}"
+            )
+        if not names:
+            raise ValueError(f"the {side} join key has no column")
+        for name in names:
+            # a str subclass could change how the name compares and hashes, so only an exact str passes:
+            if type(name) is not str:  # pylint: disable=unidiomatic-typecheck
+                raise TypeError(
+                    f"a column name of the {side} join key must be a str, not {name!r}"
+                )
+        sides.append(names)
+    left, right = sides
+    if len(left) != len(right):
+        raise ValueError(
+            f"the join keys have {len(left)} and {len(right)} columns, but must have the same number"
+        )
+    return left, right
+
+
+def join_key_code(tup: str, attrs: tuple[str, ...]) -> str:
+    """Return the Python expression that computes the hash key of the tuple named ``tup`` in generated code.
+
+    The key of one column is its bare value, ``tup['a']``; the key of several columns is the tuple of their values,
+    ``(tup['a'], tup['b'])``. Every name is written through ``repr``, so a name with quotes stays one string literal.
+
+    :param tup: The variable that holds the tuple, e.g. ``tup`` or ``probe_1``.
+    :param attrs: The column names of the key, at least one.
+    :return: The expression.
+    """
+    values: list[str] = [f"{tup}[{a!r}]" for a in attrs]
+    if len(values) == 1:
+        return values[0]
+    return "(" + ", ".join(values) + ")"
+
+
+def join_key_text(left_attrs: tuple[str, ...], right_attrs: tuple[str, ...]) -> str:
+    """Return the join condition of a hash join for its dump: the pairs of key columns in order.
+
+    :param left_attrs: The column names of the build key.
+    :param right_attrs: The column names of the probe key, as many as ``left_attrs``.
+    :return: The condition, e.g. ``a=x`` for one column and ``a=x AND b=y`` for two.
+    """
+    return " AND ".join(
+        f"{a}={b}" for a, b in zip(left_attrs, right_attrs, strict=True)
+    )
+
+
 class SHJ(Operator):
     """
     Simple-hash join operator to join the two children inputs according to the given join attributes.
+
+    Each side joins on a key of one or more columns, the build side on ``left_attr``, the probe side on
+    ``right_attr``; a tuple of the build side matches a tuple of the probe side if their keys are equal column by
+    column. The hash table is keyed by the bare value for a key of one column and by the tuple of the values for a
+    key of several columns.
+
+    ``__init__`` stores both keys as tuples of column names of the same length, the build key in ``left_attrs`` and
+    the probe key in ``right_attrs``; a key given as a single name becomes a tuple of one name.
     """
 
     # the list with the left and the right child operator, never None as __init__ always sets it:
@@ -379,19 +463,26 @@ class SHJ(Operator):
         self,
         left_child: Operator,
         right_child: Operator,
-        left_attr: str,
-        right_attr: str,
+        left_attr: JoinKey,
+        right_attr: JoinKey,
     ):
         """Create a simple-hash join over a left (build) and right (probe) child.
 
         :param left_child: Build-side child operator.
         :param right_child: Probe-side child operator.
-        :param left_attr: Join attribute on the build side.
-        :param right_attr: Join attribute on the probe side.
+        :param left_attr: Join key on the build side: a column name, or a list or tuple of column names.
+        :param right_attr: Join key on the probe side, with as many columns as ``left_attr``.
+        :raises TypeError: If a key is no column name or list or tuple of them, or a name is not exactly a str.
+        :raises ValueError: If a key has no column, or the two keys have different numbers of columns.
         """
         super().__init__(None, [left_child, right_child])
-        self.left_attr = left_attr
-        self.right_attr = right_attr
+        # the column names of the build key and of the probe key, as tuples of the same length:
+        self.left_attrs: tuple[str, ...]
+        self.right_attrs: tuple[str, ...]
+        self.left_attrs, self.right_attrs = join_key_columns(left_attr, right_attr)
+        # itemgetter of one name returns the bare value, of several names the tuple of the values:
+        self._left_key: Callable[[dict], Any] = itemgetter(*self.left_attrs)
+        self._right_key: Callable[[dict], Any] = itemgetter(*self.right_attrs)
         left_child.set_parent(self)
         right_child.set_parent(self)
 
@@ -420,10 +511,10 @@ class SHJ(Operator):
         # check if build phase is active
         if self.is_build_phase:
             # insert current tuple into hash table
-            self.ht.setdefault(tup[self.left_attr], []).append(tup)
+            self.ht.setdefault(self._left_key(tup), []).append(tup)
         else:
             # probe hash table for current tuple and iterate over results
-            for tup2 in self.ht.get(tup[self.right_attr], []):
+            for tup2 in self.ht.get(self._right_key(tup), []):
                 # the operator pushes to its parent, so it cannot be the root of the QEP:
                 assert self.parent is not None
                 # merge current tuple with probed result and push it to parent operator
@@ -455,17 +546,20 @@ class SHJ(Operator):
         return (
             f"{ht} = dict()\n"
             + self.children[0].compile(
-                f"{ht}.setdefault(tup['{self.left_attr}'], list()).append(tup)"
+                f"{ht}.setdefault({join_key_code('tup', self.left_attrs)}, list()).append(tup)"
             )
             + "\n"
             + self.children[1].compile(
-                f"{probe} = tup\nfor tup2 in {ht}.get({probe}['{self.right_attr}'], list()):\n    tup = {probe} | tup2\n    {self.indent_emit_(emit)}"
+                f"{probe} = tup\nfor tup2 in {ht}.get({join_key_code(probe, self.right_attrs)}, list()):\n    tup = {probe} | tup2\n    {self.indent_emit_(emit)}"
             )
         )
 
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
-        print(self.indent_(indent) + f"SHJ on `{self.left_attr}={self.right_attr}`")
+        print(
+            self.indent_(indent)
+            + f"SHJ on `{join_key_text(self.left_attrs, self.right_attrs)}`"
+        )
         self.children[0].dump(indent + 2)
         self.children[1].dump(indent + 2)
 

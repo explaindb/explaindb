@@ -229,7 +229,7 @@ def every_shape(seed: int) -> tuple[dict[str, PlanDesc], Relations]:
         "c": data.relation([c_key], [], [data.name()]),
     }
 
-    # every shape, from a single scan up to a join over a join:
+    # every shape, from a single scan up to a join over a join and a self-join of B on its two key columns, swapped:
     inner: JoinDesc = JoinDesc(ScanDesc("a"), ScanDesc("b"), a_key, b_key)
     shapes: dict[str, PlanDesc] = {
         "scan": ScanDesc("a"),
@@ -245,6 +245,9 @@ def every_shape(seed: int) -> tuple[dict[str, PlanDesc], Relations]:
         ),
         "join over join, build side": JoinDesc(
             inner, ScanDesc("c"), b_outer_key, c_key
+        ),
+        "join on a key of two columns": JoinDesc(
+            ScanDesc("b"), ScanDesc("b"), (b_key, b_outer_key), (b_outer_key, b_key)
         ),
     }
     return shapes, relations
@@ -700,6 +703,285 @@ class ExecutionModesAgreeTest(unittest.TestCase):
         for case, desc in cases.items():
             with self.subTest(case=case):
                 self.assertEqual(self.assert_modes_agree(desc, relations), [])
+
+    def test_join_on_a_key_of_two_columns_needs_both_columns_to_match(self) -> None:
+        """A join on a key of two columns returns only the pairs that match on both columns, in every mode.
+
+        The probe tuple ``b13`` matches two build tuples on the first key column, but none on the second, so a join
+        that looked at the first column only would return it.
+        """
+        # A and B share no column names; the keys are (k1, k2) on A and (l1, l2) on B:
+        relations: Relations = {
+            "a": [
+                {"k1": 1, "k2": 1, "a": "a11"},
+                {"k1": 1, "k2": 2, "a": "a12"},
+                {"k1": 2, "k2": 1, "a": "a21"},
+            ],
+            "b": [
+                {"l1": 1, "l2": 2, "b": "b12"},
+                {"l1": 1, "l2": 3, "b": "b13"},
+                {"l1": 2, "l2": 1, "b": "b21"},
+            ],
+        }
+
+        # only b12 and b21 meet a build tuple with the same two key values; each row is B's tuple, then A's:
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), ("k1", "k2"), ("l1", "l2")),
+            relations,
+        )
+        self.assertEqual(rows, [(1, 2, "b12", 1, 2, "a12"), (2, 1, "b21", 2, 1, "a21")])
+
+        # the join on the first column alone returns more rows, so the fixture tells both joins apart:
+        first_only: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), "k1", "l1"), relations
+        )
+        self.assertEqual(len(first_only), 5)
+
+    def test_join_on_a_key_of_two_columns_with_random_data(self) -> None:
+        """A join on a key of two random columns returns, in every mode, the rows of a nested-loop join."""
+        row_counts: list[int] = []
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                # two relations with two key columns each; key values lie between 0 and 5, so many tuples match
+                # on one key column but not on the other:
+                data: RandomData = RandomData(seed)
+                left_keys: tuple[str, str] = (data.name(), data.name())
+                right_keys: tuple[str, str] = (data.name(), data.name())
+                relations: Relations = {
+                    "a": data.relation(list(left_keys), [], [data.name()]),
+                    "b": data.relation(list(right_keys), [], [data.name()]),
+                }
+
+                # every mode returns the same rows:
+                rows: list[Row] = self.assert_modes_agree(
+                    JoinDesc(ScanDesc("a"), ScanDesc("b"), left_keys, right_keys),
+                    relations,
+                )
+                row_counts.append(len(rows))
+
+                # a nested loop over probe tuples, then build tuples, gives the same rows in the same order:
+                expected: list[Row] = [
+                    tuple((b | a).values())
+                    for b in relations["b"]
+                    for a in relations["a"]
+                    if (a[left_keys[0]], a[left_keys[1]])
+                    == (b[right_keys[0]], b[right_keys[1]])
+                ]
+                self.assertEqual(typed_rows(rows), typed_rows(expected))
+
+        # most runs return rows, so that the comparison is not trivial:
+        self.assert_most_runs_give_rows(row_counts)
+
+    def test_key_of_one_column_as_a_name_or_a_one_tuple_joins_the_same_rows(
+        self,
+    ) -> None:
+        """A key of one column joins the same rows whether a side names it as a string or as a tuple of one name."""
+        row_counts: list[int] = []
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                # two relations, each with its own join column and payload:
+                data: RandomData = RandomData(seed)
+                left_key, right_key = data.name(), data.name()
+                relations: Relations = {
+                    "a": data.relation([left_key], [], [data.name()]),
+                    "b": data.relation([right_key], [], [data.name()]),
+                }
+
+                # the join with two plain names gives the reference rows:
+                reference: list[Row] = self.assert_modes_agree(
+                    JoinDesc(ScanDesc("a"), ScanDesc("b"), left_key, right_key),
+                    relations,
+                )
+                row_counts.append(len(reference))
+
+                # the mixed forms and the form with two 1-tuples give the same rows in every mode:
+                for left, right in (
+                    (left_key, (right_key,)),
+                    ((left_key,), right_key),
+                    ((left_key,), (right_key,)),
+                ):
+                    with self.subTest(left=left, right=right):
+                        rows: list[Row] = self.assert_modes_agree(
+                            JoinDesc(ScanDesc("a"), ScanDesc("b"), left, right),
+                            relations,
+                        )
+                        self.assertEqual(typed_rows(rows), typed_rows(reference))
+
+        # most runs return rows, so that the comparison is not trivial:
+        self.assert_most_runs_give_rows(row_counts)
+
+    def test_key_of_two_columns_from_two_relations_on_one_side(self) -> None:
+        """A join whose build key takes one column from each of two joined relations agrees in every mode.
+
+        This is the shape of a cut through a cyclic query such as TPC-H Q5, where the join of two relations meets a
+        third relation on a column of each.
+        """
+        row_counts: list[int] = []
+        first_column_counts: list[int] = []
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                # A and B are joined first; C has one key column for A's and one for B's column; key values lie
+                # between 0 and 5, so many tuples match on one key column but not on the other:
+                data: RandomData = RandomData(seed)
+                a_key, a_out, b_key, b_out, c_a, c_b = (data.name() for _ in range(6))
+                relations: Relations = {
+                    "a": data.relation([a_key, a_out], [], [data.name()]),
+                    "b": data.relation([b_key, b_out], [], [data.name()]),
+                    "c": data.relation([c_a, c_b], [], [data.name()]),
+                }
+                inner: JoinDesc = JoinDesc(ScanDesc("a"), ScanDesc("b"), a_key, b_key)
+
+                # the join of A and B is the build side; its key has one column of A and one of B:
+                desc: JoinDesc = JoinDesc(
+                    inner, ScanDesc("c"), (a_out, b_out), (c_a, c_b)
+                )
+                row_counts.append(len(self.assert_modes_agree(desc, relations)))
+
+                # the join on the first key column alone returns at least as many rows:
+                first_only: JoinDesc = JoinDesc(inner, ScanDesc("c"), a_out, c_a)
+                first_column_counts.append(
+                    len(self.assert_modes_agree(first_only, relations))
+                )
+                self.assertLessEqual(row_counts[-1], first_column_counts[-1])
+
+        # most runs return rows, and over all runs the second key column drops rows, so the data tells a join on
+        # both columns apart from a join on the first one:
+        self.assert_most_runs_give_rows(row_counts)
+        self.assertLess(sum(row_counts), sum(first_column_counts))
+
+    def test_composite_key_with_none_matches_only_the_same_values(self) -> None:
+        """A key ``(None, 1)`` joins ``(None, 1)`` but neither ``(None, 2)`` nor ``(1, None)``, in every mode.
+
+        As for a key of one column, ``None`` joins ``None``, unlike ``NULL`` in SQL.
+        """
+        # the build keys (None, 1), (None, 2) and (1, None); the probe keys (None, 1), (1, 1) and (None, None):
+        relations: Relations = {
+            "a": [
+                {"k1": None, "k2": 1, "a": "an1"},
+                {"k1": None, "k2": 2, "a": "an2"},
+                {"k1": 1, "k2": None, "a": "a1n"},
+            ],
+            "b": [
+                {"l1": None, "l2": 1, "b": "bn1"},
+                {"l1": 1, "l2": 1, "b": "b11"},
+                {"l1": None, "l2": None, "b": "bnn"},
+            ],
+        }
+
+        # only the probe key (None, 1) finds a partner, the build key (None, 1):
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), ("k1", "k2"), ("l1", "l2")),
+            relations,
+        )
+        self.assertEqual(rows, [(None, 1, "bn1", None, 1, "an1")])
+
+    def test_join_on_a_key_of_three_columns(self) -> None:
+        """A join on a key of three columns returns only the pairs that match on all three columns, in every mode."""
+        # every build tuple but a123 differs from the probe key (1, 2, 3) in exactly one column:
+        relations: Relations = {
+            "a": [
+                {"k1": 1, "k2": 2, "k3": 4, "a": "a124"},
+                {"k1": 1, "k2": 2, "k3": 3, "a": "a123"},
+                {"k1": 1, "k2": 5, "k3": 3, "a": "a153"},
+                {"k1": 6, "k2": 2, "k3": 3, "a": "a623"},
+            ],
+            "b": [
+                {"l1": 1, "l2": 2, "l3": 3, "b": "b123"},
+                {"l1": 9, "l2": 9, "l3": 9, "b": "b999"},
+            ],
+        }
+
+        # b123 meets a123 only, b999 meets nothing:
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(
+                ScanDesc("a"), ScanDesc("b"), ("k1", "k2", "k3"), ("l1", "l2", "l3")
+            ),
+            relations,
+        )
+        self.assertEqual(rows, [(1, 2, 3, "b123", 1, 2, 3, "a123")])
+
+    def test_key_that_names_one_column_twice(self) -> None:
+        """A key that names the same column twice, ``(k, k)``, joins the tuples whose two partner columns both equal
+        ``k``, in every mode and on either side of the join."""
+        # A has one key column; of the B tuples, only b11 and b22 hold the same value in x and y:
+        relations: Relations = {
+            "a": [{"k": 1, "a": "a1"}, {"k": 2, "a": "a2"}],
+            "b": [
+                {"x": 1, "y": 1, "b": "b11"},
+                {"x": 1, "y": 2, "b": "b12"},
+                {"x": 2, "y": 2, "b": "b22"},
+            ],
+        }
+
+        # the repeated column on the build side: each row is B's tuple, then A's:
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), ("k", "k"), ("x", "y")), relations
+        )
+        self.assertEqual(rows, [(1, 1, "b11", 1, "a1"), (2, 2, "b22", 2, "a2")])
+
+        # the repeated column on the probe side: each row is A's tuple, then B's:
+        rows = self.assert_modes_agree(
+            JoinDesc(ScanDesc("b"), ScanDesc("a"), ("x", "y"), ("k", "k")), relations
+        )
+        self.assertEqual(rows, [(1, "a1", 1, 1, "b11"), (2, "a2", 2, 2, "b22")])
+
+    def test_keys_with_the_same_names_in_swapped_order(self) -> None:
+        """A join of ``(p, q)`` on the build side with ``(q, p)`` on the probe side compares ``p`` with ``q`` and
+        ``q`` with ``p``, in every mode.
+
+        Both relations have the columns ``p`` and ``q``, so a join that matched the names instead of the positions
+        would join a21 with b21.
+        """
+        # b21 has p=2, q=1, so its probe key (q, p) is (1, 2), the build key (p, q) of a12:
+        relations: Relations = {
+            "a": [{"p": 1, "q": 2, "a": "a12"}, {"p": 2, "q": 1, "a": "a21"}],
+            "b": [{"p": 2, "q": 1, "b": "b21"}, {"p": 3, "q": 3, "b": "b33"}],
+        }
+
+        # b21 meets a12 only; p and q are shared columns, so they keep B's position and take A's values:
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), ("p", "q"), ("q", "p")), relations
+        )
+        self.assertEqual(rows, [(1, 2, "b21", "a12")])
+
+    def test_composite_key_under_filters_on_both_sides(self) -> None:
+        """A join on a key of two columns over a filtered build side and a filtered probe side returns, in every
+        mode, the rows of a nested-loop join over the tuples that pass the filters.
+
+        The key values repeat every six tuples, so many tuples that a filter drops have the key of a tuple that
+        passes on the other side. With batches of 1 and 7 rows, the vectorized modes join batches whose selection
+        vector leaves out such tuples.
+        """
+        # twelve tuples per side; the keys (i % 2, i % 3) repeat every six tuples:
+        relations: Relations = {
+            "a": [{"k1": i % 2, "k2": i % 3, "n": i, "a": f"a{i}"} for i in range(12)],
+            "b": [{"l1": j % 2, "l2": j % 3, "m": j, "b": f"b{j}"} for j in range(12)],
+        }
+        build: FilterDesc = FilterDesc(ScanDesc("a"), "n", ">=", 5)
+        probe: FilterDesc = FilterDesc(ScanDesc("b"), "m", "<", 7)
+
+        # every mode returns the same rows:
+        rows: list[Row] = self.assert_modes_agree(
+            JoinDesc(build, probe, ("k1", "k2"), ("l1", "l2")), relations
+        )
+
+        # a nested loop over the tuples that pass, probe tuples first, gives the same rows in the same order:
+        expected: list[Row] = [
+            tuple((b | a).values())
+            for b in relations["b"]
+            if b["m"] < 7
+            for a in relations["a"]
+            if a["n"] >= 5 and (a["k1"], a["k2"]) == (b["l1"], b["l2"])
+        ]
+        self.assertEqual(typed_rows(rows), typed_rows(expected))
+        self.assertTrue(rows)
+
+        # without the filters the join returns more rows, so the dropped tuples had partners:
+        unfiltered: list[Row] = self.assert_modes_agree(
+            JoinDesc(ScanDesc("a"), ScanDesc("b"), ("k1", "k2"), ("l1", "l2")),
+            relations,
+        )
+        self.assertGreater(len(unfiltered), len(rows))
 
     def test_join_over_join(self) -> None:
         """A join whose build or probe input is another join returns the same rows in every mode."""

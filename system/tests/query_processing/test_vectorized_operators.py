@@ -30,6 +30,7 @@ import os
 import pickle
 import tempfile
 import unittest
+from collections.abc import Callable
 from typing import Any
 
 from system.query_processing.operators import SHJ, Collect, Count, Scan
@@ -728,6 +729,229 @@ class VectorizedOperatorsTest(unittest.TestCase):
         self.run_plan(plan)
         self.assertEqual(plan.result, [(None, 10, "x")])
         self.assertEqual(plan.result, tuple_plan.result)
+
+    def test_join_on_a_composite_key_across_batch_boundaries(self) -> None:
+        """A join on a key of two columns finds every match even if the matching rows of both sides lie in
+        different batches, and returns the rows of ``SHJ``."""
+        # five build and five probe rows; the keys (1, 1) and (2, 1) appear in several batches of two rows:
+        build: str = store(
+            [
+                {"x": 1, "y": 1, "b": "b0"},
+                {"x": 1, "y": 2, "b": "b1"},
+                {"x": 2, "y": 1, "b": "b2"},
+                {"x": 3, "y": 3, "b": "b3"},
+                {"x": 1, "y": 1, "b": "b4"},
+            ],
+            self._folder.name,
+            "build.pkl",
+        )
+        probe: str = store(
+            [
+                {"u": 2, "v": 1, "p": 0},
+                {"u": 9, "v": 9, "p": 1},
+                {"u": 1, "v": 2, "p": 2},
+                {"u": 2, "v": 2, "p": 3},
+                {"u": 1, "v": 1, "p": 4},
+            ],
+            self._folder.name,
+            "probe.pkl",
+        )
+
+        # the tuple join gives the reference rows:
+        tuple_plan: Collect = Collect(
+            SHJ(Scan(build), Scan(probe), ("x", "y"), ("u", "v"))
+        )
+        tuple_plan.interpret_open()
+        tuple_plan.interpret_close()
+
+        # scans and join with batches of two rows:
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(
+                VectorizedScan(build, batch_size=2),
+                VectorizedScan(probe, batch_size=2),
+                ("x", "y"),
+                ("u", "v"),
+                2,
+            )
+        )
+        self.run_plan(plan)
+
+        # probe 0 meets b2, probe 2 meets b1, probe 4 meets b0 and b4; probe 1 and 3 meet nothing:
+        self.assertEqual(
+            plan.result,
+            [
+                (2, 1, 0, 2, 1, "b2"),
+                (1, 2, 2, 1, 2, "b1"),
+                (1, 1, 4, 1, 1, "b0"),
+                (1, 1, 4, 1, 1, "b4"),
+            ],
+        )
+        self.assertEqual(plan.result, tuple_plan.result)
+
+    def test_join_on_a_composite_key_looks_only_at_alive_rows(self) -> None:
+        """On a key of two columns, only the alive rows of a build batch and of a probe batch join, even if a dead
+        row has a matching key."""
+        # the build rows with keys (1, 1), (1, 2) and (2, 2), of which (1, 2) is dead:
+        build: BatchSource = BatchSource(
+            [
+                PythonBatch(
+                    {"x": [1, 1, 2], "y": [1, 2, 2], "b": ["p", "q", "r"]}, 3, [0, 2]
+                )
+            ]
+        )
+        # the probe rows with the same keys, of which (2, 2) is dead:
+        probe: BatchSource = BatchSource(
+            [
+                PythonBatch(
+                    {"u": [1, 1, 2], "v": [1, 2, 2], "n": [10, 20, 30]}, 3, [0, 1]
+                )
+            ]
+        )
+        plan: VectorizedCollect = VectorizedCollect(
+            VectorizedSHJ(build, probe, ("x", "y"), ("u", "v"))
+        )
+        self.run_plan(plan)
+
+        # only (1, 1) is alive on both sides:
+        self.assertEqual(plan.result, [(1, 1, 10, 1, 1, "p")])
+
+    def test_dump_of_joins_on_keys_of_one_and_of_two_columns(self) -> None:
+        """Dump shows a key given as a tuple of one name like a single name, and a key of two columns as the pairs
+        of columns in order, joined by ``AND``."""
+        cases: dict[str, tuple[Any, Any, str]] = {
+            "tuple of one name": (
+                ("x",),
+                ["y"],
+                "VectorizedSHJ on `x=y`, batch_size=4",
+            ),
+            "two columns": (
+                ("x", "z"),
+                ["y", "w"],
+                "VectorizedSHJ on `x=y AND z=w`, batch_size=4",
+            ),
+        }
+        # the join gets batch_size=4 and the scans keep the default 1024, so dump shows the join's own batch size:
+        for case, (left, right, first_line) in cases.items():
+            with self.subTest(case=case):
+                plan: VectorizedSHJ = VectorizedSHJ(
+                    VectorizedScan("a.pkl"), VectorizedScan("b.pkl"), left, right, 4
+                )
+
+                # capture what dump prints:
+                out: io.StringIO = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    plan.dump()
+                self.assertEqual(
+                    out.getvalue().splitlines(),
+                    [
+                        first_line,
+                        "  VectorizedScan(a.pkl, batch_size=1024)",
+                        "  VectorizedScan(b.pkl, batch_size=1024)",
+                    ],
+                )
+
+    def test_both_joins_check_their_keys(self) -> None:
+        """``SHJ`` and ``VectorizedSHJ`` refuse a key that is no column name or list or tuple of names, a name that
+        is not exactly a ``str``, an empty key and keys of different lengths, each with a message naming the
+        reason."""
+
+        class Name(str):
+            """A subclass of str, which a join refuses as a column name."""
+
+        # each case gives the left and the right key, the expected exception and its message as a regex:
+        cases: dict[str, tuple[Any, Any, type[Exception], str]] = {
+            "str subclass": (
+                Name("x"),
+                "y",
+                TypeError,
+                r"of the left join key must be a str",
+            ),
+            "str subclass in a list": (
+                "x",
+                ["y", Name("z")],
+                TypeError,
+                r"of the right join key must be a str",
+            ),
+            "str subclass in a tuple": (
+                (Name("x"),),
+                ("y",),
+                TypeError,
+                r"of the left join key must be a str",
+            ),
+            "int in a list": ([1], ["y"], TypeError, r"must be a str, not 1$"),
+            "bytes in a tuple": (
+                ("x",),
+                (b"y",),
+                TypeError,
+                r"must be a str, not b'y'$",
+            ),
+            "empty list": ([], "y", ValueError, r"^the left join key has no column$"),
+            "empty tuple": ("x", (), ValueError, r"^the right join key has no column$"),
+            "set": ({"x"}, "y", TypeError, r"^the left join key must be a column name"),
+            "generator": (
+                "x",
+                (name for name in ["y"]),
+                TypeError,
+                r"^the right join key must be a column name",
+            ),
+            "None": (None, "y", TypeError, r"^the left join key must be a column name"),
+            "different lengths": (
+                ("x", "z"),
+                "y",
+                ValueError,
+                r"^the join keys have 2 and 1 columns",
+            ),
+        }
+        joins: dict[str, Callable[[Any, Any], object]] = {
+            "SHJ": lambda left, right: SHJ(Scan("a.pkl"), Scan("b.pkl"), left, right),
+            "VectorizedSHJ": lambda left, right: VectorizedSHJ(
+                VectorizedScan("a.pkl"), VectorizedScan("b.pkl"), left, right
+            ),
+        }
+
+        # every join raises the same exception for every case:
+        for join, build in joins.items():
+            for case, (left, right, error, message) in cases.items():
+                with self.subTest(join=join, case=case):
+                    with self.assertRaisesRegex(error, message):
+                        build(left, right)
+
+    def test_changing_the_key_list_after_creating_a_join_changes_nothing(self) -> None:
+        """Both joins copy a key given as a list, so changing the list afterwards changes neither the key columns
+        of the join nor its rows."""
+        # the build side joins on (id, name); the probe side holds one matching and one other tuple:
+        probe: str = store(
+            [{"fid": 2, "fname": "pear"}, {"fid": 2, "fname": "plum"}],
+            self._folder.name,
+            "probe.pkl",
+        )
+        for kind in ("SHJ", "VectorizedSHJ"):
+            with self.subTest(join=kind):
+                left: list[str] = ["id", "name"]
+                right: list[str] = ["fid", "fname"]
+                join: SHJ | VectorizedSHJ
+                plan: Collect | VectorizedCollect
+                if kind == "SHJ":
+                    join = SHJ(Scan(self.file), Scan(probe), left, right)
+                    plan = Collect(join)
+                else:
+                    join = VectorizedSHJ(
+                        VectorizedScan(self.file), VectorizedScan(probe), left, right
+                    )
+                    plan = VectorizedCollect(join)
+
+                # change both lists after the join was created:
+                left[1] = "price"
+                right.append("fid")
+
+                # the join keeps its own tuples of the original names:
+                self.assertEqual(join.left_attrs, ("id", "name"))
+                self.assertEqual(join.right_attrs, ("fid", "fname"))
+
+                # it still joins on (id, name) = (fid, fname), so only pear matches:
+                plan.interpret_open()
+                plan.interpret_close()
+                self.assertEqual(plan.result, [(2, "pear", 2, "pear", 3.0)])
 
     def test_join_with_an_empty_side_pushes_nothing(self) -> None:
         """A join whose build or probe side is empty pushes no batch at all, not even an empty one."""
