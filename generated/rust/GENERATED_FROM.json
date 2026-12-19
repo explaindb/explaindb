@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:d5daaa224c4af519",
+      "sha256": "sha256:3265af35ab423dd4",
       "sources": [],
       "path": "README.md"
     },
@@ -35,7 +35,7 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:c800a11048ac7e72",
+      "sha256": "sha256:407bf7063729200e",
       "sources": [
         {
           "sha256": "sha256:2badddba761e1ebf",
@@ -60,14 +60,32 @@
         {
           "sha256": "sha256:e398e93dc6cc8e2d",
           "path": "system/indexes/btree.py"
+        },
+        {
+          "sha256": "sha256:ae783441f27b544a",
+          "path": "system/indexes/adaptive_radix_tree.py"
         }
       ],
       "path": "src/error.rs"
     },
     {
-      "sha256": "sha256:68db1db03ab03607",
+      "sha256": "sha256:1898b37ff4569055",
       "sources": [],
       "path": "src/indexes.rs"
+    },
+    {
+      "sha256": "sha256:8aa87cb1b430e88f",
+      "sources": [
+        {
+          "sha256": "sha256:ae783441f27b544a",
+          "path": "system/indexes/adaptive_radix_tree.py"
+        },
+        {
+          "sha256": "sha256:7117d4ef8244f253",
+          "path": "system/interfaces/indexing/Index.py"
+        }
+      ],
+      "path": "src/indexes/adaptive_radix_tree.rs"
     },
     {
       "sha256": "sha256:397ab9026e1939c8",
@@ -98,7 +116,7 @@
       "path": "src/indexes/indexes.rs"
     },
     {
-      "sha256": "sha256:d449aa9f04c12ce9",
+      "sha256": "sha256:03a0a9f7607e8f24",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -207,9 +225,19 @@
       "path": "tests/indexes/btree.rs"
     },
     {
-      "sha256": "sha256:29a30c7a01e3801a",
+      "sha256": "sha256:95c1879b15d44ba5",
       "sources": [],
       "path": "tests/indexes/main.rs"
+    },
+    {
+      "sha256": "sha256:887359dbf6eb62e2",
+      "sources": [
+        {
+          "sha256": "sha256:89f4ecedf53b04bc",
+          "path": "system/tests/indexes/test_adaptive_radix_tree.py"
+        }
+      ],
+      "path": "tests/indexes/test_adaptive_radix_tree.rs"
     },
     {
       "sha256": "sha256:e8eba8b8d431ba77",

@@ -55,6 +55,7 @@ The port is built in steps (see
 | 2 | indexed MVCC store, serializability test | in progress: the indexed store (`IndexedTransactionalKeyValueStore`) with the tests that Python runs on it, except those that the table of tests below lists as not ported; the serializability test follows |
 | 3 | benchmarks: Python against Rust | done: workloads, results and HTML report |
 | 4 | B+-tree index (`BPlusTree`) with its invariant check | done |
+| 5 | adaptive radix tree index (`AdaptiveRadixTree`) | in progress: the tree with the tests of its node types, of its basics and of its inserts; the tests of growing nodes in the tree, of lookups, structures and sizes and of printing follow |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -165,6 +166,7 @@ committed results.
 | [`system/stores/IndexedMVCC.py`](../../system/stores/IndexedMVCC.py) (indexed MVCC store) and the interface `IndexedACIDStore` of [`system/interfaces/stores.py`](../../system/interfaces/stores.py) | [`src/stores/indexed_mvcc.rs`](src/stores/indexed_mvcc.rs) (`IndexedTransactionalKeyValueStore`, trait `IndexedStore`) |
 | [`system/indexes/indexes.py`](../../system/indexes/indexes.py) (`PythonDictionaryIndex`) and `IndexProperties` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/indexes.rs`](src/indexes/indexes.rs) (`DictionaryIndex`, `IndexProperties`) |
 | [`system/indexes/btree.py`](../../system/indexes/btree.py) (B+-tree) and `PutInfo` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/btree.rs`](src/indexes/btree.rs) (`BPlusTree`, `Node`, `Inner`, `Leaf`, `CountingLeaf`, `PutInfo`, `SplitHappens`) |
+| [`system/indexes/adaptive_radix_tree.py`](../../system/indexes/adaptive_radix_tree.py) (adaptive radix tree) and the contracts of `size`, `put` and `get` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/adaptive_radix_tree.rs`](src/indexes/adaptive_radix_tree.rs) (`AdaptiveRadixTree`, trait `InnerNode`, `Node4`, `Node16`, `Node48`, `Node256`, `InsertInfo`) |
 | exceptions raised by the stores, by the indexes and by `system/stores/keys.py` (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
@@ -175,6 +177,7 @@ committed results.
 | [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (the tests of the dictionary index, of the indexed transactional store and of the B+-tree) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
 | [`system/tests/indexes/test_btree_invariants.py`](../../system/tests/indexes/test_btree_invariants.py) | [`tests/indexes/test_btree_invariants.rs`](tests/indexes/test_btree_invariants.rs) |
 | [`system/tests/indexes/test_btree_counting_leaves.py`](../../system/tests/indexes/test_btree_counting_leaves.py) | [`tests/indexes/test_btree_counting_leaves.rs`](tests/indexes/test_btree_counting_leaves.rs) |
+| [`system/tests/indexes/test_adaptive_radix_tree.py`](../../system/tests/indexes/test_adaptive_radix_tree.py) (the tests of the node types, of the basics of the tree and of its inserts; the others follow) | [`tests/indexes/test_adaptive_radix_tree.rs`](tests/indexes/test_adaptive_radix_tree.rs) |
 | (no Python test file; tests of [`system/indexes/btree.py`](../../system/indexes/btree.py)) | [`tests/indexes/btree.rs`](tests/indexes/btree.rs): the order of insert and split, the errors, the DOT text, keys of another type, range scans, bulkload, the constructors of the nodes, a split inside the chain of leaves and the checks of the links of a single leaf |
 | (no Python test file; tests of [`system/stores/MVCC.py`](../../system/stores/MVCC.py), with `StoreWithoutValidation` of [`system/playground/mvcc_playground.py`](../../system/playground/mvcc_playground.py)) | [`tests/stores/mvcc.rs`](tests/stores/mvcc.rs): error paths, the read set without duplicates, reads of one table past broken objects of other tables, overriding of the MVCC store (also of the transactional operations under autocommit), what tells the two validation methods apart, the behaviour of method 1, the settings of the isolation level and of autocommit |
 | [`system/tests/abstract_unit_test.py`](../../system/tests/abstract_unit_test.py), `Named` (stands in for the `Stuff` with a string attribute in [`test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py)) and the value type `Account` of [`test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/common/mod.rs`](tests/common/mod.rs) |
@@ -239,6 +242,18 @@ includes the test files of that folder and, where they need them, the shared tes
 | `show` of `BPlusTree` draws the tree with graphviz in the notebook; `__str__` | `show` prints the DOT text; `Display` | the crate has no graphviz |
 | the class variable `_ids = count(0)` of `AbstractNode` | the static counter `NODE_IDS` (an `AtomicUsize`) | Rust has no class variables |
 | `BPlusTree()` with the default capacities 3 and 4 | `BPlusTree::default()` | Rust has no default arguments |
+| the abstract class `InnerNode` of the adaptive radix tree with its subclasses `Node4`, `Node16`, `Node48` and `Node256`; a child is an inner node or a `Leaf` | the trait [`InnerNode`](src/indexes/adaptive_radix_tree.rs), implemented by the four node types, and the enum `Node` with the variants `Inner(Box<dyn InnerNode<V>>)` and `Leaf(Leaf<V>)` | the trait carries the contract, as Python's abstract class; an enum lists the two kinds of children in one place |
+| `_SortedKeysNode` with its subclasses `Node4` and `Node16` | `SortedKeysNode<V, CAPACITY>` with the type aliases `Node4<V>` and `Node16<V>` | the two types differ only in their capacity, which becomes a constant of the type |
+| a node type as a class: `type(node)`, `CAPACITY`, `BYTES`, `__name__`; the tuple `NODE_TYPES` | the enum `NodeType` with `capacity`, `bytes` and `name`, returned by `InnerNode::node_type`; the array `NODE_TYPES` | Rust has no classes that a program can pass around as values |
+| `InsertEvent` and its subclasses `FirstLeaf`, `PrefixMatched`, ... | the enum `InsertEvent` with one variant per subclass | an enum lists all kinds of events in one place |
+| `InsertInfo`, a subclass of `PutInfo` of `system/interfaces/indexing/Index.py` | the struct `InsertInfo` with the field `events` | Rust has no inheritance; `PutInfo` has no fields |
+| `structure` returns nested tuples, `None` for the empty tree | returns `Option<Structure>`, an enum with the variants `Leaf(key)` and `Inner { node_type, prefix, children }` | an enum names the two kinds of nodes and their fields |
+| `TreeStatistics.nodes`, a `dict` from the name of a node type to a number | `TreeStatistics::nodes`, an `IndexMap<NodeType, usize>` in the order of `NODE_TYPES` | the enum `NodeType` stands for the names; `IndexMap` keeps the order, as Python's `dict` does |
+| `_insert` returns the node that takes the place of the given one, and the caller puts it into the parent with `replace_child` | the insert changes the tree in place through `&mut Node<V>`: it takes a node out with `std::mem::replace` and puts it below a new Node4, and puts the node that `grown` returns in the place of a full one; `find_child_mut` and `take_children` have no Python counterpart | a node owns its children, so a child moves from one node to another instead of being referred to by both |
+| keys of the type `bytes` | keys of the type `&[u8]`, stored as `Vec<u8>` | a slice of bytes is Rust's `bytes` |
+| `get` of the adaptive radix tree returns an iterator that yields the value, or nothing for an absent key | returns `Result<Option<&V>, StoreError>`: a reference to the value, or `None` for an absent key | `Option` marks the absent key; errors are values in Rust |
+| `ValueError` of `AdaptiveRadixTree(key_length)` and of `put` and `get` for a key of another length | `Err(StoreError::InvalidConfiguration)` and `Err(StoreError::WrongKeyLength { key, length, key_length })` | errors are values in Rust |
+| `show` of the adaptive radix tree prints the tree | `show` prints the text of `Display` | a test can compare the text of `Display`; it cannot capture what `println!` prints |
 
 ## Deviations from Python
 
@@ -272,6 +287,19 @@ includes the test files of that folder and, where they need them, the shared tes
   Python cannot delete a stored value `None` individually, Rust can, with `Some(&None)`. Its `get` reports a
   missing key at once, and its error message for a missing value shows the value as Rust's `Debug` text, e.g.
   `"value4"` with quotes.
+- `grown` of an inner node of the adaptive radix tree moves the children into the larger node and leaves the smaller
+  node without children (with its prefix); Python's smaller node keeps referring to the same children. `grown` of a
+  `Node256` panics where Python raises a `ValueError`.
+- The adaptive radix tree has no `delete`, `flush` and `bulkload`: a call does not compile. Python's `delete` and
+  `flush` raise `NotImplementedError` in every case, and its `bulkload` comes from the interface `Index`, for which the
+  port has no trait.
+- `get` of the adaptive radix tree returns a reference to the value, or `None` for an absent key; Python returns an
+  iterator that yields the value or nothing. Both refuse a key of another length at the call.
+- The values of the adaptive radix tree have no borrowed parts (`V: 'static`), as its inner nodes are trait objects
+  (`Box<dyn InnerNode<V>>`).
+- An insert into the adaptive radix tree calls itself once per inner node on its way down. The stack of the thread
+  limits this chain of calls, and a longer chain aborts the program, where Python raises a `RecursionError` after about
+  1000 calls; only keys of many thousand bytes that share long beginnings reach it.
 - The error for snapshot isolation with validation method 1 (`InvalidConfiguration`, Python: `ValueError`) names
   the Rust settings `Validation::BruteForce` and `IsolationLevel::Serializable` instead of Python's parameters.
 - Under serializable, `validate_transaction` panics for an unknown transaction; Python raises a `KeyError`. Under
@@ -398,6 +426,14 @@ includes the test files of that folder and, where they need them, the shared tes
 | (no Python test file) | `tests/indexes/btree.rs`: Rust-only tests of the B+-tree: the exact shapes after a few puts, which pin the order insert-then-split (an insert into the low half of a full leaf tells it from split-then-insert), `convert_to_counting_leaf_tree` on a root leaf, `get` of a missing key, the DOT text of each kind of node (with the ids taken from the nodes, as they come from one counter for all tests), `Display`, a tree with `String` keys, empty ranges and ranges across leaves, `bulkload`, the panics of the constructors of the nodes, a split of a leaf inside a chain of three leaves, the checks of the links of a single leaf (a neighbour that does not link back, a link to a freed leaf, a leaf linked to itself), which the check of a tree reaches only through the outer links of its first and its last leaf, as the check of an inner node reports a broken link between its leaves first, and a range scan that ends at a link to a freed leaf |
 | `test_store_benchmark.py` (tests of the benchmarks) | the tests at the end of `examples/benchmarks/workloads.rs`: the same fingerprints of the same small runs, plus the Rust program's own argument parsing and the fingerprints of the runs the runner measures, with 1 000 objects and 100 reads or 1 000 transactions (`fingerprints_of_realistic_runs`, Rust only, too slow for the Python tests); the runner (`system/benchmarks/run.py`) is tested in Python only |
 | `test_benchmark_report.py`, `test_benchmark_charts.py` (tests of the HTML report and its charts) | none: the report is Python only |
+| `test_adaptive_radix_tree.py`: the tests of `NodeTypesTest`, `NodeLayoutTest`, `NodeGrowthTest`, `TreeBasicsTest` and `InsertCasesTest` not listed below; the tests of the other classes follow | `test_adaptive_radix_tree.rs`, same names in snake case; a test that Python runs as subtests per node type loops over the types and names the type in its assertion messages; leaves are told apart by their values where Python checks that they are the same objects (`assertIs`); a panic and its message stand for Python's `AssertionError` and for the `ValueError` of `grown` of a `Node256`, caught with `catch_unwind`; the refusals check the `StoreError` and its message where Python checks the `ValueError`; the tests compare the text of `Display`, which `show` prints, where Python captures what `show` prints |
+| `test_adaptive_radix_tree.py::test_key_length_below_1_is_rejected` | the length 0 only: a `usize` cannot be negative |
+| `test_adaptive_radix_tree.py::test_each_type_grows_into_the_next_with_prefix_and_children` | compares the values of the children where Python checks that they are the same objects, and without Python's check that the larger node is another object: `grown` always returns a new node |
+| `test_adaptive_radix_tree.py::test_put_and_get_reject_a_key_that_is_not_of_type_bytes` | not ported: a key is a `&[u8]`, so a key of another type does not compile |
+| `test_adaptive_radix_tree.py::test_delete_and_flush_are_not_supported` | not ported: the tree has no `delete` and `flush`, so a call does not compile |
+| `test_adaptive_radix_tree.py::test_value_is_copied_on_put`, `..._value_is_copied_on_replace` | not ported: `put` takes ownership of the value, so the caller has nothing left to change |
+| (no Python test file) | the Rust-only tests at the end of `test_adaptive_radix_tree.rs` check that `grown` leaves the smaller node without children and with its prefix, `find_child_mut` and `take_children` of all four node types, and the panics of a `SortedKeysNode` whose capacity is neither 4 nor 16 |
+| `system/tests/playground/test_adaptive_radix_tree_playground.py`, `test_adaptive_radix_tree_widgets.py`, `test_adaptive_radix_tree_notebook.py` | not ported: they check the playground of the adaptive radix tree, its widgets and its notebook, which are Python only |
 
 The other tests in the Rust files have no Python counterpart; they check the behaviour of each operator, the errors,
 several of the deviations listed above and further edge cases of the stores, the index and the predicates.

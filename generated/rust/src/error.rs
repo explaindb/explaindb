@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -70,8 +70,9 @@ pub enum StoreError {
     /// was loaded and the store goes on (Python: the `ValueError` of the log, which `put` and `bulkload` pass on). The
     /// message is the one of the log.
     LogRefused(String),
-    /// The settings of a new store do not fit together; the message says why (Python: `ValueError` in
-    /// `TransactionalKeyValueStore.__init__`).
+    /// The settings of a new store do not fit together, or the key length of a new adaptive radix tree is 0; the
+    /// message says why (Python: `ValueError` in `TransactionalKeyValueStore.__init__` and in
+    /// `AdaptiveRadixTree.__init__`).
     InvalidConfiguration(String),
     /// The committed versions of the object are not ordered by the start of their validity (Python:
     /// `RuntimeError` in `_get_visible_object_version`).
@@ -95,6 +96,16 @@ pub enum StoreError {
         key: String,
         /// The value, as text.
         value: String,
+    },
+    /// The key does not have the key length of the adaptive radix tree (Python: `ValueError` in `put` and `get` of
+    /// `AdaptiveRadixTree`).
+    WrongKeyLength {
+        /// The key, in hexadecimal digits.
+        key: String,
+        /// The length of the key in bytes.
+        length: usize,
+        /// The key length of the tree in bytes.
+        key_length: usize,
     },
     /// A namespace or table name, a key or an object id that the functions of [`crate::stores::keys`] refuse: a name
     /// that is empty or holds `/` or `%`, an empty key, or an id that is not written as `object_id` writes it (Python:
@@ -124,11 +135,11 @@ pub enum StoreError {
 }
 
 impl fmt::Display for StoreError {
-    /// Writes the messages of the Python stores and of `system/stores/keys.py`; the message of `VersionsNotOrdered`
-    /// also names the object, the message of `InvalidConfiguration` names the Rust settings (`Validation::BruteForce`,
-    /// `IsolationLevel::Serializable`) instead of Python's parameters, the message of `AutocommitRequired` writes
-    /// Rust's `true` (`autocommit=true`) instead of Python's `True`, and the message of `InvalidObjectId` shows names
-    /// and ids as Rust's `Debug` text and calls a key a slice.
+    /// Writes the messages of the Python stores, of the indexes and of `system/stores/keys.py`; the message
+    /// of `VersionsNotOrdered` also names the object, the message of `InvalidConfiguration` for snapshot isolation
+    /// names the Rust settings (`Validation::BruteForce`, `IsolationLevel::Serializable`) instead of Python's
+    /// parameters, the message of `AutocommitRequired` writes Rust's `true` (`autocommit=true`) instead of Python's
+    /// `True`, and the message of `InvalidObjectId` shows names and ids as Rust's `Debug` text and calls a key a slice.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::KeyExists(object_id) => {
@@ -172,6 +183,14 @@ impl fmt::Display for StoreError {
             StoreError::IndexValueNotFound { key, value } => {
                 write!(f, "Value {value} not found for key {key}")
             }
+            StoreError::WrongKeyLength {
+                key,
+                length,
+                key_length,
+            } => write!(
+                f,
+                "the key {key} has {length} bytes, the keys of this tree have {key_length}"
+            ),
             StoreError::InvalidObjectId(message) => write!(f, "{message}"),
             StoreError::IndexNameExists(index_name) => {
                 write!(f, "index {index_name} already exists")
