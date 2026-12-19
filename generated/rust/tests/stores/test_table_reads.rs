@@ -22,9 +22,11 @@
 //! Tests for the reads of one table (by id prefix) and of one object in the transactional stores (Python:
 //! `system/tests/stores/test_table_reads.py`).
 //!
-//! Python runs each test on the transactional and on the indexed store, with both validation methods; here each test
-//! runs on [`TransactionalKeyValueStore`] once per method (`..._with_method_1`, `..._with_method_2`), and the indexed
-//! store follows in step 2 of the port.
+//! Python runs each test on the transactional and on the indexed store, with both validation methods (`all_stores()`);
+//! here each test runs once per method (`..._with_method_1`, `..._with_method_2`) and calls its check on
+//! [`TransactionalKeyValueStore`] and on [`IndexedTransactionalKeyValueStore`], which has no index there. The tests of
+//! reads through an index run on the indexed store only, as in Python, and the test of a validation that returns an
+//! error on [`FailingValidationStore`] only.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -109,11 +111,14 @@ fn clause(attribute: &str, operator: &str, constant: i64) -> Option<Rc<dyn Claus
     Some(Rc::new(WhereClause::new(attribute, operator, constant)))
 }
 
-/// Creates a store with the validation method `validation` holding the part rows 1, 2 and 12 (columns size, tags)
+/// Creates a store `S` with the validation method `validation` holding the part rows 1, 2 and 12 (columns size, tags)
 /// and, if `with_orders` is set, the orders row 1 (column total only), before its first transaction.
-fn new_store(validation: Validation, with_orders: bool) -> TransactionalKeyValueStore<Row> {
-    let mut store: TransactionalKeyValueStore<Row> =
-        TransactionalKeyValueStore::with_validation(validation);
+fn new_store<S>(validation: Validation, with_orders: bool) -> S
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = S::default();
+    store.state_mut().validation = validation;
     store.put(PART_1.as_str(), part(5, &["small"])).unwrap();
     store.put(PART_2.as_str(), part(20, &[])).unwrap();
     store.put(PART_12.as_str(), part(7, &[])).unwrap();
@@ -123,11 +128,15 @@ fn new_store(validation: Validation, with_orders: bool) -> TransactionalKeyValue
     store
 }
 
-/// Creates a store with autocommit and the validation method `validation`, holding the part rows 1, 2 and 12 and the
-/// orders row 1 of [`new_store`], each inserted by a transaction of its own; no transaction is open.
-fn new_autocommit_store(validation: Validation) -> TransactionalKeyValueStore<Row> {
-    let mut store: TransactionalKeyValueStore<Row> =
-        TransactionalKeyValueStore::with_validation(validation).with_autocommit(true);
+/// Creates a store `S` with autocommit and the validation method `validation`, holding the part rows 1, 2 and 12 and
+/// the orders row 1 of [`new_store`], each inserted by a transaction of its own; no transaction is open.
+fn new_autocommit_store<S>(validation: Validation) -> S
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = S::default();
+    store.state_mut().validation = validation;
+    store.state_mut().autocommit = true;
     store.put(PART_1.as_str(), part(5, &["small"])).unwrap();
     store.put(PART_2.as_str(), part(20, &[])).unwrap();
     store.put(PART_12.as_str(), part(7, &[])).unwrap();
@@ -177,8 +186,11 @@ fn assert_aborted<T: std::fmt::Debug>(result: Result<T, StoreError>, case: &str)
 /// A read with the prefix of part returns the three part rows, a read with the empty prefix all four rows.
 ///
 /// Would fail if the prefix were ignored, or if the part row 12 were missed or the orders row returned.
-fn check_prefix_returns_only_rows_of_the_table(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_prefix_returns_only_rows_of_the_table<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let ta: u64 = store.begin_transaction().unwrap();
 
     // the read of part returns the part rows only:
@@ -195,16 +207,26 @@ fn check_prefix_returns_only_rows_of_the_table(validation: Validation) {
     store.commit_transaction(ta).unwrap();
 }
 
-/// See [`check_prefix_returns_only_rows_of_the_table`], with validation method 1.
+/// See [`check_prefix_returns_only_rows_of_the_table`], on both transactional stores with validation method 1.
 #[test]
 fn test_prefix_returns_only_rows_of_the_table_with_method_1() {
-    check_prefix_returns_only_rows_of_the_table(Validation::BruteForce);
+    check_prefix_returns_only_rows_of_the_table::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_prefix_returns_only_rows_of_the_table::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_prefix_returns_only_rows_of_the_table`], with validation method 2.
+/// See [`check_prefix_returns_only_rows_of_the_table`], on both transactional stores with validation method 2.
 #[test]
 fn test_prefix_returns_only_rows_of_the_table_with_method_2() {
-    check_prefix_returns_only_rows_of_the_table(Validation::WriteSets);
+    check_prefix_returns_only_rows_of_the_table::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_prefix_returns_only_rows_of_the_table::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// A predicate on the column size of part, read with the prefix of part, returns the matching part rows, although
@@ -212,8 +234,11 @@ fn test_prefix_returns_only_rows_of_the_table_with_method_2() {
 ///
 /// Would fail if the predicate were evaluated on the orders row before the prefix was checked: the where clause
 /// panics on a row without its attribute (Python: `KeyError`).
-fn check_predicate_is_not_evaluated_on_rows_of_another_table(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_predicate_is_not_evaluated_on_rows_of_another_table<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let ta: u64 = store.begin_transaction().unwrap();
 
     // size < 10 matches part rows 1 and 12:
@@ -224,16 +249,28 @@ fn check_predicate_is_not_evaluated_on_rows_of_another_table(validation: Validat
     store.commit_transaction(ta).unwrap();
 }
 
-/// See [`check_predicate_is_not_evaluated_on_rows_of_another_table`], with validation method 1.
+/// See [`check_predicate_is_not_evaluated_on_rows_of_another_table`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_predicate_is_not_evaluated_on_rows_of_another_table_with_method_1() {
-    check_predicate_is_not_evaluated_on_rows_of_another_table(Validation::BruteForce);
+    check_predicate_is_not_evaluated_on_rows_of_another_table::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_predicate_is_not_evaluated_on_rows_of_another_table::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::BruteForce);
 }
 
-/// See [`check_predicate_is_not_evaluated_on_rows_of_another_table`], with validation method 2.
+/// See [`check_predicate_is_not_evaluated_on_rows_of_another_table`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_predicate_is_not_evaluated_on_rows_of_another_table_with_method_2() {
-    check_predicate_is_not_evaluated_on_rows_of_another_table(Validation::WriteSets);
+    check_predicate_is_not_evaluated_on_rows_of_another_table::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_predicate_is_not_evaluated_on_rows_of_another_table::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::WriteSets);
 }
 
 /// Returns an indexed store with the validation method `validation` and an equality index on `a`, for the reads of
@@ -407,13 +444,15 @@ fn test_validation_of_a_read_through_an_index_keeps_to_the_prefix_with_method_2(
 ///
 /// Would fail if the validation compared ids with the table name only (`tpch/part`) instead of the prefix ending with
 /// `/`, so that the rows of partsupp counted as rows of part.
-fn check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort(
+fn check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort<S>(
     validation: Validation,
-) {
+) where
+    S: TransactionalStore<Value = Row> + Default,
+{
     let partsupp_1_2: &str =
         &object_id("tpch", "partsupp", &[KeyPart::Int(1), KeyPart::Int(2)]).unwrap();
     for (case, where_clause) in [("all", None), ("size < 10", clause("size", "<", 10))] {
-        let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+        let mut store: S = new_store(validation, true);
         let t1: u64 = store.begin_transaction().unwrap();
         let t2: u64 = store.begin_transaction().unwrap();
 
@@ -432,20 +471,28 @@ fn check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort(
     }
 }
 
-/// See [`check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort`], with validation method 1.
+/// See [`check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort`], on both transactional stores
+/// with validation method 1.
 #[test]
 fn test_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort_with_method_1() {
-    check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort(
-        Validation::BruteForce,
-    );
+    check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort::<
+        TransactionalKeyValueStore<Row>,
+    >(Validation::BruteForce);
+    check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::BruteForce);
 }
 
-/// See [`check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort`], with validation method 2.
+/// See [`check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort`], on both transactional stores
+/// with validation method 2.
 #[test]
 fn test_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort_with_method_2() {
-    check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort(
-        Validation::WriteSets,
-    );
+    check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort::<
+        TransactionalKeyValueStore<Row>,
+    >(Validation::WriteSets);
+    check_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::WriteSets);
 }
 
 /// A reader of part with a predicate commits although another transaction inserted a row into orders and committed
@@ -464,8 +511,11 @@ fn test_concurrent_commit_of_a_matching_row_of_a_similar_table_does_not_abort_wi
 ///
 /// Would fail if the validation looked at rows outside the prefix of the read: the orders row has no size, and a
 /// validation that evaluated the predicate on it would panic (Python: abort T1).
-fn check_concurrent_commit_to_another_table_does_not_abort(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_concurrent_commit_to_another_table_does_not_abort<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
 
@@ -490,16 +540,28 @@ fn check_concurrent_commit_to_another_table_does_not_abort(validation: Validatio
     store.commit_transaction(t3).unwrap();
 }
 
-/// See [`check_concurrent_commit_to_another_table_does_not_abort`], with validation method 1.
+/// See [`check_concurrent_commit_to_another_table_does_not_abort`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_concurrent_commit_to_another_table_does_not_abort_with_method_1() {
-    check_concurrent_commit_to_another_table_does_not_abort(Validation::BruteForce);
+    check_concurrent_commit_to_another_table_does_not_abort::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_concurrent_commit_to_another_table_does_not_abort::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_concurrent_commit_to_another_table_does_not_abort`], with validation method 2.
+/// See [`check_concurrent_commit_to_another_table_does_not_abort`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_concurrent_commit_to_another_table_does_not_abort_with_method_2() {
-    check_concurrent_commit_to_another_table_does_not_abort(Validation::WriteSets);
+    check_concurrent_commit_to_another_table_does_not_abort::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_concurrent_commit_to_another_table_does_not_abort::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// A reader of part with a predicate aborts if another transaction inserted a matching part row and committed
@@ -517,8 +579,11 @@ fn test_concurrent_commit_to_another_table_does_not_abort_with_method_2() {
 /// ```
 ///
 /// Would fail if the prefix check in the validation also skipped rows of the table read.
-fn check_phantom_in_the_same_table_aborts(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_phantom_in_the_same_table_aborts<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
 
@@ -542,23 +607,36 @@ fn check_phantom_in_the_same_table_aborts(validation: Validation) {
     assert_aborted(store.commit_transaction(t1), "phantom");
 }
 
-/// See [`check_phantom_in_the_same_table_aborts`], with validation method 1.
+/// See [`check_phantom_in_the_same_table_aborts`], on both transactional stores with validation method 1.
 #[test]
 fn test_phantom_in_the_same_table_aborts_with_method_1() {
-    check_phantom_in_the_same_table_aborts(Validation::BruteForce);
+    check_phantom_in_the_same_table_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_phantom_in_the_same_table_aborts::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_phantom_in_the_same_table_aborts`], with validation method 2.
+/// See [`check_phantom_in_the_same_table_aborts`], on both transactional stores with validation method 2.
 #[test]
 fn test_phantom_in_the_same_table_aborts_with_method_2() {
-    check_phantom_in_the_same_table_aborts(Validation::WriteSets);
+    check_phantom_in_the_same_table_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_phantom_in_the_same_table_aborts::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// Under autocommit, `read_objects` with the transaction id `None` and the prefix of part returns only part rows.
 ///
 /// Would fail if the read in a transaction of its own dropped the prefix and returned the orders row as well.
-fn check_autocommit_read_keeps_to_the_prefix(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_autocommit_store(validation);
+fn check_autocommit_read_keeps_to_the_prefix<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_autocommit_store(validation);
     assert_eq!(
         sorted_ids(&store.read_objects(None, None, true, &PART).unwrap()),
         sorted(&[&PART_1, &PART_2, &PART_12])
@@ -566,16 +644,26 @@ fn check_autocommit_read_keeps_to_the_prefix(validation: Validation) {
     assert_eq!(open_transactions(&store), BTreeSet::new());
 }
 
-/// See [`check_autocommit_read_keeps_to_the_prefix`], with validation method 1.
+/// See [`check_autocommit_read_keeps_to_the_prefix`], on both transactional stores with validation method 1.
 #[test]
 fn test_autocommit_read_keeps_to_the_prefix_with_method_1() {
-    check_autocommit_read_keeps_to_the_prefix(Validation::BruteForce);
+    check_autocommit_read_keeps_to_the_prefix::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_autocommit_read_keeps_to_the_prefix::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_autocommit_read_keeps_to_the_prefix`], with validation method 2.
+/// See [`check_autocommit_read_keeps_to_the_prefix`], on both transactional stores with validation method 2.
 #[test]
 fn test_autocommit_read_keeps_to_the_prefix_with_method_2() {
-    check_autocommit_read_keeps_to_the_prefix(Validation::WriteSets);
+    check_autocommit_read_keeps_to_the_prefix::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_autocommit_read_keeps_to_the_prefix::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 // read_object reads one row by its id and is validated against concurrent changes of that row (Python:
@@ -586,8 +674,11 @@ fn test_autocommit_read_keeps_to_the_prefix_with_method_2() {
 /// Would fail if an absent id returned an error instead of `None`, or if reading changed the stored row. That changing
 /// the returned row leaves the store unchanged follows from the type: `read_object` returns an owned value (Python
 /// checks its deep copy); the test keeps Python's steps.
-fn check_returns_a_deep_copy_or_none(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_returns_a_deep_copy_or_none<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let ta: u64 = store.begin_transaction().unwrap();
 
     // change the returned row in place, a column and the content of its list:
@@ -611,16 +702,22 @@ fn check_returns_a_deep_copy_or_none(validation: Validation) {
     store.commit_transaction(ta).unwrap();
 }
 
-/// See [`check_returns_a_deep_copy_or_none`], with validation method 1.
+/// See [`check_returns_a_deep_copy_or_none`], on both transactional stores with validation method 1.
 #[test]
 fn test_returns_a_deep_copy_or_none_with_method_1() {
-    check_returns_a_deep_copy_or_none(Validation::BruteForce);
+    check_returns_a_deep_copy_or_none::<TransactionalKeyValueStore<Row>>(Validation::BruteForce);
+    check_returns_a_deep_copy_or_none::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_returns_a_deep_copy_or_none`], with validation method 2.
+/// See [`check_returns_a_deep_copy_or_none`], on both transactional stores with validation method 2.
 #[test]
 fn test_returns_a_deep_copy_or_none_with_method_2() {
-    check_returns_a_deep_copy_or_none(Validation::WriteSets);
+    check_returns_a_deep_copy_or_none::<TransactionalKeyValueStore<Row>>(Validation::WriteSets);
+    check_returns_a_deep_copy_or_none::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// A transaction that read a row with `read_object` and wrote aborts if another transaction updated that row and
@@ -638,8 +735,11 @@ fn test_returns_a_deep_copy_or_none_with_method_2() {
 /// ```
 ///
 /// Would fail if the ids read by `read_object` were not validated.
-fn check_concurrent_update_of_the_read_row_aborts(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_concurrent_update_of_the_read_row_aborts<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
 
@@ -653,16 +753,26 @@ fn check_concurrent_update_of_the_read_row_aborts(validation: Validation) {
     assert_aborted(store.commit_transaction(t1), "update of the read row");
 }
 
-/// See [`check_concurrent_update_of_the_read_row_aborts`], with validation method 1.
+/// See [`check_concurrent_update_of_the_read_row_aborts`], on both transactional stores with validation method 1.
 #[test]
 fn test_concurrent_update_of_the_read_row_aborts_with_method_1() {
-    check_concurrent_update_of_the_read_row_aborts(Validation::BruteForce);
+    check_concurrent_update_of_the_read_row_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_concurrent_update_of_the_read_row_aborts::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_concurrent_update_of_the_read_row_aborts`], with validation method 2.
+/// See [`check_concurrent_update_of_the_read_row_aborts`], on both transactional stores with validation method 2.
 #[test]
 fn test_concurrent_update_of_the_read_row_aborts_with_method_2() {
-    check_concurrent_update_of_the_read_row_aborts(Validation::WriteSets);
+    check_concurrent_update_of_the_read_row_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_concurrent_update_of_the_read_row_aborts::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// A transaction that read a row with `read_object` and wrote commits if another transaction updated only a different
@@ -680,8 +790,11 @@ fn test_concurrent_update_of_the_read_row_aborts_with_method_2() {
 /// ```
 ///
 /// Would fail if the validation of read ids aborted on any concurrent commit instead of comparing the rows read.
-fn check_concurrent_update_of_another_row_does_not_abort(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_concurrent_update_of_another_row_does_not_abort<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
 
@@ -695,16 +808,28 @@ fn check_concurrent_update_of_another_row_does_not_abort(validation: Validation)
     assert_eq!(store.commit_transaction(t1), Ok(()));
 }
 
-/// See [`check_concurrent_update_of_another_row_does_not_abort`], with validation method 1.
+/// See [`check_concurrent_update_of_another_row_does_not_abort`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_concurrent_update_of_another_row_does_not_abort_with_method_1() {
-    check_concurrent_update_of_another_row_does_not_abort(Validation::BruteForce);
+    check_concurrent_update_of_another_row_does_not_abort::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_concurrent_update_of_another_row_does_not_abort::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_concurrent_update_of_another_row_does_not_abort`], with validation method 2.
+/// See [`check_concurrent_update_of_another_row_does_not_abort`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_concurrent_update_of_another_row_does_not_abort_with_method_2() {
-    check_concurrent_update_of_another_row_does_not_abort(Validation::WriteSets);
+    check_concurrent_update_of_another_row_does_not_abort::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_concurrent_update_of_another_row_does_not_abort::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// `read_object` of a row the transaction wrote itself returns its own write (the update, or `None` after a delete)
@@ -724,9 +849,12 @@ fn test_concurrent_update_of_another_row_does_not_abort_with_method_2() {
 /// Would fail if a read answered by the transaction's own write were recorded as a read of the store: the validation
 /// would then compare part 1 in the snapshot of T1 with the version of T2 and abort T1 for a value it never read from
 /// the store.
-fn check_own_uncommitted_write_is_returned_and_not_recorded(validation: Validation) {
+fn check_own_uncommitted_write_is_returned_and_not_recorded<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
     for own_write in ["update", "delete"] {
-        let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+        let mut store: S = new_store(validation, true);
         let t1: u64 = store.begin_transaction().unwrap();
         let t2: u64 = store.begin_transaction().unwrap();
 
@@ -757,16 +885,28 @@ fn check_own_uncommitted_write_is_returned_and_not_recorded(validation: Validati
     }
 }
 
-/// See [`check_own_uncommitted_write_is_returned_and_not_recorded`], with validation method 1.
+/// See [`check_own_uncommitted_write_is_returned_and_not_recorded`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_own_uncommitted_write_is_returned_and_not_recorded_with_method_1() {
-    check_own_uncommitted_write_is_returned_and_not_recorded(Validation::BruteForce);
+    check_own_uncommitted_write_is_returned_and_not_recorded::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_own_uncommitted_write_is_returned_and_not_recorded::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::BruteForce);
 }
 
-/// See [`check_own_uncommitted_write_is_returned_and_not_recorded`], with validation method 2.
+/// See [`check_own_uncommitted_write_is_returned_and_not_recorded`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_own_uncommitted_write_is_returned_and_not_recorded_with_method_2() {
-    check_own_uncommitted_write_is_returned_and_not_recorded(Validation::WriteSets);
+    check_own_uncommitted_write_is_returned_and_not_recorded::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_own_uncommitted_write_is_returned_and_not_recorded::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::WriteSets);
 }
 
 /// A transaction that read an id as absent and wrote aborts if another transaction inserted that id and committed
@@ -785,10 +925,13 @@ fn test_own_uncommitted_write_is_returned_and_not_recorded_with_method_2() {
 ///
 /// Would fail if the validation of read ids skipped ids without a version in the snapshot of T1, or if it validated
 /// read-only transactions as well.
-fn check_concurrent_insert_of_an_id_read_as_absent(validation: Validation) {
+fn check_concurrent_insert_of_an_id_read_as_absent<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
     let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
     for writes in [true, false] {
-        let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+        let mut store: S = new_store(validation, true);
         let t1: u64 = store.begin_transaction().unwrap();
         let t2: u64 = store.begin_transaction().unwrap();
 
@@ -809,16 +952,26 @@ fn check_concurrent_insert_of_an_id_read_as_absent(validation: Validation) {
     }
 }
 
-/// See [`check_concurrent_insert_of_an_id_read_as_absent`], with validation method 1.
+/// See [`check_concurrent_insert_of_an_id_read_as_absent`], on both transactional stores with validation method 1.
 #[test]
 fn test_concurrent_insert_of_an_id_read_as_absent_with_method_1() {
-    check_concurrent_insert_of_an_id_read_as_absent(Validation::BruteForce);
+    check_concurrent_insert_of_an_id_read_as_absent::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_concurrent_insert_of_an_id_read_as_absent::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_concurrent_insert_of_an_id_read_as_absent`], with validation method 2.
+/// See [`check_concurrent_insert_of_an_id_read_as_absent`], on both transactional stores with validation method 2.
 #[test]
 fn test_concurrent_insert_of_an_id_read_as_absent_with_method_2() {
-    check_concurrent_insert_of_an_id_read_as_absent(Validation::WriteSets);
+    check_concurrent_insert_of_an_id_read_as_absent::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_concurrent_insert_of_an_id_read_as_absent::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// A transaction that read a row with `read_object` and wrote commits if another transaction replaced that row by an
@@ -837,8 +990,11 @@ fn test_concurrent_insert_of_an_id_read_as_absent_with_method_2() {
 ///
 /// Would fail if the validation treated a new but equal version as a change (Python: compared the versions only by
 /// identity, `is`, instead of with `==`).
-fn check_concurrent_update_to_an_equal_row_does_not_abort(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_concurrent_update_to_an_equal_row_does_not_abort<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
 
@@ -855,16 +1011,28 @@ fn check_concurrent_update_to_an_equal_row_does_not_abort(validation: Validation
     assert!(store.state().td[&t1].committed_timestamp.is_some());
 }
 
-/// See [`check_concurrent_update_to_an_equal_row_does_not_abort`], with validation method 1.
+/// See [`check_concurrent_update_to_an_equal_row_does_not_abort`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_concurrent_update_to_an_equal_row_does_not_abort_with_method_1() {
-    check_concurrent_update_to_an_equal_row_does_not_abort(Validation::BruteForce);
+    check_concurrent_update_to_an_equal_row_does_not_abort::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_concurrent_update_to_an_equal_row_does_not_abort::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_concurrent_update_to_an_equal_row_does_not_abort`], with validation method 2.
+/// See [`check_concurrent_update_to_an_equal_row_does_not_abort`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_concurrent_update_to_an_equal_row_does_not_abort_with_method_2() {
-    check_concurrent_update_to_an_equal_row_does_not_abort(Validation::WriteSets);
+    check_concurrent_update_to_an_equal_row_does_not_abort::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_concurrent_update_to_an_equal_row_does_not_abort::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// `read_object` and `insert_object` return `AlreadyCommitted` for a transaction that committed and
@@ -872,8 +1040,11 @@ fn test_concurrent_update_to_an_equal_row_does_not_abort_with_method_2() {
 ///
 /// Would fail if a committed transaction could still read or insert, or if an unknown id gave an error that a caller
 /// of `insert_object` could not tell from `KeyExists`.
-fn check_unknown_or_ended_transaction_is_refused(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_unknown_or_ended_transaction_is_refused<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
 
     // one committed and one aborted transaction, and an id that never began:
@@ -899,16 +1070,26 @@ fn check_unknown_or_ended_transaction_is_refused(validation: Validation) {
     store.commit_transaction(t_last).unwrap();
 }
 
-/// See [`check_unknown_or_ended_transaction_is_refused`], with validation method 1.
+/// See [`check_unknown_or_ended_transaction_is_refused`], on both transactional stores with validation method 1.
 #[test]
 fn test_unknown_or_ended_transaction_is_refused_with_method_1() {
-    check_unknown_or_ended_transaction_is_refused(Validation::BruteForce);
+    check_unknown_or_ended_transaction_is_refused::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_unknown_or_ended_transaction_is_refused::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_unknown_or_ended_transaction_is_refused`], with validation method 2.
+/// See [`check_unknown_or_ended_transaction_is_refused`], on both transactional stores with validation method 2.
 #[test]
 fn test_unknown_or_ended_transaction_is_refused_with_method_2() {
-    check_unknown_or_ended_transaction_is_refused(Validation::WriteSets);
+    check_unknown_or_ended_transaction_is_refused::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_unknown_or_ended_transaction_is_refused::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 // read_object and insert_object with the transaction id None need autocommit and then run on their own (Python:
@@ -918,8 +1099,11 @@ fn test_unknown_or_ended_transaction_is_refused_with_method_2() {
 /// transaction; a refused insert leaves none open.
 ///
 /// Would fail if the `KeyExists` of the refused insert left its transaction open.
-fn check_autocommit_runs_each_call_in_a_transaction_of_its_own(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_autocommit_store(validation);
+fn check_autocommit_runs_each_call_in_a_transaction_of_its_own<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_autocommit_store(validation);
     let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
 
     // read_object runs in a transaction of its own, which uses up counter values and is not left open:
@@ -948,16 +1132,28 @@ fn check_autocommit_runs_each_call_in_a_transaction_of_its_own(validation: Valid
     assert_eq!(store.read_object(None, part_4), Ok(Some(part(1, &[]))));
 }
 
-/// See [`check_autocommit_runs_each_call_in_a_transaction_of_its_own`], with validation method 1.
+/// See [`check_autocommit_runs_each_call_in_a_transaction_of_its_own`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_autocommit_runs_each_call_in_a_transaction_of_its_own_with_method_1() {
-    check_autocommit_runs_each_call_in_a_transaction_of_its_own(Validation::BruteForce);
+    check_autocommit_runs_each_call_in_a_transaction_of_its_own::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_autocommit_runs_each_call_in_a_transaction_of_its_own::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::BruteForce);
 }
 
-/// See [`check_autocommit_runs_each_call_in_a_transaction_of_its_own`], with validation method 2.
+/// See [`check_autocommit_runs_each_call_in_a_transaction_of_its_own`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_autocommit_runs_each_call_in_a_transaction_of_its_own_with_method_2() {
-    check_autocommit_runs_each_call_in_a_transaction_of_its_own(Validation::WriteSets);
+    check_autocommit_runs_each_call_in_a_transaction_of_its_own::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_autocommit_runs_each_call_in_a_transaction_of_its_own::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::WriteSets);
 }
 
 /// Under autocommit, `put` and `bulkload` insert rows that a later `read_object` returns, and refuse an id that
@@ -965,8 +1161,11 @@ fn test_autocommit_runs_each_call_in_a_transaction_of_its_own_with_method_2() {
 ///
 /// Would fail if `put` or `bulkload` under autocommit overwrote an existing row instead of inserting through
 /// `insert_object`, or if a refused bulkload kept the rows before the duplicate.
-fn check_autocommit_put_and_bulkload_insert_rows(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_autocommit_store(validation);
+fn check_autocommit_put_and_bulkload_insert_rows<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_autocommit_store(validation);
     let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
     let part_5: &str = &object_id("tpch", "part", &[KeyPart::Int(5)]).unwrap();
@@ -997,24 +1196,37 @@ fn check_autocommit_put_and_bulkload_insert_rows(validation: Validation) {
     assert_eq!(open_transactions(&store), BTreeSet::new());
 }
 
-/// See [`check_autocommit_put_and_bulkload_insert_rows`], with validation method 1.
+/// See [`check_autocommit_put_and_bulkload_insert_rows`], on both transactional stores with validation method 1.
 #[test]
 fn test_autocommit_put_and_bulkload_insert_rows_with_method_1() {
-    check_autocommit_put_and_bulkload_insert_rows(Validation::BruteForce);
+    check_autocommit_put_and_bulkload_insert_rows::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_autocommit_put_and_bulkload_insert_rows::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_autocommit_put_and_bulkload_insert_rows`], with validation method 2.
+/// See [`check_autocommit_put_and_bulkload_insert_rows`], on both transactional stores with validation method 2.
 #[test]
 fn test_autocommit_put_and_bulkload_insert_rows_with_method_2() {
-    check_autocommit_put_and_bulkload_insert_rows(Validation::WriteSets);
+    check_autocommit_put_and_bulkload_insert_rows::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_autocommit_put_and_bulkload_insert_rows::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// Without autocommit, `read_object` and `insert_object` with the transaction id `None` return `AutocommitRequired`
 /// and begin no transaction.
 ///
 /// Would fail if a call without a transaction id read or wrote outside of any transaction.
-fn check_without_autocommit_none_is_refused(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_without_autocommit_none_is_refused<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let part_4: &str = &object_id("tpch", "part", &[KeyPart::Int(4)]).unwrap();
     let counter: u64 = store.state().ta_id;
 
@@ -1051,16 +1263,26 @@ fn check_without_autocommit_none_is_refused(validation: Validation) {
     assert!(!store.key_value_store().contains_key(part_4));
 }
 
-/// See [`check_without_autocommit_none_is_refused`], with validation method 1.
+/// See [`check_without_autocommit_none_is_refused`], on both transactional stores with validation method 1.
 #[test]
 fn test_without_autocommit_none_is_refused_with_method_1() {
-    check_without_autocommit_none_is_refused(Validation::BruteForce);
+    check_without_autocommit_none_is_refused::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_without_autocommit_none_is_refused::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_without_autocommit_none_is_refused`], with validation method 2.
+/// See [`check_without_autocommit_none_is_refused`], on both transactional stores with validation method 2.
 #[test]
 fn test_without_autocommit_none_is_refused_with_method_2() {
-    check_without_autocommit_none_is_refused(Validation::WriteSets);
+    check_without_autocommit_none_is_refused::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_without_autocommit_none_is_refused::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 // insert_object refuses a key that exists, also when the other insert ran concurrently (Python: InsertObjectTest):
@@ -1069,8 +1291,11 @@ fn test_without_autocommit_none_is_refused_with_method_2() {
 /// `KeyError`) and leaves the row as it was.
 ///
 /// Would fail if `insert_object` overwrote an existing row instead of refusing it.
-fn check_second_insert_in_a_later_transaction_raises(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_second_insert_in_a_later_transaction_raises<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
 
     // T1 inserts part 3 and commits:
@@ -1088,16 +1313,26 @@ fn check_second_insert_in_a_later_transaction_raises(validation: Validation) {
     store.commit_transaction(t2).unwrap();
 }
 
-/// See [`check_second_insert_in_a_later_transaction_raises`], with validation method 1.
+/// See [`check_second_insert_in_a_later_transaction_raises`], on both transactional stores with validation method 1.
 #[test]
 fn test_second_insert_in_a_later_transaction_raises_with_method_1() {
-    check_second_insert_in_a_later_transaction_raises(Validation::BruteForce);
+    check_second_insert_in_a_later_transaction_raises::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_second_insert_in_a_later_transaction_raises::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_second_insert_in_a_later_transaction_raises`], with validation method 2.
+/// See [`check_second_insert_in_a_later_transaction_raises`], on both transactional stores with validation method 2.
 #[test]
 fn test_second_insert_in_a_later_transaction_raises_with_method_2() {
-    check_second_insert_in_a_later_transaction_raises(Validation::WriteSets);
+    check_second_insert_in_a_later_transaction_raises::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_second_insert_in_a_later_transaction_raises::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// Of two concurrent transactions inserting the same id, the second one aborts at its commit.
@@ -1114,8 +1349,11 @@ fn test_second_insert_in_a_later_transaction_raises_with_method_2() {
 ///
 /// Would fail if `insert_object` did not record the id it found absent, so that T2, whose snapshot has no part 3,
 /// overwrote the row of T1.
-fn check_concurrent_inserts_of_one_key_cannot_both_commit(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_concurrent_inserts_of_one_key_cannot_both_commit<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
@@ -1134,16 +1372,28 @@ fn check_concurrent_inserts_of_one_key_cannot_both_commit(validation: Validation
     store.commit_transaction(t3).unwrap();
 }
 
-/// See [`check_concurrent_inserts_of_one_key_cannot_both_commit`], with validation method 1.
+/// See [`check_concurrent_inserts_of_one_key_cannot_both_commit`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_concurrent_inserts_of_one_key_cannot_both_commit_with_method_1() {
-    check_concurrent_inserts_of_one_key_cannot_both_commit(Validation::BruteForce);
+    check_concurrent_inserts_of_one_key_cannot_both_commit::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_concurrent_inserts_of_one_key_cannot_both_commit::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_concurrent_inserts_of_one_key_cannot_both_commit`], with validation method 2.
+/// See [`check_concurrent_inserts_of_one_key_cannot_both_commit`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_concurrent_inserts_of_one_key_cannot_both_commit_with_method_2() {
-    check_concurrent_inserts_of_one_key_cannot_both_commit(Validation::WriteSets);
+    check_concurrent_inserts_of_one_key_cannot_both_commit::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_concurrent_inserts_of_one_key_cannot_both_commit::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// Of two transactions inserting the same id, the second one aborts at its insert while the first one has not
@@ -1160,8 +1410,11 @@ fn test_concurrent_inserts_of_one_key_cannot_both_commit_with_method_2() {
 ///
 /// Would fail if `insert_object`, which finds part 3 absent in the snapshot of T2, overwrote the work-in-progress
 /// version of T1 instead of aborting T2.
-fn check_insert_of_a_key_another_open_transaction_inserted_aborts(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_insert_of_a_key_another_open_transaction_inserted_aborts<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     let t1: u64 = store.begin_transaction().unwrap();
     let t2: u64 = store.begin_transaction().unwrap();
@@ -1181,16 +1434,28 @@ fn check_insert_of_a_key_another_open_transaction_inserted_aborts(validation: Va
     store.commit_transaction(t3).unwrap();
 }
 
-/// See [`check_insert_of_a_key_another_open_transaction_inserted_aborts`], with validation method 1.
+/// See [`check_insert_of_a_key_another_open_transaction_inserted_aborts`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_insert_of_a_key_another_open_transaction_inserted_aborts_with_method_1() {
-    check_insert_of_a_key_another_open_transaction_inserted_aborts(Validation::BruteForce);
+    check_insert_of_a_key_another_open_transaction_inserted_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_insert_of_a_key_another_open_transaction_inserted_aborts::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::BruteForce);
 }
 
-/// See [`check_insert_of_a_key_another_open_transaction_inserted_aborts`], with validation method 2.
+/// See [`check_insert_of_a_key_another_open_transaction_inserted_aborts`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_insert_of_a_key_another_open_transaction_inserted_aborts_with_method_2() {
-    check_insert_of_a_key_another_open_transaction_inserted_aborts(Validation::WriteSets);
+    check_insert_of_a_key_another_open_transaction_inserted_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_insert_of_a_key_another_open_transaction_inserted_aborts::<
+        IndexedTransactionalKeyValueStore<Row>,
+    >(Validation::WriteSets);
 }
 
 /// Inserting an id twice in one transaction returns `KeyExists` on the second insert, which keeps the first row; the
@@ -1198,8 +1463,11 @@ fn test_insert_of_a_key_another_open_transaction_inserted_aborts_with_method_2()
 ///
 /// Would fail if `insert_object` looked only at the snapshot and not at the transaction's own writes, so that the
 /// second insert overwrote the first one.
-fn check_second_insert_in_the_same_transaction_raises(validation: Validation) {
-    let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+fn check_second_insert_in_the_same_transaction_raises<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
+    let mut store: S = new_store(validation, true);
     let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     let ta: u64 = store.begin_transaction().unwrap();
 
@@ -1217,16 +1485,26 @@ fn check_second_insert_in_the_same_transaction_raises(validation: Validation) {
     store.commit_transaction(t2).unwrap();
 }
 
-/// See [`check_second_insert_in_the_same_transaction_raises`], with validation method 1.
+/// See [`check_second_insert_in_the_same_transaction_raises`], on both transactional stores with validation method 1.
 #[test]
 fn test_second_insert_in_the_same_transaction_raises_with_method_1() {
-    check_second_insert_in_the_same_transaction_raises(Validation::BruteForce);
+    check_second_insert_in_the_same_transaction_raises::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_second_insert_in_the_same_transaction_raises::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_second_insert_in_the_same_transaction_raises`], with validation method 2.
+/// See [`check_second_insert_in_the_same_transaction_raises`], on both transactional stores with validation method 2.
 #[test]
 fn test_second_insert_in_the_same_transaction_raises_with_method_2() {
-    check_second_insert_in_the_same_transaction_raises(Validation::WriteSets);
+    check_second_insert_in_the_same_transaction_raises::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_second_insert_in_the_same_transaction_raises::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 /// A transaction whose insert was refused goes on; it aborts at its commit if another transaction deleted that row
@@ -1245,10 +1523,13 @@ fn test_second_insert_in_the_same_transaction_raises_with_method_2() {
 ///
 /// Would fail if the refused insert did not record the id: T1 acted on part 1 existing (e.g. it wrote part 3
 /// instead), and committing after part 1 vanished would be a write skew.
-fn check_concurrent_delete_after_a_refused_insert_aborts(validation: Validation) {
+fn check_concurrent_delete_after_a_refused_insert_aborts<S>(validation: Validation)
+where
+    S: TransactionalStore<Value = Row> + Default,
+{
     let part_3: &str = &object_id("tpch", "part", &[KeyPart::Int(3)]).unwrap();
     for deleted in [true, false] {
-        let mut store: TransactionalKeyValueStore<Row> = new_store(validation, true);
+        let mut store: S = new_store(validation, true);
         let t1: u64 = store.begin_transaction().unwrap();
         let t2: u64 = store.begin_transaction().unwrap();
 
@@ -1282,16 +1563,28 @@ fn check_concurrent_delete_after_a_refused_insert_aborts(validation: Validation)
     }
 }
 
-/// See [`check_concurrent_delete_after_a_refused_insert_aborts`], with validation method 1.
+/// See [`check_concurrent_delete_after_a_refused_insert_aborts`], on both transactional stores with validation
+/// method 1.
 #[test]
 fn test_concurrent_delete_after_a_refused_insert_aborts_with_method_1() {
-    check_concurrent_delete_after_a_refused_insert_aborts(Validation::BruteForce);
+    check_concurrent_delete_after_a_refused_insert_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
+    check_concurrent_delete_after_a_refused_insert_aborts::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::BruteForce,
+    );
 }
 
-/// See [`check_concurrent_delete_after_a_refused_insert_aborts`], with validation method 2.
+/// See [`check_concurrent_delete_after_a_refused_insert_aborts`], on both transactional stores with validation
+/// method 2.
 #[test]
 fn test_concurrent_delete_after_a_refused_insert_aborts_with_method_2() {
-    check_concurrent_delete_after_a_refused_insert_aborts(Validation::WriteSets);
+    check_concurrent_delete_after_a_refused_insert_aborts::<TransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
+    check_concurrent_delete_after_a_refused_insert_aborts::<IndexedTransactionalKeyValueStore<Row>>(
+        Validation::WriteSets,
+    );
 }
 
 // a commit whose validation returns an error aborts the transaction (Python: ValidationErrorTest):
@@ -1317,6 +1610,9 @@ fn test_concurrent_delete_after_a_refused_insert_aborts_with_method_2() {
 /// test therefore runs once. The read of T1 and the insert of T2 keep Python's schedule as context; the test checks
 /// that a commit whose validation returns an error aborts the transaction and that the store keeps working. Errors
 /// of the default validation itself (committed versions out of order) abort as well, see `tests/stores/mvcc.rs`.
+///
+/// Python also runs the test on the indexed store, which has no index there and so validates as the MVCC store does;
+/// [`FailingValidationStore`] wraps the MVCC store only, so the test runs on that store alone.
 ///
 /// Would fail if the error of the validation escaped `commit_transaction` and left T1 open, with its work-in-progress
 /// version of part 2 blocking later writers.

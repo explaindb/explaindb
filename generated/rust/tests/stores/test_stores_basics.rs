@@ -29,13 +29,62 @@ use std::rc::Rc;
 
 use crate::common::{Named, Stuff, create_fake_data, delete_marker, update};
 use explaindb::{
-    Clause, IndexProperties, IndexedStore, IndexedTransactionalKeyValueStore, IsolationLevel,
-    JournalEntry, KvStoreEntry, Log, LogError, LogRecord, MvccState, StoreError, TdEntry,
-    TransactionalKeyValueStore, TransactionalStore, Validation, Version, VersionEntry,
-    VersionedKeyValueStore, VersionedStore, WhereClause, bulkload_transactional,
+    Clause, DictionaryIndex, IndexProperties, IndexedStore, IndexedTransactionalKeyValueStore,
+    IsolationLevel, JournalEntry, KvStoreEntry, Log, LogError, LogRecord, MvccState, Scalar,
+    StoreError, TdEntry, TransactionalKeyValueStore, TransactionalStore, Validation, Version,
+    VersionEntry, VersionedKeyValueStore, VersionedStore, WhereClause, bulkload_transactional,
     delete_transactional, get_transactional, put_transactional, validate_transaction_default,
 };
 use indexmap::IndexMap;
+
+/// The equality index `a_idx` on the attribute `a`, which Python's tests create only if the store is an
+/// [`IndexedTransactionalKeyValueStore`] (Python: the helper `_create_index_on_a` and the branches
+/// `isinstance(store, IndexedTransactionalKeyValueStore)`). A check that is generic over the store calls these methods
+/// on both transactional stores; only the indexed store has the index, so the check looks at the index only where
+/// [`IndexOnA::index_on_a`] returns one.
+trait IndexOnA {
+    /// Creates the index `a_idx` in a store that can have indexes; does nothing in one that cannot.
+    fn create_index_on_a(&mut self);
+
+    /// Returns the index `a_idx` of a store that can have indexes; `None` for one that cannot (Python: the return
+    /// value of `_create_index_on_a`).
+    fn index_on_a(&self) -> Option<&DictionaryIndex<Scalar, String>>;
+}
+
+impl IndexOnA for TransactionalKeyValueStore<Stuff> {
+    /// See [`IndexOnA::create_index_on_a`]: the MVCC store has no indexes, so this does nothing.
+    fn create_index_on_a(&mut self) {}
+
+    /// See [`IndexOnA::index_on_a`]: the MVCC store has no indexes, so this returns `None`.
+    fn index_on_a(&self) -> Option<&DictionaryIndex<Scalar, String>> {
+        None
+    }
+}
+
+impl IndexOnA for IndexedTransactionalKeyValueStore<Stuff> {
+    /// See [`IndexOnA::create_index_on_a`]: creates the equality index `a_idx` on `a`, which indexes every version
+    /// the store holds already.
+    fn create_index_on_a(&mut self) {
+        self.create_index("a_idx", "a", "=").unwrap();
+    }
+
+    /// See [`IndexOnA::index_on_a`]: returns the index `a_idx` (Python: `store.indexes_by_name["a_idx"].index`);
+    /// panics if [`IndexOnA::create_index_on_a`] has not created it.
+    fn index_on_a(&self) -> Option<&DictionaryIndex<Scalar, String>> {
+        Some(&self.indexes_by_name["a_idx"].index)
+    }
+}
+
+/// Returns the object ids that the index `index` lists for the integer `value`, in the order of the index (Python:
+/// `list(index.get(value))`); [`StoreError::IndexKeyNotFound`] (Python: `KeyError`) if no indexed version has the
+/// value.
+fn listed(index: &DictionaryIndex<Scalar, String>, value: i64) -> Result<Vec<&str>, StoreError> {
+    Ok(index
+        .get(&Scalar::Int(value))?
+        .iter()
+        .map(String::as_str)
+        .collect())
+}
 
 /// Checks the basics of a store `S`: after a bulkload of 100 objects, the store holds 100 keys in the order of the
 /// input; each key has exactly one committed version, an update with the loaded object and `start_validity` 0, and no
@@ -75,12 +124,14 @@ where
     }
 }
 
-/// The basics of [`check_key_value_store_basics`] hold for every store; the indexed transactional store is added
-/// here once it is ported.
+/// The basics of [`check_key_value_store_basics`] hold for every store: the versioned, the transactional and the
+/// indexed transactional store. The indexed store overrides the loading only to maintain its indexes and has none
+/// here, so all three behave identically.
 #[test]
 fn test_key_value_store_basics() {
     check_key_value_store_basics::<VersionedKeyValueStore<Stuff>>();
     check_key_value_store_basics::<TransactionalKeyValueStore<Stuff>>();
+    check_key_value_store_basics::<IndexedTransactionalKeyValueStore<Stuff>>();
 }
 
 /// `get` fails with `NotVisible` for an object the store has an entry for but no committed value: its newest
@@ -432,13 +483,16 @@ where
     );
 }
 
-/// `delete_object` of a [`TransactionalKeyValueStore`] for an unknown object id returns `KeyNotFound` and changes
-/// nothing, see [`check_delete_object_of_an_unknown_object_id_raises_key_error_naming_it`]; the indexed store
-/// follows in step 2 of the port.
+/// `delete_object` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] for an unknown
+/// object id returns `KeyNotFound` and changes nothing, see
+/// [`check_delete_object_of_an_unknown_object_id_raises_key_error_naming_it`].
 #[test]
 fn test_delete_object_of_an_unknown_object_id_raises_key_error_naming_it() {
     check_delete_object_of_an_unknown_object_id_raises_key_error_naming_it::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_delete_object_of_an_unknown_object_id_raises_key_error_naming_it::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -473,15 +527,17 @@ where
     );
 }
 
-/// `delete_object` of a [`TransactionalKeyValueStore`] in a committed transaction returns `AlreadyCommitted` also
-/// for an unknown object id, see
-/// [`check_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_an_unknown_object_id`]; the indexed
-/// store follows in step 2 of the port.
+/// `delete_object` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] in a committed
+/// transaction returns `AlreadyCommitted` also for an unknown object id, see
+/// [`check_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_an_unknown_object_id`].
 #[test]
 fn test_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_an_unknown_object_id()
  {
     check_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_an_unknown_object_id::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_an_unknown_object_id::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -500,13 +556,17 @@ fn test_delete_object_in_a_committed_transaction_raises_runtime_error_also_for_a
 /// abort -> AlreadyCommitted
 ///                             commit
 /// ```
+///
+/// The indexed store gets an equality index on `a` (see [`IndexOnA`]), so its index maintenance runs and the read of
+/// T3 uses the index.
 fn check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing<S>()
 where
-    S: TransactionalStore<Value = Stuff> + Default,
+    S: TransactionalStore<Value = Stuff> + Default + IndexOnA,
 {
-    // create a store that keeps the journal:
+    // create a store that keeps the journal; the indexed store gets an index on attribute a:
     let mut store: S = S::default();
     store.state_mut().record_journal = true;
+    store.create_index_on_a();
 
     // T1 inserts x and commits with timestamp 2:
     let t_1: u64 = store.begin_transaction().unwrap();
@@ -551,7 +611,8 @@ where
         .collect();
     assert_eq!(start_validities, [2, 4]);
 
-    // a new transaction finds the version of T2 by a == 2:
+    // a new transaction finds the version of T2 by a == 2; in the indexed store this read uses the index, so the
+    // refused abort left the index entry of T2's version in place:
     let t_3: u64 = store.begin_transaction().unwrap();
     let where_clause: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 2));
     assert_eq!(
@@ -561,14 +622,16 @@ where
     store.commit_transaction(t_3).unwrap();
 }
 
-/// `abort_transaction` of a [`TransactionalKeyValueStore`] for a committed transaction returns `AlreadyCommitted` and
-/// changes nothing, see
-/// [`check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing`]; the indexed store,
-/// whose read of T3 uses an index, follows in step 2 of the port.
+/// `abort_transaction` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] for a
+/// committed transaction returns `AlreadyCommitted` and changes nothing, see
+/// [`check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing`].
 #[test]
 fn test_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing() {
     check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -584,14 +647,17 @@ fn test_abort_transaction_of_a_committed_transaction_raises_runtime_error_and_ch
 /// commit
 /// commit -> AlreadyCommitted
 /// ```
+///
+/// The indexed store gets an equality index on `a` (see [`IndexOnA`]), so its index maintenance runs.
 fn check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing<S>()
 where
-    S: TransactionalStore<Value = Stuff> + Default,
+    S: TransactionalStore<Value = Stuff> + Default + IndexOnA,
 {
     for writes in [false, true] {
-        // create a store that keeps the journal:
+        // create a store that keeps the journal; the indexed store gets an index on attribute a:
         let mut store: S = S::default();
         store.state_mut().record_journal = true;
+        store.create_index_on_a();
 
         // T1 begins, writes x in the writing case, and commits:
         let t_1: u64 = store.begin_transaction().unwrap();
@@ -642,14 +708,16 @@ where
     }
 }
 
-/// `commit_transaction` of a [`TransactionalKeyValueStore`] for a committed transaction returns `AlreadyCommitted`
-/// and changes nothing, see
-/// [`check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing`]; the indexed store
-/// follows in step 2 of the port.
+/// `commit_transaction` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] for a
+/// committed transaction returns `AlreadyCommitted` and changes nothing, see
+/// [`check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing`].
 #[test]
 fn test_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing() {
     check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_commit_transaction_of_a_committed_transaction_raises_runtime_error_and_changes_nothing::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -952,8 +1020,9 @@ fn store_error_messages() {
 // `get` and `delete` without a transaction id, and `read_objects`, `update_object` and `delete_object` with the
 // transaction id `None`, in the transactional store. Without autocommit, `put`, `bulkload` and `get` load the initial
 // state before the first transaction and are refused afterwards, while `delete` and the three calls with `None` are
-// always refused; with autocommit each one runs as a transaction of its own. Python runs these tests on both
-// transactional stores; the indexed store follows in step 2 of the port.
+// always refused; with autocommit each one runs as a transaction of its own. As in Python, these tests run on both
+// transactional stores; where Python gives the indexed store an equality index on `a` and checks its entries, the
+// checks do the same through the trait `IndexOnA`.
 
 /// Returns the ids of the transactions of `store` that have begun and have neither committed nor aborted.
 fn open_transactions<S: TransactionalStore>(store: &S) -> BTreeSet<u64> {
@@ -1083,11 +1152,12 @@ where
     );
 }
 
-/// The load phase of a [`TransactionalKeyValueStore`] stores the initial state, see
-/// [`check_load_phase_stores_the_initial_state`].
+/// The load phase of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] stores the
+/// initial state, see [`check_load_phase_stores_the_initial_state`].
 #[test]
 fn test_load_phase_stores_the_initial_state() {
     check_load_phase_stores_the_initial_state::<TransactionalKeyValueStore<Stuff>>();
+    check_load_phase_stores_the_initial_state::<IndexedTransactionalKeyValueStore<Stuff>>();
 }
 
 /// Checks that without autocommit, `get` of the store `S` before the first transaction reads at the call: it returns
@@ -1129,11 +1199,12 @@ where
     assert_eq!(read_all_in_new_transaction(&mut store), BTreeMap::new());
 }
 
-/// `get` in the load phase of a [`TransactionalKeyValueStore`] reads at the call, see
-/// [`check_load_phase_get_reads_at_the_call`].
+/// `get` in the load phase of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] reads
+/// at the call, see [`check_load_phase_get_reads_at_the_call`].
 #[test]
 fn test_load_phase_get_reads_at_the_call() {
     check_load_phase_get_reads_at_the_call::<TransactionalKeyValueStore<Stuff>>();
+    check_load_phase_get_reads_at_the_call::<IndexedTransactionalKeyValueStore<Stuff>>();
 }
 
 /// Checks that without autocommit, `put`, `bulkload`, `get` and `delete`, and `read_objects`, `update_object` and
@@ -1240,12 +1311,16 @@ where
     }
 }
 
-/// Without autocommit, a [`TransactionalKeyValueStore`] refuses the operations without a transaction id once a
-/// transaction has begun, see [`check_without_autocommit_operations_are_refused_once_a_transaction_has_begun`].
+/// Without autocommit, a [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] refuse the
+/// operations without a transaction id once a transaction has begun, see
+/// [`check_without_autocommit_operations_are_refused_once_a_transaction_has_begun`].
 #[test]
 fn test_without_autocommit_operations_are_refused_once_a_transaction_has_begun() {
     check_without_autocommit_operations_are_refused_once_a_transaction_has_begun::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_without_autocommit_operations_are_refused_once_a_transaction_has_begun::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -1297,13 +1372,16 @@ where
     }
 }
 
-/// Without autocommit, a [`TransactionalKeyValueStore`] refuses `delete` and the calls with the transaction id
-/// `None` also in the load phase, see
+/// Without autocommit, a [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] refuse `delete`
+/// and the calls with the transaction id `None` also in the load phase, see
 /// [`check_without_autocommit_delete_and_calls_with_id_none_are_refused_in_the_load_phase`].
 #[test]
 fn test_without_autocommit_delete_and_calls_with_id_none_are_refused_in_the_load_phase() {
     check_without_autocommit_delete_and_calls_with_id_none_are_refused_in_the_load_phase::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_without_autocommit_delete_and_calls_with_id_none_are_refused_in_the_load_phase::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -1350,11 +1428,14 @@ where
     );
 }
 
-/// With autocommit, `put` of a [`TransactionalKeyValueStore`] inserts in a transaction of its own, see
-/// [`check_autocommit_put_inserts_in_a_transaction_of_its_own`].
+/// With autocommit, `put` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] inserts
+/// in a transaction of its own, see [`check_autocommit_put_inserts_in_a_transaction_of_its_own`].
 #[test]
 fn test_autocommit_put_inserts_in_a_transaction_of_its_own() {
     check_autocommit_put_inserts_in_a_transaction_of_its_own::<TransactionalKeyValueStore<Stuff>>();
+    check_autocommit_put_inserts_in_a_transaction_of_its_own::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >();
 }
 
 /// Checks that with autocommit, `put`, an update in an explicit transaction and `delete` of the store `S` write
@@ -1424,12 +1505,16 @@ where
     );
 }
 
-/// With autocommit, a [`TransactionalKeyValueStore`] keeps the versions of an object in order across `put`, an
-/// update and `delete`, see [`check_autocommit_delete_after_put_and_update_keeps_the_versions_in_order`].
+/// With autocommit, a [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] keep the versions of
+/// an object in order across `put`, an update and `delete`, see
+/// [`check_autocommit_delete_after_put_and_update_keeps_the_versions_in_order`].
 #[test]
 fn test_autocommit_delete_after_put_and_update_keeps_the_versions_in_order() {
     check_autocommit_delete_after_put_and_update_keeps_the_versions_in_order::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_autocommit_delete_after_put_and_update_keeps_the_versions_in_order::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -1475,24 +1560,29 @@ where
     assert_eq!(open_transactions(&store), BTreeSet::new());
 }
 
-/// With autocommit, `get` of a [`TransactionalKeyValueStore`] returns the newest committed version, see
-/// [`check_autocommit_get_returns_the_newest_committed_version`].
+/// With autocommit, `get` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] returns
+/// the newest committed version, see [`check_autocommit_get_returns_the_newest_committed_version`].
 #[test]
 fn test_autocommit_get_returns_the_newest_committed_version() {
     check_autocommit_get_returns_the_newest_committed_version::<TransactionalKeyValueStore<Stuff>>(
     );
+    check_autocommit_get_returns_the_newest_committed_version::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >();
 }
 
 /// Checks that with autocommit, `bulkload` of the store `S` inserts all objects in one transaction; if an object is
 /// visible already or occurs twice in the input, it returns `KeyExists` and inserts none of its objects; a later `put`
 /// of one of them that is not visible succeeds.
 ///
-/// Python's test also checks the index of the indexed store, which follows in step 2 of the port.
+/// On the indexed store, with an equality index on `a` (see [`IndexOnA`]), the index lists the objects of the
+/// successful bulkload and none of the failed ones.
 fn check_autocommit_bulkload_inserts_all_objects_or_none<S>()
 where
-    S: TransactionalStore<Value = Stuff> + Default,
+    S: TransactionalStore<Value = Stuff> + Default + IndexOnA,
 {
     let mut store: S = store_with_autocommit();
+    store.create_index_on_a();
     let loaded: BTreeMap<String, Stuff> =
         objects(&[("1", Stuff { a: 1, b: 1 }), ("2", Stuff { a: 2, b: 2 })]);
 
@@ -1502,34 +1592,58 @@ where
     assert_eq!(start_validities(&store, "2"), [2]);
     assert_eq!(store.state().committed_transactions_trace, [1]);
 
-    // a bulkload with the visible "2" returns KeyExists; "3", inserted before, does not become visible:
+    // the index lists both objects:
+    if let Some(index) = store.index_on_a() {
+        assert_eq!(listed(index, 1), Ok(vec!["1"]));
+        assert_eq!(listed(index, 2), Ok(vec!["2"]));
+    }
+
+    // a bulkload with the visible "2" returns KeyExists; "3", inserted before, does not become visible and is not
+    // indexed:
     assert_eq!(
         store.bulkload([("3", Stuff { a: 3, b: 3 }), ("2", Stuff { a: 9, b: 9 })]),
         Err(StoreError::KeyExists("2".to_string()))
     );
     assert_eq!(open_transactions(&store), BTreeSet::new());
     assert_eq!(read_all_in_new_transaction(&mut store), loaded);
+    if let Some(index) = store.index_on_a() {
+        assert_eq!(
+            listed(index, 3),
+            Err(StoreError::IndexKeyNotFound("3".to_string()))
+        );
+    }
 
-    // a bulkload that contains "4" twice returns KeyExists and inserts nothing:
+    // a bulkload that contains "4" twice returns KeyExists and inserts and indexes nothing:
     assert_eq!(
         store.bulkload([("4", Stuff { a: 4, b: 4 }), ("4", Stuff { a: 5, b: 5 })]),
         Err(StoreError::KeyExists("4".to_string()))
     );
     assert_eq!(open_transactions(&store), BTreeSet::new());
     assert_eq!(read_all_in_new_transaction(&mut store), loaded);
+    if let Some(index) = store.index_on_a() {
+        assert_eq!(
+            listed(index, 4),
+            Err(StoreError::IndexKeyNotFound("4".to_string()))
+        );
+    }
 
-    // a put of "3", which the first failed bulkload had inserted, succeeds:
+    // a put of "3", which the first failed bulkload had inserted, succeeds and indexes "3":
     store.put("3", Stuff { a: 3, b: 3 }).unwrap();
     let mut expected: BTreeMap<String, Stuff> = loaded.clone();
     expected.insert("3".to_string(), Stuff { a: 3, b: 3 });
     assert_eq!(read_all_in_new_transaction(&mut store), expected);
+    if let Some(index) = store.index_on_a() {
+        assert_eq!(listed(index, 3), Ok(vec!["3"]));
+    }
 }
 
-/// With autocommit, `bulkload` of a [`TransactionalKeyValueStore`] inserts all objects or none, see
-/// [`check_autocommit_bulkload_inserts_all_objects_or_none`].
+/// With autocommit, `bulkload` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`]
+/// inserts all objects or none, see [`check_autocommit_bulkload_inserts_all_objects_or_none`].
 #[test]
 fn test_autocommit_bulkload_inserts_all_objects_or_none() {
     check_autocommit_bulkload_inserts_all_objects_or_none::<TransactionalKeyValueStore<Stuff>>();
+    check_autocommit_bulkload_inserts_all_objects_or_none::<IndexedTransactionalKeyValueStore<Stuff>>(
+    );
 }
 
 /// Checks that with autocommit, a `bulkload` of an empty input into the store `S` still begins and commits a
@@ -1551,12 +1665,16 @@ where
     assert_eq!(read_all_in_new_transaction(&mut store), BTreeMap::new());
 }
 
-/// With autocommit, an empty `bulkload` of a [`TransactionalKeyValueStore`] runs an empty transaction, see
+/// With autocommit, an empty `bulkload` of a [`TransactionalKeyValueStore`] and of an
+/// [`IndexedTransactionalKeyValueStore`] runs an empty transaction, see
 /// [`check_autocommit_empty_bulkload_runs_an_empty_transaction`].
 #[test]
 fn test_autocommit_empty_bulkload_runs_an_empty_transaction() {
     check_autocommit_empty_bulkload_runs_an_empty_transaction::<TransactionalKeyValueStore<Stuff>>(
     );
+    check_autocommit_empty_bulkload_runs_an_empty_transaction::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >();
 }
 
 /// Checks that with autocommit, `read_objects` of the store `S` with the transaction id `None` reads in a
@@ -1631,13 +1749,16 @@ where
     assert_eq!(open_transactions(&store), BTreeSet::new());
 }
 
-/// With autocommit, `read_objects` of a [`TransactionalKeyValueStore`] with the transaction id `None` reads the
-/// committed objects in a transaction of its own, see
+/// With autocommit, `read_objects` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`]
+/// with the transaction id `None` reads the committed objects in a transaction of its own, see
 /// [`check_autocommit_read_objects_returns_the_committed_objects_in_a_transaction_of_its_own`].
 #[test]
 fn test_autocommit_read_objects_returns_the_committed_objects_in_a_transaction_of_its_own() {
     check_autocommit_read_objects_returns_the_committed_objects_in_a_transaction_of_its_own::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_autocommit_read_objects_returns_the_committed_objects_in_a_transaction_of_its_own::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -1687,13 +1808,17 @@ where
     );
 }
 
-/// With autocommit, `update_object` of a [`TransactionalKeyValueStore`] with the transaction id `None` inserts or
-/// writes a new version in a transaction of its own, see
+/// With autocommit, `update_object` of a [`TransactionalKeyValueStore`] and of an
+/// [`IndexedTransactionalKeyValueStore`] with the transaction id `None` inserts or writes a new version in a
+/// transaction of its own, see
 /// [`check_autocommit_update_object_inserts_or_writes_a_new_version_in_a_transaction_of_its_own`].
 #[test]
 fn test_autocommit_update_object_inserts_or_writes_a_new_version_in_a_transaction_of_its_own() {
     check_autocommit_update_object_inserts_or_writes_a_new_version_in_a_transaction_of_its_own::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_autocommit_update_object_inserts_or_writes_a_new_version_in_a_transaction_of_its_own::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -1753,12 +1878,16 @@ where
     assert_eq!(store.state().committed_transactions_trace, trace);
 }
 
-/// With autocommit, `delete_object` of a [`TransactionalKeyValueStore`] with the transaction id `None` deletes in a
-/// transaction of its own, see [`check_autocommit_delete_object_deletes_in_a_transaction_of_its_own`].
+/// With autocommit, `delete_object` of a [`TransactionalKeyValueStore`] and of an
+/// [`IndexedTransactionalKeyValueStore`] with the transaction id `None` deletes in a transaction of its own, see
+/// [`check_autocommit_delete_object_deletes_in_a_transaction_of_its_own`].
 #[test]
 fn test_autocommit_delete_object_deletes_in_a_transaction_of_its_own() {
     check_autocommit_delete_object_deletes_in_a_transaction_of_its_own::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_autocommit_delete_object_deletes_in_a_transaction_of_its_own::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -1780,13 +1909,15 @@ fn test_autocommit_delete_object_deletes_in_a_transaction_of_its_own() {
 /// commit
 /// ```
 ///
-/// Python's test also checks the index of the indexed store, which follows in step 2 of the port.
+/// On the indexed store, with an equality index on `a` (see [`IndexOnA`]), the aborted bulkload leaves "3" out of the
+/// index, and the aborted `update_object` leaves the value 7 out of it.
 fn check_autocommit_write_to_an_object_an_open_transaction_writes_is_aborted<S>()
 where
-    S: TransactionalStore<Value = Stuff> + Default,
+    S: TransactionalStore<Value = Stuff> + Default + IndexOnA,
 {
     let mut store: S = store_with_autocommit();
     store.put("1", Stuff { a: 1, b: 1 }).unwrap();
+    store.create_index_on_a();
 
     // T1 updates the committed "1" and inserts the new "2":
     let t_1: u64 = store.begin_transaction().unwrap();
@@ -1801,19 +1932,31 @@ where
     assert_aborted(store.delete("1"), "delete");
     assert_eq!(open_transactions(&store), BTreeSet::from([t_1]));
 
-    // the bulkload inserts "3" and is aborted at "2"; T1 stays open:
+    // the bulkload inserts "3" and is aborted at "2"; T1 stays open, and the index has no entry for "3":
     assert_aborted(
         store.bulkload([("3", Stuff { a: 3, b: 3 }), ("2", Stuff { a: 9, b: 9 })]),
         "bulkload",
     );
     assert_eq!(open_transactions(&store), BTreeSet::from([t_1]));
+    if let Some(index) = store.index_on_a() {
+        assert_eq!(
+            listed(index, 3),
+            Err(StoreError::IndexKeyNotFound("3".to_string()))
+        );
+    }
 
-    // update_object of "2" is aborted; T1 stays open:
+    // update_object of "2" is aborted; T1 stays open, and the index has no entry for the value 7:
     assert_aborted(
         store.update_object("2", Stuff { a: 7, b: 7 }, None),
         "update_object",
     );
     assert_eq!(open_transactions(&store), BTreeSet::from([t_1]));
+    if let Some(index) = store.index_on_a() {
+        assert_eq!(
+            listed(index, 7),
+            Err(StoreError::IndexKeyNotFound("7".to_string()))
+        );
+    }
 
     // delete_object of "1" is aborted; T1 stays open:
     assert_aborted(store.delete_object("1", None), "delete_object");
@@ -1827,12 +1970,16 @@ where
     );
 }
 
-/// With autocommit, a write of a [`TransactionalKeyValueStore`] to an object an open transaction writes is aborted,
-/// see [`check_autocommit_write_to_an_object_an_open_transaction_writes_is_aborted`].
+/// With autocommit, a write of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] to an
+/// object an open transaction writes is aborted, see
+/// [`check_autocommit_write_to_an_object_an_open_transaction_writes_is_aborted`].
 #[test]
 fn test_autocommit_write_to_an_object_an_open_transaction_writes_is_aborted() {
     check_autocommit_write_to_an_object_an_open_transaction_writes_is_aborted::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_autocommit_write_to_an_object_an_open_transaction_writes_is_aborted::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 
@@ -1910,22 +2057,28 @@ fn check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_
 }
 
 /// With validation method 1, a write with autocommit to what an open transaction of a [`TransactionalKeyValueStore`]
-/// read makes its validation fail, see
+/// or of an [`IndexedTransactionalKeyValueStore`] read makes its validation fail, see
 /// [`check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it`].
 #[test]
 fn test_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it_with_method_1() {
     check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it::<
         TransactionalKeyValueStore<Stuff>,
     >(Validation::BruteForce);
+    check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >(Validation::BruteForce);
 }
 
 /// With validation method 2, a write with autocommit to what an open transaction of a [`TransactionalKeyValueStore`]
-/// read makes its validation fail, see
+/// or of an [`IndexedTransactionalKeyValueStore`] read makes its validation fail, see
 /// [`check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it`].
 #[test]
 fn test_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it_with_method_2() {
     check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it::<
         TransactionalKeyValueStore<Stuff>,
+    >(Validation::WriteSets);
+    check_autocommit_write_fails_the_validation_of_an_open_transaction_that_read_it::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >(Validation::WriteSets);
 }
 
@@ -2003,7 +2156,7 @@ fn check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_
 }
 
 /// With validation method 1, a write with autocommit outside what an open transaction of a
-/// [`TransactionalKeyValueStore`] read lets it commit, see
+/// [`TransactionalKeyValueStore`] or of an [`IndexedTransactionalKeyValueStore`] read lets it commit, see
 /// [`check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it`].
 #[test]
 fn test_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it_with_method_1()
@@ -2011,16 +2164,22 @@ fn test_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_n
     check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it::<
         TransactionalKeyValueStore<Stuff>,
     >(Validation::BruteForce);
+    check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >(Validation::BruteForce);
 }
 
 /// With validation method 2, a write with autocommit outside what an open transaction of a
-/// [`TransactionalKeyValueStore`] read lets it commit, see
+/// [`TransactionalKeyValueStore`] or of an [`IndexedTransactionalKeyValueStore`] read lets it commit, see
 /// [`check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it`].
 #[test]
 fn test_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it_with_method_2()
  {
     check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it::<
         TransactionalKeyValueStore<Stuff>,
+    >(Validation::WriteSets);
+    check_autocommit_write_passes_the_validation_of_an_open_transaction_that_did_not_read_it::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >(Validation::WriteSets);
 }
 
@@ -2080,12 +2239,16 @@ where
     }
 }
 
-/// Under snapshot isolation, a write with autocommit to an object of a [`TransactionalKeyValueStore`] aborts a later
-/// update by an open transaction, see [`check_autocommit_write_aborts_a_later_update_under_snapshot_isolation`].
+/// Under snapshot isolation, a write with autocommit to an object of a [`TransactionalKeyValueStore`] or of an
+/// [`IndexedTransactionalKeyValueStore`] aborts a later update by an open transaction, see
+/// [`check_autocommit_write_aborts_a_later_update_under_snapshot_isolation`].
 #[test]
 fn test_autocommit_write_aborts_a_later_update_under_snapshot_isolation() {
     check_autocommit_write_aborts_a_later_update_under_snapshot_isolation::<
         TransactionalKeyValueStore<Stuff>,
+    >();
+    check_autocommit_write_aborts_a_later_update_under_snapshot_isolation::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >();
 }
 

@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:aaf0c38a3b992980",
+      "sha256": "sha256:a669a9add1e95781",
       "sources": [],
       "path": "README.md"
     },
@@ -242,7 +242,7 @@
       "path": "tests/stores/test_keys.rs"
     },
     {
-      "sha256": "sha256:0752285ab0783542",
+      "sha256": "sha256:d089cd336ba3bf9d",
       "sources": [
         {
           "sha256": "sha256:f13963ef736fc913",
@@ -252,7 +252,7 @@
       "path": "tests/stores/test_store_anomalies.rs"
     },
     {
-      "sha256": "sha256:3dfb1774f63dedfd",
+      "sha256": "sha256:ba777dd0f5a75d17",
       "sources": [
         {
           "sha256": "sha256:cf2ee036aa6a3cc5",
@@ -262,7 +262,7 @@
       "path": "tests/stores/test_stores_basics.rs"
     },
     {
-      "sha256": "sha256:ae9f69cdb9a5e8f6",
+      "sha256": "sha256:20f5365c8c94b4e8",
       "sources": [
         {
           "sha256": "sha256:3783e632d9607bd0",

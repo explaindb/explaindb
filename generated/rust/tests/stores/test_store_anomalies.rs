@@ -27,9 +27,9 @@ use std::rc::Rc;
 
 use crate::common::{Account, CountingWhereClause, Stuff, create_fake_data, delete_marker, update};
 use explaindb::{
-    Clause, IsolationLevel, JournalEntry, KvStoreEntry, ReadClause, StoreError,
-    TransactionalKeyValueStore, TransactionalStore, TrueClause, Validation, Version, VersionEntry,
-    VersionedStore, WhereClause, get_default,
+    Clause, IndexedTransactionalKeyValueStore, IsolationLevel, JournalEntry, KvStoreEntry,
+    ReadClause, StoreError, TransactionalKeyValueStore, TransactionalStore, TrueClause, Validation,
+    Version, VersionEntry, VersionedStore, WhereClause, get_default,
 };
 use indexmap::IndexMap;
 
@@ -1667,8 +1667,8 @@ fn test_read_only_transaction_commits_despite_concurrent_change_of_read_object_w
 /// commit -> aborted
 /// ```
 ///
-/// Python runs this test with both store classes and both validation methods; it runs here once per method, and the
-/// indexed store follows in step 2 of the port.
+/// Python runs this test with both store classes and both validation methods; it runs here once per method, on both
+/// stores.
 fn check_validation_detects_write_skew_on_objects_with_equal_hash<S>(validation: Validation)
 where
     S: TransactionalStore<Value = Stuff> + Default,
@@ -1705,25 +1705,32 @@ where
     assert_aborted(store.commit_transaction(t_i));
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 1 detects this write skew, see
-/// [`check_validation_detects_write_skew_on_objects_with_equal_hash`]. The name comes from Python, where both
-/// versions of A, (-1, 0) and (-2, 0), have the same CPython `hash()`. Rust's validation does not use the value's
-/// `Hash`: method 1 hashes the `Debug` text of the read result with SHA-256, which differs for the two versions.
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 1 detect this
+/// write skew, see [`check_validation_detects_write_skew_on_objects_with_equal_hash`]. The name comes from Python,
+/// where both versions of A, (-1, 0) and (-2, 0), have the same CPython `hash()`. Rust's validation does not use the
+/// value's `Hash`: method 1 hashes the `Debug` text of the read result with SHA-256, which differs for the two
+/// versions.
 #[test]
 fn test_validation_detects_write_skew_on_objects_with_equal_hash_with_method_1() {
     check_validation_detects_write_skew_on_objects_with_equal_hash::<
         TransactionalKeyValueStore<Stuff>,
     >(Validation::BruteForce);
+    check_validation_detects_write_skew_on_objects_with_equal_hash::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >(Validation::BruteForce);
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 2 detects this write skew, see
-/// [`check_validation_detects_write_skew_on_objects_with_equal_hash`]. The name comes from Python, where both
-/// versions of A, (-1, 0) and (-2, 0), have the same CPython `hash()`. Rust's validation does not use the value's
-/// `Hash`: method 2 compares the two versions with `==`.
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 2 detect this
+/// write skew, see [`check_validation_detects_write_skew_on_objects_with_equal_hash`]. The name comes from Python,
+/// where both versions of A, (-1, 0) and (-2, 0), have the same CPython `hash()`. Rust's validation does not use the
+/// value's `Hash`: method 2 compares the two versions with `==`.
 #[test]
 fn test_validation_detects_write_skew_on_objects_with_equal_hash_with_method_2() {
     check_validation_detects_write_skew_on_objects_with_equal_hash::<
         TransactionalKeyValueStore<Stuff>,
+    >(Validation::WriteSets);
+    check_validation_detects_write_skew_on_objects_with_equal_hash::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >(Validation::WriteSets);
 }
 
@@ -1743,8 +1750,8 @@ fn test_validation_detects_write_skew_on_objects_with_equal_hash_with_method_2()
 /// commit -> aborted
 /// ```
 ///
-/// Python runs this test with both store classes and both validation methods; it runs here once per method, and the
-/// indexed store follows in step 2 of the port.
+/// Python runs this test with both store classes and both validation methods; it runs here once per method, on both
+/// stores.
 fn check_validation_detects_swapped_values_of_read_objects<S>(validation: Validation)
 where
     S: TransactionalStore<Value = Stuff> + Default,
@@ -1778,22 +1785,28 @@ where
     assert_aborted(store.commit_transaction(t_i));
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 1 detects swapped values, see
-/// [`check_validation_detects_swapped_values_of_read_objects`].
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 1 detect
+/// swapped values, see [`check_validation_detects_swapped_values_of_read_objects`].
 #[test]
 fn test_validation_detects_swapped_values_of_read_objects_with_method_1() {
     check_validation_detects_swapped_values_of_read_objects::<TransactionalKeyValueStore<Stuff>>(
         Validation::BruteForce,
     );
+    check_validation_detects_swapped_values_of_read_objects::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >(Validation::BruteForce);
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 2 detects swapped values, see
-/// [`check_validation_detects_swapped_values_of_read_objects`].
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 2 detect
+/// swapped values, see [`check_validation_detects_swapped_values_of_read_objects`].
 #[test]
 fn test_validation_detects_swapped_values_of_read_objects_with_method_2() {
     check_validation_detects_swapped_values_of_read_objects::<TransactionalKeyValueStore<Stuff>>(
         Validation::WriteSets,
     );
+    check_validation_detects_swapped_values_of_read_objects::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >(Validation::WriteSets);
 }
 
 /// Checks that a transaction of the store `S` can read, update and commit objects of a type without `Hash`
@@ -1807,8 +1820,8 @@ fn test_validation_detects_swapped_values_of_read_objects_with_method_2() {
 /// commit -> succeeds
 /// ```
 ///
-/// Python runs this test with both store classes and both validation methods; it runs here once per method, and the
-/// indexed store follows in step 2 of the port.
+/// Python runs this test with both store classes and both validation methods; it runs here once per method, on both
+/// stores. The indexed store has no index here; an index would hash only the attribute values, not the objects.
 fn check_validation_accepts_unhashable_objects<S>(validation: Validation)
 where
     S: TransactionalStore<Value = Account> + Default,
@@ -1836,20 +1849,26 @@ where
     );
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 1 works with values without `Hash`, see
-/// [`check_validation_accepts_unhashable_objects`].
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 1 work with
+/// values without `Hash`, see [`check_validation_accepts_unhashable_objects`].
 #[test]
 fn test_validation_accepts_unhashable_objects_with_method_1() {
     check_validation_accepts_unhashable_objects::<TransactionalKeyValueStore<Account>>(
         Validation::BruteForce,
     );
+    check_validation_accepts_unhashable_objects::<IndexedTransactionalKeyValueStore<Account>>(
+        Validation::BruteForce,
+    );
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 2 works with values without `Hash`, see
-/// [`check_validation_accepts_unhashable_objects`].
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 2 work with
+/// values without `Hash`, see [`check_validation_accepts_unhashable_objects`].
 #[test]
 fn test_validation_accepts_unhashable_objects_with_method_2() {
     check_validation_accepts_unhashable_objects::<TransactionalKeyValueStore<Account>>(
+        Validation::WriteSets,
+    );
+    check_validation_accepts_unhashable_objects::<IndexedTransactionalKeyValueStore<Account>>(
         Validation::WriteSets,
     );
 }
@@ -1869,8 +1888,8 @@ fn test_validation_accepts_unhashable_objects_with_method_2() {
 /// commit -> aborted
 /// ```
 ///
-/// Python runs this test with both store classes and both validation methods; it runs here once per method, and the
-/// indexed store follows in step 2 of the port.
+/// Python runs this test with both store classes and both validation methods; it runs here once per method, on both
+/// stores.
 fn check_validation_detects_conflict_on_unhashable_objects<S>(validation: Validation)
 where
     S: TransactionalStore<Value = Account> + Default,
@@ -1903,22 +1922,28 @@ where
     assert_aborted(store.commit_transaction(t_i));
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 1 detects a conflict on values without `Hash`, see
-/// [`check_validation_detects_conflict_on_unhashable_objects`].
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 1 detect a
+/// conflict on values without `Hash`, see [`check_validation_detects_conflict_on_unhashable_objects`].
 #[test]
 fn test_validation_detects_conflict_on_unhashable_objects_with_method_1() {
     check_validation_detects_conflict_on_unhashable_objects::<TransactionalKeyValueStore<Account>>(
         Validation::BruteForce,
     );
+    check_validation_detects_conflict_on_unhashable_objects::<
+        IndexedTransactionalKeyValueStore<Account>,
+    >(Validation::BruteForce);
 }
 
-/// A [`TransactionalKeyValueStore`] with validation method 2 detects a conflict on values without `Hash`, see
-/// [`check_validation_detects_conflict_on_unhashable_objects`].
+/// A [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] with validation method 2 detect a
+/// conflict on values without `Hash`, see [`check_validation_detects_conflict_on_unhashable_objects`].
 #[test]
 fn test_validation_detects_conflict_on_unhashable_objects_with_method_2() {
     check_validation_detects_conflict_on_unhashable_objects::<TransactionalKeyValueStore<Account>>(
         Validation::WriteSets,
     );
+    check_validation_detects_conflict_on_unhashable_objects::<
+        IndexedTransactionalKeyValueStore<Account>,
+    >(Validation::WriteSets);
 }
 
 /// Checks that the store `S` produces the outcome of the example schedule shown in
@@ -2169,7 +2194,8 @@ fn test_validation_replays_interval_to_point_example_with_method_2() {
 /// ```
 ///
 /// Before t_i begins, the store holds A = (42, 0) and B = (7, 0). Python runs this test with both store classes and
-/// both validation methods; it runs here once per method, and the indexed store follows in step 2 of the port.
+/// both validation methods; it runs here once per method, on both stores. The indexed store has no index here, so its
+/// read scans all objects as the MVCC store does.
 fn check_read_objects_evaluates_where_clause_twice_only_for_method_1<S>(validation: Validation)
 where
     S: TransactionalStore<Value = Stuff> + Default,
@@ -2228,21 +2254,29 @@ where
     assert_eq!(read_clauses[0].prefix, "");
 }
 
-/// `read_objects` of a [`TransactionalKeyValueStore`] with validation method 1 evaluates the where clause twice per
-/// object and keeps a checksum, see [`check_read_objects_evaluates_where_clause_twice_only_for_method_1`].
+/// `read_objects` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] with validation
+/// method 1 evaluates the where clause twice per object and keeps a checksum, see
+/// [`check_read_objects_evaluates_where_clause_twice_only_for_method_1`].
 #[test]
 fn test_read_objects_evaluates_where_clause_twice_only_for_method_1_with_method_1() {
     check_read_objects_evaluates_where_clause_twice_only_for_method_1::<
         TransactionalKeyValueStore<Stuff>,
     >(Validation::BruteForce);
+    check_read_objects_evaluates_where_clause_twice_only_for_method_1::<
+        IndexedTransactionalKeyValueStore<Stuff>,
+    >(Validation::BruteForce);
 }
 
-/// `read_objects` of a [`TransactionalKeyValueStore`] with validation method 2 evaluates the where clause once per
-/// object and keeps no checksum, see [`check_read_objects_evaluates_where_clause_twice_only_for_method_1`].
+/// `read_objects` of a [`TransactionalKeyValueStore`] and of an [`IndexedTransactionalKeyValueStore`] with validation
+/// method 2 evaluates the where clause once per object and keeps no checksum, see
+/// [`check_read_objects_evaluates_where_clause_twice_only_for_method_1`].
 #[test]
 fn test_read_objects_evaluates_where_clause_twice_only_for_method_1_with_method_2() {
     check_read_objects_evaluates_where_clause_twice_only_for_method_1::<
         TransactionalKeyValueStore<Stuff>,
+    >(Validation::WriteSets);
+    check_read_objects_evaluates_where_clause_twice_only_for_method_1::<
+        IndexedTransactionalKeyValueStore<Stuff>,
     >(Validation::WriteSets);
 }
 
@@ -2283,8 +2317,8 @@ where
     }
 }
 
-/// Under snapshot isolation, a transaction that writes an object another transaction changed and committed after
-/// the writer began is aborted at once, even if it never read the object.
+/// Checks that under snapshot isolation, a transaction of the store `S` that writes an object another transaction
+/// changed and committed after the writer began is aborted at once, even if it never read the object.
 ///
 /// ```text
 /// t_i                                 t_j
@@ -2297,11 +2331,14 @@ where
 ///
 /// t_i is removed from the transaction dictionary, its journal holds only `Begin` and `Abort`, and x has no
 /// work-in-progress version. Checked for every combination of t_j updating or deleting x and t_i updating or
-/// deleting x, and for t_j and t_i inserting the same new key. Python also runs all these combinations on the
-/// indexed store, to check that it forwards the isolation level; that variant follows with the indexed store in
-/// step 2 of the port.
-#[test]
-fn test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin() {
+/// deleting x, and for t_j and t_i inserting the same new key. `new_store` creates an empty store under snapshot
+/// isolation that keeps the journal, with the constructor of `S`, so that the check also shows that this constructor
+/// passes the isolation level on to the state of the store.
+fn check_snapshot_isolation_level_aborts_write_to_object_committed_after_begin<S>(
+    new_store: fn() -> S,
+) where
+    S: TransactionalStore<Value = Stuff>,
+{
     let write_kinds: [WriteKind; 2] = [WriteKind::Update, WriteKind::Delete];
     let mut variants: Vec<(WriteKind, WriteKind)> = Vec::new();
     for write_j in write_kinds {
@@ -2314,14 +2351,8 @@ fn test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin() 
 
     for (write_j, write_i) in variants {
         let case: String = format!("write_j = {write_j:?}, write_i = {write_i:?}");
-        // the store keeps the journal, which this test reads:
-        let mut store: TransactionalKeyValueStore<Stuff> =
-            TransactionalKeyValueStore::with_isolation_level(
-                Validation::WriteSets,
-                IsolationLevel::SnapshotIsolation,
-            )
-            .unwrap()
-            .with_journal(true);
+        // a new store under snapshot isolation that keeps the journal, which this check reads:
+        let mut store: S = new_store();
         let object_id: &str = "x";
         if write_j != WriteKind::Insert {
             store.put(object_id, Stuff { a: 1, b: 0 }).unwrap();
@@ -2361,6 +2392,34 @@ fn test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin() 
         // t_i left no wip entry on x:
         assert_eq!(store.key_value_store()[object_id].wip, None, "{case}");
     }
+}
+
+/// Under snapshot isolation, a [`TransactionalKeyValueStore`] and an [`IndexedTransactionalKeyValueStore`] abort a
+/// write to an object committed after the writer began, see
+/// [`check_snapshot_isolation_level_aborts_write_to_object_committed_after_begin`]. Each store is created with its
+/// own `with_isolation_level`; for the indexed store this checks that its constructor passes the isolation level on
+/// (Python: that the indexed store forwards it to its base class).
+#[test]
+fn test_snapshot_isolation_level_aborts_write_to_object_committed_after_begin() {
+    // the MVCC store:
+    check_snapshot_isolation_level_aborts_write_to_object_committed_after_begin(|| {
+        TransactionalKeyValueStore::with_isolation_level(
+            Validation::WriteSets,
+            IsolationLevel::SnapshotIsolation,
+        )
+        .unwrap()
+        .with_journal(true)
+    });
+
+    // the indexed store:
+    check_snapshot_isolation_level_aborts_write_to_object_committed_after_begin(|| {
+        IndexedTransactionalKeyValueStore::with_isolation_level(
+            Validation::WriteSets,
+            IsolationLevel::SnapshotIsolation,
+        )
+        .unwrap()
+        .with_journal(true)
+    });
 }
 
 /// Under snapshot isolation, a write to an object that another transaction is still writing and that a third
