@@ -214,3 +214,5 @@ Then change the query: add `ILIKE`, `GROUP BY` or a third relation to the `OR`, 
 it.
 In the tests, `EvaluationTest` checks that the filters, edges and join predicates of a graph select exactly the rows
 that DuckDB selects with the original condition — a good place to try a rewrite of your own.
+
+To run the graph, turn it into a plan: [From the Query Graph to a Plan](<From the Query Graph to a Plan.md>).
