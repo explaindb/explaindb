@@ -44,6 +44,8 @@ from system.datasets.tpch import tpch_schemas
 from system.query_optimization.query_graph import QueryGraph
 from system.query_optimization.sql_to_query_graph import (
     UnsupportedSQLError,
+    _like,
+    _Relations,
     sql_to_query_graph,
 )
 from system.query_processing.expressions import (
@@ -52,8 +54,10 @@ from system.query_processing.expressions import (
     Eq,
     Gt,
     Gte,
+    Like,
     Lt,
     Lte,
+    Not,
     Or,
     Predicate,
     QualifiedColumn,
@@ -483,6 +487,45 @@ class SqlToQueryGraphTest(ShopTestCase):
             ["o.id = 1", "o.total > 2 OR o.total < 1"],
         )
 
+    def test_like_and_not_like_become_filters_of_their_node(self) -> None:
+        """LIKE and ``~~`` become a :class:`Like` filter; NOT LIKE, ``!~~`` and ``NOT … LIKE`` its negation."""
+        cases: list[tuple[str, Predicate]] = [
+            ("n.name LIKE 'S%'", Like(col("n", "name"), "S%")),
+            ("n.name ~~ '_P%'", Like(col("n", "name"), "_P%")),
+            ("n.name NOT LIKE '%N'", Not(Like(col("n", "name"), "%N"))),
+            ("n.name !~~ 'X_'", Not(Like(col("n", "name"), "X_"))),
+            ("NOT n.name LIKE '%a%'", Not(Like(col("n", "name"), "%a%"))),
+            # parentheses around the operand and the pattern change nothing:
+            ("(n.name) LIKE ('S%')", Like(col("n", "name"), "S%")),
+        ]
+        for condition, expected in cases:
+            with self.subTest(condition=condition):
+                graph: QueryGraph = self.translate(
+                    f"SELECT n.id FROM nation n WHERE {condition}"
+                )
+
+                # the condition is the only filter of n, with the pattern kept as written:
+                self.assertEqual(graph.node("n").filters, (expected,))
+                self.assertEqual(graph.join_predicates, ())
+
+    def test_like_in_an_or_over_two_relations_is_a_join_predicate(self) -> None:
+        """An OR of LIKEs over two relations becomes a join predicate between them."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM nation n, customer c "
+            "WHERE n.name LIKE 'A%' OR c.name LIKE 'B%'"
+        )
+
+        # no filter and no edge, one join predicate between n and c:
+        self.assertEqual(graph.node("n").filters, ())
+        self.assertEqual(graph.node("c").filters, ())
+        self.assertEqual(graph.edges, ())
+        (join,) = graph.join_predicates
+        self.assertEqual((join.left, join.right), ("n", "c"))
+        self.assertEqual(
+            join.predicate,
+            Or(Like(col("n", "name"), "A%"), Like(col("c", "name"), "B%")),
+        )
+
 
 class ConstantFoldingTest(ShopTestCase):
     """Literals and arithmetic on constants, folded with the types of DuckDB."""
@@ -830,8 +873,17 @@ class RefusalTest(ShopTestCase):
         ),
         ("SELECT x.id FROM (SELECT id FROM nation) x", "subquery"),
         ("SELECT id FROM nation WHERE id = (SELECT 1 FROM customer)", "subquery"),
-        ("SELECT id FROM nation WHERE name LIKE 'F%'", "LIKE"),
-        ("SELECT id FROM nation WHERE name ILIKE 'f%'", "LIKE"),
+        ("SELECT id FROM nation WHERE name ILIKE 'f%'", "ILIKE"),
+        ("SELECT id FROM nation WHERE name LIKE 'f!%' ESCAPE '!'", "LIKE … ESCAPE"),
+        # LIKE ANY over an array or a subquery is refused for the array or the subquery, before the lookup:
+        (
+            "SELECT id FROM nation WHERE name LIKE ANY (['a', 'b'])",
+            "the function ARRAY",
+        ),
+        (
+            "SELECT id FROM nation WHERE name LIKE ANY (SELECT name FROM nation)",
+            "subquery",
+        ),
         (
             "SELECT id FROM nation WHERE CASE WHEN id > 1 THEN TRUE ELSE FALSE END",
             "CASE",
@@ -950,6 +1002,7 @@ class RefusalTest(ShopTestCase):
         for sql in (
             "SELECT x FROM missing GROUP BY x",
             "SELECT x FROM missing OFFSET 1",
+            "SELECT x FROM missing WHERE x ILIKE 'a%'",
         ):
             with self.subTest(sql=sql):
                 with self.assertRaises(UnsupportedSQLError):
@@ -958,8 +1011,8 @@ class RefusalTest(ShopTestCase):
     def test_first_construct_in_the_fixed_order_is_named(self) -> None:
         """A query with several unsupported constructs is refused for the first one in the order of the checks."""
         cases: list[tuple[str, str]] = [
-            # GROUP BY comes before LIKE, although LIKE comes first in the text:
-            ("SELECT id FROM nation WHERE name LIKE 'F%' GROUP BY id", "GROUP BY"),
+            # GROUP BY comes before ILIKE, although ILIKE comes first in the text:
+            ("SELECT id FROM nation WHERE name ILIKE 'F%' GROUP BY id", "GROUP BY"),
             # EXISTS comes before other subqueries:
             (
                 "SELECT id FROM nation WHERE id IN (SELECT id FROM customer) "
@@ -977,6 +1030,76 @@ class RefusalTest(ShopTestCase):
                 with self.assertRaises(UnsupportedSQLError) as raised:
                     self.translate(sql)
                 self.assertEqual(raised.exception.construct, construct)
+
+    def test_like_that_duckdb_accepts_but_like_cannot_express_is_refused(
+        self,
+    ) -> None:
+        """A LIKE with a constant or NULL on the left or a pattern that is no string literal, GLOB and SIMILAR TO are
+        refused.
+
+        DuckDB accepts each of them, so the translation raises UnsupportedSQLError naming the construct, never a
+        plain ValueError and never a wrong :class:`Like`.
+        """
+        cases: list[tuple[str, str]] = [
+            ("'a' LIKE n.name", "LIKE with the constant 'a' on the left"),
+            ("NULL LIKE n.name", "NULL as the LIKE operand"),
+            ("n.name LIKE c.name", "the LIKE pattern c.name"),
+            ("n.name LIKE NULL", "NULL as the LIKE pattern"),
+            ("n.name NOT LIKE NULL", "NULL as the LIKE pattern"),
+            ("n.name LIKE 'a' || 'b'", "the expression 'a' || 'b' (DPipe)"),
+            ("n.name GLOB 'a*'", "the condition n.name GLOB 'a*' (Glob)"),
+            # sqlglot parses SIMILAR TO as a function:
+            ("n.name SIMILAR TO 'a.*'", "the function REGEXP_FULL_MATCH"),
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        try:
+            # the tables of the query, empty, in DuckDB:
+            connection.execute("CREATE TABLE nation (id INTEGER, name VARCHAR)")
+            connection.execute(
+                "CREATE TABLE customer (id INTEGER, name VARCHAR, nation_id INTEGER)"
+            )
+            for condition, construct in cases:
+                with self.subTest(condition=condition):
+                    sql: str = (
+                        f"SELECT n.id FROM nation n, customer c WHERE {condition}"
+                    )
+
+                    # DuckDB accepts it:
+                    connection.execute(sql)
+
+                    # the translation refuses it and names the construct:
+                    with self.assertRaises(UnsupportedSQLError) as raised:
+                        self.translate(sql)
+                    self.assertEqual(raised.exception.construct, construct)
+        finally:
+            connection.close()
+
+    def test_like_with_an_argument_other_than_operand_pattern_and_negation_is_refused(
+        self,
+    ) -> None:
+        """A LIKE node with any other argument set is refused, so that no argument is dropped silently.
+
+        sqlglot parses no SQL text into such a node today (ESCAPE wraps the LIKE in a node of its own), so the test
+        sets the argument by hand and calls ``_like`` directly; a later sqlglot version may add arguments to LIKE.
+        """
+        # a LIKE parsed by sqlglot, with an extra argument escape set on the node:
+        like: exp.Expr = (
+            sqlglot.parse_one(
+                "SELECT n.id FROM nation n WHERE n.name LIKE 'a%'", read="duckdb"
+            )
+            .args["where"]
+            .this
+        )
+        assert isinstance(like, exp.Like)
+        like.set("escape", exp.Literal.string("!"))
+
+        # refused before the operand is looked up in the (here empty) relations:
+        with self.assertRaises(UnsupportedSQLError) as raised:
+            _like(like, _Relations(names={}, schemas={}))
+        self.assertEqual(
+            raised.exception.construct,
+            "the LIKE n.name LIKE 'a%' with the arguments escape",
+        )
 
 
 class InvalidSQLTest(ShopTestCase):
@@ -1107,6 +1230,84 @@ class TypeCheckTest(ShopTestCase):
             ),
         )
 
+    def test_like_on_an_operand_or_pattern_that_is_no_string_is_refused_as_by_duckdb(
+        self,
+    ) -> None:
+        """LIKE whose operand or pattern is a number or a date, and LIKE ANY or ALL, are a ValueError that says why.
+
+        A quantifier is checked first, then the operand, then the pattern: ``'a' LIKE ANY (…)`` is refused for ANY, and
+        ``o.id LIKE n.name`` for ``o.id``, not for the column pattern, which on a string column would be an
+        UnsupportedSQLError. An invalid pattern is a ValueError also next to a string constant or NULL on the left.
+        """
+        cases: list[tuple[str, str]] = [
+            # an operand that is a column of another type:
+            ("o.id LIKE 'x'", "o.id is an INT: LIKE needs a string"),
+            ("o.order_date LIKE 'x'", "o.order_date is a DATE: LIKE needs a string"),
+            ("o.total LIKE 'x'", "o.total is a DECIMAL(15,2): LIKE needs a string"),
+            # an operand that is a number or a date constant:
+            ("1 LIKE 'x'", "the literal 1 is a number: LIKE needs a string"),
+            (
+                "DATE '2024-01-01' LIKE 'x'",
+                "the literal DATE '2024-01-01' is a date: LIKE needs a string",
+            ),
+            # a pattern that is a number or a date:
+            ("n.name LIKE 5", "the pattern 5 is a number: LIKE needs a string"),
+            ("n.name LIKE -1", "the pattern -1 is a number: LIKE needs a string"),
+            (
+                "n.name LIKE DATE '2024-01-01'",
+                "the pattern DATE '2024-01-01' is a date: LIKE needs a string",
+            ),
+            # a pattern that is a column of another type:
+            ("n.name LIKE n.id", "the pattern n.id is an INT: LIKE needs a string"),
+            # the operand comes first:
+            ("o.id LIKE n.name", "o.id is an INT: LIKE needs a string"),
+            # an invalid pattern is reported even when the operand is valid but not translated:
+            ("'a' LIKE 5", "the pattern 5 is a number: LIKE needs a string"),
+            ("NULL LIKE 5", "the pattern 5 is a number: LIKE needs a string"),
+            ("'a' LIKE n.id", "the pattern n.id is an INT: LIKE needs a string"),
+            # DuckDB has no LIKE with a quantifier; ANY is an OR of the LIKEs, ALL an AND:
+            (
+                "n.name LIKE ANY ('a', 'b')",
+                "DuckDB has no LIKE ANY ('a', 'b'): write an OR of LIKEs",
+            ),
+            (
+                "n.name LIKE ALL ('a', 'b')",
+                "DuckDB has no LIKE ALL ('a', 'b'): write an AND of LIKEs",
+            ),
+            (
+                "n.name NOT LIKE ANY ('a', 'b')",
+                "DuckDB has no NOT LIKE ANY ('a', 'b'): write an OR of NOT LIKEs",
+            ),
+            # the quantifier comes before the operand:
+            (
+                "'a' LIKE ANY ('a', 'b')",
+                "DuckDB has no LIKE ANY ('a', 'b'): write an OR of LIKEs",
+            ),
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        try:
+            # the tables of the query, empty, in DuckDB:
+            connection.execute("CREATE TABLE nation (id INTEGER, name VARCHAR)")
+            connection.execute(
+                "CREATE TABLE orders (id INTEGER, customer_id INTEGER, order_date DATE, "
+                "total DECIMAL(15, 2))"
+            )
+            for condition, message in cases:
+                with self.subTest(condition=condition):
+                    sql: str = f"SELECT o.id FROM nation n, orders o WHERE {condition}"
+
+                    # DuckDB rejects it:
+                    with self.assertRaises(duckdb.Error):
+                        connection.execute(sql)
+
+                    # so does the translation, with a ValueError that says why:
+                    with self.assertRaises(ValueError) as raised:
+                        self.translate(sql)
+                    self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                    self.assertIn(message, str(raised.exception))
+        finally:
+            connection.close()
+
 
 class TransactionVisibilityTest(unittest.TestCase):
     """The tables are looked up in the caller's transaction."""
@@ -1165,14 +1366,21 @@ class EvaluationTest(ShopTestCase):
     """The extracted filters, edges and join predicates select the same rows as the original condition.
 
     DuckDB evaluates the original condition over the cross product of sample rows; the graph's predicates evaluate
-    every row of the same cross product in Python. A wrong rewrite (factoring, BETWEEN, IN, NOT IN, folding) shows
-    as a row that only one of the two selects. The sample rows hold no NULLs, so NULL semantics are not covered.
+    every row of the same cross product in Python. A wrong rewrite (factoring, BETWEEN, IN, NOT IN, folding, LIKE)
+    shows as a row that only one of the two selects. The sample rows hold no NULLs, so NULL semantics are not covered.
     """
 
     #: the sample rows of the shop tables, as SQL values:
     ROWS: dict[str, list[str]] = {
         "nation": ["(1, 'SPAIN')", "(2, 'PORTUGAL')", "(3, 'ITALY')"],
-        "customer": ["(1, 'Ada', 1)", "(2, 'Bob', 2)", "(3, 'Cy', 1)", "(4, 'Dee', 3)"],
+        "customer": [
+            "(1, 'Ada', 1)",
+            "(2, 'Bob', 2)",
+            "(3, 'Cy', 1)",
+            "(4, 'Dee', 3)",
+            "(5, 'O''Neil', 2)",
+            "(6, 'A\\B', 3)",
+        ],
         "orders": [
             "(1, 1, DATE '2023-12-31', 1.49)",
             "(2, 1, DATE '2024-01-01', 1.50)",
@@ -1203,6 +1411,25 @@ class EvaluationTest(ShopTestCase):
         "n.name = 'ITALY' OR o.total > 50",
         "NOT (o.total < 2 OR n.id = 3) AND c.nation_id = n.id",
         "c.nation_id <> n.id AND o.order_date > DATE '2024-03-15' AND TRUE",
+        # LIKE with a prefix, a suffix, an infix and with _ (exactly one character):
+        "n.name LIKE 'SP%'",
+        "c.name LIKE '%e'",
+        "n.name ~~ '%TA%'",
+        "c.name LIKE '_o_'",
+        # LIKE is case-sensitive: 'spa%' matches no nation, so only the customers starting with A are selected:
+        "n.name LIKE 'spa%' OR c.name LIKE 'A%'",
+        # NOT LIKE, also written !~~ and NOT … LIKE:
+        "n.name NOT LIKE '%AL%'",
+        "c.name !~~ '%y' AND NOT n.name LIKE 'P%'",
+        # LIKE in an OR across n and c, a join predicate:
+        "n.name LIKE 'IT%' OR c.name LIKE 'B_b'",
+        # a LIKE common to both branches of an OR, pulled out as a filter of c:
+        "(c.name LIKE '%d%' AND o.total > 50) OR (c.name LIKE '%d%' AND n.id = 1)",
+        # a pattern with a single quote, written '' in SQL, matches O'Neil only:
+        "c.name LIKE '%''%'",
+        # without ESCAPE, a backslash is an ordinary character: the SQL pattern 'A\%' matches A\B but not Ada:
+        "c.name LIKE 'A\\%'",
+        "c.name NOT LIKE '%\\%'",
     ]
 
     def test_graph_selects_the_rows_of_the_original_condition(self) -> None:
@@ -1299,8 +1526,8 @@ def spj_part(text: str) -> str:
     """Derives the select-project-join part of a TPC-H query text with sqlglot.
 
     The part is the SELECT block that reads the tables: the derived table in FROM if there is one (Q7, Q8, Q9), else
-    the query itself. GROUP BY, HAVING, ORDER BY and LIMIT are dropped, so are the conjuncts of WHERE with a LIKE or
-    an EXISTS. The SELECT list keeps a column and a column with AS; any other expression is replaced by the columns
+    the query itself. GROUP BY, HAVING, ORDER BY and LIMIT are dropped, so are the conjuncts of WHERE with an
+    EXISTS. The SELECT list keeps a column and a column with AS; any other expression is replaced by the columns
     it reads.
 
     :param text: The query text.
@@ -1316,16 +1543,14 @@ def spj_part(text: str) -> str:
     for key in ("group", "having", "order", "limit"):
         select.set(key, None)
 
-    # drop the conjuncts with LIKE or EXISTS:
+    # drop the conjuncts with EXISTS:
     where: exp.Expr | None = select.args.get("where")
     if where is not None:
         conjuncts: list[exp.Expr] = list(
             where.this.flatten() if isinstance(where.this, exp.And) else [where.this]
         )
         kept: list[exp.Expr] = [
-            conjunct
-            for conjunct in conjuncts
-            if conjunct.find(exp.Like, exp.Exists) is None
+            conjunct for conjunct in conjuncts if conjunct.find(exp.Exists) is None
         ]
         select.set("where", exp.Where(this=exp.and_(*kept)))
 
@@ -1447,7 +1672,8 @@ class TpchTest(unittest.TestCase):
     def test_constants_of_the_graphs_come_from_the_texts(self) -> None:
         """The string and date constants of each graph are exactly the string and date literals of the query's text.
 
-        The numbers are checked by :meth:`test_numbers_of_the_graphs_come_from_the_texts`.
+        Folding changes the numbers, so they are checked by the row counts of
+        :meth:`test_select_project_join_parts_are_translated`.
         """
         for number in self.SPJ_QUERIES:
             with self.subTest(query=number):
@@ -1469,7 +1695,7 @@ class TpchTest(unittest.TestCase):
         self.assertEqual(structure_of(self.graph_of(7)), Q7_STRUCTURE)
 
     def test_q9_graph(self) -> None:
-        """Q9, derived from TPC-H, without its LIKE: lineitem and partsupp are joined over a key of two columns."""
+        """Q9, derived from TPC-H: a LIKE filter on part; lineitem and partsupp are joined over a key of two columns."""
         self.assertEqual(structure_of(self.graph_of(9)), Q9_STRUCTURE)
 
     def test_q19_graph(self) -> None:
@@ -1598,6 +1824,7 @@ Q7_STRUCTURE: str = textwrap.dedent("""\
 Q9_STRUCTURE: str = textwrap.dedent("""\
     nodes:
       0 part: tpch.part AS part
+        filter: part.p_name LIKE <constant>
       1 supplier: tpch.supplier AS supplier
       2 lineitem: tpch.lineitem AS lineitem
       3 partsupp: tpch.partsupp AS partsupp

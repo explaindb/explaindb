@@ -115,3 +115,8 @@ name with three or more parts is refused anywhere in the query.
 - Tests also evaluate: rows are checked against the original condition and against the conjunction of the
   extracted filters, edges and join predicates (BETWEEN, IN, NOT IN, dates, decimals, Q19-like factoring), so a wrong
   rewrite cannot hide behind a hand-written `str()`. Every refusal not reached by the 22 texts gets a small test.
+
+### LIKE in the SQL translator (2026-12-19)
+
+The mapping deferred above is done in MR `sql-like` (`docs/changes/sql-like/DECISION.md`): `LIKE` and `NOT LIKE`
+become `Like` and `Not(Like)`; `ILIKE` and `ESCAPE` stay refused.

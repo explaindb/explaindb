@@ -15,8 +15,8 @@ this takes four steps:
 2. **Split** the condition into its **conjuncts**, the parts joined by `AND`. Each conjunct can be checked on its own,
    so each can go to its own place in the graph.
 3. **Normalize** each conjunct into the few predicates the expression trees know: `x BETWEEN 1 AND 5` becomes two
-   conjuncts `x >= 1` and `x <= 5`, `x IN (1, 2)` becomes `x = 1 OR x = 2`, and arithmetic on constants is computed
-   once (`2 + 3` becomes `5`).
+   conjuncts `x >= 1` and `x <= 5`, `x IN (1, 2)` becomes `x = 1 OR x = 2`, `x LIKE 'A%'` becomes the predicate
+   `Like` and `x NOT LIKE 'A%'` its negation, and arithmetic on constants is computed once (`2 + 3` becomes `5`).
 4. **Sort** each conjunct by the relations it reads: one relation — a filter of that node; two relations and an
    equality of two columns — a column pair of the edge between them; two relations otherwise — a join predicate.
 
@@ -42,10 +42,12 @@ tables written without one (`orders` means `shop.orders` with `namespace="shop"`
 
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
 `construct` names the reason: explicit `JOIN … ON`, `GROUP BY`, aggregates, `ORDER BY`, `LIMIT`, `DISTINCT`,
-subqueries and `EXISTS`, `LIKE`, `CASE`, other functions, and expressions other than columns in the `SELECT` list.
-The checks run in a fixed order, so a query is always refused for the same reason. Invalid SQL is a `ValueError`:
-an unknown table or column, an ambiguous column, a repeated alias, or a comparison of values that cannot be compared.
-A date has to be written as a date (with `store` and `t` of "Try it" below):
+subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`, `CASE`, other functions, and expressions other than columns in
+the `SELECT` list. The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose
+left side is a string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression,
+`NULL`), is refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
+`ValueError`: an unknown table or column, an ambiguous column, a repeated alias, or a comparison of values that cannot
+be compared. A date has to be written as a date (with `store` and `t` of "Try it" below):
 
 ```python
 sql_to_query_graph("SELECT o.id FROM orders o WHERE o.order_date < '2024-03-15'", store, t, "shop")
@@ -65,7 +67,7 @@ Arithmetic over a column (`o.total * 2 > 10`) and date arithmetic (`DATE '2024-0
 
 Two queries derived from TPC-H show the graphs the translation builds. TPC-H's query texts are not part of this
 repository; the tests fetch them from DuckDB at run time and keep their select-project-join part: they drop
-`GROUP BY`, `ORDER BY`, `LIMIT` and conditions with `LIKE` or `EXISTS`, and keep only the columns of the `SELECT`
+`GROUP BY`, `ORDER BY`, `LIMIT` and conditions with `EXISTS`, and keep only the columns of the `SELECT`
 list. The output below is printed by `print(graph)` on these parts, with one change made afterwards: every constant
 of the queries (names, dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
 To see the constants, load TPC-H and run the tests' helpers yourself:
@@ -208,6 +210,7 @@ outputs:
 
 `1000 / 8` is the `float` `125.0`; compared with the DECIMAL column `o.total` it has become the `Decimal` `125.0`.
 
-Then change the query: add `LIKE`, `GROUP BY` or a third relation to the `OR`, and read the message that refuses it.
+Then change the query: add `ILIKE`, `GROUP BY` or a third relation to the `OR`, and read the message that refuses
+it.
 In the tests, `EvaluationTest` checks that the filters, edges and join predicates of a graph select exactly the rows
 that DuckDB selects with the original condition — a good place to try a rewrite of your own.

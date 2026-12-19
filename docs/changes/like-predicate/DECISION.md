@@ -78,3 +78,8 @@ rejected `str.find` matcher stays rejected: the compiled code keeps one `re.full
 students can read in the generated program.
 
 <!-- notes below: skill never overwrites past this marker -->
+
+### LIKE in the SQL translator (2026-12-19)
+
+The mapping deferred above is done in MR `sql-like` (`docs/changes/sql-like/DECISION.md`): `LIKE` and `NOT LIKE`
+become `Like` and `Not(Like)`; `ILIKE` and `ESCAPE` stay refused.

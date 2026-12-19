@@ -64,6 +64,7 @@ from system.query_processing.expressions import (
     Eq,
     Gt,
     Gte,
+    Like,
     Lt,
     Lte,
     Ne,
@@ -297,7 +298,7 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
     operations, explicit JOIN; GROUP BY, HAVING, aggregate functions, ORDER BY, LIMIT, DISTINCT; EXISTS; other
-    subqueries; LIKE, CASE, other functions; expressions other than columns in the SELECT list.
+    subqueries; ILIKE, LIKE … ESCAPE, CASE, other functions; expressions other than columns in the SELECT list.
 
     :param tree: The tree of the statement.
     :return: The tree, which is a SELECT: a set operation is refused.
@@ -338,8 +339,10 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
         raise UnsupportedSQLError("subquery")
 
     # predicates and functions without a counterpart in the expression trees; AND, OR and XOR are no functions:
-    if tree.find(exp.Like, exp.ILike) is not None:
-        raise UnsupportedSQLError("LIKE")
+    if tree.find(exp.ILike) is not None:
+        raise UnsupportedSQLError("ILIKE", "write LIKE, which is case-sensitive")
+    if tree.find(exp.Escape) is not None:
+        raise UnsupportedSQLError("LIKE … ESCAPE")
     if tree.find(exp.Case) is not None:
         raise UnsupportedSQLError("CASE")
     for function in tree.find_all(exp.Func):
@@ -632,6 +635,8 @@ def _predicate(expression: exp.Expr, relations: _Relations) -> Predicate:
             for element in expression.expressions
         ]
         return equalities[0] if len(equalities) == 1 else Or(*equalities)
+    if isinstance(expression, exp.Like):
+        return _like(expression, relations)
     if isinstance(expression, exp.Boolean):
         raise UnsupportedSQLError(
             f"the condition {_sql(expression)}",
@@ -640,6 +645,132 @@ def _predicate(expression: exp.Expr, relations: _Relations) -> Predicate:
     raise UnsupportedSQLError(
         f"the condition {_sql(expression)} ({type(expression).__name__})"
     )
+
+
+def _like(expression: exp.Like, relations: _Relations) -> Predicate:
+    """Translates ``column LIKE 'pattern'`` into :class:`Like`, and ``NOT LIKE`` into its negation.
+
+    The checks follow DuckDB: a quantifier (``ANY``, ``ALL``) first, then the operand, then the pattern; invalid SQL
+    on either side is a ValueError before a form that is valid but not translated is refused.
+
+    :param expression: The LIKE, also written ``~~``; ``NOT LIKE`` and ``!~~`` set its argument ``negate``.
+    :param relations: The relations of the query.
+    :return: The predicate, e.g. ``Like(n.name, 'A%')`` or ``Not(Like(n.name, 'A%'))``.
+    :raises UnsupportedSQLError: For a string constant, ``NULL`` or an expression on the left, a pattern that is no
+        string literal (a column, an expression, ``NULL``), or an argument of sqlglot's LIKE other than the operand,
+        the pattern and the negation.
+    :raises ValueError: For a column of another type or a literal that is no string on the left, a pattern that is a
+        number or a date, or ``LIKE ANY (…)`` and ``LIKE ALL (…)``, which DuckDB rejects.
+    """
+    others: list[str] = sorted(
+        set(_set_arguments(expression)) - {"this", "expression", "negate"}
+    )
+    if others:
+        raise UnsupportedSQLError(
+            f"the LIKE {_sql(expression)} with the arguments {', '.join(others)}"
+        )
+
+    # DuckDB has no LIKE with a quantifier, whatever the operand; ANY is an OR of the LIKEs, ALL an AND:
+    pattern: exp.Expr = _unwrap(expression.expression)
+    if isinstance(pattern, (exp.Any, exp.All)):
+        connective: str = "an OR" if isinstance(pattern, exp.Any) else "an AND"
+        like_word: str = "NOT LIKE" if expression.args.get("negate") else "LIKE"
+        raise ValueError(
+            f"DuckDB has no {like_word} {_sql(pattern)}: write {connective} of {like_word}s"
+        )
+
+    # each side is either fine, invalid (a ValueError at once, as DuckDB rejects it), or valid but not expressible by
+    # Like (an UnsupportedSQLError raised only after both sides are checked, so invalid SQL is always a ValueError):
+    operand: exp.Expr = _unwrap(expression.this)
+    column: QualifiedColumn | None = None
+    unsupported: list[UnsupportedSQLError] = []
+    if isinstance(operand, exp.Column):
+        column = _column(operand, relations)
+        _check_string_column(column, "", relations)
+    else:
+        operand_value: _ConstantValue | None = _like_constant(
+            operand, "", unsupported, relations
+        )
+        if operand_value is not None:
+            unsupported.append(
+                UnsupportedSQLError(
+                    f"LIKE with the constant {Constant(operand_value)} on the left",
+                    "LIKE matches a column",
+                )
+            )
+
+    # the pattern: a string literal:
+    pattern_value: _ConstantValue | None = None
+    if isinstance(pattern, exp.Column):
+        _check_string_column(_column(pattern, relations), "the pattern ", relations)
+        unsupported.append(
+            UnsupportedSQLError(
+                f"the LIKE pattern {_sql(pattern)}", "write the pattern as a string"
+            )
+        )
+    else:
+        pattern_value = _like_constant(pattern, "the pattern ", unsupported, relations)
+
+    if unsupported:
+        raise unsupported[0]
+    assert column is not None and isinstance(pattern_value, str)
+    like: Like = Like(column, pattern_value)
+    return Not(like) if expression.args.get("negate") else like
+
+
+def _check_string_column(
+    column: QualifiedColumn, role: str, relations: _Relations
+) -> None:
+    """Refuses a column of LIKE that is no string column, as DuckDB does.
+
+    :param column: The column, the operand or the pattern of a LIKE.
+    :param role: ``""`` for the operand, ``"the pattern "`` for the pattern, the start of the message.
+    :param relations: The relations of the query, for the types of columns.
+    :raises ValueError: If the column is no VARCHAR.
+    """
+    if _kind(column, relations) != "string":
+        column_type: Any = relations.schemas[column.relation].column(column.column).type
+        raise ValueError(
+            f"{role}{column} is {_with_article(str(column_type))}: LIKE needs a string"
+        )
+
+
+def _like_constant(
+    side: exp.Expr,
+    role: str,
+    unsupported: list[UnsupportedSQLError],
+    relations: _Relations,
+) -> _ConstantValue | None:
+    """The value of a side of LIKE that is no column, refusing a value that is no string.
+
+    :param side: The operand or the pattern, unwrapped.
+    :param role: ``""`` for the operand, ``"the pattern "`` for the pattern, the start of the message.
+    :param unsupported: Collects the refusal of a side that is valid SQL but not translated: ``NULL`` or an
+        expression the translation does not know.
+    :param relations: The relations of the query, for the kinds of constants.
+    :return: The value, or None if the side was collected in ``unsupported``.
+    :raises ValueError: For a number or a date, which DuckDB rejects in LIKE.
+    """
+    if isinstance(side, exp.Null):
+        where: str = "pattern" if role else "operand"
+        unsupported.append(
+            UnsupportedSQLError(
+                f"NULL as the LIKE {where}", "LIKE with NULL selects no row"
+            )
+        )
+        return None
+    try:
+        value: _ConstantValue = _constant(side)
+    except UnsupportedSQLError as error:
+        unsupported.append(error)
+        return None
+    if not isinstance(value, str):
+        literal: Constant = Constant(value)
+        prefix: str = role or "the literal "
+        raise ValueError(
+            f"{prefix}{literal} is {_with_article(_kind(literal, relations))}: LIKE needs a string"
+        )
+    return value
 
 
 def _value(expression: exp.Expr, relations: _Relations) -> QualifiedColumn | Constant:
