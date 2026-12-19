@@ -47,6 +47,7 @@ from system.query_processing.expressions import (
     Eq,
     Gt,
     IsNull,
+    Like,
     Lt,
     Ne,
     Not,
@@ -451,7 +452,7 @@ class TestRefusals(unittest.TestCase):
         )
 
     def test_plain_column_nested_in_filter_or_join_predicate(self) -> None:
-        """A plain column deep inside And, Not or IsNull is refused in a filter and in a join predicate.
+        """A plain column deep inside And, Not, IsNull or Like is refused in a filter and in a join predicate.
 
         Would fail if only the top-level operands of a predicate were checked for qualified columns.
         """
@@ -460,6 +461,7 @@ class TestRefusals(unittest.TestCase):
             ("And", And(Eq(plain, "FRANCE"))),
             ("Not", Not(Eq(plain, "FRANCE"))),
             ("IsNull", IsNull(plain)),
+            ("Like", Like(plain, "F%")),
             (
                 "And of a qualified and a plain column",
                 And(Eq(col("n1", "id"), 1), Eq(plain, 2)),

@@ -28,7 +28,16 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from system.query_processing.expressions import And, Column, Eq, Gte, Lt, Predicate
+from system.query_processing.expressions import (
+    And,
+    Column,
+    Eq,
+    Gte,
+    Like,
+    Lt,
+    Not,
+    Predicate,
+)
 from system.stores.MVCC import TransactionAbortedException, TransactionalKeyValueStore
 
 # the two validation methods of the store: method 1 (brute force) and method 2 (write sets):
@@ -202,6 +211,59 @@ class StoreReadsWithPredicatesTest(unittest.TestCase):
                     store.update_object(
                         "A", {"price": Decimal("13.00"), "d": date(1994, 6, 1)}, t1
                     )
+                    if aborts:
+                        with self.assertRaises(TransactionAbortedException):
+                            store.commit_transaction(t1)
+                    else:
+                        store.commit_transaction(t1)
+
+    def test_like_and_not_like(self) -> None:
+        """read_objects takes Like and Not(Like); a phantom that matches the pattern makes the reader of Like abort.
+
+        T1                                  T2
+        begin
+                                            begin
+        read name LIKE '%red%' -> sees B
+                                            insert C
+                                            commit
+        update A
+        commit -> aborted if C matches, else succeeds
+
+        Would fail if the store or a validation method could not evaluate Like on a dict row.
+        """
+        red: Predicate = Like(Column("name"), "%red%")
+        # C with a matching name, and with a name that differs only in case:
+        inserts: list[tuple[str, bool]] = [("red car", True), ("Red car", False)]
+        for use_brute_force_validation in VALIDATION_METHODS:
+            for name, aborts in inserts:
+                with self.subTest(
+                    use_brute_force_validation=use_brute_force_validation, name=name
+                ):
+                    store: TransactionalKeyValueStore = TransactionalKeyValueStore(
+                        use_brute_force_validation=use_brute_force_validation
+                    )
+                    store.put("A", {"name": "blue bike"})
+                    store.put("B", {"name": "dark red"})
+                    t1: int = store.begin_transaction()
+                    t2: int = store.begin_transaction()
+
+                    # a read with Not(Like) sees A:
+                    self.assertEqual(
+                        store.read_objects(store.begin_transaction(), Not(red)),
+                        [("A", {"name": "blue bike"})],
+                    )
+
+                    # T1 reads with Like and sees B:
+                    self.assertEqual(
+                        store.read_objects(t1, red), [("B", {"name": "dark red"})]
+                    )
+
+                    # T2 inserts C and commits:
+                    store.update_object("C", {"name": name}, t2)
+                    store.commit_transaction(t2)
+
+                    # T1 writes, so it is validated: it aborts if C matches one of its reads:
+                    store.update_object("A", {"name": "blue"}, t1)
                     if aborts:
                         with self.assertRaises(TransactionAbortedException):
                             store.commit_transaction(t1)

@@ -18,12 +18,13 @@
 #
 #
 
-"""Expression trees for predicates: columns, constants, comparisons and logical connectives."""
+"""Expression trees for predicates: columns, constants, comparisons, LIKE and logical connectives."""
 
 from __future__ import annotations
 
 import datetime
 import math
+import re
 from abc import ABC, abstractmethod
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -499,3 +500,102 @@ class IsNull(Predicate):
     def __str__(self) -> str:
         """``… IS NULL``."""
         return f"{self.operand} IS NULL"
+
+
+def _like_to_regex(pattern: str) -> str:
+    """Translate a ``LIKE`` pattern into a regular expression that matches without backtracking.
+
+    A naive translation (``%`` into ``.*``) lets the regex engine try every way to split a value among the ``.*``:
+    for ``'%a%a%a%b'`` on a long value without a ``b``, that takes time with a power of the length of the value.
+    Instead, the pattern is cut at every ``%`` into segments; a segment has a fixed length, since each of its
+    characters, ``_`` included, matches exactly one character. Every segment between two ``%`` is searched for at
+    its earliest position, ``(?>.*?seg)``: ``.*?`` skips as few characters as possible, and the atomic group
+    ``(?>…)`` keeps the position once found, so the engine never comes back to try a later one. The earliest
+    position is always the right one for ``LIKE``: it leaves the most room for the rest of the pattern. The last
+    segment after a ``%`` must end the value, so it becomes ``.*seg`` (``fullmatch`` anchors it at the end).
+
+    Before that, a run of ``%`` and ``_`` with at least one ``%`` is rewritten into its ``_`` followed by one ``%``,
+    e.g. ``'%_%_'`` into ``'__%'``, which matches the same strings; so no segment between two ``%`` is empty.
+
+    :param pattern: The ``LIKE`` pattern.
+    :return: The regular expression, for ``re.fullmatch`` with ``re.DOTALL``.
+    """
+    # each run of % and _ that holds a % becomes its _ followed by one %:
+    normalized: str = re.sub(
+        "[%_]+",
+        lambda run: (
+            "_" * run.group().count("_") + "%" if "%" in run.group() else run.group()
+        ),
+        pattern,
+    )
+    # translate each segment between two %: _ becomes ., every other character is escaped:
+    segments: list[str] = [
+        "".join("." if c == "_" else re.escape(c) for c in segment)
+        for segment in normalized.split("%")
+    ]
+    if len(segments) == 1:
+        return segments[0]
+    # the first segment starts the value, the middle ones are found at their earliest position, the last one ends it:
+    first: str = segments[0]
+    middle: list[str] = segments[1:-1]
+    last: str = segments[-1]
+    return first + "".join(f"(?>.*?{segment})" for segment in middle) + ".*" + last
+
+
+class Like(Predicate):
+    """True if the string value of a column matches an SQL ``LIKE`` pattern.
+
+    In the pattern, ``%`` matches any sequence of characters (also none, also newlines) and ``_`` exactly one
+    character; every other character matches itself, case-sensitively. There is no escape character, so ``\\`` is an
+    ordinary character, as in DuckDB without an ``ESCAPE`` clause. The pattern is translated once into a regular
+    expression that must match the whole value (see :func:`_like_to_regex`), e.g. ``'%xyz'`` into ``.*xyz`` and
+    ``'%a%b%'`` into ``(?>.*?a)(?>.*?b).*``. A ``None`` value raises a ``TypeError`` (in SQL, and in DuckDB,
+    ``NULL LIKE …`` is ``NULL``), and so does any other value that is no string. ``NOT LIKE`` is ``Not(Like(...))``.
+    """
+
+    def __init__(self, operand: Column, pattern: str):
+        """Match a column against a pattern.
+
+        :param operand: The column to match; a constant is refused, as for :class:`IsNull`.
+        :param pattern: The ``LIKE`` pattern, exactly a ``str``.
+        :raises TypeError: If the operand is no column or the pattern is no ``str``.
+        """
+        if not isinstance(operand, Column):
+            raise TypeError(f"LIKE needs a column, not {operand!r}")
+        if type(pattern) is not str:
+            raise TypeError(
+                f"a LIKE pattern must be a str, not {type(pattern).__name__}"
+            )
+        self.operand: Column
+        self.pattern: Constant
+        self.regex: str
+        self._compiled: re.Pattern[str]
+        object.__setattr__(self, "operand", operand)
+        object.__setattr__(self, "pattern", Constant(pattern))
+        regex: str = _like_to_regex(pattern)
+        object.__setattr__(self, "regex", regex)
+        object.__setattr__(self, "_compiled", re.compile(regex, re.DOTALL))
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.operand, self.pattern)
+
+    def evaluate(self, _object: Any) -> bool:
+        """See :meth:`Expression.evaluate`; raises a ``TypeError`` if the value is no string."""
+        return self._compiled.fullmatch(self.operand.evaluate(_object)) is not None
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; only the ``repr`` of the translated regex becomes code."""
+        return f"re.fullmatch({self.regex!r}, {self.operand.compile()}, re.DOTALL) is not None"
+
+    def imports(self) -> frozenset[str]:
+        """See :meth:`Expression.imports`; adds ``import re``."""
+        return super().imports() | {"import re"}
+
+    def __str__(self) -> str:
+        """``… LIKE '…'``."""
+        return f"{self.operand} LIKE {self.pattern}"
+
+    def __repr__(self) -> str:
+        """E.g. ``Like(Column('label'), '%xyz')``."""
+        return f"Like({self.operand!r}, {self.pattern.value!r})"

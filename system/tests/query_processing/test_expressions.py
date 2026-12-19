@@ -30,11 +30,14 @@ import io
 import itertools
 import os
 import pickle
+import re
 import tempfile
 import unittest
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any, Callable, cast
 from unittest import mock
+
+import duckdb
 
 from system.query_processing.expressions import (
     And,
@@ -44,6 +47,7 @@ from system.query_processing.expressions import (
     Gt,
     Gte,
     IsNull,
+    Like,
     Lt,
     Lte,
     Ne,
@@ -366,6 +370,7 @@ class TestReprEqualityHash(unittest.TestCase):
             Constant(5),
             Lt(Column("a"), 5),
             And(Lt(Column("a"), 5)),
+            Like(Column("a"), "5"),
         ]
         for expression in expressions:
             with self.subTest(expression=repr(expression)):
@@ -478,6 +483,9 @@ class TestImmutable(unittest.TestCase):
             (IsNull(Column("price")), "operand"),
             (QualifiedColumn("n1", "name"), "relation"),
             (QualifiedColumn("n1", "name"), "column"),
+            (Like(Column("label"), "%xyz"), "operand"),
+            (Like(Column("label"), "%xyz"), "pattern"),
+            (Like(Column("label"), "%xyz"), "regex"),
         ]
         for expression, attribute in cases:
             with self.subTest(expression=repr(expression), attribute=attribute):
@@ -997,6 +1005,423 @@ class TestMissingColumn(_TempFolderTest):
         ).compile()
         with self.assertRaises(KeyError):
             run_code(code)
+
+
+class TestLike(unittest.TestCase):
+    """The predicate Like: SQL's LIKE with the wildcards % and _."""
+
+    def test_prefix_suffix_infix_and_not_like(self) -> None:
+        """Patterns for the end, the start, any position and two parts in order match only the right strings."""
+        cases: list[tuple[str, str, bool]] = [
+            # '%xyz' asks for the end of the string:
+            ("%xyz", "big xyz", True),
+            ("%xyz", "xyz", True),
+            ("%xyz", "xyz big", False),
+            # 'abc%' asks for the start, '%red%' for any position, case-sensitively:
+            ("abc%", "abc def", True),
+            ("abc%", "a abc", False),
+            ("%red%", "a red car", True),
+            ("%red%", "Red", False),
+            # '%a%b%' asks for the two parts in this order:
+            ("%a%b%", "xa ... by", True),
+            ("%a%b%", "b before a", False),
+        ]
+        for pattern, value, expected in cases:
+            with self.subTest(pattern=pattern, value=value):
+                # Like gives the expected result, NOT LIKE (Not(Like(...))) the opposite:
+                like: Like = Like(Column("label"), pattern)
+                self.assertIs(like.evaluate({"label": value}), expected)
+                self.assertIs(Not(like).evaluate({"label": value}), not expected)
+
+    def test_wildcards(self) -> None:
+        """% matches any sequence, also an empty one; _ matches exactly one character."""
+        cases: list[tuple[str, str, bool]] = [
+            ("ab%", "ab", True),
+            ("a_", "ab", True),
+            ("a__", "ab", False),
+            ("_", "ab", False),
+            ("%", "", True),
+            ("_", "", False),
+        ]
+        for pattern, value, expected in cases:
+            with self.subTest(pattern=pattern, value=value):
+                self.assertIs(
+                    Like(Column("s"), pattern).evaluate({"s": value}), expected
+                )
+
+    def test_regex_without_backtracking(self) -> None:
+        """Every segment between two % is found once, at its earliest position, so a long value is rejected at once.
+
+        Would fail if each % became a plain .*: on 2000 characters, the regex ``.*..*..*..*..*..*.x`` or
+        ``.*a.*a.*a.*a.*a.*a.*b`` tries a power of 2000 ways to split the value and does not return for minutes.
+        """
+        cases: list[tuple[str, str]] = [
+            # a run of % and _ becomes its _ and a single .*:
+            ("%%x", ".*x"),
+            ("%" * 50 + "x", ".*x"),
+            ("a%%%_%%b", "a..*b"),
+            ("%_%_%_%_%_%_x", ".......*x"),
+            # a segment between two % is searched for in an atomic group, the last one follows a single .*:
+            ("%a%b%", "(?>.*?a)(?>.*?b).*"),
+            ("%a%a%a%a%a%a%b", "(?>.*?a)" * 6 + ".*b"),
+            ("a%_b%_c", "a.(?>.*?b.).*c"),
+        ]
+        for pattern, regex in cases:
+            with self.subTest(pattern=pattern):
+                # outside the atomic groups, the regex has at most one .*, the one before the last segment:
+                like: Like = Like(Column("s"), pattern)
+                self.assertEqual(like.regex, regex)
+
+                # a long value without the last literal is rejected; the same value followed by the pattern, with
+                # every % left out and every _ written as a, is accepted:
+                self.assertFalse(like.evaluate({"s": "a" * 2000}))
+                matching: str = "a" * 2000 + pattern.replace("%", "").replace("_", "a")
+                self.assertTrue(like.evaluate({"s": matching}))
+
+    def test_regex_characters_are_literal(self) -> None:
+        """Characters with a meaning in regular expressions match only themselves."""
+        # a dot matches a dot, not any character:
+        self.assertTrue(Like(Column("s"), "a.c").evaluate({"s": "a.c"}))
+        self.assertFalse(Like(Column("s"), "a.c").evaluate({"s": "abc"}))
+
+        # parentheses and a star match themselves, not a repeated group:
+        self.assertTrue(Like(Column("s"), "(x)*").evaluate({"s": "(x)*"}))
+        self.assertFalse(Like(Column("s"), "(x)*").evaluate({"s": "xx"}))
+
+        # a backslash does not escape the %, and $ is no end anchor:
+        self.assertTrue(Like(Column("s"), "\\%$").evaluate({"s": "\\ $"}))
+
+    def test_compile(self) -> None:
+        """The compiled code calls re.fullmatch with the translated regex and needs import re."""
+        like: Like = Like(Column("label"), "%xyz")
+        self.assertEqual(
+            like.compile(),
+            "re.fullmatch('.*xyz', tup['label'], re.DOTALL) is not None",
+        )
+        self.assertEqual(like.imports(), frozenset({"import re"}))
+        self.assertEqual(like.columns(), frozenset({"label"}))
+
+    def test_str_repr_equality_and_hash(self) -> None:
+        """Like prints as SQL and as its constructor call; equal patterns give equal predicates."""
+        like: Like = Like(Column("label"), "%O'XYZ")
+        self.assertEqual(str(like), "label LIKE '%O''XYZ'")
+        self.assertEqual(str(Not(like)), "NOT (label LIKE '%O''XYZ')")
+        self.assertEqual(repr(like), "Like(Column('label'), \"%O'XYZ\")")
+
+        # equality and hash follow the column and the pattern:
+        self.assertEqual(like, Like(Column("label"), "%O'XYZ"))
+        self.assertEqual(hash(like), hash(Like(Column("label"), "%O'XYZ")))
+        self.assertNotEqual(Like(Column("s"), "a%"), Like(Column("s"), "a_"))
+        self.assertNotEqual(Like(Column("s"), "a%"), Like(Column("t"), "a%"))
+
+    def test_same_result_as_duckdb_interpreted_and_compiled(self) -> None:
+        """Like gives the same result as DuckDB's LIKE, interpreted and compiled, also on tricky values and patterns.
+
+        DuckDB has no escape character in LIKE without an ESCAPE clause, so a backslash matches itself. Would fail if
+        a character with a meaning in regular expressions, a quote or a newline were not matched literally, or if the
+        compiled code computed something else than ``evaluate``.
+        """
+        cases: list[tuple[str, str]] = [
+            # a suffix and a prefix, a newline under %, an ä under _, case sensitivity:
+            ("big xyz", "%xyz"),
+            ("abc def", "abc%"),
+            ("xa ... by", "%a%b%"),
+            # a run of % means the same as one %:
+            ("ax", "%%%x"),
+            ("ab", "a%%%%b"),
+            ("abx", "a%%_%%x"),
+            ("a", "a%%_"),
+            # runs of % and _, and segments that repeat or overlap:
+            ("abx", "%_%_x"),
+            ("ax", "%_%_x"),
+            ("aab", "%a%a%b"),
+            ("ab", "%a%a%b"),
+            ("aXbYc", "a%_b%_c"),
+            ("abc", "a%_b%_c"),
+            ("abab", "%ab%ab%"),
+            ("aba", "%ab%ab%"),
+            ("aba", "%a_a%"),
+            ("aa", "%a_a%"),
+            ("aaa", "%aa%aa"),
+            ("aaaa", "%aa%aa"),
+            ("a\nb", "a%b"),
+            ("ä", "_"),
+            ("äb", "__"),
+            ("aXb", "a_b"),
+            ("AB", "ab"),
+            ("Ä", "ä"),
+            # the empty pattern and the empty value:
+            ("", ""),
+            ("a", ""),
+            ("", "%"),
+            ("", "_"),
+            # a newline under _, and newlines in the pattern itself:
+            ("a\nb", "a_b"),
+            ("\n", "_"),
+            ("a\nb", "a\nb"),
+            ("a\nbc", "a\n%"),
+            # quotes and backslashes:
+            ("it's", "it's"),
+            ('say "hi"', '%"hi"'),
+            ("a\\b", "a\\b"),
+            ("a%b", "a\\%b"),
+            ("a\\xb", "a\\%b"),
+            ("ab", "a\\b"),
+            ("x\\", "%\\"),
+            # characters with a meaning in regular expressions match only themselves:
+            ("a.c", "a_c"),
+            ("abc", "a.c"),
+            ("^a$", "^a$"),
+            ("a", "^a$"),
+            ("[a]", "[a]"),
+            ("a", "[a]"),
+            ("a{2}", "a{2}"),
+            ("aa", "a{2}"),
+            ("a|b", "a|b"),
+            ("a", "a|b"),
+            ("aa", "a+"),
+            ("", "a?"),
+            ("\\d", "\\d"),
+            ("1", "\\d"),
+        ]
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        for value, pattern in cases:
+            with self.subTest(value=value, pattern=pattern):
+                # ask DuckDB with the value and the pattern as parameters:
+                row: tuple | None = connection.execute(
+                    "SELECT ? LIKE ?", [value, pattern]
+                ).fetchone()
+                assert row is not None
+
+                # the interpreted and the compiled predicate give DuckDB's answer:
+                like: Like = Like(Column("s"), pattern)
+                self.assertIs(like.evaluate({"s": value}), row[0])
+                # the text comes from the predicate built just above:
+                compiled: bool = eval(  # pylint: disable=eval-used
+                    like.compile(), {"re": re}, {"tup": {"s": value}}
+                )
+                self.assertIs(compiled, row[0])
+
+    def test_every_short_pattern_as_duckdb(self) -> None:
+        """Like agrees with DuckDB on all short patterns over a, b, % and _ and all values over a and b.
+
+        The patterns are every pattern of up to four characters, plus the patterns of five or six characters with at
+        least one %. Of the longer ones, only the first of every group is kept, where a group holds the patterns that
+        are equal once every run of % and _ is written as its _ followed by one % (``'%_%'`` and ``'_%'``); the test
+        forms these groups itself, so they do not depend on the code under test. The values are every string of up to
+        six a and b. So two atomic groups in a row are covered (``'%a%b%a'``), as are a middle segment
+        of two characters before a suffix of two characters (``'%ab%ab'`` on ``abab`` and ``aba``) and middle segments
+        of up to four characters, also overlapping in the value (``'%aa%aa'`` on ``aaa``).
+        Would fail if a rewritten run of % and _, or a segment found at its earliest position, changed which values
+        match, e.g. with a greedy ``.*`` instead of ``.*?`` in the atomic groups.
+        """
+        patterns: list[str] = []
+        groups: set[str] = set()
+        for length in range(7):
+            for chars in itertools.product("ab%_", repeat=length):
+                pattern: str = "".join(chars)
+                # keep every pattern of up to four characters:
+                if length <= 4:
+                    patterns.append(pattern)
+                    continue
+                # of the longer patterns with a %, keep the first of every group:
+                if "%" not in pattern:
+                    continue
+                group: str = re.sub(
+                    r"[%_]+",
+                    lambda run: "_" * run.group().count("_")
+                    + "%" * ("%" in run.group()),
+                    pattern,
+                )
+                if group not in groups:
+                    groups.add(group)
+                    patterns.append(pattern)
+        likes: dict[str, Like] = {
+            pattern: Like(Column("s"), pattern) for pattern in patterns
+        }
+        values: list[str] = [
+            "".join(chars)
+            for length in range(7)
+            for chars in itertools.product("ab", repeat=length)
+        ]
+
+        # the patterns hold runs of several % and _, two atomic groups in a row, and a segment of two characters
+        # between two %:
+        kept: set[str] = set(patterns)
+        self.assertTrue({"%%", "%_%", "a%%_", "%a%b%a", "%ab%ab", "%aa%aa"} <= kept)
+
+        # ask DuckDB once for every pair of pattern and value:
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        expected: list[tuple[str, str, bool]] = connection.execute(
+            "SELECT p, v, v LIKE p FROM (SELECT unnest(?) AS p), (SELECT unnest(?) AS v)",
+            [patterns, values],
+        ).fetchall()
+        self.assertEqual(len(expected), len(patterns) * len(values))
+
+        # the compiled code of every pattern, as a function of the row tup:
+        compiled: dict[str, Callable[[dict[str, Any]], bool]] = {
+            # the text comes from the predicates built just above:
+            pattern: eval(  # pylint: disable=eval-used
+                f"lambda tup: {like.compile()}", {"re": re}
+            )
+            for pattern, like in likes.items()
+        }
+
+        # Like, interpreted and compiled, gives the same result for every pair:
+        for pattern, value, matches in expected:
+            row: dict[str, Any] = {"s": value}
+            self.assertEqual(
+                (likes[pattern].evaluate(row), compiled[pattern](row)),
+                (matches, matches),
+                f"{value!r} LIKE {pattern!r}",
+            )
+
+    def test_refused_input(self) -> None:
+        """Like raises a TypeError for an operand that is no column and for a pattern that is no exact str.
+
+        Would fail if a constant were accepted as operand, or if a str subclass, whose repr could differ, reached the
+        regex and the generated code.
+        """
+
+        class Name(str):
+            """A subclass of str, which could change its repr."""
+
+        # operands that are no column: a constant, a plain string, a predicate:
+        operands: list[Any] = [Constant("a"), "a", Like(Column("s"), "a")]
+        for operand in operands:
+            with self.subTest(operand=repr(operand)):
+                with self.assertRaises(TypeError):
+                    Like(operand, "a%")
+
+        # patterns that are no exact str:
+        patterns: list[Any] = [None, 1, Constant("a%"), Name("a%"), b"a%"]
+        for pattern in patterns:
+            with self.subTest(pattern=repr(pattern)):
+                with self.assertRaises(TypeError):
+                    Like(Column("s"), pattern)
+
+    def test_value_that_is_no_string(self) -> None:
+        """Evaluating Like or its compiled code on None or on a value that is no string raises a TypeError.
+
+        In SQL (and DuckDB), ``NULL LIKE 'a%'`` is NULL; three-valued logic is not modelled yet, so a None fails loudly
+        instead of silently counting as "does not match".
+        """
+        like: Like = Like(Column("s"), "a%")
+        for value in [None, 1, Decimal("1"), b"abc"]:
+            with self.subTest(value=repr(value)):
+                # interpreted:
+                with self.assertRaises(TypeError):
+                    like.evaluate({"s": value})
+
+                # compiled:
+                with self.assertRaises(TypeError):
+                    # the text comes from the predicate built just above:
+                    eval(  # pylint: disable=eval-used
+                        like.compile(), {"re": re}, {"tup": {"s": value}}
+                    )
+
+    def test_repr_round_trip_and_other_predicates(self) -> None:
+        """repr gives code that rebuilds an equal Like; a Like differs from an Eq on the same column and string."""
+        like: Like = Like(Column("label"), "%O'XYZ\\n\n")
+        # the repr is code that only the classes of this module need:
+        rebuilt: Any = eval(  # pylint: disable=eval-used
+            repr(like), {"Like": Like, "Column": Column}
+        )
+        self.assertEqual(rebuilt, like)
+
+        # Like and Eq differ, from both sides, and count twice in a set:
+        eq: Predicate = Eq(Column("s"), Constant("a"))
+        self.assertNotEqual(Like(Column("s"), "a"), eq)
+        self.assertNotEqual(eq, Like(Column("s"), "a"))
+        self.assertEqual(len({Like(Column("s"), "a"), eq}), 2)
+
+
+class TestLikeInFilter(_TempFolderTest):
+    """A filter with Like, interpreted and compiled."""
+
+    def test_interpreted_equals_compiled(self) -> None:
+        """A filter with Like and Not(Like) gives the same rows in both modes, and imports re once."""
+        rows: list[dict[str, Any]] = [
+            {"id": 1, "label": "big xyz"},
+            {"id": 2, "label": "old xyz"},
+            {"id": 3, "label": "small abc"},
+            {"id": 4, "label": "new xyz"},
+        ]
+        predicate: Predicate = And(
+            Like(Column("label"), "%xyz"),
+            Not(Like(Column("label"), "old%")),
+        )
+
+        # the interpreter keeps the rows 1 and 4:
+        interpreted: list[tuple] = interpret_rows(rows, predicate)
+        self.assertEqual([row[0] for row in interpreted], [1, 4])
+
+        # the compiled plan gives the same rows and imports re once, after pickle:
+        code: str = Collect(Filter(Scan(self.store("r", rows)), predicate)).compile()
+        self.assertEqual(run_code(code), interpreted)
+        self.assertTrue(code.startswith("import pickle\nimport re\n\n"))
+        self.assertEqual(code.count("import re\n"), 1)
+
+    def test_nasty_pattern(self) -> None:
+        """A pattern with quotes, a backslash, a newline and ``'); import os; ('`` stays data in the compiled filter.
+
+        Would fail if the raw pattern, and not the repr of the translated regex, were written into the code.
+        """
+        pattern: str = "%'); import os; ('" + "\"'\\\n%"
+        rows: list[dict[str, Any]] = [
+            {"n": 1, "s": "x'); import os; ('\"'\\\ny"},
+            {"n": 2, "s": "'); import os; ('"},
+            # the nasty constant of TestCodeInjection: it holds the injection text, but other quotes follow, so
+            # it must not match:
+            {"n": 3, "s": NASTY_VALUE},
+            {"n": 4, "s": "'); import os; ('\"'\\\n"},
+        ]
+        predicate: Predicate = Like(Column("s"), pattern)
+
+        # the interpreter keeps rows 1 and 4:
+        interpreted: list[tuple] = interpret_rows(rows, predicate)
+        self.assertEqual([row[0] for row in interpreted], [1, 4])
+
+        # the compiled plan runs and keeps the same rows:
+        code: str = Collect(Filter(Scan(self.store("r", rows)), predicate)).compile()
+        self.assertEqual(run_code(code), interpreted)
+
+        # the code imports pickle and re only, and its statements are those of a filter plan:
+        tree: ast.Module = ast.parse(code)
+        imports: list[str] = [
+            ast.unparse(node)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+        ]
+        self.assertEqual(imports, ["import pickle", "import re"])
+        self.assertEqual(
+            [type(statement) for statement in tree.body],
+            [ast.Import, ast.Import, ast.Assign, ast.With],
+        )
+
+    def test_missing_column_and_none(self) -> None:
+        """A filter with Like raises a KeyError for a missing column and a TypeError for None, in both modes."""
+        cases: list[tuple[list[dict[str, Any]], type[Exception]]] = [
+            ([{"name": "big xyz"}], KeyError),
+            ([{"label": None}], TypeError),
+        ]
+        predicate: Predicate = Not(Like(Column("label"), "%xyz"))
+        for rows, error in cases:
+            with self.subTest(rows=rows):
+                # interpreted:
+                with self.assertRaises(error):
+                    interpret_rows(rows, predicate)
+
+                # compiled:
+                code: str = Collect(
+                    Filter(Scan(self.store("r", rows)), predicate)
+                ).compile()
+                with self.assertRaises(error):
+                    run_code(code)
 
 
 if __name__ == "__main__":

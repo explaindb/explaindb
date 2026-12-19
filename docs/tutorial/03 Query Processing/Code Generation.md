@@ -37,10 +37,10 @@ generate:   emit one specialized loop nest for this exact query:
 ```
 
 A filter's predicate is an **expression tree**, not a string of code: `Lt(Column("price"), 10)` stands for
-`price < 10`, and `And`, `Or`, `Not`, `IsNull` and the comparisons `Eq`, `Ne`, `Lt`, `Lte`, `Gt`, `Gte` combine such
-nodes. Every node can do two things: `evaluate(tup)` computes its value for one tuple, which the interpreter calls
-for every tuple, and `compile()` returns the Python source of the same computation, which the code generator writes
-into the generated program:
+`price < 10`, and `And`, `Or`, `Not`, `IsNull`, `Like` and the comparisons `Eq`, `Ne`, `Lt`, `Lte`, `Gt`, `Gte`
+combine such nodes. Every node can do two things: `evaluate(tup)` computes its value for one tuple, which the
+interpreter calls for every tuple, and `compile()` returns the Python source of the same computation, which the code
+generator writes into the generated program:
 
 ```
 Lt(Column("price"), 10)        evaluate({"price": 8})  →  True
@@ -51,6 +51,20 @@ The generated code only ever contains the `repr` of a column name or of a consta
 `float`, `str`, `Decimal`, `date`), so the text of a predicate can never become code. A `Decimal` or `date` constant needs
 an import in the generated program; the sink collects these lines from all filters of the plan and writes them once
 at the top. `columns()` tells which columns a predicate reads, which an optimizer needs to place it in a plan.
+
+`Like(Column("label"), "%xyz")` is SQL's `label LIKE '%xyz'`: `%` matches any sequence of characters, also an
+empty one, and `_` exactly one character; `NOT LIKE` is `Not(Like(...))`. The constructor translates the pattern once
+into a regular expression that must match the whole value, and the generated code calls `re.fullmatch` with it:
+
+```
+Like(Column("label"), "%xyz")   evaluate({"label": "big xyz"})  →  True
+                                compile()           →  re.fullmatch('.*xyz', tup['label'], re.DOTALL) is not None
+```
+
+Every other character of the pattern matches only itself: the match is case-sensitive, a `.` or `[` is no regex
+syntax, and there is no escape character, so `\` is an ordinary character, as in DuckDB without an `ESCAPE` clause.
+In SQL, `NULL LIKE '%xyz'` is `NULL`; here a `None` value raises a `TypeError`, as SQL's three-valued logic is not
+modelled yet.
 
 A blocking operator ends one loop nest and starts the next. A sort emits a loop that appends every tuple to a
 buffer, then sorts the buffer, then a new loop over the buffer that holds the code of the operators above it.
