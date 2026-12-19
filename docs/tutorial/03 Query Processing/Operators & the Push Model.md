@@ -44,6 +44,10 @@ pushes them on; a grouping (`GroupBy`) keeps the aggregates of every group in a 
 group at the end; the build side of a join must be complete before the first probe. Such an operator splits the
 plan into **pipelines**: one runs up to the blocking operator, a new one starts from it.
 
+A limit (`Limit`) pushes only the first `n` tuples it receives, like SQL's `LIMIT`; above a sort these are the first
+rows in the sorted order. It does not stop its child: in the push model the child drives the loop and the limit only
+reacts to each tuple, so the child still produces every tuple, and the limit drops all after the first `n`.
+
 **Arithmetic.** A filter can compare computed values: `Lt(Mul(Column("price"), Column("quantity")), 100)` is
 `price * quantity < 100`. The expressions `Add`, `Sub`, `Mul`, `Div` and `Neg` compute with DuckDB's types, by the
 functions of
@@ -74,8 +78,8 @@ columns.
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
-  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Map`, `Sort`, `GroupBy`, `Print`,
-  `Collect`, `Count`); the predicates of a `Filter` and the expressions of a `Map` are expression trees from
+  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Map`, `Sort`, `Limit`, `GroupBy`,
+  `Print`, `Collect`, `Count`); the predicates of a `Filter` and the expressions of a `Map` are expression trees from
   [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see [Code
   Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in
   [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized operators
@@ -89,7 +93,8 @@ columns.
   top; the notebook's main topic is result subdatabases.
 - **Tests:**
   [`system/tests/query_processing/test_query_processing.py`](../../../system/tests/query_processing/test_query_processing.py),
-  [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py).
+  [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py),
+  [`system/tests/query_processing/test_limit.py`](../../../system/tests/query_processing/test_limit.py).
 
 ## The idea in one picture
 

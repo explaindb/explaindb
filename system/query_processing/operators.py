@@ -19,7 +19,7 @@
 #
 
 """Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, projection, map, sort,
-grouping, print, collect, count."""
+limit, grouping, print, collect, count."""
 
 import itertools
 import math
@@ -977,6 +977,87 @@ class Sort(Operator):
             for key in self.keys
         )
         print(self.indent_(indent) + f"Sort on `{keys}`")
+        self.children[0].dump(indent + 2)
+
+
+class Limit(Operator):
+    """
+    Limit operator to push only the first ``count`` tuples of its child, as SQL's ``LIMIT``.
+
+    It never reorders: above a :class:`Sort` the tuples it pushes are the first ones in the sorted order.
+
+    The child is not stopped after ``count`` tuples: in the push model the child drives the loop and the limit only
+    reacts to each tuple it is given, so there is no way to tell the child to stop. The child still produces all of
+    its tuples; the limit counts them and drops every tuple after the first ``count``. The generated code cannot
+    ``break`` either, as the loop that pushes the tuple may be nested, e.g. the probe loop of a join.
+    """
+
+    # the list with the one child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    def __init__(self, child: Operator, count: int):
+        """Create a limit over a single child.
+
+        :param child: The child operator supplying the tuples.
+        :param count: The number of tuples to push at most, 0 or larger.
+        :raises TypeError: If the count is not exactly an int, e.g. a bool or a float.
+        :raises ValueError: If the count is negative.
+        """
+        # `type(...) is int` refuses bool, which is a subclass of int: `True` as a limit of 1 would hide mistakes:
+        if type(count) is not int:
+            raise TypeError(f"a limit needs an int count, not {type(count).__name__}")
+        if count < 0:
+            raise ValueError(f"a limit needs a count of 0 or larger, not {count}")
+        super().__init__(None, [child])
+        self.count: int = count
+        # the number of tuples pushed so far, reset to 0 by interpret_open:
+        self.pushed: int = 0
+        child.set_parent(self)
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Starts counting at 0 again and opens the single child operator.
+        """
+        # start counting at 0 again on every open, so a plan can be opened again:
+        self.pushed = 0
+        self.children[0].interpret_open()
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        Pushes the tuple to the parent only if fewer than ``count`` tuples were pushed so far; drops it otherwise.
+        """
+        if self.pushed < self.count:
+            self.pushed += 1
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            self.parent.interpret_next(tup)
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Closes the single child operator.
+        """
+        self.children[0].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits a counter of its own (``limit_1``, ...) set to 0, and the child's code with an ``if`` on the counter
+        around the parent's code.
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # draw the number before compiling the child, so the operators are numbered from the root down:
+        counter: str = f"limit_{_variable_numbers.next()}"
+        return f"{counter} = 0\n" + self.children[0].compile(
+            f"if {counter} < {self.count}:\n    {counter} += 1\n    {self.indent_emit_(emit)}"
+        )
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        print(self.indent_(indent) + f"Limit to `{self.count}` rows")
         self.children[0].dump(indent + 2)
 
 
