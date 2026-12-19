@@ -19,8 +19,8 @@
 //
 //
 
-//! Rust-only tests of the B+-tree (no Python counterpart): the order of insert and split, the errors, the DOT text,
-//! the nodes and the links of the leaves.
+//! Rust-only tests of the B+-tree (no Python counterpart): the order of insert and split, the errors, the DOT text
+//! of single nodes (that of whole trees: `test_btree_dot.rs`), the nodes and the links of the leaves.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -252,13 +252,13 @@ fn single_entry_leaf_dot(id: usize, key: i64, value: i64) -> String {
         concat!(
             "\t{id} [label=<\n",
             "\t\t<TABLE BORDER=\"0\" CELLBORDER=\"1\" CELLSPACING=\"0\" CELLPADDING=\"4\">\n",
-            "\t\t\t<TR>\"",
+            "\t\t\t<TR>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\">{key}</TD>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\"></TD>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\"></TD>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\"></TD>",
             "</TR>\n",
-            "\t\t\t<TR>\"",
+            "\t\t\t<TR>",
             "<TD BGCOLOR=\"silver\" WIDTH=\"20\">{value}</TD>",
             "<TD BGCOLOR=\"silver\" WIDTH=\"20\"></TD>",
             "<TD BGCOLOR=\"silver\" WIDTH=\"20\"></TD>",
@@ -287,13 +287,13 @@ fn dot_of_a_leaf_draws_a_cell_per_entry_of_its_capacity() {
         concat!(
             "\t{id} [label=<\n",
             "\t\t<TABLE BORDER=\"0\" CELLBORDER=\"1\" CELLSPACING=\"0\" CELLPADDING=\"4\">\n",
-            "\t\t\t<TR>\"",
+            "\t\t\t<TR>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\">3</TD>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\">8</TD>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\"></TD>",
             "<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\"></TD>",
             "</TR>\n",
-            "\t\t\t<TR>\"",
+            "\t\t\t<TR>",
             "<TD BGCOLOR=\"silver\" WIDTH=\"20\">30</TD>",
             "<TD BGCOLOR=\"silver\" WIDTH=\"20\">80</TD>",
             "<TD BGCOLOR=\"silver\" WIDTH=\"20\"></TD>",
@@ -376,8 +376,8 @@ fn dot_of_a_counting_leaf_draws_its_count() {
             concat!(
                 "\t{id} [label=<\n",
                 "\t\t<TABLE BORDER=\"0\" CELLBORDER=\"1\" CELLSPACING=\"0\" CELLPADDING=\"4\">\n",
-                "\t\t\t<TR>\"<TD BGCOLOR=\"lightgreen\" WIDTH=\"20\">count</TD></TR>\n",
-                "\t\t\t<TR>\"<TD BGCOLOR=\"silver\" WIDTH=\"20\" HEIGHT=\"{height}\">{puts}</TD></TR>\n",
+                "\t\t\t<TR><TD BGCOLOR=\"lightgreen\" WIDTH=\"20\">count</TD></TR>\n",
+                "\t\t\t<TR><TD BGCOLOR=\"silver\" WIDTH=\"20\" HEIGHT=\"{height}\">{puts}</TD></TR>\n",
                 "\t\t</TABLE>\n",
                 "\t>, shape=plaintext, margin=0];\n",
             ),

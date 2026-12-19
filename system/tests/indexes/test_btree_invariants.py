@@ -451,7 +451,7 @@ class BrokenStructureTest(unittest.TestCase):
 
     def test_a_tree_with_counting_leaves_is_not_supported(self) -> None:
         """A tree whose leaves only count (see convert_to_counting_leaf_tree) raises NotImplementedError."""
-        # a tree of three levels, whose leaves are then replaced by counting leaves:
+        # a tree of four levels, three of inner nodes and the leaves, whose leaves then become counting leaves:
         tree: BPlusTree[int, int] = BPlusTree[int, int](3, 4)
         for key in range(30):
             tree.put(key, key)

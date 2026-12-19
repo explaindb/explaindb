@@ -720,8 +720,8 @@ class BPlusTree[Key: _OrderedKey, Value](AbstractBTree[Key, Value]):
             for i in range(self.capacity):
                 dot_keys += f'<TD BGCOLOR="lightgreen" WIDTH="20">{self.keys[i] if i < len(self.keys) else ""}</TD>'
                 dot_values += f'<TD BGCOLOR="silver" WIDTH="20">{self.values[i] if i < len(self.values) else ""}</TD>'
-            s += f'\t\t\t<TR>"{dot_keys}</TR>\n'
-            s += f'\t\t\t<TR>"{dot_values}</TR>\n'
+            s += f"\t\t\t<TR>{dot_keys}</TR>\n"
+            s += f"\t\t\t<TR>{dot_values}</TR>\n"
             s += "\t\t</TABLE>\n"
             s += "\t>, shape=plaintext, margin=0];\n"
             # draw links between leaves
@@ -831,8 +831,8 @@ class BPlusTree[Key: _OrderedKey, Value](AbstractBTree[Key, Value]):
             # TODO: overfitting the data, need max over all leaves here
             height: int = min(max(15, self.put_calls // 100), 200)
             dot_values += f'<TD BGCOLOR="silver" WIDTH="20" HEIGHT="{str(height)}">{self.put_calls}</TD>'
-            s += f'\t\t\t<TR>"{dot_keys}</TR>\n'
-            s += f'\t\t\t<TR>"{dot_values}</TR>\n'
+            s += f"\t\t\t<TR>{dot_keys}</TR>\n"
+            s += f"\t\t\t<TR>{dot_values}</TR>\n"
             s += "\t\t</TABLE>\n"
             s += "\t>, shape=plaintext, margin=0];\n"
             return s
@@ -869,7 +869,7 @@ class BPlusTree[Key: _OrderedKey, Value](AbstractBTree[Key, Value]):
         # copy to avoid outside modifications:
         put_info: PutInfo | None = self.root.put(key, copy.copy(value))
 
-        # B+tree only consists of a single leaf node that gets split
+        # the root split: a new inner root above the two halves makes the tree one level higher:
         if type(put_info) == SplitHappens:
             split_happens: SplitHappens[Key] = cast(SplitHappens[Key], put_info)
             self.root = BPlusTree.Inner(

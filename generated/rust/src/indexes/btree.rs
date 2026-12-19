@@ -917,8 +917,8 @@ impl<K, V> Leaf<K, V> {
                 text_at(&self.values, i)
             );
         }
-        s += &format!("\t\t\t<TR>\"{dot_keys}</TR>\n");
-        s += &format!("\t\t\t<TR>\"{dot_values}</TR>\n");
+        s += &format!("\t\t\t<TR>{dot_keys}</TR>\n");
+        s += &format!("\t\t\t<TR>{dot_values}</TR>\n");
         s += "\t\t</TABLE>\n";
         s += "\t>, shape=plaintext, margin=0];\n";
         // draw links between leaves
@@ -1297,8 +1297,8 @@ impl CountingLeaf {
             "<TD BGCOLOR=\"silver\" WIDTH=\"20\" HEIGHT=\"{height}\">{}</TD>",
             self.put_calls
         );
-        s += &format!("\t\t\t<TR>\"{dot_keys}</TR>\n");
-        s += &format!("\t\t\t<TR>\"{dot_values}</TR>\n");
+        s += &format!("\t\t\t<TR>{dot_keys}</TR>\n");
+        s += &format!("\t\t\t<TR>{dot_values}</TR>\n");
         s += "\t\t</TABLE>\n";
         s += "\t>, shape=plaintext, margin=0];\n";
         s
@@ -1388,7 +1388,7 @@ impl<K: Ord + Clone, V> BPlusTree<K, V> {
     pub fn put(&mut self, key: K, value: V) {
         let put_info: PutInfo<K, V> = self.root.put(key, value);
 
-        // the root split (at first a single leaf): a new inner node above the two halves becomes the root:
+        // the root split: a new inner root above the two halves makes the tree one level higher:
         if let PutInfo::SplitHappens(split_happens) = put_info {
             self.root = Node::from(Inner::new(
                 self.inner_capacity,
