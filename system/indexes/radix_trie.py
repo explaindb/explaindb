@@ -200,12 +200,15 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
         def show(self, indent: str = "") -> None:
             """See :meth:`Index.show`.
 
-            Prints this inner node and recurses into every child, indenting each level further.
+            Prints this inner node and recurses into every child, indenting each level further; a child is preceded by
+            its sub-descriptor if the node has one at its position.
             """
             print(indent + "InnerNode {")
             child: RadixTrie.AbstractNode
             for index, child in enumerate(self.children):
-                if self.children_descriptors is not None:
+                if self.children_descriptors is not None and index < len(
+                    self.children_descriptors
+                ):
                     print(indent + "\tdescriptor: ", self.children_descriptors[index])
                 # print(indent + "\t", index, ":")
                 child.show(indent=indent + "\t")
@@ -244,7 +247,11 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
                 )
 
         def _get_radix(self, key: K, level: int = 0) -> int:
-            """Get the radix for the given key at the given level."""
+            """Get the radix for the given key at the given level, i.e. the position of its child.
+
+            @raise ValueError: if no child descriptor contains the key, or if the radix names no child of this node
+            (e.g. a negative one, or one that the key mapping computes beyond the last child).
+            """
             radix: int | None = None
             if self.key_mapping:
                 # descriptor-free search:
@@ -264,6 +271,13 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
 
                 if radix is None:
                     raise ValueError(f"Key {key} not contained in any child descriptor")
+
+            # a key mapping, or a node with fewer children than child descriptors, may name a child that the node
+            # does not have:
+            if not 0 <= radix < len(self.children):
+                raise ValueError(
+                    f"Key {key} names no child: child {radix} of {len(self.children)}"
+                )
 
             return radix
 
@@ -489,13 +503,16 @@ class RadixTrie[Key, Value](KeyValueStore[Key, Value], Drawable):
             for node in nodes_to_process[trie_level - 1]:
                 # for each of those nodes, create children inner nodes:
                 for i in range(self.children_per_inner_node):
-                    # create instance:
+                    # create instance; it gets the sub-descriptor of its own position, and none if the node has no
+                    # sub-descriptor at that position (no descriptor at all, or more children than its descriptor has
+                    # parts):
                     new_inner_node: RadixTrie.InnerNode[Key, Value] = (
                         self.inner_node_factory.new_instance(
                             self.key_mapping,
                             (
                                 node.children_descriptors[i]
                                 if node.children_descriptors is not None
+                                and i < len(node.children_descriptors)
                                 else None
                             ),
                         )

@@ -108,13 +108,9 @@ class ChristmasTree[Key, Value](RadixTrie[Key, Value]):
             computed first, so a key that no child takes (such as a point outside the triangle) raises before anything
             is buffered or flushed. The extra ``level`` parameter is the current depth of this node in the trie.
             """
-            # find the child of the key, which raises for a key that no child takes; a key mapping may also name a
-            # child that the node does not have:
-            radix: int = self._get_radix(key, level)
-            if not 0 <= radix < len(self.children):
-                raise ValueError(
-                    f"Key {key} names no child: child {radix} of {len(self.children)}"
-                )
+            # find the child of the key before anything is buffered or flushed, so that a key that no child takes
+            # raises here:
+            self._get_radix(key, level)
 
             if len(self.buffer) >= self.max_buffer_size:
                 # buffer is full, then flush it:

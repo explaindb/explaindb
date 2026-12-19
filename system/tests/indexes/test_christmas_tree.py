@@ -23,6 +23,8 @@
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
 """Tests for the Christmas tree index (system/indexes/christmas_tree.py)."""
 
+import contextlib
+import io
 import unittest
 from typing import cast
 from unittest import mock
@@ -42,6 +44,18 @@ class _FirstChildMapping(KeyMapping[Vector, str]):
         Returns 0 for every key and level; ``descriptor`` is ignored.
         """
         return 0
+
+
+class _FifthChildMapping(KeyMapping[Vector, str]):
+    """A key mapping that routes every key to the fifth child of every inner node, a child that none of the four
+    sub-triangles of a Christmas tree covers."""
+
+    def map(self, key: Vector, level: int, descriptor: Descriptor | None = None) -> int:
+        """See :meth:`KeyMapping.map`.
+
+        Returns 4 for every key and level; ``descriptor`` is ignored.
+        """
+        return 4
 
 
 class ChristmasTreeLeafTest(unittest.TestCase):
@@ -571,6 +585,126 @@ class ChristmasTreeLeafDescriptorTest(unittest.TestCase):
             assert leaf.parent_descriptor is not None
             for key, _ in leaf.values:
                 self.assertTrue(leaf.parent_descriptor.contains(key))
+
+
+class ChristmasTreeChildrenAndSubTrianglesTest(unittest.TestCase):
+    """Christmas trees whose inner nodes have more or fewer children than a triangle has sub-triangles."""
+
+    def test_tree_with_more_children_than_sub_triangles_on_two_inner_node_levels_builds_and_stores_and_finds_keys(
+        self,
+    ) -> None:
+        """A Christmas tree with two inner node levels whose inner nodes have five children, one more than a
+        triangle has sub-triangles, can be built if it routes by a key mapping: the first four children of the root
+        cover the four sub-triangles of the root, the fifth child and its leaves carry no descriptor, and the tree
+        stores and finds a key that the mapping sends to the fifth child.
+        """
+        # build a tree with 5 children per inner node and two inner node levels, i.e. the root, 5 inner nodes and 25
+        # leaves; the key mapping routes every key to the fifth child:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=5,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            key_mapping=_FifthChildMapping(),
+            number_of_inner_node_levels=2,
+        )
+        self.assertEqual(tree.number_of_nodes(), 31)
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, RadixTrie.InnerNode)
+        assert root.children_descriptors is not None
+        self.assertEqual(len(root.children), 5)
+
+        # child i of the first four children of the root is an inner node over sub-triangle i of the root (Triangle
+        # has no equality of its own, so the check is by identity):
+        for i in range(4):
+            child: RadixTrie.AbstractNode[Vector, str] = root.children[i]
+            self.assertIsInstance(child, RadixTrie.InnerNode)
+            assert isinstance(child, RadixTrie.InnerNode)
+            self.assertIs(child.parent_descriptor, root.children_descriptors[i])
+
+        # the fifth child covers no part of the triangle, so neither it nor any of its five leaves has a descriptor:
+        fifth: RadixTrie.AbstractNode[Vector, str] = root.children[4]
+        self.assertIsInstance(fifth, RadixTrie.InnerNode)
+        assert isinstance(fifth, RadixTrie.InnerNode)
+        self.assertIsNone(fifth.parent_descriptor)
+        self.assertIsNone(fifth.children_descriptors)
+        fifth_leaves: list[RadixTrie.LeafNode] = _leaves(fifth)
+        self.assertEqual(len(fifth_leaves), 5)
+        for leaf in fifth_leaves:
+            self.assertIsNone(leaf.parent_descriptor)
+
+        # the mapping sends the key to the fifth leaf of the fifth child, and the tree finds it there:
+        tree.put(Vector(100, 50), "a")
+        self.assertEqual(fifth_leaves[4].values, [(Vector(100, 50), "a")])
+        self.assertEqual(list(tree.get(Vector(100, 50))), ["a"])
+
+    def test_show_of_a_tree_with_more_children_than_sub_triangles_prints_every_sub_triangle_and_every_leaf(
+        self,
+    ) -> None:
+        """show prints a Christmas tree whose inner node has five children, one more than a triangle has
+        sub-triangles: one descriptor line for each of the four sub-triangles, in the order of the children, and all
+        five leaves.
+        """
+        # build a tree with 5 children per inner node and one inner node level; the key mapping routes every key to
+        # the first child:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=5,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            key_mapping=_FirstChildMapping(),
+            number_of_inner_node_levels=1,
+        )
+        root: RadixTrie.AbstractNode[Vector, str] = tree.root
+        assert isinstance(root, RadixTrie.InnerNode)
+        assert root.children_descriptors is not None
+
+        # print the tree into a string instead of onto the screen:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            tree.show()
+        lines: list[str] = output.getvalue().splitlines()
+
+        # there is one descriptor line per sub-triangle, and line i shows sub-triangle i:
+        descriptor_lines: list[str] = [line for line in lines if "descriptor:" in line]
+        self.assertEqual(len(descriptor_lines), 4)
+        for i in range(4):
+            self.assertIn(str(root.children_descriptors[i]), descriptor_lines[i])
+
+        # all five leaves are printed:
+        leaf_lines: list[str] = [line for line in lines if line.strip() == "LeafNode {"]
+        self.assertEqual(len(leaf_lines), 5)
+
+    def test_key_in_a_sub_triangle_without_a_child_is_rejected_and_not_stored(
+        self,
+    ) -> None:
+        """A Christmas tree that routes by the sub-triangles and whose inner node has three children, one fewer than a
+        triangle has sub-triangles, rejects a key in the fourth sub-triangle, which has no child, with a ValueError,
+        both when the key is put and when it is looked up; the key is neither stored nor counted. A key in a
+        sub-triangle with a child is still stored and found.
+        """
+        # build a tree with 3 children per inner node and one inner node level, routed by the sub-triangles:
+        tree: ChristmasTree[Vector, str] = ChristmasTree[Vector, str](
+            children_per_inner_node=3,
+            descriptor=Triangle(Vector(0, 0), Vector(300, 0), Vector(150, 300)),
+            number_of_inner_node_levels=1,
+        )
+        leaves: list[RadixTrie.LeafNode] = _leaves(tree.root)
+        self.assertEqual(len(leaves), 3)
+
+        # the point (150, 100) lies in the centre sub-triangle (sub-triangle 3), for which the root has no child: the
+        # put raises, the tree is still empty, and no leaf holds a pair:
+        with self.assertRaisesRegex(ValueError, "names no child"):
+            tree.put(Vector(150, 100), "x")
+        self.assertEqual(tree.size(), 0)
+        for leaf in leaves:
+            self.assertEqual(leaf.values, [])
+
+        # a lookup of the point raises as well; it is read out in full, as get may return a lazy iterator:
+        with self.assertRaisesRegex(ValueError, "names no child"):
+            list(tree.get(Vector(150, 100)))
+
+        # the point (50, 20) lies in the lower-left sub-triangle (child 0): it is stored in the first leaf and found:
+        tree.put(Vector(50, 20), "a")
+        self.assertEqual(leaves[0].values, [(Vector(50, 20), "a")])
+        self.assertEqual(list(tree.get(Vector(50, 20))), ["a"])
+        self.assertEqual(tree.size(), 1)
 
 
 class ChristmasTreeCrystalBallFilterTest(unittest.TestCase):
