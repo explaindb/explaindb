@@ -56,6 +56,7 @@ The port is built in steps (see
 | 3 | benchmarks: Python against Rust | done: workloads, results and HTML report |
 | 4 | B+-tree index (`BPlusTree`) with its invariant check | done |
 | 5 | adaptive radix tree index (`AdaptiveRadixTree`) | done |
+| 6 | radix trie (`RadixTrie`) and Christmas tree | in progress: the radix trie with its key mappings, vectors, descriptors and triangles; the Christmas tree follows |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -167,6 +168,8 @@ committed results.
 | [`system/indexes/indexes.py`](../../system/indexes/indexes.py) (`PythonDictionaryIndex`) and `IndexProperties` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/indexes.rs`](src/indexes/indexes.rs) (`DictionaryIndex`, `IndexProperties`) |
 | [`system/indexes/btree.py`](../../system/indexes/btree.py) (B+-tree) and `PutInfo` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/btree.rs`](src/indexes/btree.rs) (`BPlusTree`, `Node`, `Inner`, `Leaf`, `CountingLeaf`, `PutInfo`, `SplitHappens`) |
 | [`system/indexes/adaptive_radix_tree.py`](../../system/indexes/adaptive_radix_tree.py) (adaptive radix tree) and the contracts of `size`, `put` and `get` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/adaptive_radix_tree.rs`](src/indexes/adaptive_radix_tree.rs) (`AdaptiveRadixTree`, trait `InnerNode`, `Node4`, `Node16`, `Node48`, `Node256`, `InsertInfo`) |
+| [`system/indexes/radix_trie.py`](../../system/indexes/radix_trie.py) (radix trie) and the contracts of `size`, `put` and `get` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/radix_trie.rs`](src/indexes/radix_trie.rs) (`RadixTrie`, trait `AbstractNode`, `InnerNode`, `LeafNode`, trait `KeyMapping`, `PrefixDigitMapping`, `BitSliceMapping`, traits `InnerNodeFactory` and `LeafFactory`, `DefaultInnerNodeFactory`, `DefaultLeafFactory`) |
+| [`system/indexes/utils.py`](../../system/indexes/utils.py) (vectors, descriptors and triangles, without the drawing) | [`src/indexes/utils.rs`](src/indexes/utils.rs) (`Vector`, trait `Descriptor`, `Triangle`) |
 | exceptions raised by the stores, by the indexes and by `system/stores/keys.py` (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
@@ -174,12 +177,15 @@ committed results.
 | [`system/tests/stores/test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/stores/test_store_anomalies.rs`](tests/stores/test_store_anomalies.rs) |
 | [`system/tests/stores/test_table_reads.py`](../../system/tests/stores/test_table_reads.py) | [`tests/stores/test_table_reads.rs`](tests/stores/test_table_reads.rs) |
 | [`system/tests/stores/test_keys.py`](../../system/tests/stores/test_keys.py) | [`tests/stores/test_keys.rs`](tests/stores/test_keys.rs) |
-| [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (the tests of the dictionary index, of the indexed transactional store and of the B+-tree) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
+| [`system/tests/indexes/test_indexing.py`](../../system/tests/indexes/test_indexing.py) (the tests of the dictionary index, of the indexed transactional store, of the B+-tree and of the radix trie) | [`tests/indexes/test_indexing.rs`](tests/indexes/test_indexing.rs) |
 | [`system/tests/indexes/test_btree_invariants.py`](../../system/tests/indexes/test_btree_invariants.py) | [`tests/indexes/test_btree_invariants.rs`](tests/indexes/test_btree_invariants.rs) |
 | [`system/tests/indexes/test_btree_counting_leaves.py`](../../system/tests/indexes/test_btree_counting_leaves.py) | [`tests/indexes/test_btree_counting_leaves.rs`](tests/indexes/test_btree_counting_leaves.rs) |
 | [`system/tests/indexes/test_btree_dot.py`](../../system/tests/indexes/test_btree_dot.py) | [`tests/indexes/test_btree_dot.rs`](tests/indexes/test_btree_dot.rs) |
 | [`system/tests/indexes/test_adaptive_radix_tree.py`](../../system/tests/indexes/test_adaptive_radix_tree.py) | [`tests/indexes/test_adaptive_radix_tree.rs`](tests/indexes/test_adaptive_radix_tree.rs) |
+| [`system/tests/indexes/test_radix_trie.py`](../../system/tests/indexes/test_radix_trie.py) | [`tests/indexes/test_radix_trie.rs`](tests/indexes/test_radix_trie.rs) |
+| [`system/tests/indexes/test_utils.py`](../../system/tests/indexes/test_utils.py) | [`tests/indexes/test_utils.rs`](tests/indexes/test_utils.rs) |
 | (no Python test file; tests of [`system/indexes/btree.py`](../../system/indexes/btree.py)) | [`tests/indexes/btree.rs`](tests/indexes/btree.rs): the order of insert and split, the errors, the DOT text of single nodes, keys of another type, range scans, bulkload, the constructors of the nodes, a split inside the chain of leaves and the checks of the links of a single leaf |
+| (no Python test file of its own; tests of [`system/indexes/radix_trie.py`](../../system/indexes/radix_trie.py) and [`system/indexes/utils.py`](../../system/indexes/utils.py) beyond those of `test_radix_trie.py`, `test_utils.py` and `test_indexing.py`) | [`tests/indexes/radix_trie.rs`](tests/indexes/radix_trie.rs): vectors and triangles, routing by descriptors, the errors and panics of the routing and of the key mappings, a trie with `BitSliceMapping`, the chain of the leaves, the printed text, the shapes with more or fewer children than sub-triangles, lookups of keys that were not put and factories other than the default ones |
 | (no Python test file; tests of [`system/stores/MVCC.py`](../../system/stores/MVCC.py), with `StoreWithoutValidation` of [`system/playground/mvcc_playground.py`](../../system/playground/mvcc_playground.py)) | [`tests/stores/mvcc.rs`](tests/stores/mvcc.rs): error paths, the read set without duplicates, reads of one table past broken objects of other tables, overriding of the MVCC store (also of the transactional operations under autocommit), what tells the two validation methods apart, the behaviour of method 1, the settings of the isolation level and of autocommit |
 | [`system/tests/abstract_unit_test.py`](../../system/tests/abstract_unit_test.py), `Named` (stands in for the `Stuff` with a string attribute in [`test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py)) and the value type `Account` of [`test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/common/mod.rs`](tests/common/mod.rs) |
 
@@ -255,6 +261,22 @@ includes the test files of that folder and, where they need them, the shared tes
 | `get` of the adaptive radix tree returns an iterator that yields the value, or nothing for an absent key | returns `Result<Option<&V>, StoreError>`: a reference to the value, or `None` for an absent key | `Option` marks the absent key; errors are values in Rust |
 | `ValueError` of `AdaptiveRadixTree(key_length)` and of `put` and `get` for a key of another length | `Err(StoreError::InvalidConfiguration)` and `Err(StoreError::WrongKeyLength { key, length, key_length })` | errors are values in Rust |
 | `show` of the adaptive radix tree prints the tree | `show` prints the text of `Display` | a test can compare the text of `Display`; it cannot capture what `println!` prints |
+| the abstract class `AbstractNode` of the radix trie and its subclasses `InnerNode` and `LeafNode`, nested in `RadixTrie` | the trait [`AbstractNode`](src/indexes/radix_trie.rs), implemented by `InnerNode` and by `Rc<RefCell<LeafNode>>`, in the module `explaindb::indexes::radix_trie`; a child is a `Box<dyn AbstractNode<K, V>>` | the trait carries the contract, as Python's abstract class; through the factories, other modules add kinds of inner nodes, which an enum would have to list |
+| a leaf is an object that its parent and its right neighbour (`left_sibling`) refer to | the parent holds an `Rc<RefCell<LeafNode>>`, the link `left_sibling` is a `Weak` | as in the B+-tree: several owners only through `Rc`, changes through `RefCell`; a `Weak` link frees a trie without walking the chain of leaves |
+| `isinstance(node, RadixTrie.InnerNode)` / `isinstance(node, RadixTrie.LeafNode)` | `as_inner` (and `as_inner_mut`) / `as_leaf` of `AbstractNode`, which return `None` for the other kind; `AbstractNode` extends `Any`, so that a node of another module can be found by its type | a trait object can be asked for its type only through its methods or through `Any` |
+| the abstract class `KeyMapping[Key, Value]` with `map(key, level, descriptor=None)` | the trait `KeyMapping<K>` with `map(&self, key, level) -> Result<usize, StoreError>` | a mapping may raise; the unused type parameter `Value` and parameter `descriptor` are left out |
+| the abstract class `Descriptor` with `split_into_sub_descriptors` (an iterator), `contains(key)` and `center()` | the trait [`Descriptor<K>`](src/indexes/utils.rs), with `Display` (Python: `str`), `split_into_sub_descriptors` returning a `Vec<Rc<dyn Descriptor<K>>>`, `contains(&K)` and `center` returning a `Vector` | the trait states the type of the keys a descriptor contains |
+| a key mapping and a descriptor are objects that several nodes refer to; `is` | `Rc<dyn KeyMapping<K>>` and `Rc<dyn Descriptor<K>>`; `Rc::ptr_eq` | all inner nodes of a trie share one mapping, and a node hands its sub-descriptors on to its children |
+| the classes `RadixTrie.InnerNodeFactory` and `RadixTrie.LeafFactory`, whose subclasses override `new_instance` | the traits `InnerNodeFactory` and `LeafFactory`, implemented by `DefaultInnerNodeFactory` and `DefaultLeafFactory` (the bodies of Python's classes) | Rust has no inheritance; a trait lets other factories take the place of the default ones |
+| `RadixTrie(key_mapping, children_per_inner_node, inner_node_factory=..., leaf_factory=..., descriptor=None, number_of_inner_node_levels=0)` | `RadixTrie::new` with all six parameters, e.g. `Box::new(DefaultInnerNodeFactory)` for the default factory | Rust has no default arguments |
+| `_build_trie` keeps the nodes of each level in a `dict` and appends every new node to its parent at once | `build_trie` keeps the nodes of each level in a `Vec` and attaches each level to its parents once the levels below it are complete; it returns the root | a node owns its children, so a new node cannot be in its parent and in the list at the same time |
+| `get` of the radix trie returns an iterator over the values of the key | returns `Result<Vec<V>, StoreError>` with copies of the values | a reference cannot leave the `RefCell` of a leaf, so the values are `Clone` |
+| the `ValueError` of `_get_radix` and of a key mapping | `Err(StoreError::NoChildForKey(message))`, with Python's message | errors are values in Rust |
+| `show` of the radix trie and of its nodes prints the nodes | `show_text` of a node returns the text, `show` prints it; `show` of `RadixTrie` prints the text of `Display` | a test can compare the text |
+| the frozen dataclass `Vector` with `__add__`, `__mul__`, `__neg__`, `__str__` and `my_hash` | the struct [`Vector`](src/indexes/utils.rs) (`Copy`) with `Add`, `Mul<f64>`, `Neg`, `Display`, `Hash` and `my_hash` | operators are traits in Rust |
+| the attributes `x` and `y` of the frozen `Vector`, which cannot be set (`FrozenInstanceError`) | private fields, read with the methods `x()` and `y()`; setting one does not compile | only private fields keep a value from being changed after it is made |
+| `Triangle.split_into_sub_descriptors` yields triangles, whose `A`, `AB` and `AC` a caller can read | `Triangle::split_into_four_sub_triangles` returns them as `[Triangle; 4]`; `split_into_sub_descriptors` (trait `Descriptor`) returns the same four as `Rc<dyn Descriptor<Vector>>` | a trait method returns the type the trait names, so its caller sees descriptors only |
+| the attributes `A`, `AB` and `AC` of `Triangle` | the fields `a`, `ab` and `ac` | Rust names fields in lower case |
 
 ## Deviations from Python
 
@@ -353,6 +375,34 @@ includes the test files of that folder and, where they need them, the shared tes
 - The links of a leaf point to leaves only, so Python's two assertions that a neighbour is a leaf are not ported.
 - The messages of the consistency check of the B+-tree write keys as `Debug` text: the same as Python's for integers,
   but `"a"` with quotes for a `String` key (Python: `a`, and `['a']` in a list).
+- `KeyMapping`, `PrefixDigitMapping` and `BitSliceMapping` have no type parameter for the values, and `map` has no
+  parameter `descriptor`; Python's are unused. A mapping returns a `usize`, so it cannot name a negative child, which
+  Python's inner node rejects with a `ValueError`.
+- `PrefixDigitMapping` accepts ASCII digits only; Python's `int` also accepts other decimal digits, e.g. `٣`. For
+  another character it returns `NoChildForKey` with Python's message of `int`.
+- `BitSliceMapping` maps keys of the type `u64`, so its keys have at most 64 bits, and `new` panics for a wider
+  mapping; Python's whole numbers have any width. A negative key cannot be written.
+- `get` of the radix trie and of its nodes returns a `Vec` of copies, collected at the call; Python returns an
+  iterator, which reads a leaf only when it is advanced. Both report a key that no child takes at the call.
+- The link of a leaf of the radix trie to its left sibling does not keep the sibling alive; a link whose leaf has been
+  freed leads nowhere. Python keeps the leaf alive. In a trie, every leaf has a parent.
+- An inner node of the radix trie has no field `count`; Python's stays 0, as the size of an inner node is computed
+  from its children.
+- A descriptor has a type of keys (`Descriptor<K>`): a `Triangle` describes points (`Vector`) only, so a trie with keys
+  of another type cannot take a triangle; Python's descriptors take any key. `center` returns a `Vector`; Python's may
+  return a value of any type.
+- A `LeafFactory` returns a `LeafNode`, the only kind of leaf; a Python subclass may return a leaf of its own class.
+- The keys and values of the radix trie have no borrowed parts (`'static`), as its nodes are trait objects that
+  extend `Any`.
+- The radix trie and its nodes have no `delete`, `flush` and `bulkload`: a call does not compile. Python's `delete` and
+  `flush` raise `NotImplementedError` in every case, and its `bulkload` comes from the interface `Index`.
+- `show` of a leaf writes its pairs as Rust's `Debug` text, e.g. `[("1", "a")]` and `Vector { x: 150.0, y: 100.0 }`;
+  Python writes `repr`, e.g. `[('1', 'a')]` and `Vector(x=150, y=100)`. `Display` of a `Vector` writes each coordinate
+  as Rust writes an `f64`: `150` for 150.0, where Python writes `150.0` for a float (and `150` for an integer).
+- `my_hash` of a `Vector` hashes with the hasher of the standard library; its values differ from Python's
+  `hash((x, y))`.
+- The drawing is not ported: `Drawable` and the methods `draw` of the vectors, triangles, nodes and tries, which draw on
+  an `ipycanvas` canvas in a notebook.
 
 ## Which Python test became which Rust test
 
@@ -404,7 +454,7 @@ includes the test files of that folder and, where they need them, the shared tes
 | `test_keys.py::test_key_parts_of_other_types_are_refused`, `..._split_refuses_an_id_that_is_no_str` | not ported: a key part of another kind than `KeyPart` and an id that is no `&str` do not compile |
 | (no Python test file) | `tests/stores/mvcc.rs`: Rust-only tests of the MVCC store (`system/stores/MVCC.py`, with `StoreWithoutValidation` of `system/playground/mvcc_playground.py`): the errors and panics of each operation (also of `read_object` and `insert_object` on a stopped store or after a failed lookup, which records the id first), the read set without duplicates, reads of one table (prefix) past objects of other tables whose versions are out of order, stores that override `abort_transaction` (also called once when the validation returns an error) or `validate_transaction`, stores that override the transactional operations under autocommit or `load` in the load phase, what tells the two validation methods apart, the behaviour of validation method 1, and the settings of the isolation level and of autocommit |
 | (no Python test file) | `tests/stores/mvcc.rs::refused_log_record_calls_overridden_abort`, `..._abort_in_a_group_calls_overridden_abort`, `..._panicking_abort_in_a_group_keeps_the_store_stopped_while_records_wait`, `..._failing_overridden_load_after_the_forced_write_stops_the_store`: paths of the log that only a store with an overridden method reaches: a refused log record and an abort inside a group (validation conflict or refused record) go through the overridden `abort_transaction` of `CountingAbortStore`; an overridden abort that panics inside a group leaves the store stopped while a record of the group waits for the forced write, and not otherwise; an overridden `load` that fails after the record of a load was forced to disk (`FailingLoadStore`) leaves the store stopped |
-| `test_indexing.py::test_indexing_basics_with_duplicates` | `test_indexing.rs::test_indexing_basics_with_duplicates`, passing the value as `Some(..)`; the other tests of `test_indexing.py` (radix tries, Christmas trees) are not ported, except those of the indexed transactional store and of the B+-tree (see below) |
+| `test_indexing.py::test_indexing_basics_with_duplicates` | `test_indexing.rs::test_indexing_basics_with_duplicates`, passing the value as `Some(..)`; the other tests of `test_indexing.py` (Christmas trees) are not ported, except those of the indexed transactional store, of the B+-tree and of the radix trie (see below) |
 | `test_indexing.py::test_delete_without_value_removes_the_key_with_all_its_values`, `test_indexing.py::test_delete_with_value_removes_one_occurrence_of_a_duplicate`, `test_indexing.py::test_delete_without_value_of_a_missing_key_raises_key_error` | `test_indexing.rs`, same names, passing `None` where Python passes no value and checking `Err(StoreError::IndexKeyNotFound)` where Python checks the `KeyError` |
 | `test_indexing.py::test_delete_without_value_removes_a_key_that_holds_the_value_none` | not ported: Rust tells "no value given" (`None`) apart from "the stored value is None" (`Some(&None)`), so a stored `None` can be deleted individually and the limitation exists in Python only |
 | `test_indexing.py`: the tests of the indexed transactional store not listed below | `test_indexing.rs`, same names; this test program does not include `tests/common/`, so the file has test values of its own: `Stuff`, and `Row`, which may lack the attribute `a` (Python: `OnlyB`) and whose attribute read can be made to panic once |
@@ -437,6 +487,15 @@ includes the test files of that folder and, where they need them, the shared tes
 | `test_adaptive_radix_tree.py::test_value_is_copied_on_put`, `..._value_is_copied_on_replace` | not ported: `put` takes ownership of the value, so the caller has nothing left to change |
 | (no Python test file) | the Rust-only tests at the end of `test_adaptive_radix_tree.rs` check that `grown` leaves the smaller node without children and with its prefix, `find_child_mut` and `take_children` of all four node types, and the panics of a `SortedKeysNode` whose capacity is neither 4 nor 16 |
 | `system/tests/playground/test_adaptive_radix_tree_playground.py`, `test_adaptive_radix_tree_widgets.py`, `test_adaptive_radix_tree_notebook.py` | not ported: they check the playground of the adaptive radix tree, its widgets and its notebook, which are Python only |
+| `test_indexing.py::test_radix_trie` | `test_indexing.rs::test_radix_trie`; each shape of the loop is named in the assertion message |
+| `test_radix_trie.py`: all tests not listed below | `test_radix_trie.rs`, same names; a panic, caught with `catch_unwind`, stands for Python's `AssertionError` |
+| `test_radix_trie.py::test_key_outside_of_the_width_is_rejected` | the key 64 only: a negative key cannot be written as a `u64` |
+| `test_radix_trie.py::test_key_mapped_to_a_child_the_inner_node_does_not_have_is_rejected` | the child 2 only: a key mapping returns a `usize`, so it cannot name the child -1; the mapping of the test is `ConstantMapping` (Python: `_ConstantMapping`), and the error `NoChildForKey` stands for Python's `ValueError` |
+| (no Python test file of its own) | `tests/indexes/radix_trie.rs`: Rust-only tests of the radix trie and of `utils.py`, beyond `test_radix_trie.py`, `test_utils.py` and `test_indexing.py`: the operators, text and hash of vectors, the centre, sub-triangles, containment and text of triangles, a trie that routes by a triangle (also a point on the border of two sub-triangles, which goes into the first, and the error for a point outside), the sub-triangle that every node gets, the panic of a node without mapping and descriptor, the error for a mapping that names a missing child, the errors and panics of `PrefixDigitMapping` and `BitSliceMapping` (also at 64 bits), a trie with `BitSliceMapping`, the chain of the leaves and a link to a freed leaf, the text of `Display`, the shapes with more or fewer children than sub-triangles (build, text and the error for a point in a sub-triangle without child), the root of a trie without inner node levels, lookups of keys that were not put, a trie built by factories of the test, and the panic of `RadixTrie::new` for an inner node factory that makes no inner nodes |
+| `test_utils.py`: `test_vector`, `test_triangle`, `test_triangle_half_open` | `test_utils.rs`, same names; `test_triangle` reads the sub-triangles from `split_into_four_sub_triangles`; `test_vector` checks that an equal vector has the same `my_hash`, not Python's value of `hash((3, 4))`, which Rust's hasher does not give |
+| `test_utils.py::test_vector_cannot_be_changed` | the two `compile_fail` doc tests of `Vector` in `src/indexes/utils.rs`: setting `x` or `y` does not compile; a test in `tests/` cannot check that code does not compile |
+| `test_christmas_tree.py` | step 6: follows with the Christmas tree |
+| `system/tests/playground/test_radix_trie_playground.py`, `test_radix_trie_widgets.py`, `test_radix_trie_notebook.py` | not ported: they check the playground of the radix trie, its widgets and its notebook, which are Python only |
 
 The other tests in the Rust files have no Python counterpart; they check the behaviour of each operator, the errors,
 several of the deviations listed above and further edge cases of the stores, the index and the predicates.

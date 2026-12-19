@@ -19,7 +19,7 @@
 //
 //
 
-//! Tests for the indexes, the indexed transactional store and the B+-tree (Python:
+//! Tests for the indexes, the indexed transactional store, the B+-tree and the radix trie (Python:
 //! `system/tests/indexes/test_indexing.py`).
 
 use std::cell::{Cell, RefCell};
@@ -28,10 +28,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use explaindb::indexes::btree::{CountingLeaf, Node};
+use explaindb::indexes::radix_trie::{
+    DefaultInnerNodeFactory, DefaultLeafFactory, KeyMapping, PrefixDigitMapping,
+};
 use explaindb::{
     Attributes, BPlusTree, Clause, DictionaryIndex, IndexCatalogueEntry, IndexProperties,
     IndexedStore, IndexedTransactionalKeyValueStore, IsolationLevel, Log, LogError, LogRecord,
-    Scalar, ScalarRef, StoreError, TransactionalStore, TrueClause, Validation, Version,
+    RadixTrie, Scalar, ScalarRef, StoreError, TransactionalStore, TrueClause, Validation, Version,
     VersionEntry, VersionedStore, WhereClause, checksum,
 };
 use indexmap::IndexMap;
@@ -2519,6 +2522,74 @@ fn test_counting_leaf_raises_not_implemented_error() {
         panic_message(|| leaf.consistency_check()),
         Some("a counting leaf does not support consistency_check".to_string())
     );
+}
+
+/// Returns an empty radix trie with string keys and values that routes by the digits of the key (`mapping`), with
+/// `children_per_inner_node` children per inner node and `number_of_inner_node_levels` inner node levels, no
+/// descriptor and the default factories (Python: `RadixTrie[str, str](key_mapping=..., children_per_inner_node=...,
+/// number_of_inner_node_levels=...)`).
+fn digit_trie(
+    mapping: &Rc<dyn KeyMapping<String>>,
+    children_per_inner_node: usize,
+    number_of_inner_node_levels: usize,
+) -> RadixTrie<String, String> {
+    RadixTrie::new(
+        Some(Rc::clone(mapping)),
+        children_per_inner_node,
+        Box::new(DefaultInnerNodeFactory),
+        Box::new(DefaultLeafFactory),
+        None,
+        number_of_inner_node_levels,
+    )
+}
+
+/// The prefix-digit mapping maps a key to its digit at the level; two radix tries take keys, and a trie of every
+/// shape has as many nodes as a complete trie of that shape: the inner nodes of all its levels and the leaves below.
+#[test]
+fn test_radix_trie() {
+    let prefix_mapping: Rc<dyn KeyMapping<String>> = Rc::new(PrefixDigitMapping);
+    assert_eq!(prefix_mapping.map(&"35576".to_string(), 0), Ok(3));
+    assert_eq!(prefix_mapping.map(&"324564".to_string(), 1), Ok(2));
+    assert_eq!(prefix_mapping.map(&"324456456".to_string(), 1), Ok(2));
+
+    // a trie with one inner node level of 4 children takes keys by their first digit:
+    let mut trie: RadixTrie<String, String> = digit_trie(&prefix_mapping, 4, 1);
+    trie.put("32".to_string(), "g".to_string()).unwrap();
+    trie.put("33".to_string(), "s".to_string()).unwrap();
+    trie.put("13".to_string(), "f".to_string()).unwrap();
+    // trie.show()
+
+    // a trie with three inner node levels of 2 children takes keys of three binary digits:
+    let mut trie: RadixTrie<String, String> = digit_trie(&prefix_mapping, 2, 3);
+    trie.put("110".to_string(), "a".to_string()).unwrap();
+    trie.put("101".to_string(), "b".to_string()).unwrap();
+    trie.put("010".to_string(), "c".to_string()).unwrap();
+    // trie.show()
+
+    // the number of levels is a u32, the type of the exponent of pow:
+    for number_of_inner_node_levels in [0_u32, 1, 2, 3] {
+        for children_per_inner_node in [2, 3, 7, 15] {
+            let trie: RadixTrie<String, String> = digit_trie(
+                &prefix_mapping,
+                children_per_inner_node,
+                number_of_inner_node_levels as usize,
+            );
+            // nodes created by the trie:
+            let actual_nodes: usize = trie.number_of_nodes();
+
+            // nodes expected to be created by the trie:
+            let inner_nodes: usize = (0..number_of_inner_node_levels)
+                .map(|level| children_per_inner_node.pow(level))
+                .sum();
+            let leaves: usize = children_per_inner_node.pow(number_of_inner_node_levels);
+            let total_nodes: usize = inner_nodes + leaves;
+
+            assert_eq!(
+                actual_nodes, total_nodes,
+                "{number_of_inner_node_levels} inner node levels of {children_per_inner_node} children"
+            );
+        }
+    }
 }
 
 // Rust-only tests of the indexed transactional store, for what Python checks only in tests not ported yet or not at

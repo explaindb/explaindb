@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py, system/indexes/radix_trie.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -132,6 +132,11 @@ pub enum StoreError {
     /// The root of the B+-tree is not an inner node, so it has no leaves to replace by counting leaves (Python:
     /// `ValueError` in `convert_to_counting_leaf_tree` of `BPlusTree`).
     RootNotInner,
+    /// No child of an inner node of a radix trie takes the key: no child descriptor contains it, the key mapping
+    /// cannot map it, or the key mapping or child descriptor names a child that the node does not have (Python:
+    /// `ValueError` in `_get_radix` of `RadixTrie.InnerNode`, or an exception of the key mapping, e.g. the
+    /// `ValueError` of `int` in `PrefixDigitMapping`). The message says why, in Python's words.
+    NoChildForKey(String),
 }
 
 impl fmt::Display for StoreError {
@@ -210,6 +215,7 @@ impl fmt::Display for StoreError {
                 write!(f, "operator {operator} not supported")
             }
             StoreError::RootNotInner => write!(f, "root is not an inner node"),
+            StoreError::NoChildForKey(message) => write!(f, "{message}"),
         }
     }
 }
