@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:3265af35ab423dd4",
+      "sha256": "sha256:65e9a78ce1a3b95a",
       "sources": [],
       "path": "README.md"
     },
@@ -230,7 +230,7 @@
       "path": "tests/indexes/main.rs"
     },
     {
-      "sha256": "sha256:887359dbf6eb62e2",
+      "sha256": "sha256:e1cd336dbbf5cd28",
       "sources": [
         {
           "sha256": "sha256:89f4ecedf53b04bc",
