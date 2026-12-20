@@ -23,6 +23,7 @@
 """Tests for simple plans: the right-deep plan of a query graph selects the rows DuckDB selects."""
 
 import math
+import tempfile
 import unittest
 from collections import Counter
 from typing import Any, cast
@@ -49,7 +50,31 @@ from system.tests.query_optimization.test_sql_to_query_graph import (
     spj_part,
     tpch_texts,
 )
-from system.tests.query_processing.plan_descriptions import typed_rows
+from system.tests.query_processing.plan_descriptions import (
+    run_compiled_plan,
+    typed_rows,
+)
+
+
+def query_rows_compiled(
+    graph: QueryGraph, store: SchemaCheckingStore, TA_id: int
+) -> list[tuple[Any, ...]]:
+    """The rows of a query graph like :func:`run_simple_plan`, but with the simple plan run compiled.
+
+    :param graph: The query graph.
+    :param store: The store holding its tables.
+    :param TA_id: The id of the open transaction that the plan reads in.
+    :return: One tuple per row, with one value per output of the graph, in SELECT order.
+    """
+    root: Collect = simple_plan(graph, store, TA_id)
+    with tempfile.TemporaryDirectory() as folder:
+        rows: list[tuple[Any, ...]] = run_compiled_plan(root, store, TA_id, folder)
+    # the plan holds each output column once, in the order of its projection:
+    columns: list[str] = cast(Project, root.children[0]).attributes
+    positions: list[int] = [
+        columns.index(output.column.name) for output in graph.outputs
+    ]
+    return [tuple(row[position] for position in positions) for row in rows]
 
 
 class ShopSimplePlanTest(unittest.TestCase):
@@ -169,6 +194,34 @@ class ShopSimplePlanTest(unittest.TestCase):
                 self.assertLess(
                     sum(expected.values()), self.cross_product_size(*tables)
                 )
+
+    def test_compiled_simple_plans_select_the_rows_of_the_interpreter(self) -> None:
+        """For every query, the simple plan run compiled returns the multiset of rows it returns interpreted."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.graph_of(sql)
+                compiled: Counter[Any] = Counter(
+                    typed_rows(query_rows_compiled(graph, self.store, self.TA_id))
+                )
+                interpreted: Counter[Any] = Counter(
+                    typed_rows(run_simple_plan(graph, self.store, self.TA_id))
+                )
+                self.assertEqual(compiled, interpreted)
+                self.assertGreater(len(compiled), 0)
+
+    def test_compiled_simple_plans_select_the_rows_of_duckdb(self) -> None:
+        """For every query, the simple plan run compiled returns the rows of DuckDB, outputs in SELECT order."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(sql).fetchall())
+                )
+                actual: Counter[Any] = Counter(
+                    typed_rows(
+                        query_rows_compiled(self.graph_of(sql), self.store, self.TA_id)
+                    )
+                )
+                self.assertEqual(actual, expected)
 
     def test_join_predicates_and_keys_select_the_rows_of_duckdb(self) -> None:
         """Join predicates, a negation and keys that repeat a column select the rows DuckDB selects.
@@ -485,6 +538,27 @@ class TpchSimplePlanTest(unittest.TestCase):
                 )
                 actual: Counter[Any] = Counter(
                     typed_rows(run_simple_plan(graph, self.store, self.TA_id))
+                )
+
+                # compared without printing the rows, which would show TPC-H data:
+                self.assertTrue(actual == expected, "the rows differ")
+                self.assertGreater(len(expected), 0)
+
+    def test_compiled_simple_plans_select_the_rows_of_duckdb(self) -> None:
+        """For each of QUERIES, the simple plan run compiled returns the multiset of rows DuckDB returns."""
+        for number in self.QUERIES:
+            with self.subTest(query=number):
+                sql: str = spj_part(self.texts[number])
+
+                # the rows of DuckDB and of the compiled simple plan, values paired with their types:
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.duckdb_connection.execute(sql).fetchall())
+                )
+                graph: QueryGraph = sql_to_query_graph(
+                    sql, self.store, self.TA_id, "tpch"
+                )
+                actual: Counter[Any] = Counter(
+                    typed_rows(query_rows_compiled(graph, self.store, self.TA_id))
                 )
 
                 # compared without printing the rows, which would show TPC-H data:

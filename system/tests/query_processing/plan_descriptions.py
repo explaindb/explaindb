@@ -22,19 +22,35 @@
 
 The tests in ``test_execution_modes.py`` describe each plan once and run it in every mode. This module holds no tests
 itself: its name does not start with ``test``, so neither ``python -m unittest discover system/tests/`` (pattern
-``test*.py``) nor pytest collects it.
+``test*.py``) nor pytest collects it. :func:`run_compiled_plan` also runs a built plan whose table scans read a store
+compiled.
 """
 
+import itertools
 import math
 import os
 import pickle
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
+from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_processing.expressions import Column, Eq, Gt, Gte, Lt, Lte, Ne
 from system.query_processing.numpy_operators import NumpyFilter, NumpyScan, ToPython
-from system.query_processing.operators import SHJ, Collect, Filter, Scan
+from system.query_processing.operators import (
+    SHJ,
+    Collect,
+    Filter,
+    GroupBy,
+    Limit,
+    Map,
+    Project,
+    Scan,
+    SemiJ,
+    Sort,
+    TableScan,
+)
 from system.query_processing.vectorized_operators import (
     VectorizedCollect,
     VectorizedFilter,
@@ -169,6 +185,157 @@ def run_code(code: str) -> list[Row]:
     # the code comes from the operators of this repository, which compile plans the tests built themselves:
     exec(code, {}, loc)  # pylint: disable=exec-used
     return loc["result"]
+
+
+class _RowCollector(Collect):
+    """A sink that collects each tuple as the dict it is pushed as, column names included, not only its values."""
+
+    def interpret_next(self, tup):
+        """See :meth:`Collect.interpret_next`.
+
+        Appends a copy of the whole tuple, a dict from column name to value.
+        """
+        self.result.append(dict(tup))
+
+
+def _store_scan_rows(
+    scan: TableScan, store: ReadableStore, TA_id: int, file: str
+) -> None:
+    """Read the rows a table scan pushes and store them as a pickled list of dicts, the format :class:`Scan` reads.
+
+    :param scan: The table scan; its table and its relation name are used, its own store and transaction are not.
+    :param store: The store holding the table.
+    :param TA_id: The id of the open transaction that the rows are read in.
+    :param file: The file to write.
+    """
+    # a new scan of the same table, so the rows are keyed exactly as the table scan keys them:
+    collector: _RowCollector = _RowCollector(
+        TableScan(store, scan.namespace, scan.table, TA_id, relation=scan.relation)
+    )
+    collector.interpret_open()
+    collector.interpret_close()
+    rows: list[dict[str, Any]] = collector.result
+    with open(file, "wb") as f:
+        pickle.dump(rows, f)
+
+
+_COMPILABLE: tuple[type[Operator], ...] = (
+    TableScan,
+    Scan,
+    Filter,
+    Project,
+    Map,
+    Sort,
+    Limit,
+    GroupBy,
+    SHJ,
+)
+"""The operators that :func:`_rebuild` copies, by their exact class."""
+
+
+def _refuse_uncompilable(operator: Operator) -> None:
+    """Refuse a plan that holds an operator :func:`_rebuild` cannot copy, before any table is scanned.
+
+    The operators are checked from the root down, so of two such operators the outer one is named.
+
+    :param operator: The root of the plan to check, below the sink.
+    :raises NotImplementedError: For a :class:`SemiJ`, which does not compile.
+    :raises TypeError: For any operator not in :data:`_COMPILABLE`, e.g. a sink inside the plan or a subclass of an
+        operator.
+    """
+    # the exact class is checked, so a subclass, which may behave differently, is refused as unknown:
+    if type(operator) is SemiJ:  # pylint: disable=unidiomatic-typecheck
+        raise NotImplementedError(
+            "a semi-join does not compile, so a plan with one cannot run compiled"
+        )
+    if type(operator) not in _COMPILABLE:
+        raise TypeError(
+            f"run_compiled_plan does not know the operator {type(operator).__name__}"
+        )
+    for child in operator.children or []:
+        _refuse_uncompilable(child)
+
+
+def _rebuild(
+    operator: Operator,
+    store: ReadableStore,
+    TA_id: int,
+    folder: str,
+    numbers: Iterator[int],
+) -> Operator:
+    """Build a copy of a plan without its sink in which every table scan is a :class:`Scan` over a pickle of its rows.
+
+    Every other operator is built anew with the parameters of the old one over the copies of its children, so the
+    old plan is not changed: the constructor of an operator sets the parent of its children.
+
+    :param operator: The root of the plan to copy, below the sink.
+    :param store: The store holding the tables of the table scans.
+    :param TA_id: The id of the open transaction that the rows are read in.
+    :param folder: The folder for the pickles, one file ``scan_<number>.pkl`` per table scan.
+    :param numbers: The numbers of the files, one taken per table scan.
+    :return: The root of the copy.
+    """
+    # the copies of the children, built first, as the constructor of the new operator takes them:
+    children: list[Operator] = [
+        _rebuild(child, store, TA_id, folder, numbers)
+        for child in operator.children or []
+    ]
+    if type(operator) is TableScan:  # pylint: disable=unidiomatic-typecheck
+        file: str = os.path.join(folder, f"scan_{next(numbers)}.pkl")
+        _store_scan_rows(operator, store, TA_id, file)
+        return Scan(file)
+    if type(operator) is Scan:  # pylint: disable=unidiomatic-typecheck
+        return Scan(operator.file, operator.num_tuples)
+    if type(operator) is Filter:  # pylint: disable=unidiomatic-typecheck
+        return Filter(children[0], operator.predicate)
+    if type(operator) is Project:  # pylint: disable=unidiomatic-typecheck
+        return Project(children[0], list(operator.attributes))
+    if type(operator) is Map:  # pylint: disable=unidiomatic-typecheck
+        return Map(children[0], operator.computations)
+    if type(operator) is Sort:  # pylint: disable=unidiomatic-typecheck
+        return Sort(children[0], list(operator.keys))
+    if type(operator) is Limit:  # pylint: disable=unidiomatic-typecheck
+        return Limit(children[0], operator.count)
+    if type(operator) is GroupBy:  # pylint: disable=unidiomatic-typecheck
+        return GroupBy(
+            children[0], list(operator.group_attributes), list(operator.aggregates)
+        )
+    if type(operator) is SHJ:  # pylint: disable=unidiomatic-typecheck
+        return SHJ(children[0], children[1], operator.left_attrs, operator.right_attrs)
+    raise AssertionError("_refuse_uncompilable refuses every other operator")
+
+
+def run_compiled_plan(
+    plan: Collect, store: ReadableStore, TA_id: int, folder: str
+) -> list[Row]:
+    """Run a plan with table scans compiled: each :class:`TableScan` reads a pickle of its rows instead of the store.
+
+    A :class:`TableScan` does not compile, as the generated code has no handle to the store. This helper reads the
+    rows of every table scan in the open transaction, keyed as the scan keys them (with ``relation``, by qualified
+    names such as ``n.n_name``), stores them in ``folder`` and builds a new plan in which a :class:`Scan` over that
+    file takes the place of the table scan. Then it compiles the new plan and runs the code. The given plan is not
+    changed, so it can still be interpreted.
+
+    :param plan: The plan to run, with a :class:`Collect` at its root; below it, it may hold :class:`TableScan`,
+        :class:`Scan`, :class:`Filter`, :class:`Project`, :class:`Map`, :class:`Sort`, :class:`Limit`,
+        :class:`GroupBy` and :class:`SHJ`.
+    :param store: The store holding the tables of the table scans.
+    :param TA_id: The id of the open transaction that the rows are read in.
+    :param folder: An existing folder for the pickles of the rows, e.g. a temporary directory.
+    :return: The rows that the compiled plan returns, in the order it returns them.
+    :raises NotImplementedError: If the plan holds a :class:`SemiJ`, which does not compile.
+    :raises TypeError: If the root is no :class:`Collect`, or the plan holds an operator not listed above.
+    """
+    if type(plan) is not Collect:  # pylint: disable=unidiomatic-typecheck
+        raise TypeError(
+            f"run_compiled_plan needs a plan with a Collect at its root, not {type(plan).__name__}"
+        )
+    # the whole plan is checked first, so a plan that cannot run compiled leaves no pickle in the folder:
+    _refuse_uncompilable(plan.children[0])
+    copy: Collect = Collect(
+        _rebuild(plan.children[0], store, TA_id, folder, itertools.count(1))
+    )
+    return run_code(copy.compile())
 
 
 def run_compiled(desc: PlanDesc, folder: str) -> list[Row]:
