@@ -1621,6 +1621,109 @@ class ShopSemiAntiJoinSimplePlanTest(ShopDuckDBTestCase):
         )
 
 
+class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with IN and NOT IN subqueries and with ``count(DISTINCT x)`` return the rows of
+    DuckDB, interpreted and compiled."""
+
+    #: the queries over nation n, customer c and orders o that are compared:
+    QUERIES: list[str] = [
+        # the customers with an order of more than 5, and those without one:
+        "SELECT c.name FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > 5)",
+        "SELECT c.name FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o WHERE o.total > 5)",
+        # the rows on the left keep their duplicates, those of the subquery give none:
+        "SELECT o.customer_id FROM orders o WHERE o.customer_id IN (SELECT c.id FROM customer c WHERE c.id < 4)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o)",
+        # a subquery without a row: NOT IN keeps every row, IN none:
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o WHERE o.total > 1000)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > 1000)",
+        # a DECIMAL compared with an INTEGER:
+        "SELECT o.id FROM orders o WHERE o.total IN (SELECT c.id FROM customer c)",
+        "SELECT o.id FROM orders o WHERE o.total NOT IN (SELECT c.id FROM customer c)",
+        # an IN on the second table of FROM, which is the build side of the hash join, and a NOT IN on the first:
+        "SELECT o.id, c.name FROM orders o, customer c WHERE c.id = o.customer_id "
+        "AND c.nation_id IN (SELECT n.id FROM nation n WHERE n.name <> 'SPAIN') "
+        "AND o.id NOT IN (SELECT o2.id FROM orders o2 WHERE o2.total < 1)",
+        # distinct counts with and without grouping, next to count, in HAVING and over no row:
+        "SELECT c.nation_id, count(DISTINCT o.customer_id) AS k, count(o.customer_id) AS n, count(*) AS r "
+        "FROM orders o, customer c WHERE c.id = o.customer_id GROUP BY c.nation_id",
+        "SELECT count(DISTINCT c.nation_id) AS k, count(DISTINCT c.id) AS ids FROM customer c",
+        "SELECT c.nation_id, count(DISTINCT o.customer_id) AS k FROM orders o, customer c "
+        "WHERE c.id = o.customer_id GROUP BY c.nation_id HAVING count(DISTINCT o.customer_id) > 1",
+        "SELECT count(DISTINCT o.total) AS k FROM orders o WHERE o.total > 1000",
+        # a distinct count of an expression, and an OR in the subquery:
+        "SELECT o.customer_id, count(DISTINCT o.total * 0) AS k FROM orders o GROUP BY o.customer_id",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > 50 OR o.id = 1)",
+        # an IN subquery in a derived table, in a scalar subquery, and over a column of a derived table:
+        "SELECT t.cid, t.s FROM (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o "
+        "WHERE o.customer_id IN (SELECT c.id FROM customer c WHERE c.nation_id = 1) GROUP BY o.customer_id) t",
+        "SELECT o.id FROM orders o WHERE o.total > (SELECT avg(o2.total) FROM orders o2 "
+        "WHERE o2.customer_id NOT IN (SELECT c.id FROM customer c WHERE c.nation_id = 1))",
+        "SELECT t.cid FROM (SELECT o.customer_id AS cid, count(*) AS n FROM orders o GROUP BY o.customer_id) t "
+        "WHERE t.cid IN (SELECT c.id FROM customer c WHERE c.nation_id <> 2)",
+        # an IN over the left table of a LEFT JOIN, after a SEMI JOIN, and next to a CASE and a scalar subquery:
+        "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+        "WHERE c.nation_id IN (SELECT n.id FROM nation n WHERE n.name <> 'ITALY')",
+        "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id "
+        "WHERE c.nation_id IN (SELECT n.id FROM nation n)",
+        "SELECT c.id, CASE WHEN c.nation_id = 1 THEN 'a' ELSE 'b' END AS k FROM customer c "
+        "WHERE c.id NOT IN (SELECT o.customer_id FROM orders o) AND c.id < (SELECT max(id) FROM nation)",
+    ]
+
+    def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(sql).fetchall())
+                )
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertEqual(Counter(typed_rows(rows)), expected)
+
+    def test_a_query_shaped_like_tpch_q16(self) -> None:
+        """A NOT IN subquery with a filter, an IN list, a distinct count and ORDER BY by it: the anti join sits above
+        the scan of its table, the grouping counts distinct values, and the rows come in DuckDB's order.
+        """
+        sql: str = (
+            "SELECT n.name, count(DISTINCT c.id) AS k FROM nation n, customer c "
+            "WHERE n.id = c.nation_id AND n.id IN (1, 2, 3) "
+            "AND c.id NOT IN (SELECT o.customer_id FROM orders o WHERE o.total > 50) "
+            "GROUP BY n.name ORDER BY k DESC, n.name"
+        )
+        graph: QueryGraph = self.graph_of(sql)
+
+        # the plan: the anti join above the scan of c, the build side of the hash join, below the grouping:
+        self.assertEqual(
+            dump_of(simple_plan(graph, self.store, self.TA_id)).splitlines(),
+            [
+                "Collect",
+                "  Project on `n.name, count(DISTINCT c.id)`",
+                "    Sort on `count(DISTINCT c.id) DESC, n.name ASC`",
+                "      GroupBy `n.name` computing `count(DISTINCT c.id) AS count(DISTINCT c.id)`",
+                "        SHJ on `c.nation_id=n.id`",
+                "          AntiJ on `c.id=o.customer_id`",
+                "            TableScan(shop.customer AS c)",
+                "            Filter on `o.total > 50`",
+                "              TableScan(shop.orders AS o)",
+                "          Filter on `n.id = 1 OR n.id = 2 OR n.id = 3`",
+                "            TableScan(shop.nation AS n)",
+            ],
+        )
+
+        # DuckDB's rows in DuckDB's order:
+        expected: list[tuple[Any, ...]] = self.connection.execute(sql).fetchall()
+        for mode, rows in (
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+        ):
+            with self.subTest(mode=mode):
+                self.assertEqual(typed_rows(rows), typed_rows(expected))
+
+
 def without_limit(sql: str) -> str:
     """The text of a query without the LIMIT at its end, so DuckDB returns all the rows that the LIMIT chooses from.
 

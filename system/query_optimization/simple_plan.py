@@ -304,6 +304,7 @@ def _grouped(plan: Operator, graph: QueryGraph) -> Operator:
             call.function,
             None if call.argument is None else columns[_key(call.argument)],
             str(call),
+            call.distinct,
         )
         for call in graph.aggregates
     ]

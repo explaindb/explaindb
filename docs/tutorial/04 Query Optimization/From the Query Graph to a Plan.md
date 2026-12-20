@@ -9,7 +9,7 @@ with a fixed order already runs every select-project-join query whose relations 
 
 1. **Scan and filter.** Every relation is scanned once, and each of its filters becomes a `Filter` directly above its
    scan, so rows that cannot qualify are dropped before any join sees them.
-   A **semi or anti edge** `c ⋉ o` (from `SEMI JOIN`, see
+   A **semi or anti edge** `c ⋉ o` (from `SEMI JOIN` or `IN (SELECT …)`, see
    [From SQL to the Query Graph](<From SQL to the Query Graph.md>)) becomes a `SemiJ` or `AntiJ` directly above the
    filtered scan of `c`: it collects the keys of the filtered scan of `o` in a set and passes on each row of `c` whose
    key is in the set (`SemiJ`) or is not (`AntiJ`), once and unchanged. Its `ON` reads only `c` and `o`, so it may

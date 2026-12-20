@@ -29,14 +29,15 @@ Arithmetic on constants is folded with DuckDB's types, so a folded constant equa
 integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` and any number written with an exponent
 (``1e2``) give a ``float``, as DuckDB's DOUBLE. Arithmetic over columns becomes an expression tree (``Add``, ``Sub``,
 ``Mul``, ``Div``, ``Neg``), which computes with the same types when the plan runs. The aggregates ``count``, ``sum``,
-``avg``, ``min`` and ``max`` become :class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in
-HAVING. ORDER BY sorts by outputs, named by their name, their number or their value; LIMIT takes an integer.
-``extract(year FROM date)`` becomes :class:`~system.query_processing.expressions.ExtractYear`. A scalar subquery
-``(SELECT one value FROM …)`` in the SELECT list, WHERE or HAVING that reads no column of the outer query gets a graph
-of its own and becomes a :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs
-it before the outer query. ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of
-FROM may be followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which become semi and anti
-edges of the graph.
+``avg``, ``min`` and ``max`` and ``count(DISTINCT x)`` become
+:class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in HAVING. ORDER BY sorts by outputs,
+named by their name, their number or their value; LIMIT takes an integer. ``extract(year FROM date)`` becomes
+:class:`~system.query_processing.expressions.ExtractYear`. A scalar subquery ``(SELECT one value FROM …)`` in the
+SELECT list, WHERE or HAVING that reads no column of the outer query gets a graph of its own and becomes a
+:class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs it before the outer
+query. ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of FROM may be
+followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which become semi and anti edges of the
+graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE.
 """
 
 from __future__ import annotations
@@ -398,6 +399,20 @@ class _SemiJoin:
         return "a SEMI JOIN" if self.kind == "semi" else "an ANTI JOIN"
 
 
+@dataclass(frozen=True)
+class _InSubquery:
+    """A conjunct ``x IN (SELECT …)`` or ``x NOT IN (SELECT …)`` of WHERE, which becomes a semi or anti join."""
+
+    #: the conjunct, as it stands in the tree of the query (maybe ``NOT``), without the parentheses around it:
+    conjunct: exp.Expr
+    #: the IN of the conjunct, whose ``this`` is ``x``:
+    node: exp.In
+    #: the subquery:
+    select: exp.Select
+    #: whether the conjunct is ``x NOT IN (SELECT …)`` (also written ``NOT (x IN (SELECT …))``):
+    negated: bool
+
+
 def sql_to_query_graph(
     sql: str, store: SchemaCheckingStore, TA_id: int | None, namespace: str
 ) -> QueryGraph:
@@ -423,6 +438,11 @@ def sql_to_query_graph(
     reads only ``t`` becomes a filter of its node, an equality of a column of each side a column pair of the semi or
     anti edge from the table on the left to ``t``.
 
+    A conjunct ``x IN (SELECT y FROM t WHERE condition)`` of WHERE, with a column ``x``, is translated as
+    ``SEMI JOIN t ON x = y AND condition`` from the table of ``x``, and ``x NOT IN (…)`` as an ANTI JOIN. The subquery
+    reads one table and no column of the query (it is uncorrelated), and its output is a column; its names are
+    resolved in its own table first, as in DuckDB. ``count(DISTINCT x)`` counts the different values of ``x``.
+
     :param sql: The query, in DuckDB's dialect.
     :param store: The store whose catalog has the tables.
     :param TA_id: The transaction the tables are looked up in; None reads in a transaction of its own, which needs
@@ -432,7 +452,8 @@ def sql_to_query_graph(
     :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet, e.g. a correlated subquery;
         ``construct`` names it.
     :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column
-        (also a column of a table joined by SEMI or ANTI JOIN outside its ON), an invalid SEMI or ANTI JOIN,
+        (also a column of a table joined by SEMI or ANTI JOIN outside its ON), an invalid SEMI or ANTI JOIN, an IN
+        subquery with more than one output,
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
         literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, an
         integer too large for a ``float`` in a computation with a ``float``, an aggregate in WHERE, ON or GROUP BY or
@@ -497,10 +518,16 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
         )
     )
     subtrees: list[exp.Select] = _extract_scalar_subqueries(select)
-    # the SELECT and its derived tables, whose scalar subqueries stay in them and are refused:
+    # the SELECT, its derived tables, whose scalar subqueries stay in them and are refused, and their IN subqueries:
     selects: list[exp.Select] = list(select.find_all(exp.Select))
+    in_selects: list[exp.Select] = [
+        in_subquery.select
+        for each in selects
+        if each is select or _is_derived_table(each)
+        for in_subquery in _in_subqueries(each)
+    ]
     for inner in selects[1:]:
-        if not _is_derived_table(inner):
+        if not _is_derived_table(inner) and all(inner is not s for s in in_selects):
             raise UnsupportedSQLError(
                 "a scalar subquery inside a derived table", _sql(inner)
             )
@@ -629,7 +656,8 @@ def _translate_select(
             for column in schema.columns
         }
     sqlglot_schema: dict[str, object] = dict(tables_of)
-    # let sqlglot resolve every column to its table: in the query, then in each ON, which sees its two tables only:
+    # let sqlglot resolve every column to its table: in the query and its IN subqueries, each column in its own scope
+    # first, as DuckDB does; then in each ON, which sees its two tables only:
     tree = cast(exp.Select, _qualified(tree, sqlglot_schema))
     ons: list[exp.Expr] = [
         _qualified(
@@ -645,6 +673,11 @@ def _translate_select(
     ]
     # a GROUP BY number or an output name may have brought an aggregate into GROUP BY or WHERE:
     _check_aggregate_places(tree)
+    # each IN subquery becomes a semi or anti join, whose ON sqlglot has qualified already:
+    for semi_join in _semi_joins_of_in_subqueries(tree):
+        semi_joins.append(semi_join)
+        ons.append(semi_join.on)
+
     # a scalar subquery gives one value; * may have stood for several columns; a derived table, also one inside a
     # scalar subquery, always has enclosing SELECTs:
     if around and not outer and len(tree.expressions) != 1:
@@ -814,13 +847,15 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
     operations, explicit JOIN other than ``LEFT [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see
-    :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
-    ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT; EXISTS;
-    LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM) and scalar subqueries
-    (see :func:`_is_scalar_subquery`); ORDER BY and LIMIT in a derived table; parameters; ILIKE, LIKE … ESCAPE,
-    functions other than CASE, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max`` and ``extract`` of the
-    year; in the SELECT list and in that of every derived table, ``*`` with a name and a computed output (no column)
-    without a name.
+    :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT
+    inside an aggregate other than ``count``, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST,
+    FETCH, LIMIT … PERCENT; DISTINCT; EXISTS; LATERAL; subqueries other than derived tables (a SELECT in parentheses
+    with a name in FROM), scalar subqueries (see :func:`_is_scalar_subquery`) and ``x [NOT] IN (SELECT …)`` as a
+    conjunct of WHERE of the query, of a derived table or of a scalar subquery, then the forms of such an IN that are
+    not translated (see :func:`_refuse_unsupported_in`); ORDER BY and LIMIT in a derived table; parameters; ILIKE,
+    LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max`` and
+    ``extract`` of the year; in the SELECT list and in that of every derived table, ``*`` with a name and a computed
+    output (no column) without a name.
 
     :param tree: The tree of the statement.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
@@ -847,15 +882,26 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         raise UnsupportedSQLError("DISTINCT")
 
     # subqueries, EXISTS and LATERAL first; a derived table and a scalar subquery are translated, see
-    # _extract_scalar_subqueries:
+    # _extract_scalar_subqueries, and so is x [NOT] IN (SELECT …) as a conjunct of WHERE of a translated SELECT:
     if tree.find(exp.Exists) is not None:
         raise UnsupportedSQLError("EXISTS")
     if tree.find(exp.Lateral) is not None:
         raise UnsupportedSQLError(
             "LATERAL", "a derived table cannot read the other tables of FROM"
         )
+    # the SELECTs that are translated, and the IN subqueries among them, which hold no subquery of their own:
+    translated: list[exp.Select] = [tree]
+    in_subqueries: list[_InSubquery] = []
     for select in selects[1:]:
-        if _is_derived_table(select):
+        # the innermost SELECT around it, which find_all has visited before:
+        parent: exp.Select = cast(exp.Select, select.parent_select)
+        is_inside_translated: bool = any(parent is each for each in translated) and all(
+            parent is not in_subquery.select for in_subquery in in_subqueries
+        )
+        in_subquery_of_parent: _InSubquery | None = next(
+            (each for each in _in_subqueries(parent) if each.select is select), None
+        )
+        if is_inside_translated and _is_derived_table(select):
             # DuckDB keeps no order of a derived table, and a LIMIT without order keeps any rows:
             if select.args.get("order") is not None:
                 raise UnsupportedSQLError(
@@ -863,12 +909,17 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
                 )
             if select.args.get("limit") is not None:
                 raise UnsupportedSQLError("LIMIT in a derived table")
-        elif not _is_scalar_subquery(select):
+        elif is_inside_translated and in_subquery_of_parent is not None:
+            in_subqueries.append(in_subquery_of_parent)
+        elif not (is_inside_translated and _is_scalar_subquery(select)):
             raise UnsupportedSQLError(
                 "subquery",
-                "only a derived table, (SELECT …) AS t in FROM, and a scalar subquery, (SELECT one value FROM …), "
-                "are translated",
+                "only a derived table, (SELECT …) AS t in FROM, a scalar subquery, (SELECT one value FROM …), and an "
+                "uncorrelated x IN (SELECT …) or x NOT IN (SELECT …) as a conjunct of WHERE are translated",
             )
+        translated.append(select)
+    for in_subquery in in_subqueries:
+        _refuse_unsupported_in(in_subquery)
     # a parameter ($1, ?) of a prepared statement; _extract_scalar_subqueries uses placeholders of its own:
     if tree.find(exp.Placeholder, exp.Parameter) is not None:
         raise UnsupportedSQLError("a parameter")
@@ -988,15 +1039,16 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
     """Takes the scalar subqueries out of a SELECT: each becomes the placeholder ``$n``, numbered from 1 in the order of
     the SQL text, which :func:`_expression` translates into a :class:`ScalarSubquery`.
 
-    A derived table stays in FROM. A subquery inside a subquery stays in it; it is taken out when that subquery is
-    prepared. The checks of the outer SELECT therefore see neither the columns nor the aggregates of a subquery.
+    A derived table stays in FROM, and an IN subquery in its IN, see :func:`_in_subqueries`. A subquery inside a
+    subquery stays in it; it is taken out when that subquery is prepared. The checks of the outer SELECT therefore see neither the columns nor the aggregates of a subquery.
 
     :param select: The SELECT, checked by :func:`_refuse_unsupported`, changed in place.
     :return: The SELECT of each subquery, subquery ``n`` at position ``n - 1``.
     :raises UnsupportedSQLError: For a subquery in GROUP BY, ORDER BY or LIMIT, inside an aggregate, or with ORDER BY,
         LIMIT or OFFSET of its own, all of which DuckDB accepts.
     """
-    # the outermost parentheses of each subquery of this SELECT that is no derived table, in the order of the text:
+    # the outermost parentheses of each subquery of this SELECT that is no derived table and no IN subquery, in the
+    # order of the text:
     tops: list[exp.Subquery] = [
         node
         for node in select.walk(
@@ -1004,6 +1056,7 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
         )
         if isinstance(node, exp.Subquery)
         and not isinstance(node.parent, (exp.From, exp.Join))
+        and not (isinstance(node.parent, exp.In) and node.arg_key == "query")
     ]
     subtrees: list[exp.Select] = []
     for number, top in enumerate(tops, start=1):
@@ -1101,12 +1154,109 @@ def _check_join(join: exp.Join) -> None:
     )
 
 
+def _in_subqueries(select: exp.Select) -> list[_InSubquery]:
+    """The conjuncts of WHERE that are ``x IN (SELECT …)``, ``x NOT IN (SELECT …)`` or ``NOT (x IN (SELECT …))``.
+
+    :param select: The SELECT statement.
+    :return: The IN subqueries, in the order of WHERE; an IN subquery under OR, under two NOTs or outside WHERE is
+        none of them.
+    """
+    where: exp.Expr | None = select.args.get("where")
+    in_subqueries: list[_InSubquery] = []
+    for conjunct in [] if where is None else _flatten(_unwrap(where.this), exp.And):
+        # sqlglot parses x NOT IN (…) as NOT (x IN (…)):
+        negated: bool = isinstance(conjunct, exp.Not)
+        node: exp.Expr = _unwrap(conjunct.this) if negated else conjunct
+        query: exp.Expr | None = node.args.get("query")
+        # a subquery in two pairs of parentheses, maybe with a LIMIT outside the inner pair, is none:
+        if (
+            isinstance(node, exp.In)
+            and isinstance(query, exp.Subquery)
+            and set(_set_arguments(query)) == {"this"}
+        ):
+            subquery: exp.Expr = query.this
+            if isinstance(subquery, exp.Select):
+                in_subqueries.append(_InSubquery(conjunct, node, subquery, negated))
+    return in_subqueries
+
+
+def _refuse_unsupported_in(in_subquery: _InSubquery) -> None:
+    """Refuses the forms of ``x [NOT] IN (SELECT …)`` that are not translated, or that DuckDB rejects.
+
+    Only a column ``x`` and a subquery ``SELECT y FROM t WHERE condition`` over one table, whose output ``y`` is a
+    column of it (or ``*`` of a table with one column, checked after the lookup), are translated.
+
+    What DuckDB rejects is checked first, so it is a ValueError also when the IN is not translated; only a ``*`` that
+    stands for several columns is known after the lookup, so in a subquery that is refused here it is not found.
+
+    :param in_subquery: The IN subquery, a conjunct of WHERE.
+    :raises ValueError: For a subquery with more than one output, as DuckDB returns one column to IN, a row of values
+        ``(a, b)`` as the operand, which DuckDB cannot compare with one column, an aggregate in the subquery's WHERE or
+        GROUP BY or in the operand ``x`` (which stands in WHERE), or ``t.*`` as the output of a subquery over one
+        table that is not ``t``.
+    :raises UnsupportedSQLError: For a subquery with GROUP BY or HAVING (it needs a derived table), ORDER BY or LIMIT
+        (also FETCH), a SEMI or ANTI JOIN or several tables, an aggregate in its outputs, an output that is no column,
+        or an operand ``x`` that is no column.
+    """
+    select: exp.Select = in_subquery.select
+    operand: exp.Expr = _unwrap(in_subquery.node.this)
+    if len(select.expressions) != 1:
+        raise ValueError(
+            f"Subquery returns {len(select.expressions)} columns - expected 1: {_sql(in_subquery.node)}"
+        )
+    if isinstance(operand, exp.Tuple):
+        raise ValueError(
+            f"Cannot compare a row of {len(operand.expressions)} values with one column in IN: "
+            f"{_sql(in_subquery.node)}"
+        )
+    _check_aggregate_places(select)
+    if operand.find(exp.AggFunc) is not None:
+        raise ValueError(f"WHERE cannot contain aggregates: {_sql(operand)}")
+    entry: exp.Expr = select.expressions[0]
+    output: exp.Expr = _unwrap(entry.this if isinstance(entry, exp.Alias) else entry)
+    # DuckDB's identifiers match without regard to case, also quoted ones:
+    table: exp.Expr = select.args["from_"].this
+    if (
+        isinstance(output, exp.Column)
+        and isinstance(output.this, exp.Star)
+        and isinstance(table, exp.Table)
+        and not select.args.get("joins")
+        and output.table.lower() != table.alias_or_name.lower()
+    ):
+        raise ValueError(
+            f'Referenced table "{output.table}" not found in the subquery: {_sql(output)}'
+        )
+    if select.args.get("group") or select.args.get("having"):
+        raise UnsupportedSQLError(
+            "an IN subquery with GROUP BY or HAVING",
+            "its rows would be a derived table, which the semi join cannot read yet",
+        )
+    if select.args.get("order") or select.args.get("limit"):
+        raise UnsupportedSQLError("an IN subquery with ORDER BY or LIMIT")
+    if select.args.get("joins"):
+        raise UnsupportedSQLError(
+            "an IN subquery over several tables",
+            "its rows would be a derived table, which the semi join cannot read yet",
+        )
+    if output.find(exp.AggFunc) is not None:
+        raise UnsupportedSQLError("an aggregate in an IN subquery", _sql(output))
+    # * stands for the columns of the table, which only the lookup knows:
+    if not isinstance(output, (exp.Column, exp.Star)):
+        raise UnsupportedSQLError(
+            "an IN subquery whose output is no column", _sql(output)
+        )
+    if not isinstance(operand, exp.Column):
+        raise UnsupportedSQLError(
+            "an expression on the left of IN (SELECT …)", _sql(operand)
+        )
+
+
 def _refuse_unsupported_grouping(tree: exp.Select) -> None:
     """Refuses the forms of GROUP BY and of aggregates that are not translated, see :func:`_refuse_unsupported`.
 
     :param tree: The tree of the statement, a SELECT.
     :raises UnsupportedSQLError: For GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, a window function,
-        or DISTINCT, ORDER BY or FILTER inside an aggregate.
+        DISTINCT inside an aggregate other than ``count``, or ORDER BY or FILTER inside an aggregate.
     """
     for group in tree.find_all(exp.Group):
         if group.args.get("all"):
@@ -1117,7 +1267,10 @@ def _refuse_unsupported_grouping(tree: exp.Select) -> None:
     if tree.find(exp.Window) is not None:
         raise UnsupportedSQLError("a window function (OVER)")
     for aggregate in tree.find_all(exp.AggFunc):
-        if isinstance(aggregate.this, exp.Distinct):
+        # count(DISTINCT x) is translated; _aggregate rejects the forms that DuckDB rejects, e.g. count(DISTINCT a, b):
+        if isinstance(aggregate.this, exp.Distinct) and not isinstance(
+            aggregate, exp.Count
+        ):
             raise UnsupportedSQLError("DISTINCT inside an aggregate", _sql(aggregate))
         if isinstance(aggregate.this, exp.Order):
             raise UnsupportedSQLError("ORDER BY inside an aggregate", _sql(aggregate))
@@ -1534,19 +1687,24 @@ def _look_up_tables(
     :param outer: The relations of the enclosing SELECTs, see :data:`_Scopes`.
     :param around: The relations of the queries around the scalar subquery that holds the SELECT, see
         :func:`_translate_select`.
-    :return: The names and schemas of the relations, in the order of the FROM list, and the joined relations of the
-        SEMI and ANTI JOINs.
+    :return: The names and schemas of the relations, in the order of the FROM list followed by the tables of the IN
+        subqueries, and the joined relations of the SEMI and ANTI JOINs and of the IN subqueries.
     :raises ValueError: If a name is malformed, an alias repeats among the relations that the query sees or a joined
         relation repeats the alias of the relation on its left (DuckDB: duplicate alias), the namespace is
         ``catalog``, a table does not exist, or the query of a derived table is invalid, see :func:`_derived_schema`.
     :raises UnsupportedSQLError: If any other alias repeats, which DuckDB accepts as the query does not see a joined
-        relation, e.g. ``a SEMI JOIN b ON … , b``, or the query of a derived table cannot be translated, see
-        :func:`_derived_schema`.
+        relation, e.g. ``a SEMI JOIN b ON … , b``, the table of an IN subquery has the alias of a relation of the
+        query, e.g. ``FROM t WHERE t.a IN (SELECT t.b FROM t)``, or the query of a derived table cannot be translated,
+        see :func:`_derived_schema`.
     """
-    # every item with whether it is joined by a SEMI or ANTI JOIN:
+    # every item with whether it is joined by a SEMI or ANTI JOIN, then the tables of the IN subqueries:
     sources: list[tuple[exp.Expr, bool]] = [(select.args["from_"].this, False)] + [
         (join.this, _is_semi_or_anti(join)) for join in select.args.get("joins") or []
     ]
+    in_tables: list[exp.Table] = [
+        in_subquery.select.args["from_"].this for in_subquery in _in_subqueries(select)
+    ]
+    sources.extend((table, True) for table in in_tables)
     # the names of the items first, in the order of FROM:
     names: dict[str, RelationName] = {}
     joined: set[RelationName] = set()
@@ -1563,6 +1721,11 @@ def _look_up_tables(
             source.set("db", exp.to_identifier(table_namespace))
         alias: str = source.alias_or_name
         check_name("alias", alias)
+        if alias in names and any(source is t for t in in_tables):
+            raise UnsupportedSQLError(
+                f"the alias {alias} twice in the query, the second time for the table of an IN subquery",
+                "give the tables different aliases",
+            )
         if alias in names:
             if (not is_joined and names[alias] not in joined) or (
                 is_joined and alias == left
@@ -1839,6 +2002,74 @@ def _names_an_output(column: exp.Column) -> bool:
     if column.find_ancestor(exp.AggFunc) is not None:
         return False
     return column.find_ancestor(exp.Group, exp.Having) is not None
+
+
+def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
+    """Turns every ``x IN (SELECT y FROM t WHERE c)`` of WHERE into ``SEMI JOIN t ON x = y AND c``, and every
+    ``x NOT IN (…)`` into an ANTI JOIN, and replaces the conjunct by TRUE.
+
+    The left side of the join is the table of ``x``. The anti join is ``NOT IN`` only as long as no column can be
+    NULL: in DuckDB, a NULL in the rows of the subquery makes ``x NOT IN (…)`` NULL for every ``x``, so it keeps no row,
+    while the anti join keeps the rows without a match.
+
+    :param select: The qualified SELECT statement, whose IN subqueries :func:`_refuse_unsupported_in` has checked;
+        changed in place.
+    :return: The joins, in the order of WHERE, each with its ON qualified.
+    :raises ValueError: For a subquery whose ``*`` stands for more than one column.
+    :raises UnsupportedSQLError: For a correlated subquery, which reads a column of the query, a left side that is
+        no column after sqlglot has put in the value of an output name, e.g. ``z`` of ``SELECT a + 1 AS z``, or a left
+        side of the right table of a LEFT JOIN.
+    """
+    tables: dict[str, exp.Table] = {
+        table.alias_or_name: table
+        for table in [select.args["from_"].this]
+        + [join.this for join in select.args.get("joins") or []]
+    }
+    # the right tables of the LEFT JOINs, whose columns WHERE reads after the join, where they may be NULL:
+    nullable: set[str] = {
+        join.this.alias_or_name
+        for join in select.args.get("joins") or []
+        if join.args.get("side")
+    }
+    semi_joins: list[_SemiJoin] = []
+    for in_subquery in _in_subqueries(select):
+        subquery: exp.Select = in_subquery.select
+        if len(subquery.expressions) != 1:
+            raise ValueError(
+                f"Subquery returns {len(subquery.expressions)} columns - expected 1: {_sql(in_subquery.node)}"
+            )
+        joined: exp.Table = subquery.args["from_"].this
+        for column in subquery.find_all(exp.Column):
+            if column.table != joined.alias_or_name:
+                raise UnsupportedSQLError(
+                    "a correlated subquery",
+                    f"{_sql(column)} is a column of the query, not of the subquery",
+                )
+        operand: exp.Expr = _unwrap(in_subquery.node.this)
+        if not isinstance(operand, exp.Column):
+            raise UnsupportedSQLError(
+                "an expression on the left of IN (SELECT …)", _sql(operand)
+            )
+        if operand.table in nullable:
+            raise UnsupportedSQLError(
+                f"{_sql(in_subquery.node)} over the right table of a LEFT JOIN",
+                "DuckDB applies it after the join, where the columns of that table may be NULL",
+            )
+        output: exp.Expr = _unwrap(subquery.expressions[0].unalias())
+        where: exp.Expr | None = subquery.args.get("where")
+        on: exp.Expr = exp.EQ(this=operand.copy(), expression=output.copy())
+        if where is not None:
+            on = exp.and_(on, exp.paren(where.this.copy(), copy=False), copy=False)
+        semi_joins.append(
+            _SemiJoin(
+                "anti" if in_subquery.negated else "semi",
+                tables[operand.table],
+                joined,
+                on,
+            )
+        )
+        in_subquery.conjunct.replace(exp.true())
+    return semi_joins
 
 
 def _qualify_having_columns(select: exp.Select, relations: _Relations) -> None:
@@ -2772,16 +3003,30 @@ def _extract_year(expression: exp.Extract, relations: _Relations) -> ExtractYear
 def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
     """Translates a call of ``count``, ``sum``, ``avg``, ``min`` or ``max`` into an :class:`AggregateCall`.
 
-    ``count(*)`` and ``count()`` count rows; any other argument is translated as a value, see :func:`_expression`.
+    ``count(*)`` and ``count()`` count rows, ``count(DISTINCT x)`` the different values of ``x``; any other argument
+    is translated as a value, see :func:`_expression`.
 
     :param expression: The call, e.g. ``sum(l.l_extendedprice * (1 - l.l_discount))``.
     :param relations: The relations of the query.
     :return: The aggregate call.
     :raises UnsupportedSQLError: For ``count(n.*)`` or ``min`` and ``max`` with a second argument.
     :raises ValueError: For an argument that holds an aggregate, ``sum`` or ``avg`` of a string or a date, ``count``
-        with two arguments, or ``*`` or ``n.*`` as the argument of any other function, all of which DuckDB rejects.
+        with two arguments (also ``count(DISTINCT a, b)``), ``count(DISTINCT *)``, ``count(DISTINCT n.*)``, or ``*`` or
+        ``n.*`` as the argument of any other function, all of which DuckDB rejects.
     """
     function: AggregateFunction = _AGGREGATES[type(expression)]
+    # _refuse_unsupported_grouping has refused DISTINCT inside any other function:
+    if isinstance(expression.this, exp.Distinct):
+        values: list[exp.Expr] = expression.this.expressions
+        if len(values) != 1:
+            raise ValueError(f"DuckDB has no count of two values: {_sql(expression)}")
+        if isinstance(values[0], exp.Star) or (
+            isinstance(values[0], exp.Column) and isinstance(values[0].this, exp.Star)
+        ):
+            raise ValueError(
+                f"DuckDB has no count of the distinct rows: {_sql(expression)}"
+            )
+        return AggregateCall("count", _expression(values[0], relations), distinct=True)
     if set(_set_arguments(expression)) - {"this", "big_int"}:
         if function == "count":
             raise ValueError(f"DuckDB has no count of two values: {_sql(expression)}")

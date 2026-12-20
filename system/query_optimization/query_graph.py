@@ -149,6 +149,7 @@ def _bound[E: Expression](expression: E, values: Sequence[Any]) -> E:
             AggregateCall(
                 expression.function,
                 None if argument is None else _bound(argument, values),
+                distinct=expression.distinct,
             ),
         )
     if isinstance(expression, Case):

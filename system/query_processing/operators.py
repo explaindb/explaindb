@@ -1317,7 +1317,7 @@ class Aggregate:
     """One aggregate of a grouping: a function over an attribute, written to an output attribute.
 
     As in SQL, every function but ``count(*)`` skips ``None`` values; an aggregate over no value other than
-    ``None`` is ``None``, a count is 0.
+    ``None`` is ``None``, a count is 0. A distinct count, ``count(DISTINCT x)``, counts the different values.
     """
 
     # the function to compute:
@@ -1326,27 +1326,37 @@ class Aggregate:
     attribute: str | None
     # the name of the output attribute:
     name: str
+    # whether a count counts the different values of its attribute only:
+    distinct: bool = False
 
     def __post_init__(self) -> None:
-        """Reject an unknown function, and a missing attribute for any function but ``count``.
+        """Reject an unknown function, a missing attribute for any function but ``count``, and a distinct aggregate
+        other than a count of an attribute.
 
-        :raises ValueError: If ``function`` is not one of :data:`AggregateFunction`, or if ``attribute`` is
-            ``None`` and ``function`` is not ``count``.
+        :raises ValueError: If ``function`` is not one of :data:`AggregateFunction`, if ``attribute`` is ``None`` and
+            ``function`` is not ``count``, or if ``distinct`` is set for another function or for ``count(*)``.
         """
         # a Literal type is not checked at runtime, so check the function here:
         if self.function not in get_args(AggregateFunction):
             raise ValueError(f"unknown aggregate function: {self.function!r}")
         if self.attribute is None and self.function != "count":
             raise ValueError(f"{self.function} needs an attribute")
+        if self.distinct and (self.function != "count" or self.attribute is None):
+            raise ValueError(
+                f"only count of an attribute counts distinct values, not {self.function}({self.attribute or '*'})"
+            )
 
     def state(self) -> dict[str, Any]:
         """Return the initial intermediate values of this aggregate for one group.
 
         Every aggregate counts the values it has seen in ``<name>_count``; all but ``count`` also keep the value so
-        far in ``<name>_value``, ``None`` before the first value (for ``avg`` the sum so far).
+        far in ``<name>_value``, ``None`` before the first value (for ``avg`` the sum so far). A distinct count keeps
+        the set of the different values seen in ``<name>_seen`` instead.
 
         :return: The intermediate values by name.
         """
+        if self.distinct:
+            return {f"{self.name}_seen": set()}
         if self.function == "count":
             return {f"{self.name}_count": 0}
         return {f"{self.name}_value": None, f"{self.name}_count": 0}
@@ -1420,6 +1430,9 @@ class GroupBy(Operator):
         for key, state in self.groups.items():
             tup: dict = dict(zip(self.group_attributes, key))
             for aggregate in self.aggregates:
+                if aggregate.distinct:
+                    tup[aggregate.name] = len(state[f"{aggregate.name}_seen"])
+                    continue
                 count: int = state[f"{aggregate.name}_count"]
                 if aggregate.function == "count":
                     tup[aggregate.name] = count
@@ -1453,6 +1466,10 @@ class GroupBy(Operator):
             new = tup[aggregate.attribute]
             # every function but count(*) skips None:
             if new is None:
+                continue
+            if aggregate.distinct:
+                # every NaN becomes the one NaN of the module arithmetic, so all NaNs count once, as in DuckDB:
+                state[f"{aggregate.name}_seen"].add(arithmetic.key_value(new))
                 continue
             state[count] += 1
             if aggregate.function == "count":
@@ -1502,6 +1519,10 @@ class GroupBy(Operator):
                 update += f"{count} += 1\n"
                 continue
             attribute: str = f"tup[{aggregate.attribute!r}]"
+            if aggregate.distinct:
+                seen: str = f"{group}[{aggregate.name + '_seen'!r}]"
+                update += f"if {attribute} is not None:\n    {seen}.add(arithmetic.key_value({attribute}))\n"
+                continue
             update += f"if {attribute} is not None:\n    {count} += 1\n"
             if aggregate.function == "count":
                 continue
@@ -1519,7 +1540,11 @@ class GroupBy(Operator):
         for aggregate in self.aggregates:
             count = f"{group}[{aggregate.name + '_count'!r}]"
             value = f"{group}[{aggregate.name + '_value'!r}]"
-            if aggregate.function == "count":
+            if aggregate.distinct:
+                fields.append(
+                    f"{aggregate.name!r}: len({group}[{aggregate.name + '_seen'!r}])"
+                )
+            elif aggregate.function == "count":
                 fields.append(f"{aggregate.name!r}: {count}")
             elif aggregate.function == "avg":
                 fields.append(
@@ -1549,7 +1574,8 @@ class GroupBy(Operator):
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
         aggregates: str = ", ".join(
-            f"{a.function}({a.attribute or '*'}) AS {a.name}" for a in self.aggregates
+            f"{a.function}({'DISTINCT ' if a.distinct else ''}{a.attribute or '*'}) AS {a.name}"
+            for a in self.aggregates
         )
         # without grouping attributes, the whole input is one group, and no attributes are named:
         grouping: str = (
@@ -1589,7 +1615,7 @@ def _imports_of(operator: Operator) -> frozenset[str]:
         isinstance(operator, GroupBy)
         and (
             operator.group_attributes
-            or any(a.function != "count" for a in operator.aggregates)
+            or any(a.function != "count" or a.distinct for a in operator.aggregates)
         )
     ):
         own = frozenset({arithmetic.ARITHMETIC_IMPORT})

@@ -34,7 +34,8 @@ A column of another type gets a zero of the common type added (`o.id + 0.00`), w
 
 A query may **group** its rows: `GROUP BY` lists the **group keys**, columns whose equal values form a group, and the
 outputs may hold the **aggregates** `count(*)`, `count`, `sum`, `avg`, `min` and `max` over a column, a constant or
-arithmetic, also inside arithmetic, e.g. `sum(o.total) / count(*) AS mean`. `HAVING` is a condition per group; it is
+arithmetic, also inside arithmetic, e.g. `sum(o.total) / count(*) AS mean`, and `count(DISTINCT x)`, which counts the
+different values of `x`. `HAVING` is a condition per group; it is
 split into conjuncts as `WHERE` is. The graph keeps the group keys and the conjuncts of `HAVING` and lists the
 aggregates of the query, each once. As in DuckDB, every column of an output or of `HAVING` that is not inside an
 aggregate must be a group key, and an aggregate may stand neither in `WHERE` nor inside another aggregate. In
@@ -95,8 +96,22 @@ none. Only the columns of the table on the left are seen outside the `ON`: `SELE
 item (a comma binds less tightly than a join), and the `ON` sees only these two tables. The `ON` is split and
 normalized like `WHERE`; a conjunct that reads only the joined table becomes a filter of its node (`o.total > 5`), an
 equality of a column of each table a column pair of a **semi edge** `c ⋉ o` or an **anti edge** `c ▷ o`. The joined
-table `o` is a node that nothing else in the graph may read. Steps 7e and 7f of the roadmap will turn `IN` and
-`EXISTS` into such edges.
+table `o` is a node that nothing else in the graph may read.
+
+A conjunct `x IN (SELECT y FROM t WHERE …)` of `WHERE` becomes the same edge: the subquery's table `t` is a joined
+table, its `WHERE` gives the filters of `t`, and `x = y` the column pair of a semi edge from the table of `x`;
+`x NOT IN (…)` gives an anti edge. So
+
+```sql
+SELECT c.name FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o WHERE o.total > 5)
+```
+
+has the same graph as `customer c ANTI JOIN orders o ON c.id = o.customer_id AND o.total > 5`. The names of the
+subquery are looked up in its own table first, as in DuckDB. This holds only as long as no column can be `NULL`: in
+SQL, `x NOT IN (…)` is never true once the subquery returns a `NULL`, while the anti join would keep the row; the
+tables of the catalog have no `NULL` yet. A subquery that reads a column of the query (**correlated**), groups its
+rows, reads several tables or computes its output is refused, as is an `IN` subquery under `OR`, in `SELECT` or in
+`HAVING`; step 7f of the roadmap will unnest `EXISTS` and correlated subqueries.
 
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
@@ -121,7 +136,8 @@ enumeration algorithms can use.
   subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
   LEFT JOIN [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for
   SEMI JOIN and ANTI JOIN
-  [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md).
+  [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md), for IN subqueries
+  and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -130,10 +146,10 @@ tables written without one (`orders` means `shop.orders` with `namespace="shop"`
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
 `construct` names the reason: explicit joins other than `LEFT JOIN … ON`, `SEMI JOIN … ON` and `ANTI JOIN … ON`
 (`JOIN … ON`, `RIGHT JOIN`, `USING`, …), a `SEMI JOIN` or `ANTI JOIN` after a `LEFT JOIN`, `GROUP BY ALL`, `ROLLUP`
-and the like, `DISTINCT` inside an
-aggregate, window functions, `ORDER BY ALL`, `NULLS FIRST`, `ORDER BY +1` (a constant in DuckDB, which does not
-sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `WITH`, `EXISTS`, `LATERAL`, subqueries other than derived
-tables and scalar subqueries (after `IN`, `ANY` or `ALL`), a derived table without a name or with `ORDER BY` or
+and the like, `DISTINCT` inside an aggregate other than `count`, window functions, `ORDER BY ALL`, `NULLS FIRST`,
+`ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `WITH`,
+`EXISTS`, `LATERAL`, subqueries other than derived tables, scalar subqueries and `x [NOT] IN (SELECT …)` as a conjunct of `WHERE` (also under `OR`, after `ANY` or `ALL`)
+and the forms of such an `IN` that are not translated, a derived table without a name or with `ORDER BY` or
 `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`, inside an aggregate or a derived table, or with an
 `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`, functions other than `CASE`, the aggregates and `extract`
 of the year, and computed outputs without a name (also `count(*)` without `AS`, also inside a derived table). A
@@ -144,7 +160,9 @@ key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT o.id �
 `CASE`, a string literal next to a number or date in a `CASE` (DuckDB casts it) and `NOT` over a `CASE` without
 `ELSE` or over another value that may be NULL (NULL is not modelled) are refused after the tables are looked up,
 and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an equality of a column of each table, or with a conjunct
-that is neither such an equality nor a condition on the joined table alone.
+that is neither such an equality nor a condition on the joined table alone. A correlated `IN` subquery, a subquery
+table with an alias of the query, and an output name left of `IN` that stands for an expression are refused after the
+lookup, too.
 The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
 string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
 refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a

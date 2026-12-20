@@ -44,6 +44,7 @@ from system.query_processing import arithmetic
 from system.query_processing.expressions import (
     Add,
     AggregateCall,
+    AggregateFunction,
     And,
     Case,
     Column,
@@ -66,6 +67,7 @@ from system.query_processing.expressions import (
     Or,
     Predicate,
     QualifiedColumn,
+    Value,
     aggregates_in,
 )
 from system.query_processing.operators import (
@@ -656,6 +658,38 @@ class TestAggregateCall(unittest.TestCase):
             AggregateCall("count", column), AggregateCall("count", None)
         )
         self.assertNotEqual(AggregateCall("max", column), column)
+
+    def test_distinct_count(self) -> None:
+        """``count(DISTINCT x)`` reads the column named by its text, differs from ``count(x)``, and only a count of a
+        value is distinct."""
+        column: QualifiedColumn = QualifiedColumn("o", "id")
+        distinct: AggregateCall = AggregateCall("count", column, distinct=True)
+
+        # the text, the representation and the column read above the grouping:
+        self.assertEqual(str(distinct), "count(DISTINCT o.id)")
+        self.assertEqual(
+            repr(distinct),
+            "AggregateCall('count', QualifiedColumn('o', 'id'), distinct=True)",
+        )
+        self.assertEqual(distinct.compile(), "tup['count(DISTINCT o.id)']")
+
+        # equal to the same distinct count only:
+        self.assertEqual(distinct, AggregateCall("count", column, distinct=True))
+        self.assertEqual(
+            hash(distinct), hash(AggregateCall("count", column, distinct=True))
+        )
+        self.assertNotEqual(distinct, AggregateCall("count", column))
+
+        # any other function and count(*) cannot be distinct:
+        calls: list[tuple[AggregateFunction, Value | None]] = [
+            ("sum", column),
+            ("max", column),
+            ("count", None),
+        ]
+        for function, argument in calls:
+            with self.subTest(function=function, argument=argument):
+                with self.assertRaisesRegex(ValueError, "distinct values"):
+                    AggregateCall(function, argument, distinct=True)
 
     def test_refused_calls(self) -> None:
         """An unknown function, a missing argument, a nested aggregate and a predicate as the argument are refused."""

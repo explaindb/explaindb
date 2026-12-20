@@ -910,6 +910,31 @@ class TestSubqueriesOfQueryGraph(unittest.TestCase):
             Case([(Gt(col("o", "total"), nine), nine)], Add(nine, Constant(1))),
         )
 
+    def test_bind_subqueries_keeps_distinct(self) -> None:
+        """Binding a subquery in the argument of ``count(DISTINCT …)`` keeps the call DISTINCT."""
+        graph: QueryGraph = QueryGraph.of_query(
+            (RelationNode("o", "o", ORDERS),),
+            (),
+            (),
+            (
+                OutputColumn(
+                    "k",
+                    AggregateCall(
+                        "count",
+                        Add(col("o", "customer_id"), ScalarSubquery(1)),
+                        distinct=True,
+                    ),
+                ),
+            ),
+            subqueries=(self.SUBQUERY,),
+        )
+        self.assertEqual(
+            graph.bind_subqueries([7]).outputs[0].value,
+            AggregateCall(
+                "count", Add(col("o", "customer_id"), Constant(7)), distinct=True
+            ),
+        )
+
     def test_subquery_refusals(self) -> None:
         """A subquery number above the number of subqueries, a subquery of two outputs, a wrong number of values and
         a value that is no constant are refused; a subquery value is never evaluated on a row.

@@ -45,6 +45,7 @@ from system.datasets.tpch import tpch_schemas
 from system.query_optimization.query_graph import (
     DerivedTableNode,
     JoinEdge,
+    JoinKind,
     QueryGraph,
     RelationNode,
     ScalarSubquery,
@@ -1447,6 +1448,42 @@ class GroupByTest(ShopTestCase):
         ),
     ]
 
+    def test_count_distinct(self) -> None:
+        """``count(DISTINCT x)`` is a distinct count, apart from ``count(x)``; DISTINCT in another aggregate is
+        refused, and the forms that DuckDB rejects are ValueErrors."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.customer_id, count(DISTINCT o.total) AS k, count(o.total) AS n FROM orders o "
+            "GROUP BY o.customer_id HAVING count(DISTINCT o.total) > 1 ORDER BY k"
+        )
+        distinct: AggregateCall = AggregateCall(
+            "count", col("o", "total"), distinct=True
+        )
+        self.assertEqual(
+            graph.aggregates, (distinct, AggregateCall("count", col("o", "total")))
+        )
+        self.assertEqual(graph.having, (Gt(distinct, 1),))
+
+        # a distinct count of an expression counts its different values:
+        graph = self.translate(
+            "SELECT count(DISTINCT o.total * 2) AS k FROM orders o ORDER BY count(DISTINCT o.total * 2)"
+        )
+        self.assertEqual(
+            graph.aggregates,
+            (AggregateCall("count", Mul(col("o", "total"), 2), distinct=True),),
+        )
+
+        # DuckDB has no count of two values or of all columns:
+        for sql in (
+            "SELECT count(DISTINCT o.id, o.total) AS k FROM orders o",
+            "SELECT count(DISTINCT *) AS k FROM orders o",
+            "SELECT count(DISTINCT o.*) AS k FROM orders o",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertFalse(SemiAntiJoinTest.duckdb_accepts(sql))
+
     def test_grouping_becomes_group_keys_having_and_aggregates(self) -> None:
         """Group keys, the conjuncts of HAVING and the aggregates of outputs and HAVING become parts of the graph."""
         graph: QueryGraph = self.translate(
@@ -2736,8 +2773,9 @@ class RefusalTest(ShopTestCase):
         ("SELECT name FROM nation GROUP BY GROUPING SETS ((name))", "GROUPING SETS"),
         ("SELECT count(*) AS c FROM nation GROUP BY ()", "GROUP BY ()"),
         ("SELECT sum(id) OVER () AS s FROM nation", "a window function (OVER)"),
-        ("SELECT count(DISTINCT id) AS c FROM nation", "DISTINCT inside an aggregate"),
         ("SELECT sum(DISTINCT id) AS s FROM nation", "DISTINCT inside an aggregate"),
+        ("SELECT avg(DISTINCT id) AS s FROM nation", "DISTINCT inside an aggregate"),
+        ("SELECT min(DISTINCT id) AS s FROM nation", "DISTINCT inside an aggregate"),
         ("SELECT sum(id ORDER BY id) AS s FROM nation", "ORDER BY inside an aggregate"),
         (
             "SELECT count(*) FILTER (WHERE id > 1) AS c FROM nation",
@@ -2746,10 +2784,13 @@ class RefusalTest(ShopTestCase):
         ("SELECT DISTINCT id FROM nation", "DISTINCT"),
         ("SELECT id FROM nation WHERE EXISTS (SELECT id FROM customer)", "EXISTS"),
         (
-            "SELECT id FROM nation WHERE id IN (SELECT nation_id FROM customer)",
+            "SELECT id FROM nation WHERE id IN (SELECT nation_id FROM customer) OR id = 1",
             "subquery",
         ),
-        ("SELECT x.id FROM nation x WHERE x.id IN (SELECT 1 FROM nation)", "subquery"),
+        (
+            "SELECT x.id FROM nation x WHERE x.id IN (SELECT 1 FROM nation)",
+            "an IN subquery whose output is no column",
+        ),
         # scalar subqueries in places and forms that are not translated:
         (
             "SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.id) FROM customer c WHERE c.nation_id = n.id)",
@@ -3229,7 +3270,7 @@ class RefusalTest(ShopTestCase):
             ),
             # a DISTINCT aggregate comes before ORDER BY ALL, although ORDER BY ALL is outside of it:
             (
-                "SELECT count(DISTINCT id) AS c FROM nation ORDER BY ALL",
+                "SELECT sum(DISTINCT id) AS c FROM nation ORDER BY ALL",
                 "DISTINCT inside an aggregate",
             ),
             # EXISTS comes before other subqueries:
@@ -3245,7 +3286,7 @@ class RefusalTest(ShopTestCase):
             ),
             # a DISTINCT aggregate inside a subquery is found, too:
             (
-                "SELECT id FROM nation WHERE id = (SELECT count(DISTINCT id) FROM customer)",
+                "SELECT id FROM nation WHERE id = (SELECT sum(DISTINCT id) FROM customer)",
                 "DISTINCT inside an aggregate",
             ),
         ]
@@ -3329,7 +3370,8 @@ class RefusalTest(ShopTestCase):
 class SemiAntiJoinTest(ShopTestCase):
     """``SEMI JOIN`` and ``ANTI JOIN`` become semi and anti edges; what DuckDB accepts or rejects is checked."""
 
-    def duckdb_accepts(self, sql: str) -> bool:
+    @staticmethod
+    def duckdb_accepts(sql: str) -> bool:
         """Whether DuckDB runs a query over the empty shop tables.
 
         :param sql: The query.
@@ -3657,6 +3699,346 @@ class SemiAntiJoinTest(ShopTestCase):
                     # the whole message, so the hint of a SEMI JOIN is there and an ANTI JOIN has none:
                     self.assertEqual(str(raised.exception), message)
                 self.assertTrue(self.duckdb_accepts(sql))
+
+
+class InSubqueryTest(ShopTestCase):
+    """``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` become semi and anti edges; what DuckDB accepts or rejects is
+    checked."""
+
+    def test_in_and_not_in_become_semi_and_anti_edges(self) -> None:
+        """The table of the subquery is a joined relation with the subquery's WHERE as filters; ``x = y`` is the
+        column pair of the edge from the table of ``x``; the other conjuncts of WHERE stay where they are.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT c.name FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > 1) "
+            "AND c.nation_id NOT IN (SELECT n.id FROM nation n WHERE n.name = 'SPAIN') AND c.id > 0"
+        )
+
+        # a semi edge c ⋉ o and an anti edge c ▷ n, after the tables of FROM:
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "c", "o", ((col("c", "id"), col("o", "customer_id")),), "semi"
+                ),
+                JoinEdge("c", "n", ((col("c", "nation_id"), col("n", "id")),), "anti"),
+            ),
+        )
+        self.assertEqual([node.name for node in graph.nodes], ["c", "o", "n"])
+        self.assertEqual(graph.joined_relations, frozenset({"o", "n"}))
+
+        # the WHERE of each subquery filters its table, the rest of the WHERE filters c:
+        self.assertEqual(graph.node("o").filters, (Gt(col("o", "total"), 1),))
+        self.assertEqual(graph.node("n").filters, (Eq(col("n", "name"), "SPAIN"),))
+        self.assertEqual(graph.node("c").filters, (Gt(col("c", "id"), 0),))
+
+    def test_forms_of_in(self) -> None:
+        """``NOT (x IN …)`` is NOT IN; parentheses around the conjunct, the operand and the output, a name of the
+        output and a conjunct inside parenthesized ANDs are accepted."""
+        cases: list[tuple[str, JoinKind]] = [
+            ("NOT (c.id IN (SELECT o.customer_id FROM orders o))", "anti"),
+            ("((c.id IN (SELECT o.customer_id FROM orders o)))", "semi"),
+            ("(c.id) IN (SELECT (o.customer_id) AS k FROM orders o)", "semi"),
+            # an output name that stands for a column:
+            ("k IN (SELECT o.customer_id FROM orders o)", "semi"),
+            (
+                "(c.id > 0 AND (c.id NOT IN (SELECT o.customer_id FROM orders o)))",
+                "anti",
+            ),
+        ]
+        for where, kind in cases:
+            with self.subTest(where=where):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.id AS k FROM customer c WHERE {where}"
+                )
+                (edge,) = graph.edges
+                self.assertEqual(
+                    edge,
+                    JoinEdge(
+                        "c", "o", ((col("c", "id"), col("o", "customer_id")),), kind
+                    ),
+                )
+
+    def test_an_or_in_the_subquery_stays_one_filter(self) -> None:
+        """An OR in the subquery's WHERE stays one filter of its table, apart from the equality of IN."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c WHERE c.id IN "
+            "(SELECT o.customer_id FROM orders o WHERE o.total > 5 OR o.id = 1)"
+        )
+        self.assertEqual(
+            graph.edges[0].column_pairs, ((col("c", "id"), col("o", "customer_id")),)
+        )
+        self.assertEqual(
+            [str(f) for f in graph.node("o").filters], ["o.total > 5 OR o.id = 1"]
+        )
+
+    def test_names_resolve_in_the_subquery_first(self) -> None:
+        """An unqualified name of the subquery is a column of its table, also if a table of the query has it, too;
+        the operand is a column of the query."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.name FROM customer c WHERE id IN (SELECT customer_id FROM orders WHERE id > 2)"
+        )
+
+        # id on the left is c.id, id in the subquery orders.id:
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "c",
+                    "orders",
+                    ((col("c", "id"), col("orders", "customer_id")),),
+                    "semi",
+                ),
+            ),
+        )
+        self.assertEqual(graph.node("orders").filters, (Gt(col("orders", "id"), 2),))
+
+    def test_in_next_to_joins_and_a_semi_join(self) -> None:
+        """An IN on the second table of FROM, next to an inner join and a SEMI JOIN, gives one more semi edge of that
+        table; its table comes after every table of FROM."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id FROM orders o, customer c SEMI JOIN nation n ON c.nation_id = n.id "
+            "WHERE o.customer_id = c.id AND c.id IN (SELECT o2.customer_id FROM orders o2 WHERE o2.total > 5)"
+        )
+        self.assertEqual(
+            [(edge.left, edge.right, edge.kind) for edge in graph.edges],
+            [("o", "c", "inner"), ("c", "n", "semi"), ("c", "o2", "semi")],
+        )
+        self.assertEqual([node.name for node in graph.nodes], ["o", "c", "n", "o2"])
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """Invalid IN subqueries raise a ValueError, and DuckDB rejects them, too."""
+        cases: list[tuple[str, str]] = [
+            # IN expects one column:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.id, o.total FROM orders o)",
+                "Subquery returns 2 columns - expected 1",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT * FROM orders o)",
+                "Subquery returns 4 columns - expected 1",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.* FROM orders o)",
+                'Referenced table "c" not found',
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.* FROM orders o LIMIT 1)",
+                'Referenced table "c" not found',
+            ),
+            # a row of values cannot be compared with one column, * is no value:
+            (
+                "SELECT c.id FROM customer c WHERE (c.id, c.nation_id) IN (SELECT o.customer_id FROM orders o)",
+                "Cannot compare a row of 2 values",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE (c.id, c.nation_id) IN (SELECT o.customer_id, o.id FROM orders o)",
+                "Subquery returns 2 columns - expected 1",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE * IN (SELECT o.customer_id FROM orders o)",
+                "only as an entry of the SELECT list",
+            ),
+            # an unknown column or table, and a column of the subquery outside of it:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.missing FROM orders o)",
+                "Unknown column: missing",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.id FROM orders o WHERE x.id = 1)",
+                "could not be resolved",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o) AND o.total > 1",
+                "could not be resolved",
+            ),
+            # a joined table of a SEMI JOIN is not seen in the subquery:
+            (
+                "SELECT c.id FROM customer c SEMI JOIN nation n ON c.nation_id = n.id "
+                "WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = n.id)",
+                "could not be resolved for table: 'n'",
+            ),
+            # a number and a string cannot be compared:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT n.name FROM nation n)",
+                "cannot be compared",
+            ),
+            # an aggregate in WHERE, also in the subquery's WHERE or GROUP BY and as an output name:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.id FROM orders o WHERE count(*) > 1)",
+                "WHERE cannot contain aggregates",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.id + 1 FROM orders o GROUP BY count(*))",
+                "GROUP BY cannot contain aggregates",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE count(*) IN (SELECT o.id FROM orders o)",
+                "WHERE cannot contain aggregates",
+            ),
+            (
+                "SELECT count(*) AS k FROM customer c WHERE k IN (SELECT o.id FROM orders o)",
+                "WHERE cannot contain aggregates",
+            ),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
+                self.assertFalse(SemiAntiJoinTest.duckdb_accepts(sql))
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """IN subqueries that DuckDB runs but that give no semi or anti edge here raise UnsupportedSQLError."""
+        subquery: str = "(SELECT o.customer_id FROM orders o)"
+        cases: list[tuple[str, str]] = [
+            # IN outside a conjunct of WHERE needs a mark join, a nested subquery a semi join of the joined table:
+            (
+                f"SELECT c.id FROM customer c WHERE c.id IN {subquery} OR c.id = 1",
+                "subquery",
+            ),
+            (f"SELECT c.id IN {subquery} AS m FROM customer c", "subquery"),
+            (
+                f"SELECT c.id FROM customer c GROUP BY c.id HAVING c.id IN {subquery}",
+                "subquery",
+            ),
+            (
+                f"SELECT c.id FROM customer c WHERE NOT (c.id NOT IN {subquery})",
+                "subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+                "WHERE o.id IN (SELECT n.id FROM nation n))",
+                "subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN ((SELECT o.customer_id FROM orders o))",
+                "subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id = ANY (SELECT o.customer_id FROM orders o)",
+                "subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.id FROM orders o WHERE o.customer_id = c.id)",
+                "EXISTS",
+            ),
+            # a correlated subquery, by a qualified or an unqualified name, also in its output:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = c.nation_id)",
+                "a correlated subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = nation_id)",
+                "a correlated subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.nation_id FROM orders o)",
+                "a correlated subquery",
+            ),
+            # a subquery whose rows would be a derived table:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+                "GROUP BY o.customer_id HAVING count(*) > 1)",
+                "an IN subquery with GROUP BY or HAVING",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n "
+                "WHERE o.id = n.id)",
+                "an IN subquery over several tables",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+                "SEMI JOIN nation n ON o.id = n.id)",
+                "an IN subquery over several tables",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT max(o.customer_id) FROM orders o)",
+                "an aggregate in an IN subquery",
+            ),
+            # forms of the subquery that change its rows or are no column:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o LIMIT 1)",
+                "an IN subquery with ORDER BY or LIMIT",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o ORDER BY 1)",
+                "an IN subquery with ORDER BY or LIMIT",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o OFFSET 1)",
+                "OFFSET",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT DISTINCT o.customer_id FROM orders o)",
+                "DISTINCT",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id + 0 FROM orders o)",
+                "an IN subquery whose output is no column",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT 1 FROM orders o)",
+                "an IN subquery whose output is no column",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT 1)",
+                "SELECT without FROM",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE 1 = 1)",
+                "the condition 1 = 1 without a column",
+            ),
+            # an operand that is no column, also after an output name is replaced by its value:
+            (
+                f"SELECT c.id FROM customer c WHERE c.id + 1 IN {subquery}",
+                "an expression on the left of IN (SELECT …)",
+            ),
+            (
+                f"SELECT c.id + 1 AS z FROM customer c WHERE z IN {subquery}",
+                "an expression on the left of IN (SELECT …)",
+            ),
+            # an alias of the subquery's table that the query has, too (DuckDB: the inner one hides the outer one):
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.nation_id FROM customer c)",
+                "the alias c twice in the query, the second time for the table of an IN subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT customer_id FROM orders) "
+                "AND c.nation_id NOT IN (SELECT id FROM orders)",
+                "the alias orders twice in the query, the second time for the table of an IN subquery",
+            ),
+            # a subquery inside an IN subquery, also a derived table or a scalar subquery:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.cid FROM (SELECT o.customer_id AS cid "
+                "FROM orders o) t)",
+                "subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+                "WHERE o.total > (SELECT avg(total) FROM orders))",
+                "subquery",
+            ),
+            # x of the right table of a LEFT JOIN, which WHERE reads after the join, or a column of a derived table
+            # that may be NULL:
+            (
+                "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "WHERE o.id IN (SELECT n.id FROM nation n)",
+                "o.id IN (SELECT n.id AS id FROM shop.nation AS n) over the right table of a LEFT JOIN",
+            ),
+            (
+                "SELECT t.x FROM (SELECT o.customer_id AS x FROM nation n LEFT JOIN orders o ON n.id = o.id) t "
+                "WHERE t.x NOT IN (SELECT c.id FROM customer c WHERE c.id > 2)",
+                "the join key t.x = c.id over the column t.x of a derived table that may be NULL",
+            ),
+        ]
+        for sql, construct in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertIn(construct, str(raised.exception))
+                self.assertTrue(SemiAntiJoinTest.duckdb_accepts(sql))
 
 
 class InvalidSQLTest(ShopTestCase):
@@ -4372,11 +4754,11 @@ class TpchTest(unittest.TestCase):
     #: the construct each query is refused for before any lookup in the catalog: the first one in the fixed order of
     #: the checks:
     EXPECTED: dict[int, str] = {
-        **{number: "subquery" for number in (18, 20)},
+        **{number: "subquery" for number in (20,)},
         **{number: "EXISTS" for number in (4, 21, 22)},
         13: "a computed output without a name",
         15: "WITH",
-        16: "DISTINCT inside an aggregate",
+        18: "an IN subquery with GROUP BY or HAVING",
     }
 
     #: the construct each query is refused for after the lookup of its tables, which shows a column of the outer
@@ -4385,9 +4767,9 @@ class TpchTest(unittest.TestCase):
         number: "a correlated subquery" for number in (2, 17)
     }
 
-    #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables and scalar
-    #: subqueries:
-    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 19)
+    #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries
+    #: and IN subqueries:
+    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 19)
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 19, 21)

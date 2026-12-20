@@ -112,9 +112,15 @@ def _sql_of(keys: list[str], aggregates: list[Aggregate]) -> str:
 
     :param keys: The grouping attributes.
     :param aggregates: The aggregates.
-    :return: The SELECT list, e.g. ``k, count(*), sum(v)``.
+    :return: The SELECT list, e.g. ``k, count(*), sum(v), count(DISTINCT v)``.
     """
-    return ", ".join(keys + [f"{a.function}({a.attribute or '*'})" for a in aggregates])
+    return ", ".join(
+        keys
+        + [
+            f"{a.function}({'DISTINCT ' if a.distinct else ''}{a.attribute or '*'})"
+            for a in aggregates
+        ]
+    )
 
 
 def _grouping(
@@ -228,6 +234,32 @@ class GroupByTypesTest(DuckDBRowsTestCase):
             ["k"],
             [Aggregate("count", None, "rows"), Aggregate("sum", "v", "total")],
         )
+
+    def test_a_distinct_count_counts_each_value_once(self) -> None:
+        """``count(DISTINCT v)`` counts the different values of a group, skips NULL and counts all NaNs as one value,
+        next to ``count(v)``, ``count(*)`` and a second distinct count, with and without a key and over no row, as
+        DuckDB."""
+        aggregates: list[Aggregate] = [
+            Aggregate("count", "v", "different", distinct=True),
+            Aggregate("count", "v", "values"),
+            Aggregate("count", None, "rows"),
+            Aggregate("count", "k", "keys", distinct=True),
+        ]
+
+        # repeated values, NULL, NaNs (distinct objects) and a group of only NULL:
+        rows: list[dict[str, Any]] = self._table(
+            "t",
+            "k VARCHAR, v DOUBLE",
+            "('a', 1.0), ('a', 1.0), ('a', 2.0), ('a', NULL), ('b', 'nan'), ('b', '-nan'), ('b', 'nan'), "
+            "('b', NULL), ('c', NULL)",
+        )
+        for keys in (["k"], []):
+            self._assertSameAsDuckDB("t", rows, keys, aggregates)
+
+        # no row: no group with a key, one group with counts 0 without:
+        empty: list[dict[str, Any]] = self._table("e", "k VARCHAR, v DOUBLE", "")
+        for keys in (["k"], []):
+            self._assertSameAsDuckDB("e", empty, keys, aggregates)
 
     def test_a_decimal_sum_of_more_than_28_digits_is_exact(self) -> None:
         """A sum of two DECIMAL(38,2) values needs 35 digits; it is exact and keeps the scale 2, in both modes."""
@@ -544,9 +576,31 @@ class GroupByWithoutAggregatesTest(DuckDBRowsTestCase):
                     self.assertEqual(actual, expected)
 
 
+class AggregateTest(unittest.TestCase):
+    """The checks of an :class:`Aggregate`."""
+
+    def test_only_a_count_of_an_attribute_is_distinct(self) -> None:
+        """A distinct aggregate other than a count of an attribute is a ValueError; its intermediate value is a set."""
+        # every other function, and count(*):
+        aggregates: list[tuple[AggregateFunction, str | None]] = [
+            ("sum", "v"),
+            ("min", "v"),
+            ("count", None),
+        ]
+        for function, attribute in aggregates:
+            with self.subTest(function=function, attribute=attribute):
+                with self.assertRaises(ValueError):
+                    Aggregate(function, attribute, "r", distinct=True)
+
+        # a distinct count keeps the values seen, and each group gets a set of its own:
+        counted: Aggregate = Aggregate("count", "v", "c", distinct=True)
+        self.assertEqual(counted.state(), {"c_seen": set()})
+        self.assertIsNot(counted.state()["c_seen"], counted.state()["c_seen"])
+
+
 class GroupByImportsTest(unittest.TestCase):
     """The generated code of a grouping imports the module ``arithmetic`` if it has grouping attributes or an
-    aggregate other than count."""
+    aggregate other than count, or a distinct count."""
 
     def test_imports_of_a_grouping(self) -> None:
         """A grouping with sum, avg, min, max or a grouping attribute needs the import of the module
@@ -570,6 +624,12 @@ class GroupByImportsTest(unittest.TestCase):
             [Aggregate("count", "v", "c"), Aggregate("count", None, "n")],
         )
         self.assertEqual(_imports_of(counted_only), frozenset())
+
+        # a distinct count needs it for the one NaN among its values:
+        distinct: GroupBy = GroupBy(
+            Scan("t.pkl"), [], [Aggregate("count", "v", "c", distinct=True)]
+        )
+        self.assertEqual(_imports_of(distinct), {ARITHMETIC_IMPORT})
 
         # a Decimal constant in a map below a grouping with only count still imports Decimal:
         computed: Map = Map(Scan("t.pkl"), {"fee": Constant(Decimal("1.50"))})

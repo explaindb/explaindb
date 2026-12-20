@@ -566,16 +566,24 @@ class AggregateCall(Value):
     each call into a column named by the call's text, ``str(call)``; above the grouping the call is that column:
     :meth:`evaluate` and :meth:`compile` read it from the row, so arithmetic and comparisons over aggregates work as
     over any column. :meth:`children` gives the argument, so a walk over an expression finds the columns the
-    argument reads; :meth:`columns` gives the one column the call reads above the grouping.
+    argument reads; :meth:`columns` gives the one column the call reads above the grouping. ``count(DISTINCT x)``
+    counts the different values of ``x``.
     """
 
-    def __init__(self, function: AggregateFunction, argument: Value | None):
+    def __init__(
+        self,
+        function: AggregateFunction,
+        argument: Value | None,
+        distinct: bool = False,
+    ):
         """Create a call of an aggregate function.
 
         :param function: One of ``count``, ``sum``, ``min``, ``max`` and ``avg``.
         :param argument: The value aggregated, e.g. ``QualifiedColumn('o', 'total')``; None for ``count(*)``.
-        :raises ValueError: For another function, a missing argument of any function but ``count``, or an argument
-            that holds an aggregate, as DuckDB does not nest aggregates.
+        :param distinct: Whether the call counts different values only, ``count(DISTINCT x)``.
+        :raises ValueError: For another function, a missing argument of any function but ``count``, an argument
+            that holds an aggregate, as DuckDB does not nest aggregates, or ``distinct`` for another call than
+            ``count`` of an argument.
         :raises TypeError: For an argument that is no :class:`Value`, e.g. a predicate.
         """
         # a Literal type is not checked at runtime, so check the function here:
@@ -590,10 +598,16 @@ class AggregateCall(Value):
                 raise ValueError(
                     f"aggregate function calls cannot be nested: {function}({argument})"
                 )
+        if distinct and (function != "count" or argument is None):
+            raise ValueError(
+                f"only count of a value counts distinct values, not {function}({argument or '*'})"
+            )
         self.function: AggregateFunction
         self.argument: Value | None
+        self.distinct: bool
         object.__setattr__(self, "function", function)
         object.__setattr__(self, "argument", argument)
+        object.__setattr__(self, "distinct", distinct)
 
     def children(self) -> tuple[Expression, ...]:
         """See :meth:`Expression.children`; the argument, none for ``count(*)``."""
@@ -616,22 +630,28 @@ class AggregateCall(Value):
         return frozenset()
 
     def __str__(self) -> str:
-        """The call in SQL, e.g. ``sum(o.total * 2)`` or ``count(*)``."""
-        return f"{self.function}({'*' if self.argument is None else self.argument})"
+        """The call in SQL, e.g. ``sum(o.total * 2)``, ``count(*)`` or ``count(DISTINCT o.id)``."""
+        distinct: str = "DISTINCT " if self.distinct else ""
+        return f"{self.function}({distinct}{'*' if self.argument is None else self.argument})"
 
     def __repr__(self) -> str:
-        """E.g. ``AggregateCall('sum', QualifiedColumn('o', 'total'))``."""
-        return f"AggregateCall({self.function!r}, {self.argument!r})"
+        """E.g. ``AggregateCall('sum', QualifiedColumn('o', 'total'))``, with ``distinct=True`` if set."""
+        distinct: str = ", distinct=True" if self.distinct else ""
+        return f"AggregateCall({self.function!r}, {self.argument!r}{distinct})"
 
     def __eq__(self, other: object) -> bool:
-        """Two calls are equal if they call the same function with equal arguments."""
+        """Two calls are equal if they call the same function with equal arguments, both distinct or both not."""
         if not isinstance(other, AggregateCall):
             return NotImplemented
-        return other.function == self.function and other.argument == self.argument
+        return (
+            other.function == self.function
+            and other.argument == self.argument
+            and other.distinct == self.distinct
+        )
 
     def __hash__(self) -> int:
         """Consistent with ``__eq__``."""
-        return hash((AggregateCall, self.function, self.argument))
+        return hash((AggregateCall, self.function, self.argument, self.distinct))
 
 
 class Case(Value):
