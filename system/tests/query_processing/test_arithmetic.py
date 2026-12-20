@@ -74,13 +74,19 @@ class ArithmeticTestCase(unittest.TestCase):
     def assertSameNumber(self, actual: Any, expected: Any) -> None:
         """Asserts the same value, the same type and, for a ``Decimal``, the same exponent (the scale) and sign.
 
-        The sign tells a negative zero apart, which equals a positive zero.
+        The sign tells a negative zero apart, which equals a positive zero; a ``float`` NaN matches a NaN, and the
+        sign of a ``float`` is checked too.
 
         :param actual: The computed number.
         :param expected: DuckDB's number.
         """
         self.assertIs(type(actual), type(expected))
+        if isinstance(expected, float) and math.isnan(expected):
+            self.assertTrue(math.isnan(actual), f"{actual!r} is not NaN")
+            return
         self.assertEqual(actual, expected)
+        if isinstance(expected, float):
+            self.assertEqual(math.copysign(1.0, actual), math.copysign(1.0, expected))
         if isinstance(expected, Decimal):
             self.assertEqual(actual.as_tuple().exponent, expected.as_tuple().exponent)
             self.assertEqual(actual.is_signed(), expected.is_signed())
@@ -123,7 +129,18 @@ class FunctionsTest(ArithmeticTestCase):
         connection: duckdb.DuckDBPyConnection = self.enterContext(
             duckdb.connect(":memory:")
         )
-        for number in (5, -5, Decimal("1.50"), Decimal("0.00"), 2.5):
+        for number in (
+            5,
+            -5,
+            Decimal("1.50"),
+            Decimal("0.00"),
+            2.5,
+            0.0,
+            -0.0,
+            math.inf,
+            -math.inf,
+            math.nan,
+        ):
             with self.subTest(number=number):
                 row: tuple[Any, ...] | None = connection.execute(
                     "SELECT -(?)", [number]
@@ -179,23 +196,57 @@ class FunctionsTest(ArithmeticTestCase):
                 self.assertFalse(arithmetic.compare(symbol, 1.5, None))
                 self.assertFalse(arithmetic.compare(symbol, None, None))
 
+    def test_division_by_zero_nan_and_infinity_give_duckdbs_double(self) -> None:
+        """A division by zero, a float beyond the range of a float and an infinite or NaN operand give DuckDB's
+        DOUBLE, as IEEE 754 computes it, for each operand type."""
+        operands: list[tuple[Number, Number]] = [
+            (1, 0),
+            (-1, 0),
+            (0, 0),
+            (Decimal("1.5"), Decimal("0.00")),
+            (Decimal("-1.5"), 0),
+            (Decimal("0.00"), Decimal("0.0")),
+            # DuckDB's DECIMAL has no negative zero, so 1 / -0.0 of a DECIMAL is +inf:
+            (1, Decimal("-0.0")),
+            (1, Decimal("-0")),
+            (2.5, 0.0),
+            (1, -0.0),
+            (-1.0, -0.0),
+            (0.0, -0.0),
+            (math.nan, 0),
+            (math.inf, 0),
+            (-math.inf, Decimal("0.00")),
+            (1e308, 10.0),
+            (-1e308, 1e308),
+            (math.inf, math.inf),
+            (math.inf, -math.inf),
+            (math.nan, 1),
+            (Decimal("1.5"), math.inf),
+            (3, math.nan),
+        ]
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        for left, right in operands:
+            for function, symbol in _BINARY:
+                with self.subTest(left=left, symbol=symbol, right=right):
+                    # DuckDB computes with the operands as parameters of their types:
+                    row: tuple[Any, ...] | None = connection.execute(
+                        f"SELECT ? {symbol} ?", [left, right]
+                    ).fetchone()
+                    assert row is not None
+
+                    # the function gives the same float, an infinity or NaN included:
+                    self.assertSameNumber(function(left, right), row[0])
+
     def test_results_without_a_value_of_duckdb_are_a_value_error(self) -> None:
-        """Non-finite operands and results, a division by zero and a Decimal beyond 38 digits are a ValueError."""
+        """A Decimal NaN or infinity, an int or Decimal too large for a float and a Decimal beyond 38 digits are a
+        ValueError."""
         computations: list[tuple[str, Callable[[], Number | None]]] = [
-            ("nan operand", lambda: arithmetic.add(float("nan"), 1)),
             ("infinite Decimal", lambda: arithmetic.mul(Decimal("Infinity"), 1)),
             ("NaN Decimal to neg", lambda: arithmetic.neg(Decimal("NaN"))),
-            ("division by zero", lambda: arithmetic.div(1, 0)),
-            ("division by 0.0", lambda: arithmetic.div(1, 0.0)),
-            (
-                "division by 0.00",
-                lambda: arithmetic.div(Decimal("1.5"), Decimal("0.00")),
-            ),
-            ("0 / 0", lambda: arithmetic.div(0, 0)),
-            ("infinite float to neg", lambda: arithmetic.neg(float("inf"))),
-            ("nan on the left of div", lambda: arithmetic.div(float("nan"), 1)),
+            ("NaN Decimal to div", lambda: arithmetic.div(Decimal("NaN"), 1.0)),
             ("huge Decimal to a float", lambda: arithmetic.div(1, Decimal("1E+400"))),
-            ("float overflow", lambda: arithmetic.mul(1e308, 10)),
             ("int too large for a float", lambda: arithmetic.add(10**400, 1.0)),
             ("int quotient too large", lambda: arithmetic.div(10**400, 1)),
             ("39 digits", lambda: arithmetic.mul(Decimal("1E+37"), 10)),
@@ -215,11 +266,11 @@ class FunctionsTest(ArithmeticTestCase):
                 with self.assertRaises(ValueError):
                     computation()
 
-    def test_check_number_accepts_finite_numbers_and_refuses_the_rest(self) -> None:
-        """``check_number`` accepts a finite int, Decimal or float; it refuses other types with a TypeError and a NaN
-        or an infinity with a ValueError."""
-        # finite numbers of the three types pass:
-        for number in (0, -(2**70), Decimal("-1.50"), 2.5):
+    def test_check_number_accepts_numbers_and_refuses_the_rest(self) -> None:
+        """``check_number`` accepts an int, a finite Decimal or any float, an infinity or NaN too; it refuses other
+        types with a TypeError and a Decimal NaN or infinity with a ValueError."""
+        # numbers of the three types pass, a float that is not finite too:
+        for number in (0, -(2**70), Decimal("-1.50"), 2.5, math.inf, math.nan):
             with self.subTest(number=number):
                 arithmetic.check_number(number)
 
@@ -229,8 +280,6 @@ class FunctionsTest(ArithmeticTestCase):
             ("1", TypeError),
             (datetime.date(2024, 1, 1), TypeError),
             (None, TypeError),
-            (float("nan"), ValueError),
-            (float("-inf"), ValueError),
             (Decimal("NaN"), ValueError),
             (Decimal("Infinity"), ValueError),
         ]
@@ -268,6 +317,18 @@ class FunctionsTest(ArithmeticTestCase):
                 self.assertIs(type(mean), float)
                 self.assertTrue(math.isclose(mean, row[0], rel_tol=1e-12, abs_tol=0.0))
 
+        # an infinite or NaN float sum gives an infinite or NaN average, as DuckDB's avg of such values:
+        for values, total, count in [
+            ("('inf'::DOUBLE), (1::DOUBLE)", math.inf, 2),
+            ("('-inf'::DOUBLE), ('inf'::DOUBLE)", math.nan, 2),
+        ]:
+            with self.subTest(values=values):
+                row = connection.execute(
+                    f"SELECT avg(v) FROM (VALUES {values}) t(v)"
+                ).fetchone()
+                assert row is not None
+                self.assertSameNumber(arithmetic.average(total, count), row[0])
+
         # an int beyond 2**53 and a Decimal are divided exactly, not first rounded to a float:
         self.assertEqual(
             arithmetic.average(1274374738433053245, 9), 1.4159719315922814e17
@@ -279,15 +340,14 @@ class FunctionsTest(ArithmeticTestCase):
     def test_average_refuses_bad_operands_and_results_too_large_for_a_float(
         self,
     ) -> None:
-        """``average`` refuses a total that is no finite number, a Decimal beyond DuckDB's 128-bit sum or with more
-        than 38 digits after the point, a count that is no int or below 1, and an int quotient too large for a float;
-        a huge Decimal fails at once.
+        """``average`` refuses a total that is no number or a Decimal NaN or infinity, a Decimal beyond DuckDB's
+        128-bit sum or with more than 38 digits after the point, a count that is no int or below 1, and an int
+        quotient too large for a float; a huge Decimal fails at once.
         """
         # each case: the total, the count and the expected error:
         cases: list[tuple[Any, Any, type[Exception]]] = [
             ("1", 1, TypeError),
             (True, 1, TypeError),
-            (float("nan"), 1, ValueError),
             (Decimal("Infinity"), 1, ValueError),
             (1, 1.0, TypeError),
             (1, True, TypeError),
@@ -323,6 +383,11 @@ class FunctionsTest(ArithmeticTestCase):
 
         # a float zero equals -0.0, so its sign is checked apart: positive, as DuckDB's sum:
         self.assertEqual(math.copysign(1, arithmetic.add_to_sum(None, -0.0)), 1)
+
+        # a float sum follows IEEE 754: an infinity stays, inf + -inf is NaN, as DuckDB's sum:
+        self.assertSameNumber(arithmetic.add_to_sum(None, math.inf), math.inf)
+        self.assertSameNumber(arithmetic.add_to_sum(math.inf, -math.inf), math.nan)
+        self.assertSameNumber(arithmetic.add_to_sum(1e308, 1e308), math.inf)
 
         # a first value without a form of DuckDB, or no number, fails:
         for value, error in [
@@ -366,8 +431,8 @@ class FunctionsTest(ArithmeticTestCase):
 
     def test_a_running_decimal_sum_is_exact_within_128_bits(self) -> None:
         """``add_to_sum`` adds Decimals exactly, as DuckDB's 128-bit sum: the running sum may need 39 digits, and
-        only an unscaled value beyond ±(2**127 - 1) fails, also when the sum needs more digits than 39. DuckDB checks
-        the same sums, but its bound below is -2**127.
+        only an unscaled value outside ``[-2**127, 2**127 - 1]`` fails, also when the sum needs more digits than 39, as
+        in DuckDB.
         """
         six: int = 6 * 10**37
 
@@ -378,41 +443,85 @@ class FunctionsTest(ArithmeticTestCase):
             arithmetic.sum_result(total), self.duckdb_aggregate("sum", [six, six, -six])
         )
 
-        # a running sum reaches ±(2**127 - 1) from 38-digit values, but not one unit more:
+        # a running sum reaches 2**127 - 1 and -2**127 from 38-digit values, but not one unit beyond:
         nines: int = 10**38 - 1
-        rest: int = arithmetic.SUM_LIMIT - nines
-        for sign in (1, -1):
-            with self.subTest(sign=sign):
-                top: Number | None = self.running_sum([sign * nines, sign * rest])
-                self.assertSameNumber(top, Decimal(sign * arithmetic.SUM_LIMIT))
+        for limit, sign in ((arithmetic.SUM_LIMIT, 1), (arithmetic.SUM_MINIMUM, -1)):
+            rest: int = limit - sign * nines
+            with self.subTest(limit=limit):
+                top: Number | None = self.running_sum([sign * nines, rest])
+                self.assertSameNumber(top, Decimal(limit))
                 with self.assertRaises(ValueError) as caught:
                     arithmetic.add_to_sum(top, Decimal(sign))
                 self.assertIn("overflows DuckDB's 128-bit sum", str(caught.exception))
 
                 # DuckDB reaches the bound too, and its sum is ours once a value takes it back to 38 digits:
-                values: list[int] = [sign * nines, sign * rest, -sign * nines]
+                values: list[int] = [sign * nines, rest, -sign * nines]
                 self.assertSameNumber(
                     arithmetic.sum_result(self.running_sum(values)),
                     self.duckdb_aggregate("sum", values),
                 )
 
-                # two units more overflow DuckDB's sum, too; one unit more overflows it only upwards, as its HUGEINT
-                # reaches -2**127, one unit below the bound here:
+                # one unit more overflows DuckDB's sum, too:
                 with self.assertRaisesRegex(
                     duckdb.OutOfRangeException, "Overflow in HUGEINT addition"
                 ):
                     self.duckdb_aggregate(
-                        "sum", [sign * nines, sign * rest, 2 * sign, -sign * nines]
+                        "sum", [sign * nines, rest, sign, -sign * nines]
                     )
-                if sign == 1:
-                    with self.assertRaisesRegex(
-                        duckdb.OutOfRangeException, "Overflow in HUGEINT addition"
-                    ):
-                        self.duckdb_aggregate("sum", [nines, rest, 1, -nines])
 
         # a sum of more than 39 digits fails too, here after an int sum so far:
         with self.assertRaises(ValueError):
             arithmetic.add_to_sum(10**50, Decimal(1))
+
+    def test_a_running_decimal_sum_passes_the_128_bit_limits_as_duckdb(self) -> None:
+        """A running sum of DECIMAL(38,0) values that passes -2**127 or 2**127 - 1 succeeds, and one that passes a
+        unit beyond fails, as DuckDB's ``sum`` over the values in the same order."""
+        nines: int = 10**38 - 1
+        # the value that brings -nines to -2**127 when -nines follows:
+        rest: int = 2 * nines - 2**127
+        # each case: the values and whether the sum stays within 128 bits:
+        cases: list[tuple[list[int], bool]] = [
+            # passes -2**127:
+            ([-nines, rest, -nines, nines], True),
+            # passes -2**127 - 1:
+            ([-nines, rest - 1, -nines, nines], False),
+            # passes 2**127 - 1:
+            ([nines, -rest - 1, nines, -nines], True),
+            # passes 2**127:
+            ([nines, -rest, nines, -nines], False),
+        ]
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        for numbers, fits in cases:
+            with self.subTest(numbers=numbers):
+                values: list[Decimal] = [Decimal(number) for number in numbers]
+                rows: str = ", ".join(
+                    f"({number}::DECIMAL(38,0), {i})"
+                    for i, number in enumerate(numbers)
+                )
+                # DuckDB adds the values in their order, or overflows its HUGEINT:
+                expected: Any
+                try:
+                    row: tuple[Any, ...] | None = connection.execute(
+                        f"SELECT sum(v ORDER BY i) FROM (VALUES {rows}) t(v, i)"
+                    ).fetchone()
+                    assert row is not None
+                    expected = row[0]
+                except duckdb.OutOfRangeException:
+                    expected = None
+                self.assertEqual(expected is not None, fits)
+
+                # add_to_sum gives the same sum, or fails where DuckDB fails:
+                total: Number | None = None
+                if expected is None:
+                    with self.assertRaises(ValueError):
+                        for value in values:
+                            total = arithmetic.add_to_sum(total, value)
+                    continue
+                for value in values:
+                    total = arithmetic.add_to_sum(total, value)
+                self.assertSameNumber(arithmetic.sum_result(total), expected)
 
     def test_a_running_decimal_sum_of_mixed_scales_counts_at_the_larger_scale(
         self,
@@ -533,6 +642,85 @@ class FunctionsTest(ArithmeticTestCase):
         self.assertTrue(
             arithmetic.compare("<", Decimal("0.1"), Decimal("0.10000000000000001"))
         )
+
+    def test_compare_orders_nan_and_infinity_as_duckdb(self) -> None:
+        """``compare`` follows DuckDB's order of floats: NaN equals NaN and is larger than every other number,
+        ``inf`` included, also next to an int or a Decimal."""
+        values: list[Number] = [
+            math.nan,
+            math.inf,
+            -math.inf,
+            1.5,
+            Decimal("1.5"),
+            2,
+            -0.0,
+        ]
+        symbols: dict[str, str] = {
+            "==": "=",
+            "!=": "<>",
+            "<": "<",
+            "<=": "<=",
+            ">": ">",
+            ">=": ">=",
+        }
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        for left in values:
+            for right in values:
+                for symbol, sql in symbols.items():
+                    with self.subTest(left=left, symbol=symbol, right=right):
+                        # DuckDB compares the values as parameters of their types:
+                        row: tuple[Any, ...] | None = connection.execute(
+                            f"SELECT ? {sql} ?", [left, right]
+                        ).fetchone()
+                        assert row is not None
+
+                        # compare gives the same answer:
+                        self.assertIs(arithmetic.compare(symbol, left, right), row[0])
+
+        # a NaN next to a value that is no number is compared by Python's operator:
+        self.assertFalse(arithmetic.compare("==", math.nan, "nan"))
+
+    def test_minimum_and_maximum_follow_duckdbs_order(self) -> None:
+        """``minimum`` and ``maximum`` treat NaN as larger than every number, in either order of the operands, and
+        keep the first operand on a tie."""
+        # each case: two values, their minimum and their maximum:
+        cases: list[tuple[Any, Any, Any, Any]] = [
+            (1.0, math.nan, 1.0, math.nan),
+            (math.nan, 1.0, 1.0, math.nan),
+            (math.inf, math.nan, math.inf, math.nan),
+            (math.nan, -math.inf, -math.inf, math.nan),
+            (math.nan, math.nan, math.nan, math.nan),
+            (2, 1, 1, 2),
+            ("b", "a", "a", "b"),
+        ]
+        for left, right, smaller, larger in cases:
+            with self.subTest(left=left, right=right):
+                self.assertSameNumber(arithmetic.minimum(left, right), smaller)
+                self.assertSameNumber(arithmetic.maximum(left, right), larger)
+
+        # on a tie the first operand is kept, e.g. 0.0 before -0.0:
+        self.assertEqual(math.copysign(1.0, arithmetic.minimum(0.0, -0.0)), 1.0)
+        self.assertEqual(math.copysign(1.0, arithmetic.maximum(-0.0, 0.0)), -1.0)
+
+    def test_key_value_makes_every_nan_the_one_nan(self) -> None:
+        """``key_value`` gives :data:`NAN` for every NaN, also for ``-nan`` and a NaN object of its own, so that a
+        dict finds all NaNs under one key; every other value, ``None`` and infinity included, stays as it is.
+        """
+        # a NaN object of its own, and a negative NaN, both become the one NAN:
+        for nan in (float("nan"), -math.nan, math.inf - math.inf):
+            with self.subTest(nan=nan):
+                self.assertIs(arithmetic.key_value(nan), arithmetic.NAN)
+
+        # every other value is returned itself:
+        for value in (None, math.inf, 1.5, 7, Decimal("1.50"), "nan"):
+            with self.subTest(value=value):
+                self.assertIs(arithmetic.key_value(value), value)
+
+        # so two distinct NaN objects are one key of a dict:
+        table: dict[Any, str] = {arithmetic.key_value(float("nan")): "found"}
+        self.assertEqual(table.get(arithmetic.key_value(float("nan"))), "found")
 
     def test_integers_beyond_128_bits_are_exact(self) -> None:
         """Integers are not limited to DuckDB's 128 bits: ``2**200`` and its neighbours are exact ints."""
@@ -781,29 +969,85 @@ class ExpressionsTest(ArithmeticTestCase):
                 )
                 self.assertIs(compiled, True)
 
-    def test_comparison_without_arithmetic_compiles_to_python_operators(
+    def test_comparison_without_arithmetic_compiles_to_a_call_of_compare(
         self,
     ) -> None:
-        """A comparison without an arithmetic operand compiles to Python's operator and needs no module."""
+        """A comparison without an arithmetic operand also compiles to a call of ``compare`` and imports its module."""
         comparison: Lt = Lt(Column("price"), Decimal("0.1"))
 
-        # the code is Python's comparison, without a call of the module arithmetic:
-        self.assertEqual(comparison.compile(), "tup['price'] < Decimal('0.1')")
-        self.assertEqual(comparison.imports(), {"from decimal import Decimal"})
+        # the code calls compare of the module arithmetic:
+        self.assertEqual(
+            comparison.compile(),
+            "arithmetic.compare('<', tup['price'], Decimal('0.1'))",
+        )
+        self.assertEqual(
+            comparison.imports(),
+            {
+                "from decimal import Decimal",
+                "from system.query_processing import arithmetic",
+            },
+        )
 
-        # an arithmetic operand makes it a call of compare:
+        # an arithmetic operand is compiled into the call of compare:
         self.assertEqual(
             Lt(Neg(Column("price")), 0).compile(),
             "arithmetic.compare('<', arithmetic.neg(tup['price']), 0)",
         )
 
-    def test_runtime_errors_are_the_same_interpreted_and_compiled(self) -> None:
-        """A division by zero is a ValueError and a string operand a TypeError, in both modes."""
-        cases: list[tuple[Value, type[Exception]]] = [
+    def test_division_by_zero_in_a_filter_follows_duckdb_interpreted_and_compiled(
+        self,
+    ) -> None:
+        """A filter over a division by zero keeps DuckDB's rows in both modes: ``price / 0`` is ``inf``, larger than
+        every finite number, ``0 / 0`` is NaN, which equals NaN and is larger than ``inf``.
+        """
+        zero: Sub = Sub(Column("quantity"), Column("quantity"))
+        # each filter with the SQL DuckDB runs for it:
+        cases: list[tuple[Predicate, str]] = [
+            (Gt(Div(Column("price"), zero), 1e308), "price / (q - q) > 1e308"),
+            (Lt(Div(Neg(Column("price")), zero), -1e308), "-price / (q - q) < -1e308"),
             (
-                Div(Column("price"), Sub(Column("quantity"), Column("quantity"))),
-                ValueError,
+                Eq(Div(zero, zero), Div(zero, zero)),
+                "(q - q) / (q - q) = (q - q) / (q - q)",
             ),
+            (
+                Gt(Div(zero, zero), Div(Column("price"), zero)),
+                "(q - q) / (q - q) > price / (q - q)",
+            ),
+            # only the row without a discount gives NaN:
+            (
+                Eq(Div(Column("discount"), zero), Div(zero, zero)),
+                "discount / (q - q) = (q - q) / (q - q)",
+            ),
+        ]
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        values: str = ", ".join(
+            f"({row['price']}, {row['discount']}, {row['quantity']})"
+            for row in self.ROWS
+        )
+        for condition, sql in cases:
+            with self.subTest(condition=str(condition)):
+                # DuckDB's prices of the rows that pass:
+                expected: list[tuple[Any, ...]] = connection.execute(
+                    f"SELECT price FROM (VALUES {values}) t(price, discount, q) WHERE {sql}"
+                ).fetchall()
+
+                def make_plan(folder: str, condition: Predicate = condition) -> Collect:
+                    """The plan project(price)(filter(condition)) over the stored rows."""
+                    scan: Scan = Scan(os.path.join(folder, "lineitem.pkl"))
+                    return Collect(Project(Filter(scan, condition), ["price"]))
+
+                # both modes keep the same rows, all three or the one without a discount:
+                self.assertIn(len(expected), (1, 3))
+                for rows in self._run_both(make_plan):
+                    self.assertListEqual(rows, expected)
+
+    def test_runtime_errors_are_the_same_interpreted_and_compiled(self) -> None:
+        """A Decimal result of more than 38 digits is a ValueError and a string operand a TypeError, in both
+        modes."""
+        cases: list[tuple[Value, type[Exception]]] = [
+            (Mul(Column("price"), Decimal("1E+37")), ValueError),
             (Add(Column("label"), 1), TypeError),
         ]
         for value, error in cases:
@@ -949,19 +1193,26 @@ class ExpressionsTest(ArithmeticTestCase):
                 with self.assertRaises(TypeError):
                     Neg(operand)
 
-    def test_operands_that_are_not_finite_are_refused_when_built(self) -> None:
-        """A NaN or infinite number is a ValueError when built, as for a constant."""
-        for number in (
-            float("nan"),
-            float("inf"),
-            Decimal("NaN"),
-            Decimal("-Infinity"),
-        ):
+    def test_decimal_operands_that_are_not_finite_are_refused_when_built(
+        self,
+    ) -> None:
+        """A Decimal NaN or infinity is a ValueError when built, as for a constant; a float NaN or infinity is an
+        operand as in DuckDB."""
+        # a Decimal that is not finite is refused:
+        for number in (Decimal("NaN"), Decimal("-Infinity")):
             with self.subTest(number=number):
                 with self.assertRaises(ValueError):
                     Add(Column("a"), number)
                 with self.assertRaises(ValueError):
                     Neg(number)
+
+        # a float that is not finite computes in both modes, e.g. 1 - inf is -inf:
+        difference: Sub = Sub(Column("a"), math.inf)
+        self.assertEqual(difference.evaluate({"a": 1}), -math.inf)
+        compiled: Any = eval(  # pylint: disable=eval-used
+            difference.compile(), {"arithmetic": arithmetic, "tup": {"a": 1}}
+        )
+        self.assertEqual(compiled, -math.inf)
 
     def test_expressions_are_immutable(self) -> None:
         """Neither an operand can be set nor an attribute deleted."""

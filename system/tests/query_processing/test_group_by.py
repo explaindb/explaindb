@@ -78,6 +78,12 @@ _TYPE_CASES: list[tuple[str, str, str]] = [
         "('a', 99999999999999999999999999999999.99), ('a', 99999999999999999999999999999999.99), "
         "('b', 12345678901234567890123456789.01), ('b', -0.02), ('b', 1.00)",
     ),
+    (
+        "DOUBLE with infinities and NaN",
+        "DOUBLE",
+        "('a', 'inf'), ('a', 1.5), ('b', 'nan'), ('b', 2.0), ('b', '-inf'), ('c', 'inf'), ('c', '-inf'), "
+        "('d', 'nan'), ('d', NULL), ('e', 1e308), ('e', 1e308)",
+    ),
 ]
 
 
@@ -183,8 +189,10 @@ class GroupByTypesTest(DuckDBRowsTestCase):
                 self.assertSameRowsInAnyOrder(actual, expected, REL_TOL)
 
     def test_every_function_of_each_type_gives_duckdbs_values_and_types(self) -> None:
-        """For INTEGER, BIGINT near 2^63, DECIMAL(15,2) and DECIMAL(38,2), every function with and without a key
-        gives DuckDB's value and type: an int sum is exact, a Decimal sum keeps the scale, every avg is a float.
+        """For INTEGER, BIGINT near 2^63, DECIMAL(15,2), DECIMAL(38,2) and DOUBLE with infinities and NaN, every
+        function with and without a key gives DuckDB's value and type: an int sum is exact, a Decimal sum keeps the
+        scale, every avg is a float, a float sum follows IEEE 754 (``inf + -inf`` is NaN), and NaN is the largest
+        value for min and max.
         """
         for index, (name, column_type, rows) in enumerate(_TYPE_CASES):
             with self.subTest(type=name):
@@ -197,6 +205,29 @@ class GroupByTypesTest(DuckDBRowsTestCase):
                 # grouped by k and over the whole table:
                 for keys in (["k"], []):
                     self._assertSameAsDuckDB(table, data, keys, _every_function("v"))
+
+    def test_all_nans_form_one_group(self) -> None:
+        """Every NaN of a DOUBLE grouping attribute falls into one group, apart from infinity and NULL, as in
+        DuckDB; the NaNs read back from DuckDB are distinct objects, which Python's dict would keep apart.
+        """
+        rows: list[dict[str, Any]] = self._table(
+            "t",
+            "k DOUBLE, v INTEGER",
+            "('nan', 1), ('inf', 2), ('nan', 3), (NULL, 4), ('-nan', 5), (1.5, 6), ('inf', 7)",
+        )
+
+        # the NaNs are distinct float objects:
+        nans: list[float] = [row["k"] for row in rows if row["k"] != row["k"]]
+        self.assertEqual(len(nans), 3)
+        self.assertIsNot(nans[0], nans[1])
+
+        # each mode gives DuckDB's four groups:
+        self._assertSameAsDuckDB(
+            "t",
+            rows,
+            ["k"],
+            [Aggregate("count", None, "rows"), Aggregate("sum", "v", "total")],
+        )
 
     def test_a_decimal_sum_of_more_than_28_digits_is_exact(self) -> None:
         """A sum of two DECIMAL(38,2) values needs 35 digits; it is exact and keeps the scale 2, in both modes."""
@@ -320,15 +351,15 @@ class GroupByTypesTest(DuckDBRowsTestCase):
 
     def test_a_value_that_is_no_number_raises_also_alone_in_its_group(self) -> None:
         """sum and avg check every value, the first of a group too: a group of one str or bool is a TypeError, of
-        one NaN a ValueError, and so is such a value after a number, in both modes."""
+        one Decimal NaN a ValueError, and so is such a value after a number, in both modes.
+        """
         # each case: the values of the one group and the expected error:
         cases: list[tuple[str, list[Any], type[Exception]]] = [
             ("one str", ["7"], TypeError),
             ("one bool", [True], TypeError),
-            ("one NaN", [float("nan")], ValueError),
             ("one Decimal NaN", [Decimal("NaN")], ValueError),
             ("a bool after a number", [1, True], TypeError),
-            ("an infinity after a number", [1.5, float("inf")], ValueError),
+            ("a Decimal infinity after a number", [1, Decimal("Infinity")], ValueError),
         ]
         for case, values, error in cases:
             for function in _SUM_AND_AVG:
@@ -514,28 +545,31 @@ class GroupByWithoutAggregatesTest(DuckDBRowsTestCase):
 
 
 class GroupByImportsTest(unittest.TestCase):
-    """The generated code of a grouping imports the module ``arithmetic`` if it sums or averages."""
+    """The generated code of a grouping imports the module ``arithmetic`` if it has grouping attributes or an
+    aggregate other than count."""
 
     def test_imports_of_a_grouping(self) -> None:
-        """A grouping with sum or avg needs the import of the module ``arithmetic``, one with only count, min and
-        max does not; the imports of the operators below a grouping are kept."""
+        """A grouping with sum, avg, min, max or a grouping attribute needs the import of the module
+        ``arithmetic``, one with only count and without grouping attributes does not; the imports of the operators
+        below a grouping are kept."""
         scan: Scan = Scan("t.pkl")
 
-        # sum and avg need the import, count, min and max do not:
-        for function in _SUM_AND_AVG:
+        # sum, avg, min and max need the import:
+        functions: list[AggregateFunction] = ["sum", "avg", "min", "max"]
+        for function in functions:
             with self.subTest(function=function):
                 grouping: GroupBy = GroupBy(scan, [], [Aggregate(function, "v", "r")])
                 self.assertEqual(_imports_of(grouping), {ARITHMETIC_IMPORT})
-        others: GroupBy = GroupBy(
+
+        # a grouping attribute needs it for the one NaN of a key, count alone does not:
+        keyed: GroupBy = GroupBy(Scan("t.pkl"), ["k"], [Aggregate("count", "v", "c")])
+        self.assertEqual(_imports_of(keyed), {ARITHMETIC_IMPORT})
+        counted_only: GroupBy = GroupBy(
             Scan("t.pkl"),
-            ["k"],
-            [
-                Aggregate("count", "v", "c"),
-                Aggregate("min", "v", "lo"),
-                Aggregate("max", "v", "hi"),
-            ],
+            [],
+            [Aggregate("count", "v", "c"), Aggregate("count", None, "n")],
         )
-        self.assertEqual(_imports_of(others), frozenset())
+        self.assertEqual(_imports_of(counted_only), frozenset())
 
         # a Decimal constant in a map below a grouping with only count still imports Decimal:
         computed: Map = Map(Scan("t.pkl"), {"fee": Constant(Decimal("1.50"))})

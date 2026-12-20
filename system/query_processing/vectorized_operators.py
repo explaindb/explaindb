@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from system.catalog.schema import check_name
 from system.interfaces.query_processing.readable_store import ReadableStore
+from system.query_processing import arithmetic
 from system.query_processing.operators import (
     JoinKey,
     join_key_columns,
@@ -454,9 +455,10 @@ class VectorizedFilter(VectorizedOperator[PythonBatch]):
     """
     Filter operator that keeps the rows of each batch for which ``attribute op constant`` holds.
 
-    A value ``None`` in the column never qualifies, for all six comparisons, as ``NULL`` in SQL. The tuple-at-a-time
-    :class:`~system.query_processing.operators.Filter` differs: it evaluates the comparison in Python, so it keeps a
-    ``None`` for ``!=``, drops it for ``==`` and crashes with a ``TypeError`` for ``<``, ``<=``, ``>`` and ``>=``.
+    The comparison is :func:`~system.query_processing.arithmetic.compare`, as in the tuple-at-a-time
+    :class:`~system.query_processing.operators.Filter`: a NaN equals NaN and is larger than every other number, and a
+    ``Decimal`` compared with a ``float`` compares as a ``float``, both as in DuckDB. A value ``None`` in the column
+    never qualifies, for all six comparisons, as ``NULL`` in SQL.
     """
 
     # the list with the one child operator, never None as __init__ always sets it:
@@ -479,7 +481,8 @@ class VectorizedFilter(VectorizedOperator[PythonBatch]):
         :raises TypeError: If ``constant`` is no int, float or str; a bool and ``None`` are refused.
         """
         super().__init__(None, [child])
-        self._compare: Callable[[Any, Any], bool] = comparison(op, constant)
+        # checks the operator and the constant; the comparison itself is arithmetic.compare:
+        comparison(op, constant)
         self.attribute = attribute
         self.op = op
         self.constant = constant
@@ -501,14 +504,12 @@ class VectorizedFilter(VectorizedOperator[PythonBatch]):
         not pushed.
         """
         values: list[Any] = batch.columns[self.attribute]
-        compare: Callable[[Any, Any], bool] = self._compare
+        op: str = self.op
         constant: int | float | str = self.constant
-        # the semantics of `sel[mask]`: keep the alive positions whose value passes the comparison; the positions
-        # that are not alive any more are not even looked at:
+        # the semantics of `sel[mask]`: keep the alive positions whose value passes the comparison, which is false
+        # for None; the positions that are not alive any more are not even looked at:
         sel: list[int] = [
-            i
-            for i in batch.selected()
-            if values[i] is not None and compare(values[i], constant)
+            i for i in batch.selected() if arithmetic.compare(op, values[i], constant)
         ]
         if sel:
             # the operator pushes to its parent, so it cannot be the root of the QEP:
@@ -633,16 +634,19 @@ class VectorizedCount(VectorizedOperator[PythonBatch]):
 def _key_values(batch: PythonBatch, attrs: tuple[str, ...]) -> list[Any]:
     """Return the hash key of every row of a batch, alive or not, in the order of the rows.
 
-    The key of one column is its bare value, so the column itself is the list of keys; the key of several columns is
-    the tuple of their values.
+    The key of one column is its bare value; the key of several columns is the tuple of their values. Every NaN
+    becomes :data:`~system.query_processing.arithmetic.NAN`, so that all NaNs match each other, as in ``SHJ``.
 
     :param batch: The batch whose keys to compute.
     :param attrs: The column names of the key, at least one.
     :return: One key per row of the batch.
     """
-    if len(attrs) == 1:
-        return batch.columns[attrs[0]]
-    return list(zip(*(batch.columns[a] for a in attrs)))
+    columns: list[list[Any]] = [
+        [arithmetic.key_value(value) for value in batch.columns[a]] for a in attrs
+    ]
+    if len(columns) == 1:
+        return columns[0]
+    return list(zip(*columns))
 
 
 class VectorizedSHJ(VectorizedOperator[PythonBatch]):
@@ -666,6 +670,7 @@ class VectorizedSHJ(VectorizedOperator[PythonBatch]):
       pushed its matches.
     - **NULL.** ``None`` joins ``None``, and ``(None, 1)`` joins ``(None, 1)``, as in ``SHJ``; in SQL, ``NULL`` joins
       nothing. This is a known difference to SQL, kept so that the vectorized mode agrees with the tuple modes.
+    - **NaN.** NaN joins NaN, as in ``SHJ`` and in DuckDB.
 
     The join collects the joined rows of one probe batch and pushes them in chunks of at most ``batch_size`` rows,
     with all rows alive (no selection vector). One probe batch can match many more rows than it has, so it may push

@@ -49,9 +49,11 @@ class Expression(ABC):
 
     The same tree serves both ways of running a plan: the interpreter calls :meth:`evaluate` for every row, the code
     generator writes the result of :meth:`compile` into the generated program. The generated code only ever contains
-    the ``repr`` of a column name or of a constant of a checked type, besides fixed operators and calls of the module
-    :mod:`~system.query_processing.arithmetic`, so no text of a query becomes code. Comparisons
-    follow Python's semantics, e.g. ``None == None`` is true; SQL's three-valued logic for NULL is not modelled yet.
+    the ``repr`` of a column name or of a constant of a checked type (``float('inf')`` for an infinity or NaN), besides
+    fixed operators and calls of the module :mod:`~system.query_processing.arithmetic`, so no text of a query becomes
+    code. Comparisons follow Python's semantics, e.g. ``None == None`` is true, except those with an arithmetic
+    operand or a constant that is not finite, see :meth:`_Comparison.evaluate`; SQL's three-valued logic for NULL is
+    not modelled yet.
     """
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -186,30 +188,41 @@ class QualifiedColumn(Column):
 
 
 class Constant(Value):
-    """A constant value."""
+    """A constant value.
+
+    A ``float`` may be an infinity or NaN, as DuckDB's DOUBLE, e.g. the folded ``1 / 0``; two NaN constants are equal,
+    as NaN equals NaN in DuckDB.
+    """
 
     def __init__(self, value: int | float | str | Decimal | datetime.date):
         """Create a constant.
 
         :param value: The value; its type must be exactly int, float, str, Decimal or datetime.date.
         :raises TypeError: For any other type, including bool, None and datetime.datetime.
-        :raises ValueError: For a float or Decimal that is NaN or infinite.
+        :raises ValueError: For a Decimal that is NaN or infinite, which DuckDB's DECIMAL does not have.
         """
         if type(value) not in _CONSTANT_TYPES:
             raise TypeError(f"a constant cannot be of type {type(value).__name__}")
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError(f"a constant must be finite, not {value}")
         if isinstance(value, Decimal) and not value.is_finite():
             raise ValueError(f"a constant must be finite, not {value}")
         self.value: int | float | str | Decimal | datetime.date
         object.__setattr__(self, "value", value)
+
+    def is_not_finite(self) -> bool:
+        """Whether the constant is a ``float`` infinity or NaN.
+
+        :return: True for ``inf``, ``-inf`` and NaN.
+        """
+        return isinstance(self.value, float) and not math.isfinite(self.value)
 
     def evaluate(self, _object: Any) -> Any:
         """See :meth:`Expression.evaluate`."""
         return self.value
 
     def compile(self) -> str:
-        """See :meth:`Expression.compile`."""
+        """See :meth:`Expression.compile`; an infinity or NaN, whose ``repr`` is no code, as ``float('inf')``."""
+        if self.is_not_finite():
+            return f"float({str(self.value)!r})"
         return repr(self.value)
 
     def imports(self) -> frozenset[str]:
@@ -223,6 +236,8 @@ class Constant(Value):
             return "'" + self.value.replace("'", "''") + "'"
         if isinstance(self.value, datetime.date):
             return f"DATE '{self.value.isoformat()}'"
+        if self.is_not_finite():
+            return f"'{self.value}'::DOUBLE"
         return str(self.value)
 
     def __repr__(self) -> str:
@@ -230,14 +245,35 @@ class Constant(Value):
         return f"Constant({self.value!r})"
 
     def __eq__(self, other: object) -> bool:
-        """Two constants are equal if they have the same type and value, so ``Constant(1) != Constant(1.0)``."""
+        """Two constants are equal if they have the same type and value, so ``Constant(1) != Constant(1.0)``; two
+        NaN constants are equal, and ``Constant(0.0) != Constant(-0.0)``, as ``1 / -0.0`` is ``-inf``.
+        """
         if not isinstance(other, Constant):
             return NotImplemented
-        return type(other.value) is type(self.value) and other.value == self.value
+        return (
+            type(other.value) is type(self.value)
+            and (
+                other.value == self.value
+                or (other.value != other.value and self.value != self.value)
+            )
+            and self._sign() == other._sign()
+        )
 
     def __hash__(self) -> int:
-        """Consistent with ``__eq__``."""
-        return hash((Constant, type(self.value), self.value))
+        """Consistent with ``__eq__``: every NaN hashes as :data:`~system.query_processing.arithmetic.NAN`, as
+        Python hashes two NaN objects differently, and the sign of a ``float`` counts.
+        """
+        value: Any = arithmetic.NAN if self.value != self.value else self.value
+        return hash((Constant, type(self.value), value, self._sign()))
+
+    def _sign(self) -> float:
+        """The sign of a ``float`` value, which tells ``0.0`` from ``-0.0``; 1.0 for every other value and for NaN.
+
+        :return: 1.0 or -1.0.
+        """
+        if isinstance(self.value, float) and self.value == self.value:
+            return math.copysign(1.0, self.value)
+        return 1.0
 
 
 def _as_value(operand: Value | int | float | str | Decimal | datetime.date) -> Value:
@@ -261,7 +297,7 @@ def _as_number(operand: Value | int | float | Decimal) -> Value:
     :return: The operand as a value expression.
     :raises TypeError: If the operand is a predicate, a constant that is no number, or a plain value that is not
         exactly an ``int``, a ``float`` or a ``Decimal`` (e.g. a ``bool``, a ``str`` or ``None``).
-    :raises ValueError: For a ``float`` or ``Decimal`` that is NaN or infinite, see :class:`Constant`.
+    :raises ValueError: For a ``Decimal`` that is NaN or infinite, see :class:`Constant`.
     """
     if (
         isinstance(operand, Constant)
@@ -281,9 +317,9 @@ class _Arithmetic(Value, ABC):
 
     Interpreter and generated code call the same functions of that module, as the types of the values are known only
     at run time: ``+ - *`` of two ``int`` give an ``int``, with a ``Decimal`` a ``Decimal`` of at most 38 digits,
-    ``/`` and any ``float`` give a ``float``; an operand ``None`` (NULL, the value of an aggregate over no row) gives
-    ``None``, any other operand that is no number is a ``TypeError``, a division by zero or a result that is not
-    finite a ``ValueError``.
+    ``/`` and any ``float`` give a ``float``, which may be an infinity or NaN (``1 / 0``, ``0 / 0``); an operand
+    ``None`` (NULL, the value of an aggregate over no row) gives ``None``, any other operand that is no number is a
+    ``TypeError``, a ``Decimal`` result of more than 38 digits a ``ValueError``.
     """
 
     # the name of the function of the module arithmetic that computes it:
@@ -343,7 +379,7 @@ class _BinaryArithmetic(_Arithmetic, ABC):
         :param left: The left operand, a value expression or a number.
         :param right: The right operand, a value expression or a number.
         :raises TypeError: If an operand is a predicate or not a number, see :func:`_as_number`.
-        :raises ValueError: If an operand is a number that is NaN or infinite.
+        :raises ValueError: If an operand is a ``Decimal`` that is NaN or infinite.
         """
         self.left: Value
         self.right: Value
@@ -393,7 +429,7 @@ class Mul(_BinaryArithmetic):
 
 
 class Div(_BinaryArithmetic):
-    """``left / right``, always a ``float``, as DuckDB's ``/`` gives a DOUBLE."""
+    """``left / right``, always a ``float``, as DuckDB's ``/`` gives a DOUBLE; ``x / 0`` is an infinity or NaN."""
 
     function_name = "div"
     sql_symbol = "/"
@@ -413,7 +449,7 @@ class Neg(_Arithmetic):
 
         :param operand: The operand, a value expression or a number.
         :raises TypeError: If the operand is a predicate or not a number, see :func:`_as_number`.
-        :raises ValueError: If the operand is a number that is NaN or infinite.
+        :raises ValueError: If the operand is a ``Decimal`` that is NaN or infinite.
         """
         self.operand: Value
         object.__setattr__(self, "operand", _as_number(operand))
@@ -587,59 +623,31 @@ class _Comparison(Predicate, ABC):
         """See :meth:`Expression.children`."""
         return (self.left, self.right)
 
-    def _has_arithmetic(self) -> bool:
-        """Whether an operand is arithmetic; then the comparison follows DuckDB's rule, see
-        :func:`~system.query_processing.arithmetic.compare`.
-
-        :return: True if the left or the right operand is an arithmetic expression or an aggregate call, a value
-            computed as DuckDB computes it.
-        """
-        computed: tuple[type, ...] = (_Arithmetic, AggregateCall)
-        return isinstance(self.left, computed) or isinstance(self.right, computed)
-
-    @staticmethod
-    @abstractmethod
-    def _compare(left: Any, right: Any) -> bool:
-        """Compares two values with the operator of Python.
-
-        :param left: The value of the left operand.
-        :param right: The value of the right operand.
-        :return: Whether ``left <op> right`` holds.
-        """
-
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; with a computed operand a ``Decimal`` meets a ``float`` as a ``float``.
+        """See :meth:`Expression.evaluate`; compares as DuckDB, by :func:`~system.query_processing.arithmetic.compare`.
 
-        A comparison with a computed operand (arithmetic or an aggregate) compares as DuckDB, by
-        :func:`~system.query_processing.arithmetic.compare`: DuckDB casts a DECIMAL to DOUBLE when it compares it
-        with a DOUBLE, and a computed value ``None`` (NULL) makes it false. Other comparisons use the operator of
-        Python.
+        DuckDB casts a DECIMAL to DOUBLE when it compares it with a DOUBLE, NaN equals NaN and is larger than every
+        other number, and a value ``None`` (NULL, the value of an aggregate over no row) makes the comparison false. A
+        column can hold a NaN that an arithmetic expression below computed, e.g. ``0.0 / 0.0`` of a
+        :class:`~system.query_processing.operators.Map`, so every comparison follows this rule.
         """
-        left: Any = self.left.evaluate(_object)
-        right: Any = self.right.evaluate(_object)
-        if self._has_arithmetic():
-            return arithmetic.compare(self.python_symbol, left, right)
-        return self._compare(left, right)
+        return arithmetic.compare(
+            self.python_symbol,
+            self.left.evaluate(_object),
+            self.right.evaluate(_object),
+        )
 
     def compile(self) -> str:
-        """See :meth:`Expression.compile`; with a computed operand a call of
-        :func:`~system.query_processing.arithmetic.compare`."""
-        if self._has_arithmetic():
-            return (
-                f"arithmetic.compare({self.python_symbol!r}, "
-                f"{self.left.compile()}, {self.right.compile()})"
-            )
-        return f"{self.left.compile()} {self.python_symbol} {self.right.compile()}"
+        """See :meth:`Expression.compile`; a call of :func:`~system.query_processing.arithmetic.compare`."""
+        return (
+            f"arithmetic.compare({self.python_symbol!r}, "
+            f"{self.left.compile()}, {self.right.compile()})"
+        )
 
     def imports(self) -> frozenset[str]:
-        """See :meth:`Expression.imports`; with a computed operand adds the import of the module ``arithmetic``, whose
-        ``compare`` the compiled code calls."""
-        own: frozenset[str] = (
-            frozenset({arithmetic.ARITHMETIC_IMPORT})
-            if self._has_arithmetic()
-            else frozenset()
-        )
-        return super().imports() | own
+        """See :meth:`Expression.imports`; adds the import of the module ``arithmetic`` for
+        :func:`~system.query_processing.arithmetic.compare`."""
+        return super().imports() | {arithmetic.ARITHMETIC_IMPORT}
 
     def __str__(self) -> str:
         """The comparison in SQL, e.g. ``price < 10``."""
@@ -652,22 +660,12 @@ class Eq(_Comparison):
     python_symbol = "=="
     sql_symbol = "="
 
-    @staticmethod
-    def _compare(left: Any, right: Any) -> bool:
-        """See :meth:`_Comparison._compare`."""
-        return left == right
-
 
 class Ne(_Comparison):
     """``left <> right``."""
 
     python_symbol = "!="
     sql_symbol = "<>"
-
-    @staticmethod
-    def _compare(left: Any, right: Any) -> bool:
-        """See :meth:`_Comparison._compare`."""
-        return left != right
 
 
 class Lt(_Comparison):
@@ -676,22 +674,12 @@ class Lt(_Comparison):
     python_symbol = "<"
     sql_symbol = "<"
 
-    @staticmethod
-    def _compare(left: Any, right: Any) -> bool:
-        """See :meth:`_Comparison._compare`."""
-        return left < right
-
 
 class Lte(_Comparison):
     """``left <= right``."""
 
     python_symbol = "<="
     sql_symbol = "<="
-
-    @staticmethod
-    def _compare(left: Any, right: Any) -> bool:
-        """See :meth:`_Comparison._compare`."""
-        return left <= right
 
 
 class Gt(_Comparison):
@@ -700,22 +688,12 @@ class Gt(_Comparison):
     python_symbol = ">"
     sql_symbol = ">"
 
-    @staticmethod
-    def _compare(left: Any, right: Any) -> bool:
-        """See :meth:`_Comparison._compare`."""
-        return left > right
-
 
 class Gte(_Comparison):
     """``left >= right``."""
 
     python_symbol = ">="
     sql_symbol = ">="
-
-    @staticmethod
-    def _compare(left: Any, right: Any) -> bool:
-        """See :meth:`_Comparison._compare`."""
-        return left >= right
 
 
 class _Connective(Predicate, ABC):

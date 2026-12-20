@@ -26,6 +26,7 @@
 import contextlib
 import copy
 import io
+import math
 import os
 import tempfile
 import unittest
@@ -500,26 +501,34 @@ class MapTest(DuckDBRowsTestCase):
             with self.subTest(mode=mode):
                 self.assertSameRows(rows, expected)
 
-    def test_a_division_by_zero_is_the_same_value_error_in_both_modes(self) -> None:
-        """A division by a zero discount, which only the third tuple has, raises the same ValueError in both
-        modes."""
+    def test_a_division_by_zero_gives_duckdbs_infinity_and_nan(self) -> None:
+        """A division by a zero discount, which only the third tuple has, gives DuckDB's DOUBLE in both modes:
+        ``inf`` for a price, NaN for ``0 / 0``."""
+        # DuckDB's rows: ratio is inf for the zero discount, nan is NaN there:
+        expected: list[tuple[Any, ...]] = self.connection.execute(
+            "SELECT *, l_extendedprice / l_discount AS ratio, (l_discount - l_discount) / l_discount AS nan "
+            "FROM lineitem ORDER BY rowid"
+        ).fetchall()
+        self.assertEqual(expected[2][-2], math.inf)
 
         def make_plan(folder: str) -> Collect:
-            """The plan map(ratio = l_extendedprice / l_discount)(lineitem)."""
+            """The plan map(ratio = l_extendedprice / l_discount, nan = (l_discount - l_discount) / l_discount)."""
             scan: Scan = Scan(os.path.join(folder, "lineitem.pkl"))
+            zero: Sub = Sub(Column("l_discount"), Column("l_discount"))
             return Collect(
                 Map(
                     scan,
-                    {"ratio": Div(Column("l_extendedprice"), Column("l_discount"))},
+                    {
+                        "ratio": Div(Column("l_extendedprice"), Column("l_discount")),
+                        "nan": Div(zero, Column("l_discount")),
+                    },
                 )
             )
 
-        # both modes raise, with the same message about the division by zero:
-        errors: list[tuple[str, str]] = self._errors_of_both(
-            make_plan, self.rows, ValueError
-        )
-        self.assertIn("divides by zero", errors[0][1])
-        self.assertEqual(errors[0][1], errors[1][1])
+        # each mode gives DuckDB's rows:
+        for mode, rows in self._run_both(make_plan, self.rows):
+            with self.subTest(mode=mode):
+                self.assertSameRows(rows, expected)
 
     def test_a_date_constant_imports_datetime(self) -> None:
         """A map whose only date constant is in its expression imports ``datetime`` and gives the date in both
@@ -570,6 +579,30 @@ class MapTest(DuckDBRowsTestCase):
         # each mode gives DuckDB's rows, with the fee after the revenue:
         expected = [(*row, Decimal("1.50")) for row in expected]
         for mode, rows in self._run_both(make_plan, self.rows):
+            with self.subTest(mode=mode):
+                self.assertSameRows(rows, expected)
+
+    def test_a_filter_keeps_a_nan_that_a_map_computed_as_duckdb(self) -> None:
+        """A filter ``ratio > 2`` over a map that computes ``ratio = num / den`` keeps the rows whose ratio is NaN,
+        e.g. ``0.0 / 0.0``, in both modes, as DuckDB orders NaN above every other number.
+        """
+        lefts, _ = self._ratio_tables()
+
+        # DuckDB keeps the rows 1 (0 / 0) and 3 (nan / 1) with NaN and 2 with inf, but not 4 with 1.5 and 5 with 2.0:
+        expected: list[tuple[Any, ...]] = self.connection.execute(
+            "SELECT *, l_num / l_den AS ratio FROM lefts WHERE l_num / l_den > 2 ORDER BY rowid"
+        ).fetchall()
+        self.assertEqual([row[0] for row in expected], [1, 2, 3])
+        self.assertEqual((lefts[0]["l_num"], lefts[0]["l_den"]), (0.0, 0.0))
+
+        def make_plan(folder: str) -> Collect:
+            """The plan filter(ratio > 2)(map(ratio = l_num / l_den)(lefts))."""
+            scan: Scan = Scan(os.path.join(folder, "lefts.pkl"))
+            computed: Map = Map(scan, {"ratio": Div(Column("l_num"), Column("l_den"))})
+            return Collect(Filter(computed, Gt(Column("ratio"), 2)))
+
+        # each mode gives DuckDB's rows:
+        for mode, rows in self.run_both(make_plan, {"lefts": lefts}):
             with self.subTest(mode=mode):
                 self.assertSameRows(rows, expected)
 
@@ -813,6 +846,115 @@ class MapTest(DuckDBRowsTestCase):
             for mode, rows in self._run_both(make_plan, self.rows, orders):
                 with self.subTest(name, mode=mode):
                     self.assertSameRows(rows, expected)
+
+    def _ratio_tables(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Creates the tables ``lefts`` and ``rights`` of DOUBLEs in DuckDB and reads their rows back as dicts.
+
+        The ratio ``num / den`` of the rows is NaN for ``0 / 0``, ``nan / 1``, ``nan / 2`` and ``inf / inf``, so the
+        NaNs a map computes are both the one ``math.nan`` and NaN objects of their own; the other ratios are
+        ``inf``, ``1.5`` and ``2.0``.
+
+        :return: The rows of ``lefts`` and of ``rights``, in insertion order.
+        """
+        self.connection.execute(
+            "CREATE TABLE lefts (l_id INTEGER, l_num DOUBLE, l_den DOUBLE, l_tag INTEGER)"
+        )
+        self.connection.execute(
+            "INSERT INTO lefts VALUES (1, 0, 0, 1), (2, 1, 0, 1), (3, 'nan', 1, 2), (4, 3, 2, 1), (5, 2, 1, 1)"
+        )
+        self.connection.execute(
+            "CREATE TABLE rights (r_id INTEGER, r_num DOUBLE, r_den DOUBLE, r_tag INTEGER)"
+        )
+        self.connection.execute(
+            "INSERT INTO rights VALUES (10, 'nan', 2, 1), (11, 'inf', 'inf', 2), (12, 3, 2, 2), (13, 5, 0, 1)"
+        )
+        return (
+            query_dicts(self.connection, "SELECT * FROM lefts ORDER BY rowid"),
+            query_dicts(self.connection, "SELECT * FROM rights ORDER BY rowid"),
+        )
+
+    @staticmethod
+    def _ratio_join_plan(
+        folder: str, join: Callable[[Operator, Operator], Operator]
+    ) -> Collect:
+        """The plan join(map(l_ratio = l_num / l_den)(lefts), map(r_ratio = r_num / r_den)(rights)).
+
+        :param folder: The folder with ``lefts.pkl`` and ``rights.pkl``.
+        :param join: Joins the two maps.
+        :return: The plan, with ``Collect`` at its root.
+        """
+        lefts: Map = Map(
+            Scan(os.path.join(folder, "lefts.pkl")),
+            {"l_ratio": Div(Column("l_num"), Column("l_den"))},
+        )
+        rights: Map = Map(
+            Scan(os.path.join(folder, "rights.pkl")),
+            {"r_ratio": Div(Column("r_num"), Column("r_den"))},
+        )
+        return Collect(join(lefts, rights))
+
+    def test_a_hash_join_matches_nan_with_nan_as_duckdb(self) -> None:
+        """A hash join on ratios that maps on both sides computed matches every NaN with every NaN, as DuckDB
+        does, on a key of one column and on a key of two columns, in both modes; Python's dict alone would match
+        two NaN objects only if they were the same object."""
+        lefts, rights = self._ratio_tables()
+        select: str = (
+            "SELECT r.*, r.r_num / r.r_den AS r_ratio, l.*, l.l_num / l.l_den AS l_ratio "
+            "FROM rights r JOIN lefts l ON r.r_num / r.r_den = l.l_num / l.l_den"
+        )
+        # per case: the join of the two maps, lefts on the build side, and DuckDB's query:
+        cases: list[tuple[str, Callable[[Operator, Operator], Operator], str]] = [
+            (
+                "one column",
+                lambda left, right: SHJ(left, right, "l_ratio", "r_ratio"),
+                select,
+            ),
+            (
+                "two columns",
+                lambda left, right: SHJ(
+                    left, right, ["l_ratio", "l_tag"], ["r_ratio", "r_tag"]
+                ),
+                select + " AND r.r_tag = l.l_tag",
+            ),
+        ]
+        for name, join, sql in cases:
+            expected: list[tuple[Any, ...]] = self.connection.execute(sql).fetchall()
+
+            def make_plan(
+                folder: str, join: Callable[[Operator, Operator], Operator] = join
+            ) -> Collect:
+                """The plan join(map(l_ratio)(lefts), map(r_ratio)(rights))."""
+                return self._ratio_join_plan(folder, join)
+
+            # DuckDB joins the two NaNs of each side with each other, on one column also inf and 1.5:
+            self.assertEqual(len(expected), 6 if name == "one column" else 3)
+
+            # each mode gives DuckDB's rows:
+            for mode, rows in self.run_both(
+                make_plan, {"lefts": lefts, "rights": rights}
+            ):
+                with self.subTest(name, mode=mode):
+                    self.assertSameRowsInAnyOrder(rows, expected)
+
+    def test_a_semi_join_matches_nan_with_nan_as_duckdb(self) -> None:
+        """A semi-join on ratios that maps on both sides computed keeps a left row with a NaN ratio, as DuckDB's
+        ``IN`` does; the semi-join does not compile, so only the interpreter runs it."""
+        lefts, rights = self._ratio_tables()
+        expected: list[tuple[Any, ...]] = self.connection.execute(
+            "SELECT l.*, l.l_num / l.l_den AS l_ratio FROM lefts l "
+            "WHERE l.l_num / l.l_den IN (SELECT r_num / r_den FROM rights) ORDER BY l.rowid"
+        ).fetchall()
+
+        # DuckDB keeps the rows 1 and 3 with NaN, 2 with inf and 4 with 1.5, but not 5 with 2.0:
+        self.assertEqual([row[0] for row in expected], [1, 2, 3, 4])
+
+        # the interpreter gives DuckDB's rows:
+        with tempfile.TemporaryDirectory() as folder:
+            store_relations({"lefts": lefts, "rights": rights}, folder)
+            plan: Collect = self._ratio_join_plan(
+                folder, lambda left, right: SemiJ(left, right, "l_ratio", "r_ratio")
+            )
+            self.assertSameRows(interpret(plan), expected)
 
     def test_a_map_that_names_a_column_of_a_map_below_is_a_value_error(self) -> None:
         """An outer map that computes a column the inner map already computed raises a ValueError in both modes."""

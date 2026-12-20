@@ -26,6 +26,7 @@
 import datetime
 import decimal
 import itertools
+import math
 import re
 import textwrap
 import unittest
@@ -661,10 +662,11 @@ class ConstantFoldingTest(ShopTestCase):
         self.assertSameNumber(negated.value, Decimal("-" + digits))
         self.assertSameNumber(twice.value, Decimal(digits))
 
-    def test_float_constant_compared_with_a_decimal_column_becomes_a_decimal(
+    def test_float_constant_compared_with_a_decimal_column_stays_a_float(
         self,
     ) -> None:
-        """A float compared with a DECIMAL column becomes the Decimal of its shortest form; with an INT, it stays."""
+        """A float compared with a DECIMAL or an INT column stays a float; the comparison converts the Decimal to
+        float, as DuckDB compares a DECIMAL with a DOUBLE."""
         graph: QueryGraph = self.translate(
             "SELECT o.id FROM orders o "
             "WHERE o.id = 4 / 2 AND o.total > 1 / 10 AND 1.49e0 <= o.total"
@@ -673,30 +675,39 @@ class ConstantFoldingTest(ShopTestCase):
             graph.node("o").filters,
             (
                 Eq(col("o", "id"), 2.0),
-                Gt(col("o", "total"), Decimal("0.1")),
-                Lte(Decimal("1.49"), col("o", "total")),
+                Gt(col("o", "total"), 0.1),
+                Lte(1.49, col("o", "total")),
             ),
         )
 
-    def test_float_constant_compared_with_a_decimal_constant_becomes_a_decimal(
+    def test_float_constant_compared_with_a_decimal_constant_compares_as_float(
         self,
     ) -> None:
-        """A float compared with a Decimal constant becomes the Decimal of its shortest form, so the comparison
-        holds as in DuckDB, which compares both as DOUBLE."""
-        graph: QueryGraph = self.translate(
-            "SELECT o.id FROM orders o WHERE o.id = 1 OR 0.10 = 1 / 10"
-        )
+        """A float compared with a Decimal constant stays a float, and the comparison holds as in DuckDB, which
+        compares both as DOUBLE, also for a DECIMAL of more than 15 digits that only equals the float as DOUBLE.
+        """
+        cases: list[tuple[str, Decimal, float]] = [
+            ("0.10 = 1 / 10", Decimal("0.10"), 0.1),
+            (
+                "9007199254740993.0 = 9007199254740992e0",
+                Decimal("9007199254740993.0"),
+                9007199254740992.0,
+            ),
+        ]
+        for equality, decimal, number in cases:
+            with self.subTest(equality=equality):
+                graph: QueryGraph = self.translate(
+                    f"SELECT o.id FROM orders o WHERE o.id = 1 OR {equality}"
+                )
 
-        # the float 0.1 of 1 / 10 has become Decimal('0.1'):
-        (condition,) = graph.node("o").filters
-        self.assertIsInstance(condition, Or)
-        self.assertEqual(
-            condition.children()[1], Eq(Constant(Decimal("0.10")), Decimal("0.1"))
-        )
+                # the float stays a float:
+                (condition,) = graph.node("o").filters
+                self.assertIsInstance(condition, Or)
+                self.assertEqual(condition.children()[1], Eq(Constant(decimal), number))
 
-        # so the comparison holds, as in DuckDB:
-        self.assertIs(condition.children()[1].evaluate({}), True)
-        self.assertEqual(duckdb.sql("SELECT 0.10 = 1 / 10").fetchall(), [(True,)])
+                # the comparison holds, as in DuckDB:
+                self.assertIs(condition.children()[1].evaluate({}), True)
+                self.assertEqual(duckdb.sql(f"SELECT {equality}").fetchall(), [(True,)])
 
     def test_integer_with_many_leading_zeros(self) -> None:
         """An integer literal with more than 4300 leading zeros, more than Python converts at once, is its value."""
@@ -705,29 +716,62 @@ class ConstantFoldingTest(ShopTestCase):
         self.assertSameNumber(self.filter_constant(zeros).value, 0)
         self.assertEqual(duckdb.sql(f"SELECT {zeros}1 = 1").fetchall(), [(True,)])
 
-    def test_division_by_zero_is_refused(self) -> None:
-        """A division by zero is a ValueError; DuckDB would give an infinity."""
-        for expression in ("1 / 0", "1.5 / 0.0", "1 / (1 - 1)", "1e0 / 0"):
-            with self.subTest(expression=expression):
-                with self.assertRaisesRegex(ValueError, "divides by zero"):
-                    self.filter_constant(expression)
-
-    def test_number_or_result_that_is_not_finite_is_refused(self) -> None:
-        """A number or a result too large for a float is a ValueError."""
-        cases: list[tuple[str, str]] = [
-            ("1e400", "the number 1e400 is too large"),
-            ("1" + "0" * 400, "is too large"),
-            ("1" + "0" * 400 + ".5", "is too large"),
-            ("1e308 * 10", "has no finite result"),
-            # an exact integer product of 330 digits, too large to divide as a float:
-            (" * ".join(["1" + "0" * 30] * 11) + " / 1", "has no finite result"),
+    def test_division_by_zero_and_numbers_beyond_a_float_fold_as_duckdb(
+        self,
+    ) -> None:
+        """A division by zero folds into an infinity or NaN, a number or result too large for a float into an
+        infinity, each DuckDB's DOUBLE."""
+        expressions: list[str] = [
+            "1 / 0",
+            "-1 / 0",
+            "1.5 / 0.0",
+            "1 / (1 - 1)",
+            "1e0 / 0",
+            "0 / 0",
+            "1 / -0e0",
+            "1e400",
+            "-1e400",
+            "1" + "0" * 400,
+            "1" + "0" * 400 + ".5",
+            "1e308 * 10",
+            "1e400 - 1e400",
         ]
-        for expression, message in cases:
+        for expression in expressions:
             with self.subTest(expression=expression[:20]):
-                with self.assertRaises(ValueError) as raised:
-                    self.filter_constant(expression)
-                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
-                self.assertIn(message, str(raised.exception))
+                # DuckDB's DOUBLE for the expression:
+                row: tuple[Any, ...] | None = duckdb.sql(
+                    f"SELECT {expression}"
+                ).fetchone()
+                assert row is not None
+                expected: float = row[0]
+                self.assertFalse(math.isfinite(expected))
+
+                # the folded constant is the same float, NaN or an infinity of the same sign:
+                value: Any = self.filter_constant(expression).value
+                self.assertIs(type(value), float)
+                if math.isnan(expected):
+                    self.assertTrue(math.isnan(value))
+                else:
+                    self.assertEqual(value, expected)
+
+    def test_infinity_compared_with_a_decimal_column_stays_a_float(self) -> None:
+        """An infinity compared with a DECIMAL column stays a float, as no Decimal of DuckDB is infinite, and the
+        comparison follows DuckDB's order."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id FROM orders o WHERE o.total < 1 / 0"
+        )
+        self.assertEqual(
+            graph.node("o").filters, (Lt(col("o", "total"), Constant(math.inf)),)
+        )
+
+    def test_an_integer_too_large_for_a_float_is_refused(self) -> None:
+        """An exact integer product of 330 digits, beyond every type of DuckDB, is too large to divide as a float:
+        a ValueError."""
+        expression: str = " * ".join(["1" + "0" * 30] * 11) + " / 1"
+        with self.assertRaises(ValueError) as raised:
+            self.filter_constant(expression)
+        self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+        self.assertIn("too large for a float", str(raised.exception))
 
     def test_date_arithmetic_is_refused_in_any_operand_order(self) -> None:
         """Date arithmetic is valid in DuckDB but has no expression tree yet, so it is an UnsupportedSQLError."""
@@ -909,6 +953,45 @@ class ArithmeticOverColumnsTest(ShopTestCase):
         self.assertEqual(predicate, Gt(Mul(col("o", "total"), 2), 0.1))
         constant: Any = predicate.children()[1]
         self.assertIs(type(constant.value), float)
+
+    def test_division_by_zero_and_by_minus_zero_are_two_filters(self) -> None:
+        """A division by ``0.0e0`` and one by ``-0.0e0`` are two filters: ``x / -0.0`` is ``-inf`` for a positive
+        ``x``, as DuckDB computes each of them alone.
+
+        DuckDB 1.1.3 differs for the two in one query: it takes ``-0.0`` and ``0.0`` for the same constant and
+        computes both as a division by ``0.0``; the combined condition is therefore checked against IEEE arithmetic.
+        """
+        connection: duckdb.DuckDBPyConnection = self.duckdb_with_tables()
+        connection.execute("INSERT INTO orders (id) VALUES (1), (2), (3), (4), (5)")
+        by_zero: str = "(o.id - 3) / 0.0e0 > 1"
+        by_minus_zero: str = "(o.id - 3) / -0.0e0 > 1"
+
+        # each condition alone selects DuckDB's rows: inf for 4 and 5 or for 1 and 2, NaN (above inf) for 3:
+        for condition, ids in ((by_zero, {3, 4, 5}), (by_minus_zero, {1, 2, 3})):
+            with self.subTest(condition=condition):
+                sql: str = f"SELECT o.id FROM orders o WHERE {condition}"
+                self.assertEqual(
+                    {row[0] for row in connection.execute(sql).fetchall()}, ids
+                )
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    {i for i in range(1, 6) if graph_holds(graph, {"o.id": i})}, ids
+                )
+
+        # both together are two filters, which only the NaN of 3 passes:
+        graph = self.translate(
+            f"SELECT o.id FROM orders o WHERE {by_zero} AND {by_minus_zero}"
+        )
+        self.assertEqual(
+            graph.node("o").filters,
+            (
+                Gt(Div(Sub(col("o", "id"), 3), 0.0), 1),
+                Gt(Div(Sub(col("o", "id"), 3), -0.0), 1),
+            ),
+        )
+        self.assertEqual(
+            {i for i in range(1, 6) if graph_holds(graph, {"o.id": i})}, {3}
+        )
 
     def test_arithmetic_compared_with_a_string_or_a_date_is_refused(self) -> None:
         """Arithmetic is a number: compared with a string or a date, it is a ValueError that says so, as a number
@@ -1690,7 +1773,15 @@ class OrderByLimitTest(ShopTestCase):
                 "DuckDB cannot take a date as a limit",
             ),
             ("SELECT o.id FROM orders o LIMIT 'a' * 2", "arithmetic needs numbers"),
-            ("SELECT o.id FROM orders o LIMIT 1 / 0", "divides by zero"),
+            ("SELECT o.id FROM orders o LIMIT 1 / 0", "DuckDB cannot cast it"),
+            ("SELECT o.id FROM orders o LIMIT 0 / 0", "DuckDB cannot cast it"),
+            ("SELECT o.id FROM orders o LIMIT 1e400", "DuckDB cannot cast it"),
+            # an integer product too large for a float (about 10^342) is out of range, too:
+            (
+                "SELECT o.id FROM orders o LIMIT "
+                + " * ".join(["10000000000000000000000000000000000000"] * 9),
+                "is out of range",
+            ),
             # sqlglot reads WITH TIES and FETCH … PERCENT, DuckDB does not:
             (
                 "SELECT o.id FROM orders o ORDER BY o.id LIMIT 1 WITH TIES",

@@ -31,7 +31,10 @@ import pickle
 import tempfile
 import unittest
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
+
+import duckdb
 
 from system.query_processing.operators import SHJ, Collect, Count, Scan
 from system.query_processing.vectorized_operators import (
@@ -261,6 +264,54 @@ class VectorizedOperatorsTest(unittest.TestCase):
                 )
                 self.run_plan(plan)
                 self.assertEqual([row[1] for row in plan.result], names)
+
+    def test_filter_compares_nan_and_decimal_as_duckdb(self) -> None:
+        """A filter keeps DuckDB's rows: NaN is larger than 2 and equals NaN, so ``!= NaN`` drops it, and the
+        ``Decimal`` 0.10 equals the ``float`` 0.1, as DuckDB compares a DECIMAL with a DOUBLE as DOUBLE.
+        """
+        # a DOUBLE column with NaN and NULL and a DECIMAL column, in a file and in DuckDB:
+        tuples: list[dict[str, Any]] = [
+            {"id": 1, "ratio": math.nan, "total": Decimal("0.10")},
+            {"id": 2, "ratio": 3.0, "total": Decimal("0.20")},
+            {"id": 3, "ratio": 1.0, "total": Decimal("1.00")},
+            {"id": 4, "ratio": None, "total": Decimal("0.30")},
+        ]
+        path: str = store(tuples, self._folder.name, "ratios.pkl")
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute(
+            "CREATE TABLE r (id INTEGER, ratio DOUBLE, total DECIMAL(15, 2))"
+        )
+        connection.executemany(
+            "INSERT INTO r VALUES (?, ?, ?)",
+            [(t["id"], t["ratio"], t["total"]) for t in tuples],
+        )
+
+        # (column, operator, constant, the ids DuckDB keeps):
+        cases: list[tuple[str, str, float, list[int]]] = [
+            ("ratio", ">", 2.0, [1, 2]),
+            ("ratio", "==", math.nan, [1]),
+            ("ratio", "!=", math.nan, [2, 3]),
+            ("total", "==", 0.1, [1]),
+        ]
+        for column, op, constant, ids in cases:
+            with self.subTest(column=column, op=op, constant=constant):
+                # DuckDB keeps these rows:
+                symbol: str = {"==": "=", "!=": "<>"}.get(op, op)
+                rows: list[tuple[Any, ...]] = connection.execute(
+                    f"SELECT id FROM r WHERE {column} {symbol} ? ORDER BY id",
+                    [constant],
+                ).fetchall()
+                self.assertEqual([row[0] for row in rows], ids)
+
+                # so does the filter, over batches of two:
+                plan: VectorizedCollect = VectorizedCollect(
+                    VectorizedFilter(
+                        VectorizedScan(path, batch_size=2), column, op, constant
+                    )
+                )
+                self.run_plan(plan)
+                self.assertEqual([row[0] for row in plan.result], ids)
 
     def test_collect_returns_the_rows_of_collect(self) -> None:
         """The vectorized collect returns exactly the rows of the tuple-at-a-time collect."""
@@ -729,6 +780,47 @@ class VectorizedOperatorsTest(unittest.TestCase):
         self.run_plan(plan)
         self.assertEqual(plan.result, [(None, 10, "x")])
         self.assertEqual(plan.result, tuple_plan.result)
+
+    def test_join_matches_nan_with_nan(self) -> None:
+        """Two distinct NaN objects join, on a key of one column and on a key of two columns, as in ``SHJ`` and
+        in DuckDB; Python's dict alone would keep them apart."""
+        # each NaN is a float object of its own, and a build row with key 1.5 finds no partner:
+        build: str = store(
+            [{"k": float("nan"), "t": 1, "b": "x"}, {"k": 1.5, "t": 1, "b": "y"}],
+            self._folder.name,
+            "build.pkl",
+        )
+        probe: str = store(
+            [
+                {"k": float("nan"), "t": 1, "p": 10},
+                {"k": float("nan"), "t": 2, "p": 20},
+            ],
+            self._folder.name,
+            "probe.pkl",
+        )
+
+        for keys in ("k", ["k", "t"]):
+            with self.subTest(keys=keys):
+                # the tuple join gives the reference rows:
+                tuple_plan: Collect = Collect(SHJ(Scan(build), Scan(probe), keys, keys))
+                tuple_plan.interpret_open()
+                tuple_plan.interpret_close()
+
+                # the vectorized join returns the same rows, both probe rows on k alone, the first on k and t:
+                plan: VectorizedCollect = VectorizedCollect(
+                    VectorizedSHJ(
+                        VectorizedScan(build), VectorizedScan(probe), keys, keys
+                    )
+                )
+                self.run_plan(plan)
+                self.assertEqual(
+                    [(row[2], row[3]) for row in plan.result],
+                    [(10, "x"), (20, "x")] if keys == "k" else [(10, "x")],
+                )
+                self.assertEqual(
+                    [(row[2], row[3]) for row in tuple_plan.result],
+                    [(row[2], row[3]) for row in plan.result],
+                )
 
     def test_join_on_a_composite_key_across_batch_boundaries(self) -> None:
         """A join on a key of two columns finds every match even if the matching rows of both sides lie in

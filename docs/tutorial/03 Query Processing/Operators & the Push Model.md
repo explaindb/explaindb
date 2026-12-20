@@ -53,8 +53,11 @@ reacts to each tuple, so the child still produces every tuple, and the limit dro
 functions of
 [`system/query_processing/arithmetic.py`](../../../system/query_processing/arithmetic.py): `+ - *` of two integers give
 an integer, with a `Decimal` an exact `Decimal` of at most 38 digits (`1.50 * 0.95` is `1.4250`), `/` and any `float`
-give a `float`. A division by zero, a result that is not finite and a `Decimal` result of more than 38 digits raise a
-`ValueError` (DuckDB gives `inf` or `NaN` for the first two).
+give a `float`. A `float` computes as in DuckDB, by IEEE 754: `1 / 0` is `inf`, `0 / 0` is `NaN`, `1e308 * 10` is
+`inf`. In DuckDB's order NaN equals NaN and is larger than every other number: a sort puts it after `inf`, all NaNs
+form one group and match each other in a join, and every comparison follows this order, also one on a column that a
+`Map` computed: a NaN row passes the filter `ratio > 2`. A `Decimal` result of more than 38 digits raises a
+`ValueError`, as DuckDB fails too.
 
 **Computed columns.** A `Map` adds new columns to each tuple, one per entry of a dict from names to expressions.
 TPC-H's Q6 sums `l_extendedprice * l_discount`; as an aggregate of `GroupBy` names one attribute, a `Map` computes the
@@ -68,7 +71,8 @@ pushes a new dict and never changes its input tuple; a new name that is already 
 integer, the sum of `Decimal`s a `Decimal` that keeps the scale of the values (`sum` of `DECIMAL(15,2)` values is
 `DECIMAL(38,2)` in DuckDB), and more than 38 digits are a `ValueError`; the average is always a `float` (DuckDB's
 DOUBLE), the `float` nearest to the exact quotient. `count` gives an integer, `min` and `max` keep the type of the
-values. A value that is no number, such as a string or `NaN`, makes a sum or an average fail.
+values. A value that is no number, such as a string, makes a sum or an average fail; a `float` infinity or `NaN` is
+summed as in DuckDB (`inf + -inf` is `NaN`).
 
 **Vectorized execution.** Engines such as DuckDB push a whole *batch* of rows per call instead of a single
 tuple, so that the cost of a call is paid once per batch. A batch stores its rows column by column, one list per

@@ -28,6 +28,7 @@ import contextlib
 import datetime
 import io
 import itertools
+import math
 import os
 import pickle
 import re
@@ -121,6 +122,20 @@ def run_code(code: str) -> list[tuple]:
     return loc["result"]
 
 
+def eval_compiled(expression: Expression, row: dict[str, Any]) -> Any:
+    """Evaluate the compiled code of an expression on a row, after the import lines it needs, as a compiled plan does.
+
+    :param expression: The expression.
+    :param row: The row, bound to ``tup``.
+    :return: The value of the compiled code.
+    """
+    namespace: dict[str, Any] = {"tup": row}
+    # the import lines and the code come from expressions that the tests built themselves:
+    imports: str = "\n".join(sorted(expression.imports()))
+    exec(imports, namespace)  # pylint: disable=exec-used
+    return eval(expression.compile(), namespace)  # pylint: disable=eval-used
+
+
 class TestEvaluate(unittest.TestCase):
     """Evaluating expressions on a row."""
 
@@ -190,15 +205,19 @@ class TestEvaluate(unittest.TestCase):
         c: Eq = Eq(Column("c"), 3)
 
         # one part: the compiled code is the part's code, and And and Or give the part's value:
-        self.assertEqual(And(a).compile(), "tup['a'] < 1")
-        self.assertEqual(Or(a).compile(), "tup['a'] < 1")
+        self.assertEqual(And(a).compile(), "arithmetic.compare('<', tup['a'], 1)")
+        self.assertEqual(Or(a).compile(), "arithmetic.compare('<', tup['a'], 1)")
 
         # three parts: the compiled code joins all three without parentheses:
         self.assertEqual(
-            And(a, b, c).compile(), "tup['a'] < 1 and tup['b'] > 2 and tup['c'] == 3"
+            And(a, b, c).compile(),
+            "arithmetic.compare('<', tup['a'], 1) and arithmetic.compare('>', tup['b'], 2)"
+            " and arithmetic.compare('==', tup['c'], 3)",
         )
         self.assertEqual(
-            Or(a, b, c).compile(), "tup['a'] < 1 or tup['b'] > 2 or tup['c'] == 3"
+            Or(a, b, c).compile(),
+            "arithmetic.compare('<', tup['a'], 1) or arithmetic.compare('>', tup['b'], 2)"
+            " or arithmetic.compare('==', tup['c'], 3)",
         )
 
         # evaluated and compiled agree on rows where only the third part decides:
@@ -213,21 +232,78 @@ class TestEvaluate(unittest.TestCase):
         for predicate, row, result in cases:
             with self.subTest(predicate=str(predicate), row=row):
                 self.assertIs(predicate.evaluate(row), result)
-                # the text comes from the predicate built just above:
-                compiled: bool = eval(  # pylint: disable=eval-used
-                    predicate.compile(), {}, {"tup": row}
-                )
-                self.assertIs(compiled, result)
+                self.assertIs(eval_compiled(predicate, row), result)
+
+
+class TestNanAndNone(unittest.TestCase):
+    """Comparisons of NaN and None follow DuckDB, interpreted and compiled."""
+
+    def test_two_nans_are_equal(self) -> None:
+        """Two columns that hold different NaN objects are equal, as DuckDB's NaN equals NaN."""
+        row: dict[str, Any] = {"x": math.nan, "y": float("nan")}
+        self.assertIsNot(row["x"], row["y"])
+
+        # = is true and <> false in both modes:
+        for predicate, result in [
+            (Eq(Column("x"), Column("y")), True),
+            (Ne(Column("x"), Column("y")), False),
+        ]:
+            with self.subTest(predicate=str(predicate)):
+                self.assertIs(predicate.evaluate(row), result)
+                self.assertIs(eval_compiled(predicate, row), result)
+
+    def test_a_comparison_with_none_is_false_as_in_duckdb(self) -> None:
+        """A comparison with None (NULL) is false for every operator, also None against None or a NaN, as DuckDB's
+        comparison with NULL is NULL and keeps no row."""
+        cases: list[tuple[Predicate, dict[str, Any], str]] = [
+            (Eq(Column("x"), 1), {"x": None}, "NULL = 1"),
+            (Ne(Column("x"), 1), {"x": None}, "NULL <> 1"),
+            (Eq(Column("x"), Column("y")), {"x": None, "y": None}, "NULL = NULL"),
+            (
+                Eq(Column("x"), Column("y")),
+                {"x": None, "y": math.nan},
+                "NULL = 'nan'::DOUBLE",
+            ),
+            (Lt(Column("x"), 1), {"x": None}, "NULL < 1"),
+            (
+                Gt(Column("x"), Column("y")),
+                {"x": math.nan, "y": None},
+                "'nan'::DOUBLE > NULL",
+            ),
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        for predicate, row, sql in cases:
+            with self.subTest(predicate=str(predicate), row=row):
+                # DuckDB keeps no row for the condition:
+                result: tuple[Any, ...] | None = connection.execute(
+                    f"SELECT count(*) FROM (VALUES (1)) t(a) WHERE {sql}"
+                ).fetchone()
+                self.assertEqual(result, (0,))
+
+                # the comparison is false in both modes:
+                self.assertIs(predicate.evaluate(row), False)
+                self.assertIs(eval_compiled(predicate, row), False)
 
 
 class TestCompile(unittest.TestCase):
     """The Python source code that expressions compile into."""
 
     def test_comparison(self) -> None:
-        """A comparison compiles into a column read, the Python operator and the repr of the constant."""
-        self.assertEqual(Lt(Column("price"), 10).compile(), "tup['price'] < 10")
-        self.assertEqual(Eq(Column("flag"), "R").compile(), "tup['flag'] == 'R'")
-        self.assertEqual(Ne(Column("a"), Column("b")).compile(), "tup['a'] != tup['b']")
+        """A comparison compiles into a call of ``arithmetic.compare`` with the Python operator, a column read and the
+        repr of the constant."""
+        self.assertEqual(
+            Lt(Column("price"), 10).compile(),
+            "arithmetic.compare('<', tup['price'], 10)",
+        )
+        self.assertEqual(
+            Eq(Column("flag"), "R").compile(),
+            "arithmetic.compare('==', tup['flag'], 'R')",
+        )
+        self.assertEqual(
+            Ne(Column("a"), Column("b")).compile(),
+            "arithmetic.compare('!=', tup['a'], tup['b'])",
+        )
         self.assertEqual(IsNull(Column("x")).compile(), "tup['x'] is None")
 
     def test_nesting_is_parenthesised(self) -> None:
@@ -236,17 +312,20 @@ class TestCompile(unittest.TestCase):
         b: Gt = Gt(Column("b"), 2)
         c: Eq = Eq(Column("c"), 3)
 
+        # the compiled comparisons a, b and c:
+        a_code: str = "arithmetic.compare('<', tup['a'], 1)"
+        b_code: str = "arithmetic.compare('>', tup['b'], 2)"
+        c_code: str = "arithmetic.compare('==', tup['c'], 3)"
+
         # And over an Or: only the Or gets parentheses:
         self.assertEqual(
-            And(Or(a, b), c).compile(),
-            "(tup['a'] < 1 or tup['b'] > 2) and tup['c'] == 3",
+            And(Or(a, b), c).compile(), f"({a_code} or {b_code}) and {c_code}"
         )
 
         # Not always wraps its part:
-        self.assertEqual(Not(a).compile(), "not (tup['a'] < 1)")
+        self.assertEqual(Not(a).compile(), f"not ({a_code})")
         self.assertEqual(
-            Or(Not(And(a, b)), c).compile(),
-            "not (tup['a'] < 1 and tup['b'] > 2) or tup['c'] == 3",
+            Or(Not(And(a, b)), c).compile(), f"not ({a_code} and {b_code}) or {c_code}"
         )
 
 
@@ -292,7 +371,8 @@ class TestColumnsAndImports(unittest.TestCase):
         self.assertEqual(Constant(1).columns(), frozenset())
 
     def test_imports(self) -> None:
-        """Decimal and date constants need an import line; int, float and str constants need none."""
+        """Decimal and date constants need an import line; int, float and str constants need none; a comparison needs
+        the module ``arithmetic``."""
         # each constant type on its own:
         self.assertEqual(
             Constant(Decimal("1.5")).imports(),
@@ -302,7 +382,11 @@ class TestColumnsAndImports(unittest.TestCase):
             Constant(datetime.date(1994, 1, 1)).imports(),
             frozenset({"import datetime"}),
         )
-        self.assertEqual(Lt(Column("a"), 1).imports(), frozenset())
+        self.assertEqual(Constant(1).imports(), frozenset())
+        self.assertEqual(
+            Lt(Column("a"), 1).imports(),
+            frozenset({"from system.query_processing import arithmetic"}),
+        )
 
         # a tree collects the imports of all its constants:
         predicate: Predicate = Or(
@@ -312,7 +396,13 @@ class TestColumnsAndImports(unittest.TestCase):
         )
         self.assertEqual(
             predicate.imports(),
-            frozenset({"from decimal import Decimal", "import datetime"}),
+            frozenset(
+                {
+                    "from decimal import Decimal",
+                    "from system.query_processing import arithmetic",
+                    "import datetime",
+                }
+            ),
         )
 
 
@@ -355,18 +445,31 @@ class TestReprEqualityHash(unittest.TestCase):
         self.assertIn(Eq(Column("flag"), "R"), predicates)
 
     def test_equal_values_of_one_type(self) -> None:
-        """Constants of the same type are equal if Python's == says so, e.g. 0.0 and -0.0, and hash alike.
+        """Constants of the same type are equal if Python's == says so, e.g. the Decimals 0.0 and -0.0, and hash
+        alike; only two float zeros of different signs differ, see
+        :meth:`test_float_constants_of_different_sign_differ`.
 
         Would fail if the hash of a constant differed for two values that == takes as equal, which breaks sets.
         """
         pairs: list[tuple[Constant, Constant]] = [
-            (Constant(0.0), Constant(-0.0)),
+            (Constant(Decimal("0.0")), Constant(Decimal("-0.0"))),
             (Constant(Decimal("1.0")), Constant(Decimal("1.00"))),
         ]
         for first, second in pairs:
             with self.subTest(first=repr(first), second=repr(second)):
                 self.assertEqual(first, second)
                 self.assertEqual(hash(first), hash(second))
+
+    def test_float_constants_of_different_sign_differ(self) -> None:
+        """``Constant(0.0)`` and ``Constant(-0.0)`` differ and hash differently, as ``1 / -0.0`` is ``-inf`` in
+        DuckDB; DuckDB's DECIMAL has no negative zero, see :meth:`test_equal_values_of_one_type`.
+        """
+        # the float zeros differ, also inside a comparison:
+        self.assertNotEqual(Constant(0.0), Constant(-0.0))
+        self.assertNotEqual(hash(Constant(0.0)), hash(Constant(-0.0)))
+        self.assertNotEqual(Gt(Column("r"), 0.0), Gt(Column("r"), -0.0))
+        self.assertEqual(Constant(-0.0), Constant(-0.0))
+        self.assertEqual(hash(Constant(-0.0)), hash(Constant(-0.0)))
 
     def test_comparison_with_unrelated_types(self) -> None:
         """Comparing an expression with an object of another type is left to that object.
@@ -695,21 +798,92 @@ class TestFilter(_TempFolderTest):
         self.assertEqual(run_code(code), interpreted)
 
     def test_header_has_sorted_imports(self) -> None:
-        """The generated code starts with import pickle, then the sorted import lines the constants need."""
+        """The generated code starts with import pickle, then the sorted import lines the constants and the
+        comparisons need."""
         predicate: Predicate = And(
             Lt(Column("price"), Decimal("10")),
             Gte(Column("shipdate"), datetime.date(1994, 1, 1)),
         )
         code: str = Collect(Filter(Scan(self.file), predicate)).compile()
         header: str = (
-            "import pickle\nfrom decimal import Decimal\nimport datetime\n\nresult = list()\n"
+            "import pickle\nfrom decimal import Decimal\n"
+            "from system.query_processing import arithmetic\nimport datetime\n\nresult = list()\n"
         )
         self.assertEqual(code[: len(header)], header)
 
+    def test_constants_that_are_not_finite_compare_as_duckdb(self) -> None:
+        """A filter with a float infinity or NaN constant keeps DuckDB's rows in both modes: NaN equals NaN and is
+        larger than every other number, ``inf`` included."""
+        rows: list[dict[str, Any]] = [
+            {"ratio": 1.5},
+            {"ratio": math.nan},
+            {"ratio": math.inf},
+            {"ratio": -math.inf},
+        ]
+        file: str = self.store("ratios", rows)
+        # each predicate with the SQL condition DuckDB runs for it:
+        cases: list[tuple[Predicate, str]] = [
+            (Eq(Column("ratio"), math.nan), "ratio = 'nan'::DOUBLE"),
+            (Lt(Column("ratio"), math.nan), "ratio < 'nan'::DOUBLE"),
+            (Gte(Column("ratio"), math.inf), "ratio >= 'inf'::DOUBLE"),
+            (Ne(math.inf, Column("ratio")), "'inf'::DOUBLE <> ratio"),
+            (Gt(Column("ratio"), -math.inf), "ratio > '-inf'::DOUBLE"),
+        ]
+        values: str = ", ".join(f"('{row['ratio']}'::DOUBLE)" for row in rows)
+        for predicate, sql in cases:
+            with self.subTest(predicate=str(predicate)):
+                # DuckDB's rows, as strings, since NaN is unequal to itself in a Python list:
+                expected: list[str] = [
+                    str(row[0])
+                    for row in duckdb.sql(
+                        f"SELECT ratio FROM (VALUES {values}) t(ratio) WHERE {sql}"
+                    ).fetchall()
+                ]
+
+                # the SQL of the predicate is DuckDB's condition:
+                self.assertEqual(str(predicate), sql)
+
+                # the interpreter and the compiled code keep the same rows:
+                sink: Collect = Collect(Filter(Relation("ratios", rows), predicate))
+                sink.interpret_open()
+                sink.interpret_close()
+                self.assertEqual([str(row[0]) for row in sink.result], expected)
+                code: str = Collect(Filter(Scan(file), predicate)).compile()
+                self.assertEqual([str(row[0]) for row in run_code(code)], expected)
+
+    def test_constant_that_is_not_finite_compiles_and_compares_as_equal(
+        self,
+    ) -> None:
+        """A float infinity or NaN constant compiles into ``float('…')`` with the import of ``arithmetic`` for the
+        comparison, and two NaN constants are equal with the same hash."""
+        # the code of the constants, which evaluates to them:
+        self.assertEqual(Constant(math.inf).compile(), "float('inf')")
+        self.assertEqual(Constant(-math.inf).compile(), "float('-inf')")
+        self.assertEqual(Constant(math.nan).compile(), "float('nan')")
+
+        # a comparison with such a constant calls compare and imports its module:
+        comparison: Lt = Lt(Column("ratio"), math.nan)
+        self.assertEqual(
+            comparison.compile(),
+            "arithmetic.compare('<', tup['ratio'], float('nan'))",
+        )
+        self.assertEqual(
+            comparison.imports(), {"from system.query_processing import arithmetic"}
+        )
+
+        # two NaN constants are equal and hash alike, but differ from an infinity and from the string 'nan':
+        self.assertEqual(Constant(math.nan), Constant(float("nan")))
+        self.assertEqual(hash(Constant(math.nan)), hash(Constant(float("nan"))))
+        self.assertEqual(Lt(Column("r"), math.nan), Lt(Column("r"), float("nan")))
+        self.assertNotEqual(Constant(math.nan), Constant(math.inf))
+        self.assertNotEqual(Constant(math.nan), Constant("nan"))
+
     def test_header_without_imports(self) -> None:
-        """A plan without Decimal or date constants starts with import pickle and an empty line only."""
+        """A plan without Decimal or date constants imports pickle and, for the comparison, ``arithmetic`` only."""
         code: str = Collect(Filter(Scan(self.file), Lt(Column("price"), 10))).compile()
-        header: str = "import pickle\n\nresult = list()\n"
+        header: str = (
+            "import pickle\nfrom system.query_processing import arithmetic\n\nresult = list()\n"
+        )
         self.assertEqual(code[: len(header)], header)
 
     def test_print_with_decimal_filter(self) -> None:
@@ -719,9 +893,12 @@ class TestFilter(_TempFolderTest):
         """
         predicate: Predicate = Lt(Column("price"), Decimal("11.50"))
 
-        # the header imports pickle and Decimal, each once:
+        # the header imports pickle, Decimal and arithmetic, each once:
         code: str = Print(Filter(Scan(self.file), predicate)).compile()
-        header: str = "import pickle\nfrom decimal import Decimal\n\n"
+        header: str = (
+            "import pickle\nfrom decimal import Decimal\n"
+            "from system.query_processing import arithmetic\n\n"
+        )
         self.assertEqual(code[: len(header)], header)
         self.assertEqual(code.count("from decimal import Decimal"), 1)
 
@@ -750,9 +927,12 @@ class TestFilter(_TempFolderTest):
         """
         predicate: Predicate = Gte(Column("shipdate"), datetime.date(1994, 1, 1))
 
-        # the header imports pickle and datetime, each once:
+        # the header imports pickle, arithmetic and datetime, each once:
         code: str = Count(Filter(Scan(self.file), predicate)).compile()
-        header: str = "import pickle\nimport datetime\n\nnum_tuples = 0\n"
+        header: str = (
+            "import pickle\nfrom system.query_processing import arithmetic\n"
+            "import datetime\n\nnum_tuples = 0\n"
+        )
         self.assertEqual(code[: len(header)], header)
         self.assertEqual(code.count("import datetime"), 1)
 
@@ -812,15 +992,12 @@ class TestRefusedInput(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     Constant(value)
 
-    def test_constant_not_finite(self) -> None:
-        """Constant raises a ValueError for float and Decimal NaN and infinity.
+    def test_constant_decimal_not_finite(self) -> None:
+        """Constant raises a ValueError for a Decimal NaN or infinity, which DuckDB's DECIMAL does not have.
 
-        Would fail if the finiteness check missed a kind of NaN, whose repr ``nan`` or ``inf`` is no valid code.
+        Would fail if the finiteness check missed a kind of Decimal NaN.
         """
-        refused: list[float | Decimal] = [
-            float("nan"),
-            float("inf"),
-            float("-inf"),
+        refused: list[Decimal] = [
             Decimal("NaN"),
             Decimal("sNaN"),
             Decimal("Infinity"),
@@ -952,21 +1129,24 @@ class TestCodeInjection(_TempFolderTest):
         harmless_code: str = Collect(Filter(Scan(file), harmless)).compile()
         self.assertEqual(code.count("\n"), harmless_code.count("\n"))
 
-        # the code imports pickle only, and its statements are those of a filter plan:
+        # the code imports pickle and arithmetic only, and its statements are those of a filter plan:
         tree: ast.Module = ast.parse(code)
         imports: list[str] = [
             ast.unparse(node)
             for node in ast.walk(tree)
             if isinstance(node, (ast.Import, ast.ImportFrom))
         ]
-        self.assertEqual(imports, ["import pickle"])
+        self.assertEqual(
+            imports, ["import pickle", "from system.query_processing import arithmetic"]
+        )
         self.assertEqual(
             [type(statement) for statement in tree.body],
-            [ast.Import, ast.Assign, ast.With],
+            [ast.Import, ast.ImportFrom, ast.Assign, ast.With],
         )
 
     def test_compiled_predicate_is_one_comparison(self) -> None:
-        """The compiled predicate parses into one comparison of the column read with the constant, nothing else.
+        """The compiled predicate parses into one call of ``arithmetic.compare`` on the column read and the constant,
+        nothing else.
 
         Would fail if the text of the name or the constant changed the structure of the expression.
         """
@@ -974,16 +1154,20 @@ class TestCodeInjection(_TempFolderTest):
             Eq(Column(NASTY_NAME), NASTY_VALUE).compile(), mode="eval"
         )
 
-        # one comparison tup[NASTY_NAME] == NASTY_VALUE:
-        self.assertIsInstance(tree.body, ast.Compare)
-        compare: ast.Compare = cast(ast.Compare, tree.body)
-        self.assertIsInstance(compare.left, ast.Subscript)
-        read: ast.Subscript = cast(ast.Subscript, compare.left)
-        self.assertEqual(ast.literal_eval(read.slice), NASTY_NAME)
-        self.assertEqual(
-            [ast.literal_eval(right) for right in compare.comparators],
-            [NASTY_VALUE],
-        )
+        # one call arithmetic.compare('==', tup[NASTY_NAME], NASTY_VALUE):
+        self.assertIsInstance(tree.body, ast.Call)
+        call: ast.Call = cast(ast.Call, tree.body)
+        self.assertEqual(ast.unparse(call.func), "arithmetic.compare")
+        self.assertEqual(call.keywords, [])
+        self.assertEqual(len(call.args), 3)
+        symbol, read, constant = call.args
+
+        # the operator and the constant are literals, the column is read from tup by a literal name:
+        self.assertEqual(ast.literal_eval(symbol), "==")
+        self.assertIsInstance(read, ast.Subscript)
+        self.assertEqual(ast.unparse(cast(ast.Subscript, read).value), "tup")
+        self.assertEqual(ast.literal_eval(cast(ast.Subscript, read).slice), NASTY_NAME)
+        self.assertEqual(ast.literal_eval(constant), NASTY_VALUE)
 
 
 class TestPrecedence(_TempFolderTest):
@@ -1018,11 +1202,7 @@ class TestPrecedence(_TempFolderTest):
             # the compiled expression, evaluated with tup bound to each row, agrees with evaluate:
             for row in rows:
                 with self.subTest(tree=str(tree), row=row):
-                    # the text comes from the predicate built just above:
-                    compiled: bool = eval(  # pylint: disable=eval-used
-                        tree.compile(), {}, {"tup": row}
-                    )
-                    self.assertIs(compiled, tree.evaluate(row))
+                    self.assertIs(eval_compiled(tree, row), tree.evaluate(row))
 
             # the whole compiled plan keeps the same rows as the interpreter:
             with self.subTest(tree=str(tree)):
@@ -1071,7 +1251,7 @@ class TestImportsInPlans(_TempFolderTest):
         ]
         late: Predicate = Gte(Column("o_orderdate"), datetime.date(1995, 1, 1))
 
-        # the compiled plan imports datetime:
+        # the compiled plan imports datetime, and arithmetic for the join key:
         code: str = Collect(
             SHJ(
                 Filter(Scan(self.store("orders", orders)), late),
@@ -1080,7 +1260,9 @@ class TestImportsInPlans(_TempFolderTest):
                 "l_orderkey",
             )
         ).compile()
-        header: str = "import pickle\nimport datetime\n\n"
+        header: str = (
+            "import pickle\nfrom system.query_processing import arithmetic\nimport datetime\n\n"
+        )
         self.assertEqual(code[: len(header)], header)
 
         # the same plan over the rows in memory joins the orders 2 (twice) and 3:

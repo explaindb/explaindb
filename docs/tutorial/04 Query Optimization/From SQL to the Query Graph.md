@@ -89,9 +89,9 @@ Arithmetic on constants is computed with **DuckDB's types**, so that a computed 
 for the same text: `+ - *` of integers give an integer, with a number like `1.5` an exact `Decimal`; `/` and a number
 with an exponent such as `1e2` give a `float`, as DuckDB's `DOUBLE`. So `10 / 3 * 3` is `10.0`, not `9.99…9`.
 A `Decimal` result that needs more than 38 digits, also after the point, is refused, as DuckDB fails on it rather
-than rounding. A `float` compared with a DECIMAL column or constant becomes the `Decimal` of its shortest form (`1 / 10`
-becomes `0.1`): DuckDB compares the two as `DOUBLE`, so `0.10 = 1 / 10` holds, which an exact comparison of `0.10` with
-the `float` `0.1` would miss.
+than rounding. A `float` compared with a DECIMAL column or constant stays a `float`: DuckDB compares the two as
+`DOUBLE`, and so does the comparison, which converts the `Decimal` to `float` first; `0.10 = 1 / 10` holds, which an
+exact comparison of `0.10` with the `float` `0.1` would miss.
 Arithmetic over columns computes with the same types when the plan runs: `o.total * 2` of a DECIMAL(15,2) column is a
 `Decimal` with two digits after the point, `o.total * o.total` one with four. Date arithmetic
 (`DATE '2024-01-01' + 1`, `o.order_date + 1`) is refused.
@@ -274,7 +274,7 @@ outputs:
   o.total * 2 AS doubled
 ```
 
-`1000 / 8` is the `float` `125.0`; compared with the DECIMAL column `o.total` it has become the `Decimal` `125.0`.
+`1000 / 8` is the `float` `125.0`; compared with the DECIMAL column `o.total` it stays a `float`, as in DuckDB.
 
 Then change the query: add `ILIKE`, a third relation to the `OR` or `o.total * 2` without a name, and read the message
 that refuses it. Or group it: `SELECT n.name, count(*) AS orders, sum(o.total) AS revenue … GROUP BY n.name` shows

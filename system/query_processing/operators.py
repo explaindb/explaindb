@@ -27,7 +27,6 @@ import os
 import pickle
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from operator import itemgetter
 from typing import Any, cast, get_args
 
 from system.catalog.schema import CATALOG_NAMESPACE, check_name
@@ -454,17 +453,31 @@ def join_key_columns(
     return left, right
 
 
+def join_key(tup: dict[str, Any], attrs: tuple[str, ...]) -> Any:
+    """Return the hash key of a tuple for a hash join, as the code of :func:`join_key_code` computes it.
+
+    :param tup: The tuple.
+    :param attrs: The column names of the key, at least one.
+    :return: The value of the one column, or the tuple of the values of several columns, every NaN as
+        :data:`~system.query_processing.arithmetic.NAN`.
+    """
+    values: tuple[Any, ...] = tuple(arithmetic.key_value(tup[a]) for a in attrs)
+    return values[0] if len(values) == 1 else values
+
+
 def join_key_code(tup: str, attrs: tuple[str, ...]) -> str:
     """Return the Python expression that computes the hash key of the tuple named ``tup`` in generated code.
 
-    The key of one column is its bare value, ``tup['a']``; the key of several columns is the tuple of their values,
-    ``(tup['a'], tup['b'])``. Every name is written through ``repr``, so a name with quotes stays one string literal.
+    The key of one column is its value, ``arithmetic.key_value(tup['a'])``; the key of several columns is the tuple of
+    their values, ``(arithmetic.key_value(tup['a']), arithmetic.key_value(tup['b']))``. Every value passes through
+    :func:`~system.query_processing.arithmetic.key_value`, so that all NaNs match each other as in DuckDB, and every
+    name through ``repr``, so that a name with quotes stays one string literal.
 
     :param tup: The variable that holds the tuple, e.g. ``tup`` or ``probe_1``.
     :param attrs: The column names of the key, at least one.
     :return: The expression.
     """
-    values: list[str] = [f"{tup}[{a!r}]" for a in attrs]
+    values: list[str] = [f"arithmetic.key_value({tup}[{a!r}])" for a in attrs]
     if len(values) == 1:
         return values[0]
     return "(" + ", ".join(values) + ")"
@@ -489,7 +502,8 @@ class SHJ(Operator):
     Each side joins on a key of one or more columns, the build side on ``left_attr``, the probe side on
     ``right_attr``; a tuple of the build side matches a tuple of the probe side if their keys are equal column by
     column. The hash table is keyed by the bare value for a key of one column and by the tuple of the values for a
-    key of several columns.
+    key of several columns. As in DuckDB, NaN matches NaN: every NaN in a key becomes
+    :data:`~system.query_processing.arithmetic.NAN`, see :func:`~system.query_processing.arithmetic.key_value`.
 
     ``__init__`` stores both keys as tuples of column names of the same length, the build key in ``left_attrs`` and
     the probe key in ``right_attrs``; a key given as a single name becomes a tuple of one name.
@@ -519,9 +533,6 @@ class SHJ(Operator):
         self.left_attrs: tuple[str, ...]
         self.right_attrs: tuple[str, ...]
         self.left_attrs, self.right_attrs = join_key_columns(left_attr, right_attr)
-        # itemgetter of one name returns the bare value, of several names the tuple of the values:
-        self._left_key: Callable[[dict], Any] = itemgetter(*self.left_attrs)
-        self._right_key: Callable[[dict], Any] = itemgetter(*self.right_attrs)
         left_child.set_parent(self)
         right_child.set_parent(self)
 
@@ -550,10 +561,10 @@ class SHJ(Operator):
         # check if build phase is active
         if self.is_build_phase:
             # insert current tuple into hash table
-            self.ht.setdefault(self._left_key(tup), []).append(tup)
+            self.ht.setdefault(join_key(tup, self.left_attrs), []).append(tup)
         else:
             # probe hash table for current tuple and iterate over results
-            for tup2 in self.ht.get(self._right_key(tup), []):
+            for tup2 in self.ht.get(join_key(tup, self.right_attrs), []):
                 # the operator pushes to its parent, so it cannot be the root of the QEP:
                 assert self.parent is not None
                 # merge current tuple with probed result and push it to parent operator
@@ -606,6 +617,8 @@ class SHJ(Operator):
 class SemiJ(Operator):
     """
     (Left) Semi-join operator to reduce the first input relation based on the join results according to the given join attributes with the second input relation.
+
+    As in DuckDB, NaN matches NaN, see :func:`~system.query_processing.arithmetic.key_value`.
     """
 
     # the list with the left and the right child operator, never None as __init__ always sets it:
@@ -656,10 +669,11 @@ class SemiJ(Operator):
         # check if build phase is active
         if self.is_build_phase:
             # insert current tuple into hash table
-            self.ht.setdefault(tup[self.right_attr], []).append(tup)
+            key: Any = arithmetic.key_value(tup[self.right_attr])
+            self.ht.setdefault(key, []).append(tup)
         else:
             # probe hash table for current tuple
-            if self.ht.get(tup[self.left_attr], []):
+            if self.ht.get(arithmetic.key_value(tup[self.left_attr]), []):
                 # the operator pushes to its parent, so it cannot be the root of the QEP:
                 assert self.parent is not None
                 # push matching tuple to parent operator
@@ -896,7 +910,8 @@ class Sort(Operator):
 
     The sort is stable: tuples with equal keys keep the order in which the child pushed them. ``None`` counts as
     larger than every value, as in PostgreSQL: it comes last when sorting ascending and first when sorting
-    descending. Values of different types in one key, e.g. an int and a str, raise a ``TypeError``. The sort
+    descending. A ``float`` NaN counts as larger than every number and smaller than ``None``, as in DuckDB, and all
+    NaNs as equal. Values of different types in one key, e.g. an int and a str, raise a ``TypeError``. The sort
     blocks: it pushes the first tuple only after the child has pushed its last one.
     """
 
@@ -921,10 +936,11 @@ class Sort(Operator):
         self.buffer: list[dict] = []
         self.children[0].interpret_open()
         # sort by the least significant key first; as Python's sort is stable, the later sorts keep the order
-        # of tuples with equal keys; `None` counts as larger than every value:
+        # of tuples with equal keys; `None` counts as larger than every value, and NaN, the only value unequal to
+        # itself, as larger than every other one:
         for key in reversed(self.keys):
             self.buffer.sort(
-                key=lambda t, a=key.attribute: (t[a] is None, t[a]),
+                key=lambda t, a=key.attribute: (t[a] is None, t[a] != t[a], t[a]),
                 reverse=key.descending,
             )
         # the operator pushes to its parent, so it cannot be the root of the QEP:
@@ -959,7 +975,8 @@ class Sort(Operator):
         buffer: str = f"buffer_{_variable_numbers.next()}"
         # the sort key reads only its own parameter, as the generated code runs with separate globals and locals:
         sorts: str = "".join(
-            f"{buffer}.sort(key=lambda t: (t[{key.attribute!r}] is None, t[{key.attribute!r}])"
+            f"{buffer}.sort(key=lambda t: (t[{key.attribute!r}] is None, "
+            f"t[{key.attribute!r}] != t[{key.attribute!r}], t[{key.attribute!r}])"
             f"{', reverse=True' if key.descending else ''})\n"
             for key in reversed(self.keys)
         )
@@ -1109,13 +1126,17 @@ class GroupBy(Operator):
     It pushes one tuple per group: the grouping attributes, then one attribute per aggregate. Groups come out in the
     order in which they first appear in the input. Without grouping attributes it pushes exactly one tuple, also
     for empty input, as ``SELECT count(*) FROM t`` does; with grouping attributes, empty input gives no tuple.
-    ``None`` in a grouping attribute forms a group of its own. The grouping blocks like :class:`Sort`.
+    ``None`` in a grouping attribute forms a group of its own, and so do all NaNs, as in DuckDB: the key of a group
+    holds :data:`~system.query_processing.arithmetic.NAN` for every NaN, since Python would put two NaN objects into
+    two groups. The grouping blocks like :class:`Sort`.
 
     sum and avg compute with DuckDB's types by :mod:`~system.query_processing.arithmetic`: every value, the first of
     a group too, is checked and added by :func:`~system.query_processing.arithmetic.add_to_sum`, so a sum of ints is
     an exact int and a running sum of Decimals is exact and bounded like DuckDB's 128-bit sum. A sum is produced by
     :func:`~system.query_processing.arithmetic.sum_result`, so a sum of Decimals has the values' scale and at most 38
-    digits; avg is a ``float``, see :func:`~system.query_processing.arithmetic.average`.
+    digits; avg is a ``float``, see :func:`~system.query_processing.arithmetic.average`. min and max follow DuckDB's
+    order, in which NaN is larger than every number, by :func:`~system.query_processing.arithmetic.minimum` and
+    :func:`~system.query_processing.arithmetic.maximum`.
 
     Each group keeps a dict of intermediate values by name, see :meth:`Aggregate.state`.
     """
@@ -1187,7 +1208,8 @@ class GroupBy(Operator):
 
         Updates the intermediate values of the tuple's group; nothing is pushed before the child is done.
         """
-        key: tuple = tuple(tup[a] for a in self.group_attributes)
+        # every NaN becomes the one NaN of the module arithmetic:
+        key: tuple = tuple(arithmetic.key_value(tup[a]) for a in self.group_attributes)
         state: dict[str, Any] = self.groups.setdefault(key, self._initial_state())
         for aggregate in self.aggregates:
             count, value = f"{aggregate.name}_count", f"{aggregate.name}_value"
@@ -1207,9 +1229,9 @@ class GroupBy(Operator):
             elif state[count] == 1:
                 state[value] = new
             elif aggregate.function == "min":
-                state[value] = min(state[value], new)
+                state[value] = arithmetic.minimum(state[value], new)
             else:
-                state[value] = max(state[value], new)
+                state[value] = arithmetic.maximum(state[value], new)
 
     def interpret_close(self):
         """See :meth:`Operator.interpret_close`.
@@ -1233,7 +1255,10 @@ class GroupBy(Operator):
         group: str = f"group_{number}"
         key: str = f"key_{number}"
         initial: str = repr(self._initial_state())
-        key_tuple: str = "".join(f"tup[{a!r}], " for a in self.group_attributes)
+        # every NaN becomes the one NaN of the module arithmetic:
+        key_tuple: str = "".join(
+            f"arithmetic.key_value(tup[{a!r}]), " for a in self.group_attributes
+        )
 
         # the update of the group's intermediate values per tuple:
         update: str = f"{group} = {groups}.setdefault(({key_tuple}), {initial})\n"
@@ -1250,7 +1275,8 @@ class GroupBy(Operator):
             if aggregate.function in ("sum", "avg"):
                 update += f"    {value} = arithmetic.add_to_sum({value}, {attribute})\n"
                 continue
-            combine: str = f"{aggregate.function}({value}, {attribute})"
+            function: str = "minimum" if aggregate.function == "min" else "maximum"
+            combine: str = f"arithmetic.{function}({value}, {attribute})"
             update += f"    {value} = {attribute} if {count} == 1 else {combine}\n"
 
         # the output tuple per group:
@@ -1318,15 +1344,20 @@ def _imports_of(operator: Operator) -> frozenset[str]:
 
     :param operator: The root of the plan.
     :return: The import lines of the predicates of all filters, the expressions of all maps and the module
-        ``arithmetic`` for every grouping with a sum or an average of the plan.
+        ``arithmetic`` for every hash join and every grouping of the plan with grouping attributes or an aggregate
+        other than count.
     """
     own: frozenset[str] = frozenset()
     if isinstance(operator, Filter):
         own = operator.predicate.imports()
     elif isinstance(operator, Map):
         own = own.union(*(e.imports() for e in operator.computations.values()))
-    elif isinstance(operator, GroupBy) and any(
-        a.function in ("sum", "avg") for a in operator.aggregates
+    elif isinstance(operator, SHJ) or (
+        isinstance(operator, GroupBy)
+        and (
+            operator.group_attributes
+            or any(a.function != "count" for a in operator.aggregates)
+        )
     ):
         own = frozenset({arithmetic.ARITHMETIC_IMPORT})
     return own.union(*(_imports_of(child) for child in operator.children or []))

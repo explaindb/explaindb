@@ -44,7 +44,7 @@ generator writes into the generated program:
 
 ```
 Lt(Column("price"), 10)        evaluate({"price": 8})  →  True
-                               compile()               →  tup['price'] < 10
+                               compile()               →  arithmetic.compare('<', tup['price'], 10)
 ```
 
 The generated code only ever contains the `repr` of a column name or of a constant whose type is checked (`int`,
@@ -65,6 +65,10 @@ Python's operators would compute something else than DuckDB: a `Decimal` and a `
 applies depends on the types of the values, which a plan does not know; so the generated code calls the same functions
 as the interpreter, which decide at run time. The generated program thus imports a module of this project, not only
 modules of Python's standard library.
+
+For the same reason every comparison compiles into a call of `arithmetic.compare`, as in the picture above: DuckDB
+compares a `Decimal` with a `float` as a `float`, and a NaN, e.g. a `0.0 / 0.0` that a `Map` computed below the
+filter, equals NaN and is larger than every other number, so `ratio > 2` keeps it. Python's `>` would drop it.
 
 A `Map` computes new columns with such expressions. Its code first checks that no new name is already a column of
 the tuple, then rebinds `tup` to a new dict, as `Project` does; the expressions still read the old `tup`. For
@@ -106,7 +110,7 @@ computes. For `GroupBy(Scan("books.pkl"), ["author"], [count(*) AS n, avg(price)
 groups_1 = dict()
 with open('books.pkl', 'rb') as f:
     for tup in pickle.load(f):
-        group_1 = groups_1.setdefault((tup['author'], ), {'n_count': 0, 'avg_price_value': None, 'avg_price_count': 0})
+        group_1 = groups_1.setdefault((arithmetic.key_value(tup['author']), ), {'n_count': 0, 'avg_price_value': None, 'avg_price_count': 0})
         group_1['n_count'] += 1
         if tup['price'] is not None:
             group_1['avg_price_count'] += 1

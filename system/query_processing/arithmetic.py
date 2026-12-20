@@ -20,8 +20,9 @@
 """Arithmetic on numbers with DuckDB's types, for constant folding and for values from rows.
 
 ``+ - *`` of integers give an ``int``, with a ``Decimal`` a ``Decimal`` of at most 38 digits, ``/`` and any ``float``
-give a ``float``, as DuckDB's DOUBLE. The generated code of a plan calls these functions too, so the interpreter and
-the generated code compute alike.
+give a ``float``, as DuckDB's DOUBLE. A ``float`` computes as IEEE 754 does, as DuckDB's DOUBLE: a division by zero
+gives an infinity or NaN, and NaN equals NaN and is larger than every other number in DuckDB's order. The generated
+code of a plan calls these functions too, so the interpreter and the generated code compute alike.
 
 ``None`` is SQL's NULL, which only an aggregate over no row gives (e.g. ``sum`` without GROUP BY over an empty input):
 arithmetic with a ``None`` operand gives ``None``, and a comparison with it is false, as DuckDB's NULL never makes a
@@ -42,6 +43,10 @@ type Number = int | Decimal | float
 #: the most digits of a DECIMAL in DuckDB:
 DECIMAL_DIGITS: int = 38
 
+#: the one NaN that stands for every NaN in the key of a group or of a hash join, so all NaNs form one group and match
+#: each other as in DuckDB:
+NAN: float = math.nan
+
 #: the import line of this module in the generated code of a plan that computes with it:
 ARITHMETIC_IMPORT: str = "from system.query_processing import arithmetic"
 
@@ -50,7 +55,7 @@ NUMBER_TYPES: tuple[type, ...] = (int, Decimal, float)
 
 # the decimal arithmetic: 38 digits (DuckDB's widest DECIMAL), independent of the context of the caller. DuckDB never
 # rounds a DECIMAL result but fails, so a result that needs more digits raises a signal (Rounded) instead of being
-# rounded, as does a NaN or an infinity:
+# rounded, as does a NaN or an infinity, which DuckDB's DECIMAL does not have:
 _CONTEXT: decimal.Context = decimal.Context(
     prec=DECIMAL_DIGITS,
     rounding=decimal.ROUND_HALF_EVEN,
@@ -58,13 +63,16 @@ _CONTEXT: decimal.Context = decimal.Context(
 )
 
 #: the largest unscaled value (the digits at the scale of the column) of a running sum of DECIMALs: DuckDB adds them
-#: in a 128-bit integer (HUGEINT) and fails beyond ±(2**127 - 1):
+#: in a 128-bit integer (HUGEINT) and fails beyond 2**127 - 1:
 SUM_LIMIT: int = 2**127 - 1
 
-# the decimal arithmetic of a running sum: as many digits as SUM_LIMIT has (39), so every sum within the limit is
-# exact, and a sum that needs more digits is beyond the limit and raises a signal:
+#: the smallest unscaled value of a running sum of DECIMALs, the smallest 128-bit integer:
+SUM_MINIMUM: int = -(2**127)
+
+# the decimal arithmetic of a running sum: as many digits as SUM_MINIMUM has (39), so every sum within the limits is
+# exact, and a sum that needs more digits is beyond the limits and raises a signal:
 _SUM_CONTEXT: decimal.Context = decimal.Context(
-    prec=len(str(SUM_LIMIT)),
+    prec=len(str(-SUM_MINIMUM)),
     rounding=decimal.ROUND_HALF_EVEN,
     traps=[decimal.InvalidOperation, decimal.Overflow, decimal.Rounded],
 )
@@ -100,7 +108,8 @@ def add(left: Number | None, right: Number | None) -> Number | None:
     :param right: The right operand.
     :return: The sum; ``None`` if an operand is ``None``.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
-    :raises ValueError: For an operand or result that is not finite or a ``Decimal`` result of more than 38 digits.
+    :raises ValueError: For a ``Decimal`` operand that is not finite, an ``int`` or ``Decimal`` too large for a
+        ``float`` with a ``float``, or a ``Decimal`` result of more than 38 digits.
     """
     if left is None or right is None:
         return None
@@ -118,7 +127,8 @@ def sub(left: Number | None, right: Number | None) -> Number | None:
     :param right: The right operand.
     :return: The difference; ``None`` if an operand is ``None``.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
-    :raises ValueError: For an operand or result that is not finite or a ``Decimal`` result of more than 38 digits.
+    :raises ValueError: For a ``Decimal`` operand that is not finite, an ``int`` or ``Decimal`` too large for a
+        ``float`` with a ``float``, or a ``Decimal`` result of more than 38 digits.
     """
     if left is None or right is None:
         return None
@@ -136,7 +146,8 @@ def mul(left: Number | None, right: Number | None) -> Number | None:
     :param right: The right operand.
     :return: The product; ``None`` if an operand is ``None``.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
-    :raises ValueError: For an operand or result that is not finite or a ``Decimal`` result of more than 38 digits.
+    :raises ValueError: For a ``Decimal`` operand that is not finite, an ``int`` or ``Decimal`` too large for a
+        ``float`` with a ``float``, or a ``Decimal`` result of more than 38 digits.
     """
     if left is None or right is None:
         return None
@@ -150,12 +161,15 @@ def div(left: Number | None, right: Number | None) -> float | None: ...
 def div(left: Number | None, right: Number | None) -> float | None:
     """Computes ``left / right`` as a ``float``, as DuckDB computes ``/`` in DOUBLE: ``10 / 4`` is ``2.5``.
 
+    A division by zero gives an infinity with the sign of the quotient, ``0 / 0`` gives NaN, as in DuckDB, see
+    :func:`_compute_floats`.
+
     :param left: The dividend.
     :param right: The divisor.
     :return: The quotient; ``None`` if an operand is ``None``, also for a divisor of zero.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
-    :raises ValueError: For an operand that is not finite, a division by zero or a result that is not finite;
-        DuckDB would give an infinity or NaN for the last two.
+    :raises ValueError: For a ``Decimal`` operand that is not finite or an ``int`` or ``Decimal`` too large for a
+        ``float``.
     """
     if left is None or right is None:
         return None
@@ -178,7 +192,7 @@ def neg(number: Number | None) -> Number | None:
     :param number: The number.
     :return: The number with the opposite sign, of the same type.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
-    :raises ValueError: For an operand that is not finite or a ``Decimal`` of more than 38 digits.
+    :raises ValueError: For a ``Decimal`` that is not finite or has more than 38 digits.
     """
     if number is None:
         return None
@@ -196,19 +210,20 @@ def add_to_sum(total: Number | None, value: Number) -> Number:
 
     A running sum of ``Decimal`` values is exact and keeps the scale, as DuckDB's ``sum``, which adds the unscaled
     values (the digits at the scale of the column) in a 128-bit integer: on the way it may need more than 38 digits,
-    e.g. ``6E37 + 6E37 - 6E37``, and it fails only when its unscaled value leaves ±(2**127 - 1), see
-    :data:`SUM_LIMIT`. Values of different scales, which a column of SQL never has, count at the larger scale. The
-    38 digits of the final sum are checked by :func:`sum_result`.
+    e.g. ``6E37 + 6E37 - 6E37``, and it fails only when its unscaled value leaves ``[-2**127, 2**127 - 1]``, see
+    :data:`SUM_MINIMUM` and :data:`SUM_LIMIT`. Values of different scales, which a column of SQL never has, count at
+    the larger scale. The 38 digits of the final sum are checked by :func:`sum_result`.
 
     Without a ``Decimal`` the value is added with :func:`add`, to ``0`` if it is the first: an ``int`` sum is exact
-    without a bound, and a ``float`` makes the sum a ``float`` (``-0.0`` becomes ``0.0``, as DuckDB's ``sum``).
+    without a bound, and a ``float`` makes the sum a ``float`` (``-0.0`` becomes ``0.0``, as DuckDB's ``sum``), which
+    may become an infinity or NaN (``inf + -inf``).
 
     :param total: The sum so far, or ``None`` before the first value.
     :param value: The value to add.
     :return: The new sum.
     :raises TypeError: For a value that is not exactly an ``int``, a ``Decimal`` or a ``float``.
-    :raises ValueError: For a value that is not finite, a ``Decimal`` value of more than 38 digits or a ``Decimal``
-        sum beyond DuckDB's 128-bit sum.
+    :raises ValueError: For a ``Decimal`` value that is not finite or has more than 38 digits, or a ``Decimal`` sum
+        beyond DuckDB's 128-bit sum.
     """
     start: Number = 0 if total is None else total
     check_number(start)
@@ -254,15 +269,16 @@ def average(total: Number, count: int) -> float:
     A ``Decimal`` is turned into an exact fraction first: ``float(total) / count`` would round twice and can be one
     unit in the last place off. An ``int`` or a ``float`` is divided with ``/``, which Python rounds correctly; for an
     ``int`` also beyond 2**53. A ``Decimal`` total may have more than 38 digits, as the running sum of DuckDB's
-    ``avg``, but must stay within its 128-bit sum, see :data:`SUM_LIMIT`.
+    ``avg``, but must stay within its 128-bit sum, see :data:`SUM_LIMIT`. A ``float`` total that is an infinity or NaN
+    gives that infinity or NaN, as DuckDB's ``avg``.
 
     :param total: The sum of the values, as :func:`add_to_sum` computes it.
     :param count: The number of the values, an ``int`` of at least 1.
     :return: The average.
     :raises TypeError: For a ``total`` that is not exactly an ``int``, a ``Decimal`` or a ``float``, or a ``count``
         that is not exactly an ``int``.
-    :raises ValueError: For a ``total`` that is not finite, a ``Decimal`` beyond DuckDB's 128-bit sum or with more
-        than 38 digits after the point, a ``count`` below 1 or an average too large for a ``float``.
+    :raises ValueError: For a ``Decimal`` total that is not finite, beyond DuckDB's 128-bit sum or with more than 38
+        digits after the point, a ``count`` below 1 or an ``int`` average too large for a ``float``.
     """
     check_number(total)
     if type(count) is not int:  # pylint: disable=unidiomatic-typecheck
@@ -278,20 +294,21 @@ def average(total: Number, count: int) -> float:
             result = numerator / (denominator * count)
         else:
             result = total / count
-    # only an int quotient can overflow: a finite float divided by a count, or a bounded Decimal, stays finite:
+    # only an int quotient can overflow: a float divided by a count, or a bounded Decimal, stays within a float:
     except OverflowError as error:
         raise ValueError(f"{text} has no finite result") from error
     return result
 
 
 def compare(symbol: str, left: Any, right: Any) -> bool:
-    """Compares two values as DuckDB compares them, for a comparison with an arithmetic operand.
+    """Compares two values as DuckDB compares them, for every comparison of a predicate.
 
     A ``Decimal`` or an ``int`` compared with a ``float`` is converted to ``float`` first, as DuckDB casts a DECIMAL or
     an integer to DOUBLE then: ``1 / 10 = 0.1`` is true, although the ``float`` ``0.1`` is not exactly the ``Decimal``
     ``0.1``, and ``2**53 + 1`` equals the ``float`` ``2**53``. An ``int`` too large for a ``float``, which no integer
-    type of DuckDB holds, is compared exactly. Other values are compared by Python's operator. A comparison with
-    ``None`` (NULL) is false, as DuckDB's is NULL, which keeps no row; ``NOT`` of it would be true here, where
+    type of DuckDB holds, is compared exactly. A NaN compared with a number follows DuckDB's order: NaN equals NaN and
+    is larger than every other number, ``inf`` included. Other values are compared by Python's operator. A comparison
+    with ``None`` (NULL) is false, as DuckDB's is NULL, which keeps no row; ``NOT`` of it would be true here, where
     DuckDB's is NULL too, so the SQL translator refuses ``NOT`` over such a comparison.
 
     :param symbol: The operator of Python, one of ``== != < <= > >=``.
@@ -312,7 +329,57 @@ def compare(symbol: str, left: Any, right: Any) -> bool:
         int,
     ):  # pylint: disable=unidiomatic-typecheck
         right = _as_float(right)
+    left_nan: bool = _is_nan(left)
+    right_nan: bool = _is_nan(right)
+    # with a NaN and a number, compare the ranks: 1 for a NaN, 0 for any other number:
+    if (
+        (left_nan or right_nan)
+        and type(left) in NUMBER_TYPES
+        and type(right) in NUMBER_TYPES
+    ):
+        return _COMPARISONS[symbol](int(left_nan), int(right_nan))
     return _COMPARISONS[symbol](left, right)
+
+
+def minimum(left: Any, right: Any) -> Any:
+    """Gives the smaller of two values in DuckDB's order, for ``min`` of ``GroupBy``: a NaN is larger than every number.
+
+    :param left: The minimum so far.
+    :param right: The next value, of the same type.
+    :return: ``right`` if it is smaller, else ``left``; on a tie ``left``.
+    """
+    return right if right < left or (_is_nan(left) and not _is_nan(right)) else left
+
+
+def maximum(left: Any, right: Any) -> Any:
+    """Gives the larger of two values in DuckDB's order, for ``max`` of ``GroupBy``: a NaN is larger than every number.
+
+    :param left: The maximum so far.
+    :param right: The next value, of the same type.
+    :return: ``right`` if it is larger, else ``left``; on a tie ``left``.
+    """
+    return right if left < right or (_is_nan(right) and not _is_nan(left)) else left
+
+
+def key_value(value: Any) -> Any:
+    """The value as a part of the key of a hash table, of a group or of a hash join: every NaN becomes :data:`NAN`.
+
+    A dict finds a key by identity or by equality, so two NaN objects, which differ from each other, would be two keys;
+    in DuckDB all NaNs form one group and match each other in a join. NaN is the only value that differs from itself.
+
+    :param value: Any value of a key column.
+    :return: :data:`NAN` for a NaN, else the value itself.
+    """
+    return value if value == value else NAN
+
+
+def _is_nan(value: Any) -> bool:
+    """Whether a value is a ``float`` NaN, the only value of DuckDB that differs from itself.
+
+    :param value: Any value.
+    :return: True for a ``float`` NaN.
+    """
+    return isinstance(value, float) and math.isnan(value)
 
 
 def _as_float(value: Any) -> Any:
@@ -328,19 +395,19 @@ def _as_float(value: Any) -> Any:
 
 
 def check_number(operand: Any) -> None:
-    """Checks that an operand is a finite number of an exact type, as every function of this module does.
+    """Checks that an operand is a number of an exact type, as every function of this module does.
+
+    A ``float`` may be an infinity or NaN, as DuckDB's DOUBLE; a ``Decimal`` must be finite, as DuckDB's DECIMAL.
 
     :param operand: The operand.
     :raises TypeError: If it is not exactly an ``int``, a ``Decimal`` or a ``float``, e.g. a ``bool``, a ``str``, a
         date or ``None``.
-    :raises ValueError: If it is a ``float`` or ``Decimal`` NaN or infinity.
+    :raises ValueError: If it is a ``Decimal`` NaN or infinity.
     """
     if type(operand) not in NUMBER_TYPES:
         raise TypeError(
             f"arithmetic needs numbers, not {type(operand).__name__} {operand!r}"
         )
-    if isinstance(operand, float) and not math.isfinite(operand):
-        raise ValueError(f"arithmetic needs finite numbers, not {operand}")
     if isinstance(operand, Decimal) and not operand.is_finite():
         raise ValueError(f"arithmetic needs finite numbers, not {operand}")
 
@@ -358,8 +425,9 @@ def _compute(operator: str, left: Number, right: Number) -> Number:
     :param right: The right operand.
     :return: The result.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
-    :raises ValueError: For an operand that is not finite, a ``float`` result that is not finite or a ``Decimal``
-        result that needs more than 38 digits, or more than 38 digits after the point.
+    :raises ValueError: For a ``Decimal`` operand that is not finite, an ``int`` or ``Decimal`` too large for a
+        ``float`` with a ``float``, or a ``Decimal`` result that needs more than 38 digits, or more than 38 digits
+        after the point.
     """
     check_number(left)
     check_number(right)
@@ -418,7 +486,8 @@ def _bounded(total: Decimal, text: str) -> Decimal:
     """Checks that a ``Decimal`` sum stays within DuckDB's 128-bit sum of DECIMALs, see :data:`SUM_LIMIT`.
 
     A positive exponent (``1E+2``) becomes 0 (``100``), as DuckDB's scale is never negative; at most 38 digits may
-    follow the point; and the unscaled value, the digits at the sum's scale, must lie within ±(2**127 - 1).
+    follow the point; and the unscaled value, the digits at the sum's scale, must lie within
+    ``[-2**127, 2**127 - 1]``, see :data:`SUM_MINIMUM` and :data:`SUM_LIMIT`.
 
     :param total: The sum.
     :param text: The computation, for the message of an error, e.g. ``6E+37 + 6E+37``.
@@ -436,45 +505,65 @@ def _bounded(total: Decimal, text: str) -> Decimal:
         raise ValueError(
             f"{text} needs more than {DECIMAL_DIGITS} digits after the point, as DuckDB's DECIMAL"
         )
-    # up to 38 digits, the unscaled value is below SUM_LIMIT; only a longer one is turned into an int:
-    digits: tuple[int, ...] = total.as_tuple().digits
-    if len(digits) > DECIMAL_DIGITS and int("".join(map(str, digits))) > SUM_LIMIT:
-        raise ValueError(overflow)
+    # up to 38 digits, the unscaled value is within the limits; only a longer one is turned into an int:
+    sign, digits, _ = total.as_tuple()
+    if len(digits) > DECIMAL_DIGITS:
+        unscaled: int = int("".join(map(str, digits))) * (-1 if sign else 1)
+        if not SUM_MINIMUM <= unscaled <= SUM_LIMIT:
+            raise ValueError(overflow)
     return total
 
 
 def _compute_floats(operator: str, left: Number, right: Number) -> float:
-    """Computes ``left <operator> right`` in ``float``, as DuckDB computes in DOUBLE.
+    """Computes ``left <operator> right`` in ``float``, as DuckDB computes in DOUBLE with IEEE 754.
+
+    A result beyond the range of a ``float`` is an infinity (``1e308 * 10``), and an infinity or NaN operand gives
+    what IEEE 754 gives (``inf - inf`` is NaN). A division by zero is an infinity with the sign of the quotient, the
+    signs of dividend and zero multiplied (``1 / -0.0`` is ``-inf``), and ``0 / 0`` and ``NaN / 0`` are NaN; Python's
+    ``/`` would raise ``ZeroDivisionError`` instead.
 
     :param operator: One of ``+ - * /``.
     :param left: The left operand, converted to ``float``.
     :param right: The right operand, converted to ``float``.
     :return: The result.
-    :raises ValueError: For an operand too large for a ``float``, a division by zero or a result that is not finite;
-        DuckDB would give an infinity.
+    :raises ValueError: For an ``int`` or ``Decimal`` operand too large for a ``float``.
     """
-    result: float
+    text: str = f"{left} {operator} {right}"
+    a: float = _as_double(left, text)
+    b: float = _as_double(right, text)
+    if operator == "+":
+        return a + b
+    if operator == "-":
+        return a - b
+    if operator == "*":
+        return a * b
+    if b == 0:
+        if a == 0 or math.isnan(a):
+            return math.nan
+        return math.copysign(math.inf, a) * math.copysign(1.0, b)
+    return a / b
+
+
+def _as_double(operand: Number, text: str) -> float:
+    """Converts an operand to ``float``, as DuckDB casts an integer or a DECIMAL to DOUBLE.
+
+    A ``float`` stays as it is, an infinity or NaN too. An ``int`` or ``Decimal`` zero becomes ``0.0``, never
+    ``-0.0``, as DuckDB's integers and DECIMAL have no negative zero: ``1 / Decimal('-0')`` is ``inf``.
+
+    :param operand: The operand.
+    :param text: The computation, for the message of an error, e.g. ``1 / 3``.
+    :return: The operand as a ``float``.
+    :raises ValueError: For an ``int`` or ``Decimal`` too large for a ``float``, which no type of DuckDB holds.
+    """
+    if isinstance(operand, float):
+        return operand
     try:
-        a: float = float(left)
-        b: float = float(right)
-        # a huge Decimal becomes an infinite float instead of raising, e.g. Decimal('1E+400'):
-        if not (math.isfinite(a) and math.isfinite(b)):
-            raise ValueError(
-                f"{left} {operator} {right} has an operand too large for a float"
-            )
-        if operator == "+":
-            result = a + b
-        elif operator == "-":
-            result = a - b
-        elif operator == "*":
-            result = a * b
-        else:
-            if b == 0:
-                raise ValueError(f"{left} / {right} divides by zero")
-            result = a / b
-    except OverflowError as error:  # e.g. an int too large for a float
-        raise ValueError(f"{left} {operator} {right} has no finite result") from error
-    # a float operation does not fail but gives an infinity, e.g. 1e308 * 10:
-    if not math.isfinite(result):
-        raise ValueError(f"{left} {operator} {right} has no finite result")
-    return result
+        converted: float = float(operand)
+    # an int too large for a float raises:
+    except OverflowError as error:
+        raise ValueError(f"{text} has an operand too large for a float") from error
+    # a huge Decimal becomes an infinite float instead of raising, e.g. Decimal('1E+400'):
+    if not math.isfinite(converted):
+        raise ValueError(f"{text} has an operand too large for a float")
+    # adding 0.0 turns -0.0 into 0.0 and keeps every other value:
+    return converted + 0.0

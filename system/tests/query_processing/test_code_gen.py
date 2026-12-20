@@ -25,6 +25,7 @@
 
 import contextlib
 import io
+import math
 import os
 import pickle
 import tempfile
@@ -33,6 +34,7 @@ from collections.abc import Callable
 from typing import Any
 
 from system.data_classes import *
+import duckdb
 from faker import Faker
 import unittest
 from unittest import mock
@@ -472,7 +474,8 @@ class OperatorTest(unittest.TestCase):
 
     def test_join_on_a_key_given_as_a_list_of_two_columns(self) -> None:
         """A join key given as a list of two names joins on both columns, in compiled code as in the
-        interpreter, and the generated code builds the key as a tuple of both values."""
+        interpreter, and the generated code builds the key as a tuple of both values, each passed through
+        ``arithmetic.key_value``."""
         # the second build tuple matches the probe tuple on x only, the first on both x and y:
         relations: dict[str, list[dict[str, Any]]] = {
             "a": [{"x": 1, "y": 1, "av": "a11"}, {"x": 1, "y": 2, "av": "a12"}],
@@ -498,23 +501,31 @@ class OperatorTest(unittest.TestCase):
 
         # build and probe compute the key as a tuple of the values of both columns:
         code: str = make_plan("data").compile()
-        self.assertIn("ht_1.setdefault((tup['x'], tup['y']), list())", code)
-        self.assertIn("ht_1.get((probe_1['u'], probe_1['v']), list())", code)
+        self.assertIn(
+            "ht_1.setdefault((arithmetic.key_value(tup['x']), arithmetic.key_value(tup['y'])), list())",
+            code,
+        )
+        self.assertIn(
+            "ht_1.get((arithmetic.key_value(probe_1['u']), arithmetic.key_value(probe_1['v'])), list())",
+            code,
+        )
 
     def test_key_of_one_name_in_a_tuple_or_list_compiles_like_the_bare_name(
         self,
     ) -> None:
         """A key given as a tuple or a list of one name compiles into exactly the code of the bare name, which
-        hashes by ``tup['x']``, not by a tuple."""
+        hashes by ``arithmetic.key_value(tup['x'])``, not by a tuple."""
 
         def make_plan(left: Any, right: Any) -> Collect:
             """Build the plan A join B on the given keys; compiling does not read the files."""
             return Collect(SHJ(Scan("a.pkl"), Scan("b.pkl"), left, right))
 
-        # the bare names give the reference code, which hashes by the bare values:
+        # the bare names give the reference code, which hashes by the single values, not by tuples:
         reference: str = make_plan("x", "y").compile()
-        self.assertIn("ht_1.setdefault(tup['x'], list())", reference)
-        self.assertIn("ht_1.get(probe_1['y'], list())", reference)
+        self.assertIn(
+            "ht_1.setdefault(arithmetic.key_value(tup['x']), list())", reference
+        )
+        self.assertIn("ht_1.get(arithmetic.key_value(probe_1['y']), list())", reference)
 
         # every form with one-element tuples or lists gives the same code, character for character:
         for left, right in (
@@ -739,6 +750,45 @@ class OperatorTest(unittest.TestCase):
             for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
                 with self.subTest(descending=descending, mode=mode):
                     self.assertListEqual([row[0] for row in result], titles)
+
+    def test_sort_puts_nan_after_every_number_as_duckdb(self) -> None:
+        """Sort treats a NaN as larger than every number, ``inf`` included, and two NaNs as equal, as DuckDB does;
+        ``None`` stays larger than NaN. Both modes give DuckDB's order with NULLs placed as by Sort.
+        """
+        prices: list[float | None] = [
+            math.nan,
+            1.0,
+            math.inf,
+            None,
+            -math.inf,
+            math.nan,
+            0.5,
+        ]
+        relations: dict[str, list[dict[str, Any]]] = {
+            "books": [{"seq": i, "price": price} for i, price in enumerate(prices)]
+        }
+        values: str = ", ".join(
+            f"({i}, {'NULL' if price is None else repr(str(price)) + '::DOUBLE'})"
+            for i, price in enumerate(prices)
+        )
+        for descending in (False, True):
+            # DuckDB's order of the rows, ties in input order, NULL where Sort puts None:
+            direction: str = "DESC NULLS FIRST" if descending else "ASC NULLS LAST"
+            expected: list[int] = [
+                row[0]
+                for row in duckdb.sql(
+                    f"SELECT seq FROM (VALUES {values}) t(seq, price) ORDER BY price {direction}, seq"
+                ).fetchall()
+            ]
+
+            # both modes sort the rows into this order:
+            interpreted, compiled = self._run_both(
+                self._sort_plan("books", [SortKey("price", descending=descending)]),
+                relations,
+            )
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(descending=descending, mode=mode):
+                    self.assertListEqual([row[0] for row in result], expected)
 
     def test_sort_keeps_the_input_order_of_tuples_with_equal_keys(self) -> None:
         """Sort is stable: tuples with equal keys keep the order in which the child pushed them,

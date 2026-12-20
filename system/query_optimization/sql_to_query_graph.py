@@ -298,12 +298,12 @@ def sql_to_query_graph(
     :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet; ``construct`` names it.
     :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column,
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
-        literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, a
-        division by zero, a number that is not finite, an aggregate in WHERE or GROUP BY or inside another aggregate,
-        ``count`` with two arguments, a GROUP BY or ORDER BY number out of range, a literal in ORDER BY that is no
-        integer, a LIMIT that DuckDB rejects (negative or beyond a BIGINT, also after rounding, a column, an aggregate),
-        or in a query that groups its rows a column (also of ORDER BY) that is neither a group key nor inside an
-        aggregate.
+        literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, an
+        integer too large for a ``float`` in a computation with a ``float``, an aggregate in WHERE or GROUP BY or inside
+        another aggregate, ``count`` with two arguments, a GROUP BY or ORDER BY number out of range, a literal in ORDER
+        BY that is no integer, a LIMIT that DuckDB rejects (negative or beyond a BIGINT, also after rounding, a column,
+        an aggregate), or in a query that groups its rows a column (also of ORDER BY) that is neither a group key nor
+        inside an aggregate.
     """
     check_name("namespace", namespace)
     if namespace == CATALOG_NAMESPACE:
@@ -777,16 +777,16 @@ def _limit_count(value: _ConstantValue, written: exp.Expr) -> int | None:
     """The number of rows that DuckDB takes for the value of a LIMIT, as it casts the value to a BIGINT.
 
     DuckDB rounds a DECIMAL half away from zero (``-0.5`` is -1) and a DOUBLE half to even (``-0.5e0`` is 0) and
-    rejects a date. It casts a string with ASCII digits, maybe with a sign, a decimal point, an exponent, underscores
-    between digits and whitespace around, to the number it spells, rounded half away from zero (``'1.5'`` is 2,
-    ``'-0.5'`` is -1), and a string ``0x…`` or ``0b…`` to a hexadecimal or binary number; it rejects any other
-    string, e.g. ``'1abc'``, ``'٣'`` or ``'1 2'``.
+    rejects a date and a DOUBLE infinity or NaN (``1 / 0``). It casts a string with ASCII digits, maybe with a sign, a
+    decimal point, an exponent, underscores between digits and whitespace around, to the number it spells, rounded
+    half away from zero (``'1.5'`` is 2, ``'-0.5'`` is -1), and a string ``0x…`` or ``0b…`` to a hexadecimal or binary
+    number; it rejects any other string, e.g. ``'1abc'``, ``'٣'`` or ``'1 2'``.
 
     :param value: The value of the limit.
     :param written: The limit as written, for the message.
     :return: The number of rows, maybe negative or too large; for a string out of range -1 or 2⁶³, the next numbers
         out of range. None for a hexadecimal or binary string, which DuckDB accepts.
-    :raises ValueError: For a date or a string that DuckDB cannot cast, e.g. ``'abc'``.
+    :raises ValueError: For a date, an infinity, NaN or a string that DuckDB cannot cast, e.g. ``'abc'``.
     """
     if isinstance(value, datetime.date):
         raise ValueError(f"DuckDB cannot take a date as a limit: {_sql(written)}")
@@ -800,6 +800,11 @@ def _limit_count(value: _ConstantValue, written: exp.Expr) -> int | None:
         value = min(max(number, Decimal(-1)), Decimal(_LARGEST_LIMIT + 1))
     if isinstance(value, Decimal):
         return int(value.to_integral_value(rounding=ROUND_HALF_UP))
+    # only a float can be infinite or NaN; math.isfinite would overflow on an int too large for a float:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(
+            f"the LIMIT {_sql(written)} is {value}: DuckDB cannot cast it to a BIGINT"
+        )
     # round() rounds a float half to even:
     return round(value)
 
@@ -1548,7 +1553,8 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
         ``o.total + '1'``), which DuckDB may accept, or any other construct the translation does not know, e.g. ``%``.
     :raises ValueError: For an invalid date, arithmetic that DuckDB rejects (on a VARCHAR column, a date in ``* /`` or
         under unary minus, date arithmetic with other operands), arithmetic on constants with a string or a date
-        or without a finite result, or an aggregate that DuckDB rejects, see :func:`_aggregate`.
+        or with an integer too large for a ``float`` in a computation with a ``float``, or an aggregate that DuckDB
+        rejects, see :func:`_aggregate`.
     """
     expression = _unwrap(expression)
     if isinstance(expression, exp.Column):
@@ -1692,7 +1698,8 @@ def _constant(expression: exp.Expr) -> _ConstantValue:
     :param expression: The literal or arithmetic, without columns.
     :return: The value.
     :raises UnsupportedSQLError: For a column inside arithmetic or a construct the translation does not know.
-    :raises ValueError: For an invalid date, arithmetic on a non-number, or a number or result that is not finite.
+    :raises ValueError: For an invalid date, arithmetic on a non-number, or an integer too large for a ``float`` in a
+        computation with a ``float``.
     """
     expression = _unwrap(expression)
     if isinstance(expression, exp.Literal):
@@ -1806,8 +1813,8 @@ def _literal(literal: exp.Literal) -> _ConstantValue:
 
     :param literal: The literal, e.g. ``'SPAIN'``, ``10``, ``0.05`` or ``1e2``.
     :return: The string; for a number a ``float`` (DOUBLE) if it has an exponent, more than 38 digits (leading zeros
-        count, as in DuckDB) or is an integer beyond HUGEINT; else a ``Decimal`` if it has a point, an ``int`` if not.
-    :raises ValueError: For a number that is too large for a ``float``.
+        count, as in DuckDB) or is an integer beyond HUGEINT, an infinity if it is too large for a ``float``
+        (``1e400``, as in DuckDB); else a ``Decimal`` if it has a point, an ``int`` if not.
     """
     text: str = literal.this
     if literal.is_string:
@@ -1824,10 +1831,7 @@ def _literal(literal: exp.Literal) -> _ConstantValue:
             int(significant or "0") > _LARGEST_INTEGER
         )
     if is_double:
-        number: float = float(text)
-        if not math.isfinite(number):
-            raise ValueError(f"the number {text} is too large")
-        return number
+        return float(text)
     if "." in text:
         return Decimal(text)
     return int(text.lstrip("0") or "0")
@@ -1869,41 +1873,7 @@ def _comparison(
     """
     if _kind(left, relations) != _kind(right, relations):
         raise ValueError(_type_mismatch(left, right, relations))
-    return comparison(
-        _as_decimal_if_compared_with_decimal(left, right, relations),
-        _as_decimal_if_compared_with_decimal(right, left, relations),
-    )
-
-
-def _as_decimal_if_compared_with_decimal(
-    side: Value,
-    other: Value,
-    relations: _Relations,
-) -> Value:
-    """A ``float`` constant compared with a DECIMAL as the ``Decimal`` of its shortest form, else the side.
-
-    DuckDB compares a DECIMAL with a DOUBLE as DOUBLE: ``0.10 = 1 / 10`` holds. Python compares a ``Decimal`` with a
-    ``float`` exactly, and the ``float`` ``0.1`` is not exactly ``0.10``. ``Decimal(repr(0.1))`` is ``0.1``, and for a
-    DECIMAL of at most 15 digits (TPC-H: 15) the comparisons with it give the same results as DuckDB's: two decimals
-    of at most 15 digits never round to the same ``float``.
-
-    :param side: The side to convert.
-    :param other: The other side of the comparison.
-    :param relations: The relations of the query, for the types of columns.
-    :return: The side, a ``float`` constant converted if the other side is a DECIMAL column or a ``Decimal``
-        constant. Compared with arithmetic, the ``float`` stays: such a comparison converts a ``Decimal`` to ``float``
-        as DuckDB does, see :func:`~system.query_processing.arithmetic.compare`.
-    """
-    if not (isinstance(side, Constant) and isinstance(side.value, float)):
-        return side
-    other_is_decimal: bool = (
-        isinstance(other, Constant) and isinstance(other.value, Decimal)
-    ) or (
-        isinstance(other, QualifiedColumn)
-        and relations.schemas[other.relation].column(other.column).type.kind
-        is TypeKind.DECIMAL
-    )
-    return Constant(Decimal(repr(side.value))) if other_is_decimal else side
+    return comparison(left, right)
 
 
 def _column_type(column: QualifiedColumn, relations: _Relations) -> Any:
