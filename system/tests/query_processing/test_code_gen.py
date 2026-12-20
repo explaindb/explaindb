@@ -53,6 +53,7 @@ from system.query_processing.operators import (
     SortKey,
     GroupBy,
     Aggregate,
+    LeftOuterJ,
 )
 
 Faker.seed(42)
@@ -601,6 +602,214 @@ class OperatorTest(unittest.TestCase):
                 "      Scan(a.pkl)",
                 "      Scan(b.pkl)",
             ],
+        )
+
+    def test_left_outer_join_keeps_every_left_tuple_and_pads_it_with_none(self) -> None:
+        """A left tuple is pushed once per matching right tuple, merged with it, and once with ``None`` for every right
+        column if nothing matches; right tuples without a partner are dropped. Both modes give the same rows.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {
+            "c": [{"c_id": 1, "c_name": "Ada"}, {"c_id": 2, "c_name": "Bob"}],
+            "o": [
+                {"o_id": 10, "o_c": 1},
+                {"o_id": 11, "o_c": 1},
+                {"o_id": 12, "o_c": 9},
+            ],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build c LEFT OUTER JOIN o ON c_id = o_c over the relations in ``directory``."""
+            return Collect(
+                LeftOuterJ(
+                    Scan(os.path.join(directory, "c.pkl")),
+                    Scan(os.path.join(directory, "o.pkl")),
+                    "c_id",
+                    "o_c",
+                    ["o_id", "o_c"],
+                )
+            )
+
+        # Ada has two orders, Bob none; the order of customer 9 has no partner:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            (1, "Ada", 10, 1),
+            (1, "Ada", 11, 1),
+            (2, "Bob", None, None),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertCountEqual(result, expected)
+
+    def test_left_outer_join_over_an_empty_right_input_pads_every_left_tuple(
+        self,
+    ) -> None:
+        """Without any right tuple, every left tuple is pushed once with ``None`` for every right attribute."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "c": [{"c_id": 1}, {"c_id": 2}],
+            "o": [],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build c LEFT OUTER JOIN o, whose right input is empty."""
+            return Collect(
+                LeftOuterJ(
+                    Scan(os.path.join(directory, "c.pkl")),
+                    Scan(os.path.join(directory, "o.pkl")),
+                    "c_id",
+                    "o_c",
+                    ["o_id", "o_c"],
+                )
+            )
+
+        # both customers come with two Nones:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertCountEqual(result, [(1, None, None), (2, None, None)])
+
+    def test_left_outer_join_over_an_empty_left_input_pushes_nothing(self) -> None:
+        """Without any left tuple, nothing is pushed, whatever the right input holds."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "c": [],
+            "o": [{"o_id": 10, "o_c": 1}],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build c LEFT OUTER JOIN o, whose left input is empty."""
+            return Collect(
+                LeftOuterJ(
+                    Scan(os.path.join(directory, "c.pkl")),
+                    Scan(os.path.join(directory, "o.pkl")),
+                    "c_id",
+                    "o_c",
+                    ["o_id", "o_c"],
+                )
+            )
+
+        # no row in either mode:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        self.assertEqual((interpreted, compiled), ([], []))
+
+    def test_left_outer_join_matches_no_none_key(self) -> None:
+        """``None`` in a key matches nothing, not even ``None``, as NULL in DuckDB: a right tuple with ``None`` in a
+        key column is never joined, and a left tuple with ``None`` in its key is padded. NaN matches NaN.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [
+                {"ax": None, "ay": 1},
+                {"ax": 1, "ay": None},
+                {"ax": 1, "ay": 1},
+                {"ax": math.nan, "ay": 2},
+            ],
+            "r": [
+                {"rx": None, "ry": 1},
+                {"rx": 1, "ry": None},
+                {"rx": 1, "ry": 1},
+                {"rx": math.nan, "ry": 2},
+            ],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build a LEFT OUTER JOIN r on the key (ax, ay) = (rx, ry)."""
+            return Collect(
+                LeftOuterJ(
+                    Scan(os.path.join(directory, "a.pkl")),
+                    Scan(os.path.join(directory, "r.pkl")),
+                    ("ax", "ay"),
+                    ("rx", "ry"),
+                    ["rx", "ry"],
+                )
+            )
+
+        # only (1, 1) and (NaN, 2) match; the tuples with None are padded:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertEqual(len(result), 4)
+                self.assertIn((None, 1, None, None), result)
+                self.assertIn((1, None, None, None), result)
+                self.assertIn((1, 1, 1, 1), result)
+                # NaN is unequal to itself, so its row is checked by its parts:
+                (nan_row,) = [row for row in result if row[1] == 2]
+                self.assertTrue(math.isnan(nan_row[0]) and math.isnan(nan_row[2]))
+                self.assertEqual(nan_row[3], 2)
+
+    def test_left_outer_join_over_a_padded_row_and_a_key_of_two_columns(
+        self,
+    ) -> None:
+        """A second left outer join whose key reads a column padded by the first finds no match there and pads
+        again; its key of two columns reads both earlier inputs."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"a_id": 1, "a_k": 5}, {"a_id": 2, "a_k": 6}],
+            "r": [{"r_a": 1, "r_k": 7}],
+            "s": [{"s_k": 5, "s_r": 7, "s_v": "x"}, {"s_k": 6, "s_r": 7, "s_v": "y"}],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build (a LEFT OUTER JOIN r ON a_id = r_a) LEFT OUTER JOIN s ON (a_k, r_k) = (s_k, s_r)."""
+            first: LeftOuterJ = LeftOuterJ(
+                Scan(os.path.join(directory, "a.pkl")),
+                Scan(os.path.join(directory, "r.pkl")),
+                "a_id",
+                "r_a",
+                ["r_a", "r_k"],
+            )
+            return Collect(
+                LeftOuterJ(
+                    first,
+                    Scan(os.path.join(directory, "s.pkl")),
+                    ("a_k", "r_k"),
+                    ("s_k", "s_r"),
+                    ["s_k", "s_r", "s_v"],
+                )
+            )
+
+        # a_id 1 matches r and then s on (5, 7); a_id 2 has no r, so r_k is None and s finds no match:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            (1, 5, 1, 7, 5, 7, "x"),
+            (2, 6, None, None, None, None, None),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertCountEqual(result, expected)
+
+        # the compiled code skips a build key with None and probes with the padding as the default:
+        code: str = make_plan("data").compile()
+        self.assertIn("if tup['s_k'] is not None and tup['s_r'] is not None:", code)
+        self.assertIn("padding_1 = {'s_k': None, 's_r': None, 's_v': None}", code)
+        self.assertIn(
+            "for tup2 in ht_1.get((arithmetic.key_value(probe_1['a_k']), "
+            "arithmetic.key_value(probe_1['r_k'])), [padding_1]):",
+            code,
+        )
+
+    def test_left_outer_join_checks_its_keys_and_dumps_its_condition(self) -> None:
+        """The key columns of the right side must be right attributes, the keys must have the same length, the right
+        attributes are a list or tuple of distinct strs, and ``dump`` prints the condition with the left (kept) input
+        first."""
+        # a right key column that is no right attribute, keys of different lengths, a repeated right attribute:
+        with self.assertRaises(ValueError):
+            LeftOuterJ(Scan("a.pkl"), Scan("b.pkl"), "x", "y", ["z"])
+        with self.assertRaises(ValueError):
+            LeftOuterJ(Scan("a.pkl"), Scan("b.pkl"), ("x", "w"), "y", ["y"])
+        with self.assertRaises(ValueError):
+            LeftOuterJ(Scan("a.pkl"), Scan("b.pkl"), "x", "y", ["y", "y"])
+
+        # right attributes as a str, which is a sequence of its characters, or with a name that is no str:
+        wrong: Any
+        for wrong in ("yz", ["y", 1]):
+            with self.subTest(right_attributes=wrong):
+                with self.assertRaises(TypeError):
+                    LeftOuterJ(Scan("a.pkl"), Scan("b.pkl"), "x", "y", wrong)
+
+        # capture what dump prints:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            Collect(LeftOuterJ(Scan("a.pkl"), Scan("b.pkl"), "x", "y", ["y"])).dump()
+        self.assertListEqual(
+            output.getvalue().splitlines(),
+            ["Collect", "  LeftOuterJ on `x=y`", "    Scan(a.pkl)", "    Scan(b.pkl)"],
         )
 
     @staticmethod

@@ -44,6 +44,32 @@ pushes them on; a grouping (`GroupBy`) keeps the aggregates of every group in a 
 group at the end; the build side of a join must be complete before the first probe. Such an operator splits the
 plan into **pipelines**: one runs up to the blocking operator, a new one starts from it.
 
+A left outer join (`LeftOuterJ`) is SQL's `LEFT OUTER JOIN`: it builds a hash table from its right input, probes it
+with its left input, as the semi-join `SemiJ` does, and pushes each left tuple with every matching right tuple, or
+once with `None` for every column of the right input if none matches. Its last parameter names these columns, as the
+right input may be empty. `None` in a key matches nothing, as NULL in SQL; a sort puts `None` last, ascending and
+descending, as DuckDB does:
+
+```python
+from system.query_processing.operators import Collect, LeftOuterJ, Relation
+
+customer = Relation("customer", [{"c_id": 1, "c_name": "Ada"}, {"c_id": 2, "c_name": "Bob"}])
+orders = Relation("orders", [{"o_id": 10, "o_c_id": 1}])
+plan = Collect(LeftOuterJ(customer, orders, "c_id", "o_c_id", ["o_id", "o_c_id"]))
+plan.dump()
+plan.interpret_open()
+print(plan.result)
+plan.interpret_close()
+```
+
+```
+Collect
+  LeftOuterJ on `c_id=o_c_id`
+    Relation(customer)
+    Relation(orders)
+[(1, 'Ada', 10, 1), (2, 'Bob', None, None)]
+```
+
 A limit (`Limit`) pushes only the first `n` tuples it receives, like SQL's `LIMIT`; above a sort these are the first
 rows in the sorted order. It does not stop its child: in the push model the child drives the loop and the limit only
 reacts to each tuple, so the child still produces every tuple, and the limit drops all after the first `n`.
@@ -89,7 +115,8 @@ columns.
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
-  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `Project`, `Map`, `Sort`, `Limit`, `GroupBy`,
+  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `LeftOuterJ`, `Project`, `Map`, `Sort`, `Limit`,
+  `GroupBy`,
   `Print`, `Collect`, `Count`); the predicates of a `Filter` and the expressions of a `Map` are expression trees from
   [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see [Code
   Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in

@@ -18,8 +18,8 @@
 #
 #
 
-"""Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, projection, map, sort,
-limit, grouping, print, collect, count."""
+"""Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, left outer join,
+projection, map, sort, limit, grouping, print, collect, count."""
 
 import itertools
 import math
@@ -702,6 +702,172 @@ class SemiJ(Operator):
         self.children[1].dump(indent + 2)
 
 
+def _key_without_none(tup: dict[str, Any], attrs: tuple[str, ...]) -> bool:
+    """Whether no column of a join key holds ``None``, as :func:`_key_without_none_code` checks it in generated code.
+
+    :param tup: The tuple.
+    :param attrs: The column names of the key.
+    :return: True if every column of the key holds a value other than ``None``.
+    """
+    return all(tup[a] is not None for a in attrs)
+
+
+def _key_without_none_code(tup: str, attrs: tuple[str, ...]) -> str:
+    """Return the Python condition that no column of a join key of the tuple named ``tup`` holds ``None``.
+
+    :param tup: The variable that holds the tuple, e.g. ``tup``.
+    :param attrs: The column names of the key, at least one.
+    :return: The condition, e.g. ``tup['a'] is not None and tup['b'] is not None``.
+    """
+    return " and ".join(f"{tup}[{a!r}] is not None" for a in attrs)
+
+
+class LeftOuterJ(Operator):
+    """
+    Left outer join operator: joins the left input with the right input on a key of one or more columns, as SQL's
+    ``LEFT OUTER JOIN``, and keeps every left tuple without a match, with ``None`` (NULL) for every column of the right
+    input.
+
+    It builds a hash table from the RIGHT child, then probes it with the LEFT child, as :class:`SemiJ` does: the left
+    child is the input whose tuples are kept, the right child the input that may be missing. A left tuple is pushed
+    once per matching right tuple, merged with it; without a match, it is pushed once, merged with
+    ``right_attributes`` all set to ``None``. As in DuckDB, ``None`` in a key matches nothing, not even ``None``: a
+    right tuple with ``None`` in a key column is not put into the hash table, so a left tuple with ``None`` in its key,
+    e.g. one padded by an earlier outer join, finds no match. NaN matches NaN, see
+    :func:`~system.query_processing.arithmetic.key_value`.
+
+    ``__init__`` stores both keys as tuples of column names of the same length, the probe key in ``left_attrs`` and
+    the build key in ``right_attrs``.
+    """
+
+    # the list with the left and the right child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    def __init__(
+        self,
+        left_child: Operator,
+        right_child: Operator,
+        left_attr: JoinKey,
+        right_attr: JoinKey,
+        right_attributes: list[str] | tuple[str, ...],
+    ):
+        """Create a left outer join over a left (probe, kept) and right (build) child.
+
+        :param left_child: Probe-side child operator, whose tuples are all kept.
+        :param right_child: Build-side child operator, whose columns are ``None`` for a left tuple without a match.
+        :param left_attr: Join key on the probe (left) side: a column name, or a list or tuple of column names.
+        :param right_attr: Join key on the build (right) side, with as many columns as ``left_attr``.
+        :param right_attributes: All column names of the tuples of the right child, the key columns included; each is
+            ``None`` in the tuple pushed for a left tuple without a match.
+        :raises TypeError: If a key is no column name or list or tuple of them, ``right_attributes`` is no list or
+            tuple, or a name is not exactly a str.
+        :raises ValueError: If a key has no column, the two keys have different numbers of columns, a right attribute
+            repeats, or a column of the right key is not one of ``right_attributes``.
+        """
+        super().__init__(None, [left_child, right_child])
+        # the column names of the probe key and of the build key, as tuples of the same length:
+        self.left_attrs: tuple[str, ...]
+        self.right_attrs: tuple[str, ...]
+        self.left_attrs, self.right_attrs = join_key_columns(left_attr, right_attr)
+        # a str is a sequence of its characters, so only a list or a tuple of exact strs passes:
+        if not isinstance(right_attributes, (list, tuple)) or any(
+            type(name) is not str  # pylint: disable=unidiomatic-typecheck
+            for name in right_attributes
+        ):
+            raise TypeError(
+                f"the right attributes must be a list or tuple of column names, not {right_attributes!r}"
+            )
+        self.right_attributes: tuple[str, ...] = tuple(right_attributes)
+        if len(set(self.right_attributes)) != len(self.right_attributes):
+            raise ValueError(f"a right attribute occurs twice: {self.right_attributes}")
+        for name in self.right_attrs:
+            if name not in self.right_attributes:
+                raise ValueError(
+                    f"the right join key column {name} is not one of the right attributes {self.right_attributes}"
+                )
+        left_child.set_parent(self)
+        right_child.set_parent(self)
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Builds the hash table from the RIGHT child, then probes it with the LEFT child.
+        """
+        # create fresh hash table, and the right columns of a left tuple without a match:
+        self.ht: dict[Any, list[dict]] = {}
+        self.padding: dict[str, None] = dict.fromkeys(self.right_attributes)
+        # open RIGHT child as build operator
+        self.is_build_phase = True
+        self.children[1].interpret_open()
+        # open LEFT child as probe operator
+        self.is_build_phase = False
+        self.children[0].interpret_open()
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        In the build phase inserts the right tuple into the hash table unless its key holds ``None``; in the probe
+        phase pushes the left tuple merged with each matching right tuple, or merged with the padding if none
+        matches.
+        """
+        if self.is_build_phase:
+            # None in a key matches nothing, so such a tuple is not inserted:
+            if _key_without_none(tup, self.right_attrs):
+                self.ht.setdefault(join_key(tup, self.right_attrs), []).append(tup)
+        else:
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            # the build lists are never empty, so a missing key gives the padding as the only match:
+            for tup2 in self.ht.get(join_key(tup, self.left_attrs), [self.padding]):
+                self.parent.interpret_next(tup | tup2)
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Closes both child operators.
+        """
+        self.children[0].interpret_close()
+        self.children[1].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits the build loop over the right child, the padding, and the probe loop over the left child. The hash
+        table, the padding and the probe tuple get names of their own (``ht_1``, ``padding_1``, ``probe_1``, ...), so
+        that a join nested in this one does not overwrite them. The parent's code is emitted once: a left tuple without
+        a match loops over the padding as its only match.
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # draw the number before compiling the children, so the joins are numbered from the root down:
+        number: int = _variable_numbers.next()
+        ht: str = f"ht_{number}"
+        padding: str = f"padding_{number}"
+        probe: str = f"probe_{number}"
+        return (
+            f"{ht} = dict()\n"
+            + self.children[1].compile(
+                f"if {_key_without_none_code('tup', self.right_attrs)}:\n"
+                f"    {ht}.setdefault({join_key_code('tup', self.right_attrs)}, list()).append(tup)"
+            )
+            + "\n"
+            + f"{padding} = {dict.fromkeys(self.right_attributes)!r}\n"
+            + self.children[0].compile(
+                f"{probe} = tup\nfor tup2 in {ht}.get({join_key_code(probe, self.left_attrs)}, [{padding}]):\n"
+                f"    tup = {probe} | tup2\n    {self.indent_emit_(emit)}"
+            )
+        )
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        print(
+            self.indent_(indent)
+            + f"LeftOuterJ on `{join_key_text(self.left_attrs, self.right_attrs)}`"
+        )
+        self.children[0].dump(indent + 2)
+        self.children[1].dump(indent + 2)
+
+
 class Project(Operator):
     """
     Projection operator to keep only the given attributes of each tuple, in the given order.
@@ -1350,7 +1516,7 @@ def _imports_of(operator: Operator) -> frozenset[str]:
 
     :param operator: The root of the plan.
     :return: The import lines of the predicates of all filters, the expressions of all maps and the module
-        ``arithmetic`` for every hash join and every grouping of the plan with grouping attributes or an aggregate
+        ``arithmetic`` for every hash join, every left outer join and every grouping of the plan with grouping attributes or an aggregate
         other than count.
     """
     own: frozenset[str] = frozenset()
@@ -1358,7 +1524,7 @@ def _imports_of(operator: Operator) -> frozenset[str]:
         own = operator.predicate.imports()
     elif isinstance(operator, Map):
         own = own.union(*(e.imports() for e in operator.computations.values()))
-    elif isinstance(operator, SHJ) or (
+    elif isinstance(operator, (SHJ, LeftOuterJ)) or (
         isinstance(operator, GroupBy)
         and (
             operator.group_attributes

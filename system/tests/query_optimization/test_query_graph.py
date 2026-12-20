@@ -415,6 +415,50 @@ class TestQueryGraph(unittest.TestCase):
             "  1 AS one",
         )
 
+    def test_outer_edges_make_their_right_ends_nullable(self) -> None:
+        """The right end of an outer edge is a nullable relation, also when it is the left end of another outer edge;
+        an outer edge is marked in the text, and an inner edge may join two relations that are not nullable.
+        """
+        # n2 joins n1 by an outer edge, and c joins n2 by another:
+        graph: QueryGraph = build_graph(
+            N1_N2_C,
+            edges=(
+                JoinEdge(
+                    "n1", "n2", ((col("n1", "id"), col("n2", "id")),), left_outer=True
+                ),
+                JoinEdge(
+                    "n2",
+                    "c",
+                    ((col("n2", "id"), col("c", "nation_id")),),
+                    left_outer=True,
+                ),
+            ),
+        )
+        self.assertEqual(graph.nullable_relations, frozenset({"n2", "c"}))
+        self.assertIn(
+            "edges:\n  n1 - n2 (left outer): n1.id = n2.id\n  n2 - c (left outer): n2.id = c.nation_id\n",
+            str(graph),
+        )
+
+        # an inner edge between two relations that are not nullable:
+        graph = build_graph(
+            N1_N2_C,
+            edges=(
+                JoinEdge("n1", "n2", ((col("n1", "id"), col("n2", "id")),)),
+                JoinEdge(
+                    "n2",
+                    "c",
+                    ((col("n2", "id"), col("c", "nation_id")),),
+                    left_outer=True,
+                ),
+            ),
+        )
+        self.assertEqual(graph.nullable_relations, frozenset({"c"}))
+        self.assertIn("  n1 - n2: n1.id = n2.id\n", str(graph))
+
+        # a graph without outer edges has no nullable relation:
+        self.assertEqual(self_join_query_graph().nullable_relations, frozenset())
+
 
 def build_graph(
     nodes: tuple[RelationNode, ...],
@@ -1171,6 +1215,71 @@ class TestRefusals(unittest.TestCase):
                     message,
                     lambda pairs=pairs: JoinEdge("n1", "c", tuple(pairs)),
                 )
+
+    def test_nullable_relation_joined_by_where_is_refused(self) -> None:
+        """An inner edge or a join predicate that reads the right end of an outer edge, at either of its ends, is
+        refused, as WHERE over it would read the row after the outer join; ``left_outer`` must be a bool.
+        """
+        outer: JoinEdge = JoinEdge(
+            "n1", "c", ((col("n1", "id"), col("c", "nation_id")),), left_outer=True
+        )
+        self.assert_refused(
+            ValueError,
+            "the inner edge n2 - c reads a relation of a LEFT OUTER JOIN",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(
+                    outer,
+                    JoinEdge("n2", "c", ((col("n2", "id"), col("c", "id")),)),
+                ),
+            ),
+        )
+        # the nullable relation as the left end of an inner edge and of a join predicate:
+        outer_into_n2: JoinEdge = JoinEdge(
+            "n1", "n2", ((col("n1", "id"), col("n2", "id")),), left_outer=True
+        )
+        self.assert_refused(
+            ValueError,
+            "the inner edge n2 - c reads a relation of a LEFT OUTER JOIN",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(
+                    outer_into_n2,
+                    JoinEdge("n2", "c", ((col("n2", "id"), col("c", "id")),)),
+                ),
+            ),
+        )
+        self.assert_refused(
+            ValueError,
+            "the join predicate n2.id < c.id reads a relation of a LEFT OUTER JOIN",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(outer_into_n2,),
+                join_predicates=(
+                    JoinPredicate("n2", "c", Lt(col("n2", "id"), col("c", "id"))),
+                ),
+            ),
+        )
+        self.assert_refused(
+            ValueError,
+            "the join predicate n2.id < c.id reads a relation of a LEFT OUTER JOIN",
+            lambda: build_graph(
+                N1_N2_C,
+                edges=(outer,),
+                join_predicates=(
+                    JoinPredicate("n2", "c", Lt(col("n2", "id"), col("c", "id"))),
+                ),
+            ),
+        )
+        # an int is no bool, though it compares like one:
+        one: Any = 1
+        self.assert_refused(
+            TypeError,
+            "left_outer is a bool, not 1",
+            lambda: JoinEdge(
+                "n1", "c", ((col("n1", "id"), col("c", "nation_id")),), left_outer=one
+            ),
+        )
 
     def test_join_edge_with_itself(self) -> None:
         """An edge from a relation to itself is refused."""

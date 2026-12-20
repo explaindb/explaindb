@@ -44,6 +44,7 @@ from system.query_processing.operators import (
     Collect,
     Filter,
     GroupBy,
+    LeftOuterJ,
     Limit,
     Map,
     Project,
@@ -122,6 +123,11 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     equality between the new relation and those joined so far, so a cycle in the graph becomes a key of several
     columns. A join predicate is a :class:`Filter` directly above the join that adds the second of its relations.
 
+    A relation of a LEFT JOIN (see :attr:`QueryGraph.nullable_relations`) is joined only once all left ends of its
+    outer edges are joined, by a :class:`LeftOuterJ` with the plan so far as its left (probe) child and its filtered
+    scan as its right (build) child: a row of the plan so far without a match is kept, with ``None`` for the columns of
+    the relation. Its filters, the conjuncts of its ON condition that read only it, sit above its scan, below the join.
+
     A query that groups its rows (see :attr:`QueryGraph.is_aggregated`) gets, above the joins: a :class:`Map` that
     computes every aggregate argument that is no plain column, named by its text, e.g. ``o.total * 2`` (with a suffix
     such as ``#2`` if two different arguments are written alike, e.g. ``1.0`` and ``1e0``); a
@@ -178,13 +184,14 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
     joined: set[str] = {first.name}
     remaining: list[Node] = list(graph.nodes[1:])
 
-    # join the first remaining relation with an edge to those joined so far, until none remains:
+    # join the first remaining relation with an edge to those joined so far, until none remains; a relation of a
+    # LEFT JOIN waits for all relations its ON condition reads:
     while remaining:
         node: Node
         edges: tuple[JoinEdge, ...] = ()
         for node in remaining:
             edges = graph.edges_between(joined, {node.name})
-            if edges:
+            if edges and _outer_partners(graph, node.name) <= joined:
                 break
         else:
             raise ValueError(
@@ -192,7 +199,25 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
                 f"{', '.join(sorted(joined))}: a cross product is not supported"
             )
         build_key, probe_key = _join_key(edges, node.name)
-        plan = SHJ(_filtered_scan(node, store, TA_id), plan, build_key, probe_key)
+        if node.name in graph.nullable_relations:
+            # the columns of a table, or of a derived table, which are None for a left row without a match:
+            names: list[str] = (
+                list(node.columns)
+                if isinstance(node, DerivedTableNode)
+                else [column.name for column in node.schema.columns]
+            )
+            columns: list[str] = [
+                QualifiedColumn(node.name, column).name for column in names
+            ]
+            plan = LeftOuterJ(
+                plan,
+                _filtered_scan(node, store, TA_id),
+                probe_key,
+                build_key,
+                columns,
+            )
+        else:
+            plan = SHJ(_filtered_scan(node, store, TA_id), plan, build_key, probe_key)
         # the join predicates whose second relation this join adds, each in its own filter:
         for join_predicate in graph.predicates_between(joined, {node.name}):
             plan = Filter(plan, join_predicate.predicate)
@@ -301,6 +326,16 @@ def _argument_name(argument: Value, taken: set[str]) -> str:
         name = f"{text}#{suffix}"
         suffix += 1
     return name
+
+
+def _outer_partners(graph: QueryGraph, name: str) -> set[str]:
+    """The relations that the ON condition of a relation of a LEFT JOIN reads, which must be joined before it.
+
+    :param graph: The query graph.
+    :param name: The name of a relation.
+    :return: The left ends of the outer edges into the relation; empty for a relation that is not nullable.
+    """
+    return {edge.left for edge in graph.edges if edge.left_outer and edge.right == name}
 
 
 def _filtered_scan(node: Node, store: ReadableStore, TA_id: int) -> Operator:

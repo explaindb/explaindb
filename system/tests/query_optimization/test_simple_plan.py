@@ -30,10 +30,17 @@ from collections import Counter
 from typing import Any, cast
 
 import duckdb
+import sqlglot
+from sqlglot import exp
 
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.datasets.tpch import load_tpch
-from system.query_optimization.query_graph import QueryGraph, RelationNode
+from system.query_optimization.query_graph import (
+    JoinEdge,
+    OutputColumn,
+    QueryGraph,
+    RelationNode,
+)
 from system.query_optimization.simple_plan import (
     attribute_of,
     run_simple_plan,
@@ -1206,6 +1213,304 @@ class ShopScalarSubquerySimplePlanTest(ShopDuckDBTestCase):
         )
 
 
+class ShopLeftJoinSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with LEFT JOIN return the rows of DuckDB, with NULL (``None``), in both modes.
+
+    Customers 5 and 6 of the sample rows have no order, so their rows hold ``None`` for every column of ``orders``.
+    """
+
+    #: the queries over nation n, customer c and orders o that are compared, each with the tolerance of its floats:
+    QUERIES: list[tuple[str, float]] = [
+        # every customer, with its orders or with NULL:
+        (
+            "SELECT c.id, c.name, o.id AS o_id, o.total FROM customer c LEFT JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        # conjuncts of ON over orders filter orders before the join, so more customers keep no order:
+        (
+            "SELECT c.id, o.id AS o_id FROM customer c LEFT OUTER JOIN orders o ON c.id = o.customer_id "
+            "AND o.total > 1 AND o.order_date >= DATE '2024-01-01'",
+            0.0,
+        ),
+        # no order passes ON: every customer is kept once, with NULL:
+        (
+            "SELECT c.id, o.id AS o_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "AND o.total > 1000",
+            0.0,
+        ),
+        # the OR of ON is factored into the equality and a filter of orders:
+        (
+            "SELECT c.id, o.id AS o_id FROM customer c LEFT JOIN orders o "
+            "ON (c.id = o.customer_id AND o.total > 5) OR (c.id = o.customer_id AND o.id < 2)",
+            0.0,
+        ),
+        # count of a column does not count NULL, count(*) counts the row (as in Q13):
+        (
+            "SELECT c.id, count(o.id) AS c_count, count(*) AS k FROM customer c LEFT OUTER JOIN orders o "
+            "ON c.id = o.customer_id AND o.id NOT IN (1, 3) GROUP BY c.id",
+            0.0,
+        ),
+        # sum, avg, min and max skip NULL and are NULL over NULL only:
+        (
+            "SELECT c.id, sum(o.total) AS s, avg(o.total) AS a, min(o.order_date) AS f, max(o.id) AS m "
+            "FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND o.total > 5 GROUP BY c.id",
+            REL_TOL,
+        ),
+        # NULL is a group of its own:
+        (
+            "SELECT o.customer_id, count(*) AS k FROM customer c LEFT JOIN orders o "
+            "ON c.id = o.customer_id AND o.total < 1 GROUP BY o.customer_id",
+            0.0,
+        ),
+        # arithmetic over NULL is NULL:
+        (
+            "SELECT c.id, o.total * 2 AS doubled, o.id + c.id AS s FROM customer c LEFT JOIN orders o "
+            "ON c.id = o.customer_id",
+            0.0,
+        ),
+        # NULL comes last, sorting descending and ascending:
+        (
+            "SELECT c.name, o.id AS o_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "ORDER BY o.id DESC",
+            0.0,
+        ),
+        (
+            "SELECT c.name, o.total FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "ORDER BY o.total, c.name DESC",
+            0.0,
+        ),
+        (
+            "SELECT c.id, sum(o.total) AS s FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "AND o.total > 5 GROUP BY c.id ORDER BY s DESC, c.id LIMIT 4",
+            0.0,
+        ),
+        # a second LEFT JOIN on a column that the first may pad with NULL, which matches nothing:
+        (
+            "SELECT c.id, o.id AS o_id, n.name FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "LEFT JOIN nation n ON o.id = n.id",
+            0.0,
+        ),
+        # its key of two columns reads both tables before it:
+        (
+            "SELECT c.id, o.id AS o_id, n.name FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "LEFT JOIN nation n ON o.id = n.id AND c.nation_id = n.id",
+            0.0,
+        ),
+        # a table before and a table after a comma, joined to the left side of the LEFT JOIN by WHERE:
+        (
+            "SELECT n.name, c.id, o.id AS o_id FROM nation n, customer c LEFT JOIN orders o "
+            "ON c.id = o.customer_id WHERE n.id = c.nation_id AND n.name <> 'ITALY'",
+            0.0,
+        ),
+        (
+            "SELECT c.id, o.id AS o_id, n.name FROM customer c LEFT JOIN orders o ON c.id = o.customer_id, "
+            "nation n WHERE c.nation_id = n.id",
+            0.0,
+        ),
+        # several matches per left row, and a group without any:
+        (
+            "SELECT n.name, count(c.id) AS k FROM nation n LEFT JOIN customer c ON n.id = c.nation_id "
+            "AND c.name LIKE '%e%' GROUP BY n.name ORDER BY k DESC, n.name",
+            0.0,
+        ),
+        # HAVING over an aggregate that is NULL for some groups, and NOT over count:
+        (
+            "SELECT c.id, sum(o.total) AS s FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "GROUP BY c.id HAVING sum(o.total) > 1 OR count(o.id) = 0",
+            0.0,
+        ),
+        (
+            "SELECT c.id, count(o.id) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "GROUP BY c.id HAVING NOT (count(o.id) > 1)",
+            0.0,
+        ),
+        # a join key of a LEFT JOIN that is a computed number (a DOUBLE) of a derived table, against an integer:
+        (
+            "SELECT c.id, t.a FROM customer c LEFT JOIN (SELECT avg(o.customer_id) AS a FROM orders o "
+            "GROUP BY o.id) t ON c.id = t.a ORDER BY c.id, t.a",
+            0.0,
+        ),
+        # a derived table as the right table, padded with NULL, and a derived table over a LEFT JOIN, as in Q13:
+        (
+            "SELECT c.id, t.s FROM customer c LEFT JOIN (SELECT o.customer_id AS cid, sum(o.total) AS s "
+            "FROM orders o GROUP BY o.customer_id) t ON c.id = t.cid ORDER BY c.id",
+            0.0,
+        ),
+        (
+            "SELECT t.k, count(*) AS customers FROM (SELECT c.id, count(o.id) AS k FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id GROUP BY c.id) t GROUP BY t.k "
+            "ORDER BY customers DESC, t.k DESC",
+            0.0,
+        ),
+        # a column of a derived table that may be NULL, in a filter, an aggregate, a join key of a LEFT JOIN and a
+        # sort key:
+        (
+            "SELECT t.cid, t.x FROM (SELECT c.id AS cid, o.total AS x FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id) t WHERE t.x > 2 OR t.cid = 1 ORDER BY t.x, t.cid",
+            0.0,
+        ),
+        (
+            "SELECT count(t.x) AS n, sum(t.x) AS s FROM (SELECT o.total AS x FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id) t",
+            0.0,
+        ),
+        (
+            "SELECT n.id, t.cid FROM nation n LEFT JOIN (SELECT c.id AS cid, o.customer_id AS ocid FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id) t ON n.id = t.ocid ORDER BY n.id, t.cid",
+            0.0,
+        ),
+        # a CASE over a column of the right table, whose NULL makes no condition true:
+        (
+            "SELECT c.id, CASE WHEN o.total > 5 THEN 'big' ELSE 'small' END AS size FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id ORDER BY c.id, size",
+            0.0,
+        ),
+        # an ON condition against a scalar subquery:
+        (
+            "SELECT c.id, o.id AS o_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "AND o.total > (SELECT avg(x.total) FROM orders x) ORDER BY c.id, o_id",
+            0.0,
+        ),
+    ]
+
+    def test_left_joins_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, in DuckDB's order as far as it is determined,
+        interpreted and compiled; some rows hold NULL."""
+        nulls: int = 0
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows, with and without the LIMIT:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                unlimited: list[tuple[Any, ...]] = self.connection.execute(
+                    without_limit(sql)
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertGreater(len(expected), 0)
+                nulls += sum(value is None for row in expected for value in row)
+
+                # the rows of both modes:
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows,
+                            expected,
+                            sort_positions(graph),
+                            graph.limit,
+                            rel_tol,
+                            unlimited,
+                        )
+        # the queries do produce NULLs:
+        self.assertGreater(nulls, 0)
+
+    def test_left_join_is_a_left_outer_join_over_the_filtered_right_table(
+        self,
+    ) -> None:
+        """The plan so far is the left (kept) input of the join, the right table its right input, with the filters of
+        ON above the scan of the right table; the grouping sits above the join."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT c.id, count(o.id) AS c_count FROM customer c LEFT OUTER JOIN orders o "
+            "ON c.id = o.customer_id AND o.id NOT IN (1, 3) GROUP BY c.id"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `c.id, count(o.id)`",
+                "    GroupBy `c.id` computing `count(o.id) AS count(o.id)`",
+                "      LeftOuterJ on `c.id=o.customer_id`",
+                "        TableScan(shop.customer AS c)",
+                "        Filter on `NOT (o.id = 1 OR o.id = 3)`",
+                "          TableScan(shop.orders AS o)",
+            ],
+        )
+
+    def test_relation_of_a_left_join_waits_for_every_table_its_on_condition_reads(
+        self,
+    ) -> None:
+        """A nullable relation is joined only after all left ends of its outer edges, though an edge to the
+        relations joined so far would allow it earlier; its key then holds a column pair of every outer edge.
+        """
+        # c, n and o with outer edges c - o and n - o, and x joined to c and n by inner edges:
+        nodes: tuple[RelationNode, ...] = (
+            RelationNode("c", "c", CUSTOMER),
+            RelationNode("n", "n", NATION),
+            RelationNode("o", "o", ORDERS),
+            RelationNode("x", "x", NATION),
+        )
+        edges: tuple[JoinEdge, ...] = (
+            JoinEdge(
+                "c",
+                "o",
+                ((QualifiedColumn("c", "id"), QualifiedColumn("o", "customer_id")),),
+                left_outer=True,
+            ),
+            JoinEdge(
+                "n",
+                "o",
+                ((QualifiedColumn("n", "id"), QualifiedColumn("o", "id")),),
+                left_outer=True,
+            ),
+            JoinEdge(
+                "n", "x", ((QualifiedColumn("n", "id"), QualifiedColumn("x", "id")),)
+            ),
+            JoinEdge(
+                "c",
+                "x",
+                ((QualifiedColumn("c", "nation_id"), QualifiedColumn("x", "id")),),
+            ),
+        )
+        graph: QueryGraph = QueryGraph.of_query(
+            nodes, edges, (), (OutputColumn("id", QualifiedColumn("c", "id")),)
+        )
+
+        # o has an edge to c, the first relation, but waits for n, which joins after x:
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `c.id`",
+                "    LeftOuterJ on `c.id=o.customer_id AND n.id=o.id`",
+                "      SHJ on `n.id=x.id`",
+                "        TableScan(shop.nation AS n)",
+                "        SHJ on `x.id=c.nation_id`",
+                "          TableScan(shop.nation AS x)",
+                "          TableScan(shop.customer AS c)",
+                "      TableScan(shop.orders AS o)",
+            ],
+        )
+
+
+def q13_inner_block(text: str) -> str:
+    """Derives the inner block of TPC-H Q13 with sqlglot: the derived table of its FROM, each output named after the
+    column alias of the derived table, e.g. ``count(o_orderkey) AS c_count``.
+
+    :param text: The text of Q13.
+    :return: The inner block as SQL.
+    """
+    derived: exp.Expr = sqlglot.parse_one(text, read="duckdb").args["from_"].this
+    select: exp.Expr = derived.this.copy()
+    names: list[str] = [column.name for column in derived.args["alias"].columns]
+    select.set(
+        "expressions",
+        [
+            exp.alias_(expression, name)
+            for expression, name in zip(select.expressions, names, strict=True)
+        ],
+    )
+    return select.sql("duckdb")
+
+
 def without_limit(sql: str) -> str:
     """The text of a query without the LIMIT at its end, so DuckDB returns all the rows that the LIMIT chooses from.
 
@@ -1434,6 +1739,42 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                     # "from None" drops the original error, whose message shows the values:
                     raise self.failureException("the rows differ") from None
         return expected
+
+    def test_inner_block_of_q13_returns_the_rows_of_duckdb_in_both_modes(
+        self,
+    ) -> None:
+        """The inner block of Q13, derived from TPC-H (the orders per customer by a LEFT OUTER JOIN), returns DuckDB's
+        rows, interpreted and compiled; grouped by its count, it gives the rows of Q13 itself.
+
+        Q13 names the outputs of the block only by the column aliases of its derived table, which the translator does
+        not accept for a computed output yet, so its outer grouping is done here over the rows of the block.
+        """
+        text: str = self.texts[13]
+        sql: str = q13_inner_block(text)
+        expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(sql).fetchall()
+        graph: QueryGraph = sql_to_query_graph(sql, self.store, self.TA_id, "tpch")
+        # Q13's rows: the number of customers per count of orders:
+        q13: Counter[Any] = Counter(
+            typed_rows(self.duckdb_connection.execute(text).fetchall())
+        )
+        for mode, rows in (
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+        ):
+            with self.subTest(mode=mode):
+                # compared without printing the rows, which would show TPC-H data:
+                self.assertTrue(
+                    Counter(typed_rows(rows)) == Counter(typed_rows(expected)),
+                    "the rows differ",
+                )
+
+                # customers without an order have the count 0:
+                counts: Counter[int] = Counter(count for _, count in rows)
+                self.assertGreater(counts[0], 0)
+                self.assertTrue(
+                    Counter(typed_rows(list(counts.items()))) == q13,
+                    "the rows of Q13 differ",
+                )
 
     def test_full_queries_return_the_rows_of_duckdb_in_order_in_both_modes(
         self,

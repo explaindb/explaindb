@@ -44,6 +44,7 @@ from system.query_processing.operators import (
     Collect,
     Filter,
     GroupBy,
+    LeftOuterJ,
     Limit,
     Map,
     Project,
@@ -230,6 +231,7 @@ _COMPILABLE: tuple[type[Operator], ...] = (
     Limit,
     GroupBy,
     SHJ,
+    LeftOuterJ,
 )
 """The operators that :func:`_rebuild` copies, by their exact class."""
 
@@ -303,6 +305,14 @@ def _rebuild(
         )
     if type(operator) is SHJ:  # pylint: disable=unidiomatic-typecheck
         return SHJ(children[0], children[1], operator.left_attrs, operator.right_attrs)
+    if type(operator) is LeftOuterJ:  # pylint: disable=unidiomatic-typecheck
+        return LeftOuterJ(
+            children[0],
+            children[1],
+            operator.left_attrs,
+            operator.right_attrs,
+            operator.right_attributes,
+        )
     raise AssertionError("_refuse_uncompilable refuses every other operator")
 
 
@@ -319,7 +329,7 @@ def run_compiled_plan(
 
     :param plan: The plan to run, with a :class:`Collect` at its root; below it, it may hold :class:`TableScan`,
         :class:`Scan`, :class:`Filter`, :class:`Project`, :class:`Map`, :class:`Sort`, :class:`Limit`,
-        :class:`GroupBy` and :class:`SHJ`.
+        :class:`GroupBy`, :class:`SHJ` and :class:`LeftOuterJ`.
     :param store: The store holding the tables of the table scans.
     :param TA_id: The id of the open transaction that the rows are read in.
     :param folder: An existing folder for the pickles of the rows, e.g. a temporary directory.

@@ -2551,6 +2551,103 @@ class ScalarSubqueryTest(ShopTestCase):
                 self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
 
 
+class LeftJoinTest(ShopTestCase):
+    """``LEFT [OUTER] JOIN … ON`` becomes outer edges and filters of the right table, as DuckDB reads the condition."""
+
+    def test_on_condition_becomes_an_outer_edge_and_filters_of_the_right_table(
+        self,
+    ) -> None:
+        """An equality of a column of each side is a column pair of the outer edge, a conjunct over the right table
+        only a filter of it, which applies before the join; OUTER is optional."""
+        for join in ("LEFT JOIN", "LEFT OUTER JOIN"):
+            with self.subTest(join=join):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.id, count(o.id) AS n FROM customer c {join} orders o "
+                    "ON c.id = o.customer_id AND o.total > 1 AND o.id NOT IN (2, 3) GROUP BY c.id"
+                )
+                self.assertEqual(
+                    str(graph),
+                    textwrap.dedent("""\
+                        nodes:
+                          0 c: shop.customer AS c
+                          1 o: shop.orders AS o
+                            filter: o.total > 1
+                            filter: NOT (o.id = 2 OR o.id = 3)
+                        edges:
+                          c - o (left outer): c.id = o.customer_id
+                        join predicates:
+                          (none)
+                        group by:
+                          c.id
+                        outputs:
+                          c.id AS id
+                          count(o.id) AS n"""),
+                )
+                self.assertEqual(graph.nullable_relations, frozenset({"o"}))
+
+    def test_on_condition_is_factored_and_freed_of_repetitions_as_where(self) -> None:
+        """The ON condition is translated as WHERE is: the equality common to both branches of an OR is pulled out,
+        the rest is a filter of the right table, and an equality written twice gives one column pair.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c LEFT JOIN orders o "
+            "ON ((c.id = o.customer_id AND o.total > 5) OR (o.customer_id = c.id AND o.id < 2)) "
+            "AND TRUE AND o.customer_id = c.id"
+        )
+        (edge,) = graph.edges
+        self.assertEqual(
+            edge.column_pairs, ((col("c", "id"), col("o", "customer_id")),)
+        )
+        self.assertTrue(edge.left_outer)
+        self.assertEqual(
+            [str(f) for f in graph.node("o").filters], ["o.total > 5 OR o.id < 2"]
+        )
+
+    def test_key_of_two_columns_and_chained_left_joins(self) -> None:
+        """Two equalities between the same tables are one outer edge of two pairs; a LEFT JOIN whose ON reads the
+        right table of an earlier LEFT JOIN gives an outer edge out of that table."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND c.nation_id = o.id "
+            "LEFT JOIN nation n ON o.id = n.id AND c.nation_id = n.id"
+        )
+        self.assertEqual(
+            [(e.left, e.right, e.left_outer, str(e)) for e in graph.edges],
+            [
+                ("c", "o", True, "c.id = o.customer_id AND c.nation_id = o.id"),
+                ("o", "n", True, "o.id = n.id"),
+                ("c", "n", True, "c.nation_id = n.id"),
+            ],
+        )
+        self.assertEqual(graph.nullable_relations, frozenset({"o", "n"}))
+
+    def test_tables_after_a_comma_start_a_new_from_item(self) -> None:
+        """A table after a comma joins by WHERE as before; WHERE may read the tables of the left side of a LEFT
+        JOIN, and the outer edges come before the edges of WHERE."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM nation n, customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "WHERE n.id = c.nation_id AND n.name = 'SPAIN'"
+        )
+        self.assertEqual(
+            [(e.left, e.right, e.left_outer) for e in graph.edges],
+            [("c", "o", True), ("n", "c", False)],
+        )
+        self.assertEqual(
+            [str(f) for f in graph.node("n").filters], ["n.name = 'SPAIN'"]
+        )
+
+    def test_not_in_having_over_values_that_are_never_null(self) -> None:
+        """NOT in HAVING is translated over count, which is never NULL, and over an aggregate of the left side of a
+        LEFT JOIN with GROUP BY."""
+        for having in ("NOT (count(o.id) > 1)", "NOT (sum(c.nation_id) > 1)"):
+            with self.subTest(having=having):
+                graph: QueryGraph = self.translate(
+                    "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                    f"GROUP BY c.id HAVING {having}"
+                )
+                (conjunct,) = graph.having
+                self.assertIsInstance(conjunct, Not)
+
+
 class DeepConditionTest(ShopTestCase):
     """Long chains of AND and OR are translated; other deep nesting is refused instead of crashing."""
 
@@ -2608,12 +2705,30 @@ class RefusalTest(ShopTestCase):
         ),
         ("SELECT n.id FROM nation n JOIN customer c ON n.id = c.id", "explicit JOIN"),
         (
-            "SELECT n.id FROM nation n LEFT OUTER JOIN customer c ON n.id = c.id",
+            "SELECT n.id FROM nation n INNER JOIN customer c ON n.id = c.id",
             "explicit JOIN",
         ),
         ("SELECT n.id FROM nation n JOIN customer c USING (id)", "explicit JOIN"),
+        ("SELECT n.id FROM nation n LEFT JOIN customer c USING (id)", "explicit JOIN"),
         ("SELECT n.id FROM nation n CROSS JOIN customer c", "explicit JOIN"),
         ("SELECT n.id FROM nation n NATURAL JOIN customer c", "explicit JOIN"),
+        ("SELECT n.id FROM nation n NATURAL LEFT JOIN customer c", "explicit JOIN"),
+        (
+            "SELECT n.id FROM nation n ASOF LEFT JOIN customer c ON n.id >= c.id",
+            "explicit JOIN",
+        ),
+        (
+            "SELECT n.id FROM nation n RIGHT JOIN customer c ON n.id = c.nation_id",
+            "RIGHT JOIN",
+        ),
+        (
+            "SELECT n.id FROM nation n FULL OUTER JOIN customer c ON n.id = c.nation_id",
+            "FULL JOIN",
+        ),
+        (
+            "SELECT n.id FROM nation n SEMI JOIN customer c ON n.id = c.id",
+            "explicit JOIN",
+        ),
         # forms of grouping and of aggregates:
         ("SELECT name FROM nation GROUP BY ALL", "GROUP BY ALL"),
         ("SELECT name FROM nation GROUP BY ROLLUP (name)", "ROLLUP"),
@@ -2847,6 +2962,11 @@ class RefusalTest(ShopTestCase):
             "WHERE t.a = u.s",
             "the join of t.a and u.s, which may be a DOUBLE and a DECIMAL",
         ),
+        (
+            "SELECT o.id FROM orders o LEFT JOIN (SELECT avg(x.total) AS a FROM orders x GROUP BY x.id) t "
+            "ON o.total = t.a",
+            "the join of o.total and t.a, which may be a DOUBLE and a DECIMAL",
+        ),
         # conditions and operands the expression trees cannot express:
         (
             "SELECT id FROM nation WHERE id BETWEEN SYMMETRIC 5 AND 1",
@@ -2927,11 +3047,57 @@ class RefusalTest(ShopTestCase):
         # an aggregate over no row is NULL, and NOT of a comparison with NULL is not modelled:
         (
             "SELECT count(*) AS c FROM orders o HAVING NOT (sum(o.total) > 1)",
-            "NOT over sum, avg, min or max without GROUP BY",
+            "NOT over a value that may be NULL",
         ),
         (
             "SELECT count(*) AS c FROM orders o HAVING count(*) > 5 OR min(o.id) NOT BETWEEN 1 AND 2",
-            "NOT over sum, avg, min or max without GROUP BY",
+            "NOT over a value that may be NULL",
+        ),
+        # with GROUP BY, an aggregate over a table of a LEFT JOIN and a group key of such a table may be NULL:
+        (
+            "SELECT c.id, sum(o.total) AS s FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "GROUP BY c.id HAVING NOT (sum(o.total) > 1)",
+            "NOT over a value that may be NULL",
+        ),
+        (
+            "SELECT o.id, count(*) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "GROUP BY o.id HAVING NOT (o.id > 1)",
+            "NOT over a value that may be NULL",
+        ),
+        # the ON condition of a LEFT JOIN:
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND c.id > 1",
+            "the condition c.id > 1 of ON, which does not read o",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id < o.customer_id",
+            "the condition c.id < o.customer_id of ON",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id + 0 = o.customer_id",
+            "the condition c.id + 0 = o.customer_id of ON",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON o.total > 1",
+            "LEFT JOIN o without an equality of columns in ON",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON TRUE",
+            "LEFT JOIN o without an equality of columns in ON",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND 1 = 1",
+            "the condition 1 = 1 without a column",
+        ),
+        # WHERE over the right table of a LEFT JOIN, which DuckDB applies after the join:
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.total > 1",
+            "the condition o.total > 1 of WHERE over the right table of a LEFT JOIN",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id, nation n "
+            "WHERE n.id = o.id",
+            "the condition n.id = o.id of WHERE over the right table of a LEFT JOIN",
         ),
         # date arithmetic over a column, which DuckDB accepts:
         (
@@ -2989,7 +3155,30 @@ class RefusalTest(ShopTestCase):
         # NOT over an aggregate that may be NULL, in a condition of a CASE in an output:
         (
             "SELECT CASE WHEN NOT (sum(o.total) > 1) THEN 1 ELSE 0 END AS x FROM orders o",
-            "NOT over sum, avg, min or max without GROUP BY",
+            "NOT over a value that may be NULL",
+        ),
+        # NOT over a column of the right table of a LEFT JOIN, in a condition of a CASE in an output:
+        (
+            "SELECT c.id, CASE WHEN NOT (o.total > 5) THEN 1 ELSE 0 END AS x FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id",
+            "NOT over a value that may be NULL",
+        ),
+        # a column of a derived table that may be NULL, under NOT in WHERE and as a join key; a sum without GROUP BY
+        # is NULL over no row:
+        (
+            "SELECT t.cid FROM (SELECT c.id AS cid, o.total AS x FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id) t WHERE NOT (t.x > 5)",
+            "NOT over a value that may be NULL",
+        ),
+        (
+            "SELECT c.id FROM customer c, (SELECT c2.id AS cid, o.customer_id AS ocid FROM customer c2 "
+            "LEFT JOIN orders o ON c2.id = o.customer_id) t WHERE c.id = t.ocid",
+            "the join key c.id = t.ocid over the column t.ocid of a derived table that may be NULL",
+        ),
+        (
+            "SELECT o.id FROM orders o, (SELECT sum(o2.customer_id) AS s FROM orders o2 WHERE o2.id > 100) t "
+            "WHERE o.customer_id = t.s",
+            "the join key o.customer_id = t.s over the column t.s of a derived table that may be NULL",
         ),
         # the function IF, also inside a CASE or as the subject of a simple CASE:
         ("SELECT IF(o.id = 1, 1, 2) AS x FROM orders o", "the function IF"),
@@ -3243,6 +3432,82 @@ class InvalidSQLTest(ShopTestCase):
             "SELECT o.order_date + t.y AS d FROM orders o, "
             "(SELECT o.*, extract(year FROM DATE '1995-01-01') AS y FROM orders o) t WHERE o.id = t.id",
             "DuckDB has no + of a date and a number",
+        ),
+        # joins without the condition they need, or with one they cannot have (DuckDB: parser error):
+        ("SELECT c.id FROM customer c LEFT JOIN orders o", "a join needs ON or USING"),
+        (
+            "SELECT c.id FROM customer c LEFT OUTER JOIN orders o",
+            "a join needs ON or USING",
+        ),
+        ("SELECT c.id FROM customer c RIGHT JOIN orders o", "a join needs ON or USING"),
+        ("SELECT c.id FROM customer c INNER JOIN orders o", "a join needs ON or USING"),
+        ("SELECT c.id FROM customer c FULL JOIN orders o", "a join needs ON or USING"),
+        ("SELECT c.id FROM customer c SEMI JOIN orders o", "a join needs ON or USING"),
+        ("SELECT c.id FROM customer c ASOF JOIN orders o", "a join needs ON or USING"),
+        (
+            "SELECT c.id FROM customer c CROSS JOIN orders o ON c.id = o.customer_id",
+            "a CROSS join has no ON or USING",
+        ),
+        (
+            "SELECT c.id FROM customer c POSITIONAL JOIN orders o ON c.id = o.customer_id",
+            "a POSITIONAL join has no ON or USING",
+        ),
+        (
+            "SELECT c.id FROM customer c OUTER JOIN orders o ON c.id = o.customer_id",
+            "DuckDB has no such join",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT INNER JOIN orders o ON c.id = o.customer_id",
+            "DuckDB has no such join",
+        ),
+        (
+            "SELECT c.id FROM customer c RIGHT SEMI JOIN orders o ON c.id = o.customer_id",
+            "DuckDB has no such join",
+        ),
+        (
+            "SELECT c.id FROM customer c NATURAL CROSS JOIN orders o",
+            "DuckDB has no such join",
+        ),
+        (
+            "SELECT c.id FROM customer c POSITIONAL CROSS JOIN orders o",
+            "DuckDB has no such join",
+        ),
+        (
+            "SELECT c.id FROM customer c POSITIONAL LEFT JOIN orders o",
+            "DuckDB has no such join",
+        ),
+        (
+            "SELECT c.id FROM customer c NATURAL LEFT JOIN orders o ON c.id = o.customer_id",
+            "a NATURAL join has no ON or USING",
+        ),
+        # an ON condition that reads a table outside its FROM item, an output name or an aggregate:
+        (
+            "SELECT c.id FROM nation n, customer c LEFT JOIN orders o ON n.id = o.id",
+            "the ON condition of LEFT JOIN o reads n.id: it can read only c, o",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = n.id, nation n",
+            "the ON condition of LEFT JOIN o reads n.id: it can read only c, o",
+        ),
+        # a table outside the FROM item inside a part of ON that the translation would drop:
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND (n.id = 1 OR TRUE), "
+            "nation n",
+            "the ON condition of LEFT JOIN o reads n.id: it can read only c, o",
+        ),
+        # a column of the right table in HAVING that is neither a group key nor inside an aggregate, also under NOT:
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id GROUP BY c.id "
+            "HAVING NOT (o.id > 1)",
+            "column o.id must appear in the GROUP BY clause",
+        ),
+        (
+            "SELECT c.id AS k FROM customer c LEFT JOIN orders o ON k = o.customer_id",
+            "Column 'k' could not be resolved",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND count(*) > 1",
+            "ON cannot contain aggregates",
         ),
     ]
 
@@ -3776,7 +4041,7 @@ class TpchTest(unittest.TestCase):
     EXPECTED: dict[int, str] = {
         **{number: "subquery" for number in (18, 20)},
         **{number: "EXISTS" for number in (4, 21, 22)},
-        13: "explicit JOIN",
+        13: "a computed output without a name",
         15: "WITH",
         16: "DISTINCT inside an aggregate",
     }
@@ -3792,7 +4057,7 @@ class TpchTest(unittest.TestCase):
     FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 19)
 
     #: the queries whose select-project-join part is translated:
-    SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 14, 19, 21)
+    SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 19, 21)
 
     texts: dict[int, str]
     duckdb_connection: duckdb.DuckDBPyConnection
@@ -4012,19 +4277,27 @@ def constants_of(graph: QueryGraph) -> list[Any]:
 
 
 def string_and_date_literals(sql: str) -> set[str | datetime.date]:
-    """The string literals of the WHERE clause of a query, a literal inside ``CAST(… AS DATE)`` as a date.
+    """The string literals of the WHERE clause and of the ON conditions of a query, a literal inside ``CAST(… AS
+    DATE)`` as a date.
 
     :param sql: The query.
     :return: The values.
     """
-    where: exp.Expr = sqlglot.parse_one(sql, read="duckdb").args["where"]
+    tree: exp.Expr = sqlglot.parse_one(sql, read="duckdb")
+    conditions: list[exp.Expr] = [
+        condition
+        for condition in [tree.args.get("where")]
+        + [join.args.get("on") for join in tree.args.get("joins") or []]
+        if condition is not None
+    ]
     return {
         (
             datetime.date.fromisoformat(literal.this)
             if isinstance(literal.parent, exp.Cast)
             else literal.this
         )
-        for literal in where.find_all(exp.Literal)
+        for condition in conditions
+        for literal in condition.find_all(exp.Literal)
         if literal.is_string
     }
 
@@ -4160,18 +4433,38 @@ Q19_STRUCTURE: str = textwrap.dedent(
 def graph_as_count_query(graph: QueryGraph) -> str:
     """Writes a query graph back as an SQL query that counts the rows it selects.
 
+    A nullable relation is written as ``LEFT JOIN`` after the node before it, with its outer edges and its filters as
+    the ON condition; the nodes of a graph of :func:`sql_to_query_graph` are in the order of FROM, so the tables an ON
+    condition reads are in its FROM item.
+
     :param graph: The query graph.
-    :return: ``SELECT count(*) FROM t1 AS r1, … WHERE <filters, edges and join predicates>``.
+    :return: ``SELECT count(*) FROM t1 AS r1, … WHERE <filters, edges and join predicates>``, with ``LEFT JOIN t AS
+        r ON …`` in place of ``, t AS r`` for a nullable relation.
     """
-    tables: str = ", ".join(
-        f"{cast(RelationNode, node).schema.name} AS {node.name}" for node in graph.nodes
-    )
+    tables: str = ""
+    for node in graph.nodes:
+        table: str = cast(RelationNode, node).schema.name
+        if node.name not in graph.nullable_relations:
+            tables += f"{', ' if tables else ''}{table} AS {node.name}"
+            continue
+        on: list[str] = [
+            f"({left} = {right})"
+            for edge in graph.edges
+            if edge.right == node.name
+            for left, right in edge.column_pairs
+        ]
+        on.extend(f"({predicate})" for predicate in node.filters)
+        tables += f" LEFT JOIN {table} AS {node.name} ON {' AND '.join(on)}"
     conditions: list[str] = [
-        f"({predicate})" for node in graph.nodes for predicate in node.filters
+        f"({predicate})"
+        for node in graph.nodes
+        if node.name not in graph.nullable_relations
+        for predicate in node.filters
     ]
     conditions.extend(
         f"({left} = {right})"
         for edge in graph.edges
+        if not edge.left_outer
         for left, right in edge.column_pairs
     )
     conditions.extend(f"({join.predicate})" for join in graph.join_predicates)

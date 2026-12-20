@@ -402,7 +402,11 @@ def _check_filters(node: Node) -> None:
 
 @dataclass(frozen=True)
 class JoinEdge:
-    """All equalities ``left.x = right.y`` between two relations, e.g. a key of two columns as two pairs."""
+    """All equalities ``left.x = right.y`` between two relations, e.g. a key of two columns as two pairs.
+
+    An edge of a LEFT OUTER JOIN (``left_outer``) holds the equalities of the ON condition of ``left LEFT JOIN
+    right``: a row of ``left`` without a match is kept, with NULL for the columns of ``right``.
+    """
 
     #: the name of the first relation; it comes before ``right`` in the nodes of the graph:
     left: RelationName
@@ -410,6 +414,8 @@ class JoinEdge:
     right: RelationName
     #: the equal columns, each as (column of ``left``, column of ``right``), in the order of the query:
     column_pairs: tuple[tuple[QualifiedColumn, QualifiedColumn], ...]
+    #: whether the edge joins ``right`` to ``left`` by a LEFT OUTER JOIN, so ``right`` is a nullable relation:
+    left_outer: bool = False
 
     def __post_init__(self) -> None:
         """Checks that the edge joins two different relations on at least one pair of their columns.
@@ -417,7 +423,7 @@ class JoinEdge:
         :raises ValueError: If an end does not match ``[a-z_][a-z0-9_]*``, both ends are the same relation, there is
             no pair, a pair has not two columns, a pair repeats, or a pair is not (column of ``left``, column of
             ``right``).
-        :raises TypeError: If a column of a pair is no :class:`QualifiedColumn`.
+        :raises TypeError: If a column of a pair is no :class:`QualifiedColumn`, or ``left_outer`` is no bool.
         """
         check_name("relation", self.left)
         check_name("relation", self.right)
@@ -447,6 +453,9 @@ class JoinEdge:
             raise ValueError(
                 f"the edge {self.left} - {self.right} has a column pair twice"
             )
+        # `type(...) is bool`, so that e.g. 1 or "yes" cannot stand for true:
+        if type(self.left_outer) is not bool:  # pylint: disable=unidiomatic-typecheck
+            raise TypeError(f"left_outer is a bool, not {self.left_outer!r}")
         for left_column, right_column in self.column_pairs:
             if (left_column.relation, right_column.relation) != (self.left, self.right):
                 raise ValueError(
@@ -577,6 +586,7 @@ class QueryGraph:
         self._order_by: tuple[SortKey, ...] = ()
         self._limit: int | None = None
         self._subqueries: tuple[QueryGraph, ...] = ()
+        self._nullable_relations: frozenset[RelationName] = frozenset()
         # the relation id of every node name:
         self._ids: dict[RelationName, int] = {}
 
@@ -609,6 +619,15 @@ class QueryGraph:
     def join_predicates(self) -> tuple[JoinPredicate, ...]:
         """The other predicates between two relations."""
         return self._join_predicates
+
+    @property
+    def nullable_relations(self) -> frozenset[RelationName]:
+        """The relations joined by a LEFT OUTER JOIN: the right ends of the outer edges, whose columns may be NULL.
+
+        The filters of such a relation are the conjuncts of its ON condition that read only it; they apply before the
+        join. Empty without an outer edge.
+        """
+        return self._nullable_relations
 
     @property
     def outputs(self) -> tuple[OutputColumn, ...]:
@@ -676,7 +695,8 @@ class QueryGraph:
         """Builds the graph of a query and checks that its parts fit together.
 
         :param nodes: The relations; the position of a node is its relation id.
-        :param edges: The equalities between two relations, at most one edge per pair.
+        :param edges: The equalities between two relations, at most one edge per pair; an outer edge joins its right
+            end by a LEFT OUTER JOIN.
         :param join_predicates: The other predicates between two relations.
         :param outputs: The columns of the result, in order; they may hold aggregate calls.
         :param group_by: The group keys of GROUP BY.
@@ -688,7 +708,8 @@ class QueryGraph:
             once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
             predicate names an unknown relation or has ``right`` before ``left`` in node order, two edges join the
-            same pair, a column is not in the schema of its relation, a filter or join predicate holds an aggregate, a
+            same pair, a column is not in the schema of its relation, an inner edge or a join predicate reads a
+            nullable relation (see :attr:`nullable_relations`), a filter or join predicate holds an aggregate, a
             group key repeats, two different aggregates have the same text, in an aggregated query or one with
             HAVING a column outside an aggregate is no group key, a sort key names no output, the limit is
             negative, a subquery has not exactly one output, or a :class:`ScalarSubquery` has a number above the
@@ -759,6 +780,7 @@ class QueryGraph:
                 graph._check_columns(list(pair))
         for predicate in graph.join_predicates:
             graph._check_columns(_qualified_columns(predicate.predicate))
+        graph._set_nullable_relations()
 
         # the outputs: at least one, no name twice, the columns they read in the schemas:
         if len(graph.outputs) == 0:
@@ -852,6 +874,30 @@ class QueryGraph:
             order_by=self.order_by,
             limit=self.limit,
         )
+
+    def _set_nullable_relations(self) -> None:
+        """Sets the nullable relations, the right ends of the outer edges, and checks how they are joined.
+
+        A nullable relation is joined only by outer edges into it from earlier nodes, its ON condition, and by outer
+        edges out of it to later nullable relations. An inner edge or a join predicate over it would be a condition
+        of WHERE, which reads the row after the outer join, where its columns may be NULL.
+
+        :raises ValueError: If an inner edge or a join predicate reads a nullable relation.
+        """
+        nullable: frozenset[RelationName] = frozenset(
+            edge.right for edge in self.edges if edge.left_outer
+        )
+        for edge in self.edges:
+            if not edge.left_outer and {edge.left, edge.right} & nullable:
+                raise ValueError(
+                    f"the inner edge {edge.left} - {edge.right} reads a relation of a LEFT OUTER JOIN"
+                )
+        for join in self.join_predicates:
+            if {join.left, join.right} & nullable:
+                raise ValueError(
+                    f"the join predicate {join.predicate} reads a relation of a LEFT OUTER JOIN"
+                )
+        self._nullable_relations = nullable
 
     def _set_order_and_limit(
         self, order_by: tuple[SortKey, ...], limit: int | None
@@ -1154,8 +1200,9 @@ class QueryGraph:
               0 - 1
               1 - 2
 
-        The graph of a query shows one line per node, filter, edge, join predicate and output, and, only if set, per
-        group key, conjunct of HAVING and sort key, the limit, and the text of each scalar subquery, indented, e.g.::
+        The graph of a query shows one line per node, filter, edge (an outer edge marked ``(left outer)``), join
+        predicate and output, and, only if set, per group key, conjunct of HAVING and sort key, the limit, and the text
+        of each scalar subquery, indented, e.g.::
 
             nodes:
               0 n1: shop.nation AS n1
@@ -1197,7 +1244,10 @@ class QueryGraph:
                 )
             lines.extend(f"    filter: {predicate}" for predicate in node.filters)
         lines.append("edges:")
-        lines.extend(f"  {edge.left} - {edge.right}: {edge}" for edge in self.edges)
+        lines.extend(
+            f"  {edge.left} - {edge.right}{' (left outer)' if edge.left_outer else ''}: {edge}"
+            for edge in self.edges
+        )
         if not self.edges:
             lines.append("  (none)")
         lines.append("join predicates:")

@@ -70,6 +70,19 @@ column; one without a row gives NULL, and one with more than one row is an error
 `WHERE`, `HAVING` and the `SELECT` list, not inside a derived table; a **correlated** subquery, which reads a
 column of the outer query, is refused.
 
+`a LEFT [OUTER] JOIN r ON condition` keeps every row of the left side, also one without a partner in `r`: that row
+gets **NULL** (`None`) for every column of `r`. The graph shows the equalities of the `ON` condition as an **outer
+edge**, marked `(left outer)`, and `r` as a **nullable relation**. A conjunct of `ON` that reads only `r` filters `r`
+**before** the join, as in DuckDB: `ON c.id = o.customer_id AND o.total > 1` keeps a customer whose orders are all
+cheaper, with NULL, while `WHERE o.total > 1` would drop it. So such a conjunct is a filter of the node of `r`. The
+`ON` condition may read only `r` and the tables before it up to the last comma, and it needs an equality of a column of
+`r` and a column of the left side. NULL then flows on: `count(o.id)` does not count it (`count(*)` does), `sum`,
+`avg`, `min` and `max` skip it and are NULL over NULL only, arithmetic over NULL is NULL, a comparison with NULL keeps
+no row, NULL forms a group of its own, and `ORDER BY` puts it last in both directions. Refused are `RIGHT JOIN` and
+`FULL JOIN`, a conjunct of `ON` that does not read `r` or compares the two sides other than by an equality of two
+columns, a `WHERE` conjunct that reads `r` (DuckDB applies it after the join), and `NOT` in `HAVING` over a value that
+may be NULL.
+
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
 `c.id = o.customer_id`: inside the `OR` it is just part of a join predicate, outside it is a join edge, which the
@@ -90,14 +103,16 @@ enumeration algorithms can use.
   ORDER BY and LIMIT [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
   for CASE [`docs/changes/sql-case-when/DECISION.md`](../../changes/sql-case-when/DECISION.md), for derived tables
   [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
-  subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md).
+  subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
+  LEFT JOIN [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
 tables written without one (`orders` means `shop.orders` with `namespace="shop"`).
 
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
-`construct` names the reason: explicit `JOIN … ON`, `GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
+`construct` names the reason: explicit joins other than `LEFT JOIN … ON` (`JOIN … ON`, `RIGHT JOIN`, `USING`, …),
+`GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
 aggregate, window functions, `ORDER BY ALL`, `NULLS FIRST`, `ORDER BY +1` (a constant in DuckDB, which does not
 sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `WITH`, `EXISTS`, `LATERAL`, subqueries other than derived
 tables and scalar subqueries (after `IN`, `ANY` or `ALL`), a derived table without a name or with `ORDER BY` or
@@ -105,10 +120,11 @@ tables and scalar subqueries (after `IN`, `ANY` or `ALL`), a derived table witho
 `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`, functions other than `CASE`, the aggregates and `extract`
 of the year, and computed outputs without a name (also `count(*)` without `AS`, also inside a derived table). A
 correlated derived table, a correlated subquery, `NOT` over a comparison with a subquery (which is NULL without a
-row), a join of a computed number of a derived table (which may be a `float`) with a DECIMAL, an expression as a group
+row), a join of a computed number of a derived table (which may be a `float`) with a DECIMAL, a join on a column of
+a derived table that may be NULL (e.g. a column of the right table of a LEFT JOIN inside it), an expression as a group
 key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT o.id … ORDER BY o.total`), a `NULL` in a
 `CASE`, a string literal next to a number or date in a `CASE` (DuckDB casts it) and `NOT` over a `CASE` without
-`ELSE` (NULL is not modelled) are refused after the tables are looked up.
+`ELSE` or over another value that may be NULL (NULL is not modelled) are refused after the tables are looked up.
 The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
 string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
 refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
@@ -290,6 +306,29 @@ outputs:
 order by:
   l_returnflag ASC
   l_linestatus ASC
+```
+
+**Q13, derived from TPC-H**, counts the customers by their number of orders, also customers without any. Its inner
+block counts the orders of every customer: `customer LEFT OUTER JOIN orders ON c_custkey = o_custkey AND o_comment NOT
+LIKE <constant>`. The `NOT LIKE` reads only `orders`, so it filters the orders before the join; a customer without a
+remaining order keeps one row with NULL, which `count(o_orderkey)` does not count. The graph of this block, with the
+count named `c_count` as Q13 names it by the column aliases of its derived table; Q13 itself is not translated yet,
+as the count has no name of its own:
+
+```text
+nodes:
+  0 customer: tpch.customer AS customer
+  1 orders: tpch.orders AS orders
+    filter: NOT (orders.o_comment LIKE <constant>)
+edges:
+  customer - orders (left outer): customer.c_custkey = orders.o_custkey
+join predicates:
+  (none)
+group by:
+  customer.c_custkey
+outputs:
+  customer.c_custkey AS c_custkey
+  count(orders.o_orderkey) AS c_count
 ```
 
 ## Try it
