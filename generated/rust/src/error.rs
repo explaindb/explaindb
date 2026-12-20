@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py, system/indexes/radix_trie.py, system/indexes/christmas_tree.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py, system/indexes/radix_trie.py, system/indexes/christmas_tree.py, system/storage/storage_layer.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -19,17 +19,19 @@
 //
 //
 
-//! Errors returned by the stores, their indexes and the object ids of table rows where the Python original raises an
-//! exception.
+//! Errors returned by the stores, their indexes, the object ids of table rows and the storage layer where the Python
+//! original raises an exception.
 
 use std::fmt;
 
-/// An error of a store operation, of an index, or of building or splitting an object id. Each variant carries what it
-/// is about: an object id, a transaction id, a message or the key (and value) of an index.
+/// An error of a store operation, of an index, of building or splitting an object id, or of a storage layer. Each
+/// variant carries what it is about: an object id, a transaction id, a message, the key (and value) of an index or the
+/// key and the name of a storage layer.
 ///
-/// The Python stores, indexes and `system/stores/keys.py` raise an exception in these cases (`KeyError` and its
-/// subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException` or
-/// `LogWriteFailedError`). Rust panics on the programming errors that Python checks with `assert`.
+/// The Python stores, indexes, `system/stores/keys.py` and `system/storage/storage_layer.py` raise an exception in
+/// these cases (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`,
+/// `NotImplementedError`, `TransactionAbortedException` or `LogWriteFailedError`). Rust panics on the programming
+/// errors that Python checks with `assert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// The object id is already in the store (Python: `KeyError` in `put`), or the transaction sees the object
@@ -70,10 +72,10 @@ pub enum StoreError {
     /// was loaded and the store goes on (Python: the `ValueError` of the log, which `put` and `bulkload` pass on). The
     /// message is the one of the log.
     LogRefused(String),
-    /// The settings of a new store do not fit together, the key length of a new adaptive radix tree is 0, or the
-    /// buffer of a new buffered inner node of a Christmas tree has no room; the message says why (Python: `ValueError`
-    /// in `TransactionalKeyValueStore.__init__`, in `AdaptiveRadixTree.__init__` and in
-    /// `ChristmasTree.BufferedInnerNode.__init__`).
+    /// The settings of a new store do not fit together, the key length of a new adaptive radix tree is 0, the
+    /// buffer of a new buffered inner node of a Christmas tree has no room, or a new storage layer has the capacity 0;
+    /// the message says why (Python: `ValueError` in `TransactionalKeyValueStore.__init__`, in
+    /// `AdaptiveRadixTree.__init__`, in `ChristmasTree.BufferedInnerNode.__init__` and in `StorageLayer.__init__`).
     InvalidConfiguration(String),
     /// The committed versions of the object are not ordered by the start of their validity (Python:
     /// `RuntimeError` in `_get_visible_object_version`).
@@ -138,14 +140,46 @@ pub enum StoreError {
     /// `ValueError` in `_get_radix` of `RadixTrie.InnerNode`, or an exception of the key mapping, e.g. the
     /// `ValueError` of `int` in `PrefixDigitMapping`). The message says why, in Python's words.
     NoChildForKey(String),
+    /// The key is not stored in the storage layer: `get` missed in every layer down to the bottom one, which is the
+    /// layer named here, or `delete` found no such key in its own layer (Python: `KeyError` in `get` and `delete` of
+    /// `StorageLayer`).
+    KeyNotInLayer {
+        /// The key, as text.
+        key: String,
+        /// The name of the storage layer.
+        layer: String,
+    },
+    /// The key is not fixed in the storage layer, so it cannot be unfixed (Python: `KeyError` in `unfix` of
+    /// `StorageLayer`).
+    KeyNotFixed {
+        /// The key, as text.
+        key: String,
+        /// The name of the storage layer.
+        layer: String,
+    },
+    /// The storage layer cannot make room for a new key: it has no key that is not fixed, or no layer below to evict
+    /// to; the message says which, in Python's words (Python: `ValueError` in `choose_eviction_candidate` and `_store`
+    /// of `StorageLayer`).
+    CannotEvict(String),
+    /// The offset of an address lies outside its page in the layer below; the message is Python's (Python:
+    /// `IndexError` of indexing the page in `StorageLayer.get` and of `_page_with_unit`).
+    OffsetOutsidePage(String),
+    /// The offset of an address is no whole number, or the unit put into a page of text is not a single character;
+    /// the message says which, in Python's words (Python: `ValueError` of `int(offset)` in `StorageLayer.get` and
+    /// `put`, and of `_page_with_unit`).
+    InvalidOffsetOrUnit(String),
 }
 
 impl fmt::Display for StoreError {
-    /// Writes the messages of the Python stores, of the indexes and of `system/stores/keys.py`; the message
-    /// of `VersionsNotOrdered` also names the object, the message of `InvalidConfiguration` for snapshot isolation
-    /// names the Rust settings (`Validation::BruteForce`, `IsolationLevel::Serializable`) instead of Python's
-    /// parameters, the message of `AutocommitRequired` writes Rust's `true` (`autocommit=true`) instead of Python's
-    /// `True`, and the message of `InvalidObjectId` shows names and ids as Rust's `Debug` text and calls a key a slice.
+    /// Writes the messages of the Python stores, of the indexes, of `system/stores/keys.py` and of the storage layer;
+    /// the message of `VersionsNotOrdered` also names the object, the message of `InvalidConfiguration` for snapshot
+    /// isolation names the Rust settings (`Validation::BruteForce`, `IsolationLevel::Serializable`) instead of
+    /// Python's parameters, the message of `AutocommitRequired` writes Rust's `true` (`autocommit=true`) instead of
+    /// Python's `True`, the message of `InvalidObjectId` shows names and ids as Rust's `Debug` text and calls a key a
+    /// slice, the message of `KeyNotInLayer` for `delete` and of `KeyNotFixed` name the key and the layer (Python: the
+    /// key only), the message of `CannotEvict` shows the value as Rust's `Debug` text, e.g. `"c"` (Python: `str`, e.g.
+    /// `c`), and the message of `InvalidOffsetOrUnit` shows the unit as Rust's `Debug` text, e.g. `"XY"` (Python:
+    /// `repr`, e.g. `'XY'`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::KeyExists(object_id) => {
@@ -217,6 +251,15 @@ impl fmt::Display for StoreError {
             }
             StoreError::RootNotInner => write!(f, "root is not an inner node"),
             StoreError::NoChildForKey(message) => write!(f, "{message}"),
+            StoreError::KeyNotInLayer { key, layer } => {
+                write!(f, "Key {key} not found in {layer}")
+            }
+            StoreError::KeyNotFixed { key, layer } => {
+                write!(f, "Key {key} is not fixed in {layer}")
+            }
+            StoreError::CannotEvict(message) => write!(f, "{message}"),
+            StoreError::OffsetOutsidePage(message) => write!(f, "{message}"),
+            StoreError::InvalidOffsetOrUnit(message) => write!(f, "{message}"),
         }
     }
 }

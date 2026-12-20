@@ -57,6 +57,7 @@ The port is built in steps (see
 | 4 | B+-tree index (`BPlusTree`) with its invariant check | done |
 | 5 | adaptive radix tree index (`AdaptiveRadixTree`) | done |
 | 6 | radix trie (`RadixTrie`) and Christmas tree (`ChristmasTree`) | done |
+| 7 | layer of a storage hierarchy (`StorageLayer`) with address conversion | done |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -171,7 +172,8 @@ committed results.
 | [`system/indexes/radix_trie.py`](../../system/indexes/radix_trie.py) (radix trie) and the contracts of `size`, `put` and `get` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/indexes/radix_trie.rs`](src/indexes/radix_trie.rs) (`RadixTrie`, trait `AbstractNode`, `InnerNode`, `LeafNode`, trait `KeyMapping`, `PrefixDigitMapping`, `BitSliceMapping`, traits `InnerNodeFactory` and `LeafFactory`, `DefaultInnerNodeFactory`, `DefaultLeafFactory`) |
 | [`system/indexes/christmas_tree.py`](../../system/indexes/christmas_tree.py) (Christmas tree) | [`src/indexes/christmas_tree.rs`](src/indexes/christmas_tree.rs) (`ChristmasTree`, `BufferedInnerNode`, `CrystalBallBufferedInnerNode`, `as_buffered`, `as_crystal_ball`, `NodeConfig`, `ChristmasTreeInnerNodeFactory`, `ChristmasTreeLeafFactory`) |
 | [`system/indexes/utils.py`](../../system/indexes/utils.py) (vectors, descriptors and triangles, without the drawing) | [`src/indexes/utils.rs`](src/indexes/utils.rs) (`Vector`, trait `Descriptor`, `Triangle`) |
-| exceptions raised by the stores, by the indexes and by `system/stores/keys.py` (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
+| [`system/storage/storage_layer.py`](../../system/storage/storage_layer.py) (layer of a storage hierarchy) and the contracts of `size`, `put` and `delete` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/storage/storage_layer.rs`](src/storage/storage_layer.rs) (`StorageLayer`, `LayerBelow`, trait `AddressConversionStrategy`, `Offset`, traits `Page` and `PageLayer`) |
+| exceptions raised by the stores, by the indexes, by `system/stores/keys.py` and by the storage layer (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
@@ -186,6 +188,8 @@ committed results.
 | [`system/tests/indexes/test_radix_trie.py`](../../system/tests/indexes/test_radix_trie.py) | [`tests/indexes/test_radix_trie.rs`](tests/indexes/test_radix_trie.rs) |
 | [`system/tests/indexes/test_utils.py`](../../system/tests/indexes/test_utils.py) | [`tests/indexes/test_utils.rs`](tests/indexes/test_utils.rs) |
 | [`system/tests/indexes/test_christmas_tree.py`](../../system/tests/indexes/test_christmas_tree.py) | [`tests/indexes/test_christmas_tree.rs`](tests/indexes/test_christmas_tree.rs) |
+| [`system/tests/storage/test_storage.py`](../../system/tests/storage/test_storage.py) | [`tests/storage/test_storage.rs`](tests/storage/test_storage.rs) |
+| (no Python test file; tests of [`system/storage/storage_layer.py`](../../system/storage/storage_layer.py)) | [`tests/storage/storage_layer.rs`](tests/storage/storage_layer.rs): the messages of the errors, missing keys and keys that are not fixed, the order of the keys, evictions that the layer below refuses, three layers, the order in which `get` and `put` read the page and the offset, offsets outside the page and in other forms, pages of text with characters of several bytes, `Page` and `Offset` on their own, integer addresses, pages of lists of lists, a hierarchy that leads back to itself and the text of a layer |
 | (no Python test file; tests of [`system/indexes/btree.py`](../../system/indexes/btree.py)) | [`tests/indexes/btree.rs`](tests/indexes/btree.rs): the order of insert and split, the errors, the DOT text of single nodes, keys of another type, range scans, bulkload, the constructors of the nodes, a split inside the chain of leaves and the checks of the links of a single leaf |
 | (no Python test file of its own; tests of [`system/indexes/radix_trie.py`](../../system/indexes/radix_trie.py) and [`system/indexes/utils.py`](../../system/indexes/utils.py) beyond those of `test_radix_trie.py`, `test_utils.py` and `test_indexing.py`) | [`tests/indexes/radix_trie.rs`](tests/indexes/radix_trie.rs): vectors and triangles, routing by descriptors, the errors and panics of the routing and of the key mappings, a trie with `BitSliceMapping`, the chain of the leaves, the printed text, the shapes with more or fewer children than sub-triangles, lookups of keys that were not put and factories other than the default ones |
 | (no Python test file; tests of [`system/indexes/christmas_tree.py`](../../system/indexes/christmas_tree.py)) | [`tests/indexes/christmas_tree.rs`](tests/indexes/christmas_tree.rs): the chain of the leaves (which Python checks in a test that draws it), the printed text of the buffered and crystal-ball nodes and of the tree, the default configuration and buffer size of the factory, flushing a tree whose root is no buffered node, which kinds of nodes `as_buffered` and `as_crystal_ball` find, that `get` and `put` through the buffered part of a crystal-ball node skip the filter, and a crystal-ball tree with string keys |
@@ -285,6 +289,15 @@ includes the test files of that folder and, where they need them, the shared tes
 | the configuration strings `"inner"`, `"buffered"` and `"crystalball"` of the inner node factory | the enum `NodeConfig` (`Inner`, the default, `Buffered`, `CrystalBall`) | an enum lists the allowed values; another value cannot be written |
 | `my_hash` of a key, which the filter of a crystal-ball node calls | Rust's `Hash` of the key, hashed with the hasher of the standard library | the trait states which keys the filter can hash |
 | `ChristmasTree.show` prints `Christmas tree:`, the descriptor and the trie | `Display` writes this text, `show` prints it | a test can compare the text |
+| the attributes `layer_below` and `address_conversion_strategy` of `StorageLayer` | the field `layer_below: Option<LayerBelow<A, U>>`, with the enum [`LayerBelow`](src/storage/storage_layer.rs): `Units(layer)` (no strategy: the layer below stores units of this layer's type) or `Pages { layer, address_conversion_strategy }` (the layer below stores pages) | the type of the layer below depends on the strategy; Python's strategy without a layer below does what no strategy does, so it needs no variant |
+| the layer below is an object that the caller also uses, e.g. to put the pages into it | an `Rc<RefCell<StorageLayer<A, U>>>`, or an `Rc<RefCell<dyn PageLayer<A, U>>>` for a layer of pages, passed as `layer.clone()` (`Rc::clone(&layer)` asks for the trait object type and does not compile there) | as for the log of the MVCC store: shared through `Rc`, changed through `RefCell` |
+| a layer below of pages is a `StorageLayer[Address, Any]`, on which the layer above runs `get`, `page[int(offset)]`, `_page_with_unit` and `put` | the trait `PageLayer<A, U>` with `get_unit` and `put_unit`, implemented by every `StorageLayer<A, P>` whose pages `P` implement `Page<U>` | the trait object hides the type of the pages from the layer above, as `Any` does |
+| a page is a `str` (its units are its characters) or a mutable sequence; `_page_with_unit` tells them apart with `isinstance` | the trait `Page<U>` with `unit_at` (Python: `page[int(offset)]`) and `page_with_unit` (Python: `_page_with_unit`), implemented by `String` (units are one-character `String`s) and by `Vec<U>` | the trait states what a page must support; each kind of page implements it |
+| the type alias `Offset = str \| SupportsInt \| SupportsIndex` and `int(offset)` | the enum `Offset` with `Text(String)` and `Int(i64)`, and `Offset::to_int` | an enum lists the kinds of offsets |
+| the protocol `_Comparable` of the addresses (`<`) | the bounds `A: Ord + Hash + Clone + Display` | `Ord` for the largest key, `Hash` for the map and the set, `Clone` to store a key, `Display` for the messages |
+| `get` of `StorageLayer` returns the stored unit | returns `Result<&U, StoreError>`, a reference to the stored unit, and takes `&mut self` | a miss fills the layer; errors are values in Rust |
+| `KeyError`, `ValueError` and `IndexError` of `StorageLayer` | `Err(StoreError::KeyNotInLayer)`, `KeyNotFixed`, `CannotEvict`, `OffsetOutsidePage`, `InvalidOffsetOrUnit`; `InvalidConfiguration` for the capacity 0 | errors are values in Rust |
+| `show` of `StorageLayer` prints the name and the storage dict | `Display` writes this text, `show` prints it | a test can compare the text |
 
 ## Deviations from Python
 
@@ -428,6 +441,33 @@ includes the test files of that folder and, where they need them, the shared tes
 - A Christmas tree is not a `RadixTrie`: its field `trie` is. A function that takes a `RadixTrie` takes
   `tree.trie`.
 - `show` of a crystal-ball node writes the bits of its filter as `false` and `true`; Python writes `False` and `True`.
+- The addresses of a storage layer implement `Ord`, `Hash`, `Clone` and `Display`: floating-point numbers, which
+  Python's `_Comparable` accepts, and values without `Display`, e.g. tuples, cannot be addresses. The units implement
+  `Clone` and `Debug`; `show` also needs addresses with `Debug`. The layer below of `LayerBelow::Pages` and the
+  strategy are trait objects, so the addresses and pages of a hierarchy with pages have no borrowed parts (`'static`).
+- `StorageLayer::new` takes the capacity as a `usize`, so a negative capacity cannot be written; 0 returns
+  `InvalidConfiguration` with Python's message. Every call gives the name (Python's default: `"StorageLayer"`).
+- `get` of a storage layer returns a reference to the stored unit; `put` takes ownership of the unit instead of copying
+  it. A unit fetched from the layer below, and the unit written through into a page, is a copy (`Clone`).
+- `delete` of a storage layer has no parameter `value`, which Python ignores. Deleting a key takes time proportional to
+  the number of keys after it, as the layer keeps their order like Python's dict.
+- The storage layer has no `flush` and `bulkload`: Python's `flush` raises `NotImplementedError` in every case, and its
+  `bulkload` comes from the interface `Index`.
+- The message of `KeyNotInLayer` for `delete` and of `KeyNotFixed` name the key and the layer; Python's `KeyError` of
+  `delete` and `unfix` shows only the key. `CannotEvict` and `InvalidOffsetOrUnit` show a value or a unit as Rust's
+  `Debug` text, e.g. `"XY"`, where Python writes `str` or `repr`, e.g. `XY` or `'XY'`. The message of an offset that is
+  no whole number writes its text between single quotes as it is; Python's `repr` escapes a quote or a line break in it.
+- `Offset::Text` accepts an optional sign and ASCII digits, and the number must fit an `i64`; Python's `int` also
+  accepts spaces around it, underscores between the digits and decimal digits of other scripts, and reads numbers
+  outside that range (and then raises an `IndexError`, as no page is that long). `Offset::Int` stands for Python's
+  `int`; other values with `__int__` or `__index__`, e.g. a float, have no variant.
+- The port implements `Page` for `String` and `Vec` only; Python takes any `str` or mutable sequence. A page of another
+  kind needs an implementation of `Page`: a page without item assignment, e.g. `bytes` or a tuple, which Python refuses
+  with a `TypeError` on a put, does not compile.
+- A storage layer whose layers below lead back to it panics, as a `RefCell` is borrowed twice; Python calls itself
+  until it raises a `RecursionError`.
+- `show` of a storage layer writes the storage map as Rust's `Debug` text, e.g. `{"0": "a"}`; Python writes `repr`,
+  e.g. `{'0': 'a'}`.
 
 ## Which Python test became which Rust test
 
@@ -531,6 +571,15 @@ includes the test files of that folder and, where they need them, the shared tes
 | (no Python test file) | `tests/indexes/christmas_tree.rs`: Rust-only tests of the Christmas tree (see above) |
 | `system/tests/playground/test_christmas_tree_playground.py` | not ported: it checks the playground of the Christmas tree, which is Python only |
 | `system/tests/playground/test_radix_trie_playground.py`, `test_radix_trie_widgets.py`, `test_radix_trie_notebook.py` | not ported: they check the playground of the radix trie, its widgets and its notebook, which are Python only |
+| `test_storage.py`: all tests not listed below | `test_storage.rs`, same names; the layers below are shared as `Rc<RefCell<..>>`; the test strategy `PrefixConversion` returns the offset as `Offset::Text`; the refusals check the `StoreError` variant and a part of its message where Python checks the exception class and a regular expression (`CannotEvict` and `InvalidConfiguration` for `ValueError`) |
+| `test_storage.py::test_storage_layer_capacity_must_be_at_least_one` | the capacity 0 only: a `usize` cannot be negative |
+| `test_storage.py::test_storage_layer_prefix_addressing_put_rejects_missing_page_bad_offset_and_unit` | `KeyNotInLayer` for the `KeyError` and `OffsetOutsidePage` for the `IndexError`, whose class alone Python checks (for `OffsetOutsidePage` also a part of its message), and `InvalidOffsetOrUnit` with the part of its message that Python's regular expression matches for the `ValueError` |
+| `test_storage.py::test_storage_layer_prefix_addressing_put_into_list_page` | without the list that the layer below handed out before, which Rust's borrow rules do not let the test keep while the layer above changes the layer below; instead the test checks that the address of the stored list's buffer changes, i.e. that the layer below holds a new list |
+| `test_storage.py::test_storage_layer_prefix_addressing_get_does_not_write_below` | compares the address of the stored list's buffer before and after the get where Python checks that it is the same object (`assertIs`) |
+| `test_storage.py::test_storage_layer_put_stores_a_deep_copy`, `..._prefix_addressing_put_shares_no_object_with_caller` | not ported: `put` takes ownership of the unit, so the caller has nothing left to change |
+| `test_storage.py::test_storage_layer_accepts_interface_keyword_names` | not ported: Rust has no keyword arguments |
+| `system/tests/storage/RAID/test_RAID.py`, `test_RAID_failures.py`, `test_nesting.py` | not ported: RAID is not part of the port |
+| (no Python test file) | `tests/storage/storage_layer.rs`: Rust-only tests of the storage layer (`system/storage/storage_layer.py`): the exact messages of its errors, a full layer without a layer below, a miss in every layer (the error names the bottom layer), `delete` and `unfix` of absent or unfixed keys, `fix` of a key not yet stored, the order of the keys after `delete`, an eviction that the layer below refuses (the entry stays), evictions and copies through three layers, Python's order of reading the page and the offset in `get` (page first) and in `put` (offset first), offsets with a sign, spaces or underscores, negative offsets and offsets outside the page of text and list pages, pages of text with characters of several bytes, `Page` and `Offset` on their own up to the limits of `i64`, integer addresses with the test strategy `PagesOfFour` (`Offset::Int`; the largest address is the largest number), pages of lists of lists, the panic of a hierarchy that leads back to itself, and the text of `Display` |
 
 The other tests in the Rust files have no Python counterpart; they check the behaviour of each operator, the errors,
 several of the deviations listed above and further edge cases of the stores, the index and the predicates.

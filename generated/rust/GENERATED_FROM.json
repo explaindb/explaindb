@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:cc2b938d57344f5c",
+      "sha256": "sha256:0b2a72137ba4a5c4",
       "sources": [],
       "path": "README.md"
     },
@@ -35,7 +35,7 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:dbf32bfe308bcaa4",
+      "sha256": "sha256:7a53a7ae327390b0",
       "sources": [
         {
           "sha256": "sha256:2badddba761e1ebf",
@@ -72,6 +72,10 @@
         {
           "sha256": "sha256:257c944eec96230c",
           "path": "system/indexes/christmas_tree.py"
+        },
+        {
+          "sha256": "sha256:c8df30a5bc5d9764",
+          "path": "system/storage/storage_layer.py"
         }
       ],
       "path": "src/error.rs"
@@ -158,7 +162,7 @@
       "path": "src/indexes/utils.rs"
     },
     {
-      "sha256": "sha256:cf0612a999cf2590",
+      "sha256": "sha256:c10af937a43cd891",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -176,6 +180,25 @@
         }
       ],
       "path": "src/query_processing/predicates.rs"
+    },
+    {
+      "sha256": "sha256:9beb49b0c414e437",
+      "sources": [],
+      "path": "src/storage.rs"
+    },
+    {
+      "sha256": "sha256:a032b49801579463",
+      "sources": [
+        {
+          "sha256": "sha256:c8df30a5bc5d9764",
+          "path": "system/storage/storage_layer.py"
+        },
+        {
+          "sha256": "sha256:7117d4ef8244f253",
+          "path": "system/interfaces/indexing/Index.py"
+        }
+      ],
+      "path": "src/storage/storage_layer.rs"
     },
     {
       "sha256": "sha256:c27aeccbb8d5f7ad",
@@ -393,6 +416,31 @@
         }
       ],
       "path": "tests/query_processing/test_query_processing.rs"
+    },
+    {
+      "sha256": "sha256:23d82044f0e2fd8f",
+      "sources": [],
+      "path": "tests/storage/main.rs"
+    },
+    {
+      "sha256": "sha256:1c8321b70ca083c1",
+      "sources": [
+        {
+          "sha256": "sha256:c8df30a5bc5d9764",
+          "path": "system/storage/storage_layer.py"
+        }
+      ],
+      "path": "tests/storage/storage_layer.rs"
+    },
+    {
+      "sha256": "sha256:467c4aef89e9feab",
+      "sources": [
+        {
+          "sha256": "sha256:1126f3c7052281fa",
+          "path": "system/tests/storage/test_storage.py"
+        }
+      ],
+      "path": "tests/storage/test_storage.rs"
     },
     {
       "sha256": "sha256:9faafed06f7f4edd",
