@@ -64,6 +64,7 @@ from system.tests.query_optimization.test_sql_to_query_graph import (
     spj_part,
     tpch_texts,
 )
+from system.tests.query_optimization.tpch_variants import parameter_variant
 from system.tests.query_processing.plan_descriptions import (
     run_compiled_plan,
     typed_rows,
@@ -927,6 +928,15 @@ def without_limit(sql: str) -> str:
     return re.sub(r"\s+LIMIT\s+\d+\s*;?\s*$", "", sql, flags=re.IGNORECASE)
 
 
+def is_empty(rows: list[tuple[Any, ...]]) -> bool:
+    """Whether the rows of a query select nothing: no row, or the one row of NULLs of aggregates over no rows.
+
+    :param rows: The rows.
+    :return: True if the query selected no rows.
+    """
+    return not rows or (len(rows) == 1 and all(value is None for value in rows[0]))
+
+
 def sort_positions(graph: QueryGraph) -> list[int]:
     """The positions of the sort keys of a graph in its rows, as :func:`run_simple_plan` returns them.
 
@@ -954,6 +964,9 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
     QUERIES: tuple[int, ...] = tuple(
         sorted(test_sql_to_query_graph.TpchTest.SPJ_QUERIES + (1, 4, 6))
     )
+
+    #: the number of variants of each query with other constants:
+    VARIANTS: int = 3
 
     texts: dict[int, str]
     duckdb_connection: duckdb.DuckDBPyConnection
@@ -1019,47 +1032,91 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                 self.assertTrue(actual == expected, "the rows differ")
                 self.assertGreater(len(expected), 0)
 
+    def assertSameRowsAsDuckDBInBothModes(self, sql: str) -> list[tuple[Any, ...]]:
+        """Asserts that the simple plan of a query returns DuckDB's rows in DuckDB's order, interpreted and compiled,
+        with DuckDB's types; an average is compared up to :data:`REL_TOL`.
+
+        The order is compared as far as it is determined, see :meth:`assertSameRowsInSortOrder`: rows with equal sort
+        keys as multisets, and under a LIMIT that cuts the rows the rows with the last key value as rows that DuckDB
+        has with that key without the LIMIT. A failure does not print the rows, which would show TPC-H data.
+
+        :param sql: The query.
+        :return: DuckDB's rows.
+        """
+        # DuckDB's rows, with and without the LIMIT:
+        expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(sql).fetchall()
+        unlimited: list[tuple[Any, ...]] = self.duckdb_connection.execute(
+            without_limit(sql)
+        ).fetchall()
+        graph: QueryGraph = sql_to_query_graph(sql, self.store, self.TA_id, "tpch")
+        for mode, rows in (
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+        ):
+            with self.subTest(mode=mode):
+                try:
+                    self.assertSameRowsInSortOrder(
+                        rows,
+                        expected,
+                        sort_positions(graph),
+                        graph.limit,
+                        REL_TOL,
+                        unlimited,
+                    )
+                except AssertionError:
+                    # "from None" drops the original error, whose message shows the values:
+                    raise self.failureException("the rows differ") from None
+        return expected
+
     def test_full_queries_return_the_rows_of_duckdb_in_order_in_both_modes(
         self,
     ) -> None:
         """For each of TpchTest.FULL_QUERIES, the simple plan returns DuckDB's rows in DuckDB's order, interpreted and
-        compiled, with DuckDB's types; an average is compared up to :data:`REL_TOL`.
-
-        The order is compared as far as it is determined, see :meth:`assertSameRowsInSortOrder`: rows with equal sort
-        keys as multisets, and under a LIMIT that cuts the rows the rows with the last key value as rows that DuckDB
-        has with that key without the LIMIT.
-        """
+        compiled, by :meth:`assertSameRowsAsDuckDBInBothModes`."""
         for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
             with self.subTest(query=number):
-                sql: str = self.texts[number]
-                # DuckDB's rows, with and without the LIMIT:
-                expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(
-                    sql
-                ).fetchall()
-                unlimited: list[tuple[Any, ...]] = self.duckdb_connection.execute(
-                    without_limit(sql)
-                ).fetchall()
-                graph: QueryGraph = sql_to_query_graph(
-                    sql, self.store, self.TA_id, "tpch"
+                expected: list[tuple[Any, ...]] = (
+                    self.assertSameRowsAsDuckDBInBothModes(self.texts[number])
                 )
                 self.assertGreater(len(expected), 0)
-                for mode, rows in (
-                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
-                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
-                ):
-                    with self.subTest(mode=mode):
-                        # compared without printing the rows, which would show TPC-H data:
-                        try:
-                            self.assertSameRowsInSortOrder(
-                                rows,
-                                expected,
-                                sort_positions(graph),
-                                graph.limit,
-                                REL_TOL,
-                                unlimited,
-                            )
-                        except AssertionError:
-                            self.fail("the rows differ")
+
+    def test_parameter_variants_return_the_rows_of_duckdb_in_order_in_both_modes(
+        self,
+    ) -> None:
+        """For VARIANTS variants of each of TpchTest.FULL_QUERIES with other constants, see :mod:`tpch_variants`, the
+        simple plan returns DuckDB's rows in DuckDB's order, interpreted and compiled.
+
+        A variant may select no rows, but each query has a variant with rows, and fewer than half of all variants
+        select none. The variant texts are not printed, as they show TPC-H's queries.
+        """
+        empty: int = 0
+        for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
+            with self.subTest(query=number):
+                # the variants of the query, compared with DuckDB:
+                with_rows: int = 0
+                for index in range(self.VARIANTS):
+                    with self.subTest(variant=index):
+                        sql: str = parameter_variant(
+                            self.texts[number],
+                            self.duckdb_connection,
+                            seed=100 * number + index,
+                        )
+                        expected: list[tuple[Any, ...]] = (
+                            self.assertSameRowsAsDuckDBInBothModes(sql)
+                        )
+                        if is_empty(expected):
+                            empty += 1
+                        else:
+                            with_rows += 1
+
+                # the query has a variant with rows:
+                self.assertGreater(with_rows, 0)
+
+        # fewer than half of all variants select no rows:
+        variants: int = self.VARIANTS * len(
+            test_sql_to_query_graph.TpchTest.FULL_QUERIES
+        )
+        self.assertLess(2 * empty, variants)
 
 
 if __name__ == "__main__":

@@ -45,10 +45,15 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
   scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q10 and Q19 also in full, with their
   grouping, `ORDER BY` and `LIMIT`. A sorted result is compared in DuckDB's order, as far as the order is determined:
   rows with equal sort keys may come in any order, and under a `LIMIT` any of the rows tied at the cut may be kept.
+  These six queries also run with other constants, as TPC-H runs each query with other parameters:
+  [`tpch_variants.py`](../../../system/tests/query_optimization/tpch_variants.py) shifts their dates, moves their
+  numbers by a few steps and draws their names from the data, all at run time.
 - **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md),
   for the grouping [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md),
   for the order and the limit
-  [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md).
+  [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
+  for the variants with other constants
+  [`docs/changes/tpch-parameter-variants/DECISION.md`](../../changes/tpch-parameter-variants/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which
