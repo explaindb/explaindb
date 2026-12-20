@@ -18,8 +18,8 @@
 #
 #
 
-"""Expression trees for predicates: columns, constants, arithmetic, aggregate calls, comparisons, LIKE and logical
-connectives."""
+"""Expression trees for predicates: columns, constants, arithmetic, aggregate calls, CASE, comparisons, LIKE and
+logical connectives."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ import datetime
 import math
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, ClassVar, Literal, get_args
 
@@ -108,7 +109,8 @@ class Expression(ABC):
 
 
 class Value(Expression, ABC):
-    """An expression that gives a single value: a column, a constant or arithmetic over values."""
+    """An expression that gives a single value: a column, a constant, arithmetic over values, an aggregate call or a
+    CASE."""
 
 
 class Column(Value):
@@ -544,6 +546,109 @@ class AggregateCall(Value):
     def __hash__(self) -> int:
         """Consistent with ``__eq__``."""
         return hash((AggregateCall, self.function, self.argument))
+
+
+class Case(Value):
+    """``CASE WHEN p1 THEN v1 WHEN p2 THEN v2 … ELSE d END``: the result of the first branch whose condition is true.
+
+    Without a true condition the value is the default, or ``None`` (SQL's NULL) without one. Only the chosen result is
+    evaluated, as in DuckDB. A condition that compares with ``None`` is false (see
+    :func:`~system.query_processing.arithmetic.compare`), so it does not choose its branch, as DuckDB's NULL does not.
+    The results are taken as they are: the SQL translation gives them one type, as DuckDB does, before it builds a
+    ``Case``.
+    """
+
+    def __init__(
+        self,
+        branches: Sequence[tuple[Predicate, Value]],
+        default: Value | None = None,
+    ):
+        """Create a CASE expression.
+
+        :param branches: The pairs of a condition and its result, in the order they are tried; at least one.
+        :param default: The result if no condition is true (ELSE); None for none, which gives ``None``.
+        :raises ValueError: Without a branch.
+        :raises TypeError: For a condition that is no :class:`Predicate`, or a result or default that is no
+            :class:`Value`.
+        """
+        pairs: tuple[tuple[Predicate, Value], ...] = tuple(
+            (condition, result) for condition, result in branches
+        )
+        if not pairs:
+            raise ValueError("CASE needs at least one WHEN")
+        for condition, result in pairs:
+            if not isinstance(condition, Predicate):
+                raise TypeError(
+                    f"a condition of CASE is a Predicate, not {condition!r}"
+                )
+            if not isinstance(result, Value):
+                raise TypeError(f"a result of CASE is a Value, not {result!r}")
+        if default is not None and not isinstance(default, Value):
+            raise TypeError(f"the ELSE of CASE is a Value, not {default!r}")
+        self.branches: tuple[tuple[Predicate, Value], ...]
+        self.default: Value | None
+        object.__setattr__(self, "branches", pairs)
+        object.__setattr__(self, "default", default)
+
+    def results(self) -> tuple[Value, ...]:
+        """The results of the branches and the default, if there is one.
+
+        :return: The results, in order, the default last.
+        """
+        default: tuple[Value, ...] = () if self.default is None else (self.default,)
+        return tuple(result for _, result in self.branches) + default
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`; each condition before its result, the default last.
+
+        With a default the number of children is odd, without one even.
+        """
+        pairs: tuple[Expression, ...] = tuple(
+            part for branch in self.branches for part in branch
+        )
+        return pairs if self.default is None else pairs + (self.default,)
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`; evaluates only the conditions up to the first true one and its result."""
+        for condition, result in self.branches:
+            if condition.evaluate(_object):
+                return result.evaluate(_object)
+        return None if self.default is None else self.default.evaluate(_object)
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; a chain of Python's conditional expressions, which evaluates only the chosen
+        result, e.g. ``(v1 if p1 else v2 if p2 else d)``."""
+        default: str = "None" if self.default is None else self.default.compile()
+        chain: str = "".join(
+            f"{result.compile()} if {condition.compile()} else "
+            for condition, result in self.branches
+        )
+        return f"({chain}{default})"
+
+    def __str__(self) -> str:
+        """The expression in SQL, e.g. ``CASE WHEN p.type LIKE 'PROMO%' THEN l.price ELSE 0 END``."""
+        branches: str = " ".join(
+            f"WHEN {condition} THEN {result}" for condition, result in self.branches
+        )
+        default: str = "" if self.default is None else f" ELSE {self.default}"
+        return f"CASE {branches}{default} END"
+
+    def __repr__(self) -> str:
+        """E.g. ``Case([(Gt(Column('a'), Constant(1)), Constant(1))], Constant(0))``."""
+        branches: str = ", ".join(
+            f"({condition!r}, {result!r})" for condition, result in self.branches
+        )
+        return f"Case([{branches}], {self.default!r})"
+
+    def __eq__(self, other: object) -> bool:
+        """Two CASE expressions are equal if their conditions, results and defaults are equal."""
+        if not isinstance(other, Case):
+            return NotImplemented
+        return other.children() == self.children()
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((Case, self.children()))
 
 
 def _holds_aggregate(expression: Expression) -> bool:

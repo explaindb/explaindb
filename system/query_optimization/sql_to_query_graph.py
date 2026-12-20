@@ -39,7 +39,7 @@ import math
 import re
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Callable, cast
+from typing import Any, Callable, Literal, cast
 
 import sqlglot
 from sqlglot import TokenType, exp
@@ -69,6 +69,7 @@ from system.query_processing.expressions import (
     AggregateCall,
     AggregateFunction,
     And,
+    Case,
     Constant,
     Div,
     Eq,
@@ -383,7 +384,7 @@ def _translate(
         [output.value for output in outputs] + having_conjuncts
     )
     if not group_by:
-        _refuse_negated_null(having_conjuncts)
+        _refuse_negated_null([*having_conjuncts, *(output.value for output in outputs)])
     order_by: list[SortKey] = _sort_keys(
         tree, outputs, group_by, having_conjuncts, relations
     )
@@ -464,7 +465,7 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
     operations, explicit JOIN; GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
     ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT; EXISTS;
-    other subqueries; ILIKE, LIKE … ESCAPE, CASE, functions other than the aggregates ``count``, ``sum``, ``avg``,
+    other subqueries; ILIKE, LIKE … ESCAPE, functions other than CASE and the aggregates ``count``, ``sum``, ``avg``,
     ``min`` and ``max``; in the SELECT list, ``*`` with a name and a computed output (no column) without a name.
 
     :param tree: The tree of the statement.
@@ -504,11 +505,15 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
         raise UnsupportedSQLError("ILIKE", "write LIKE, which is case-sensitive")
     if tree.find(exp.Escape) is not None:
         raise UnsupportedSQLError("LIKE … ESCAPE")
-    if tree.find(exp.Case) is not None:
-        raise UnsupportedSQLError("CASE")
     for function in tree.find_all(exp.Func):
+        # sqlglot takes CASE and each of its branches (an If) for functions:
         if (
-            isinstance(function, exp.Connector)
+            isinstance(function, (exp.Connector, exp.Case))
+            or (
+                isinstance(function, exp.If)
+                and isinstance(function.parent, exp.Case)
+                and function.arg_key == "ifs"
+            )
             or _is_date_literal(function)
             or type(function) in _AGGREGATES
         ):
@@ -521,8 +526,8 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
         )
         raise UnsupportedSQLError(
             f"the function {name}",
-            "only CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd' and the aggregates count, sum, avg, min and max are "
-            "translated",
+            "only CASE, CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd' and the aggregates count, sum, avg, min and "
+            "max are translated",
         )
 
     # the SELECT list: * and a.* without a name, as they stand for several columns; an output that is no column with
@@ -1261,17 +1266,18 @@ def _refuse_aggregates_written_alike(expressions: list[Value | Predicate]) -> No
                 )
 
 
-def _refuse_negated_null(having: list[Predicate]) -> None:
-    """Refuses NOT over ``sum``, ``avg``, ``min`` or ``max`` in HAVING of a query without GROUP BY.
+def _refuse_negated_null(expressions: list[Value | Predicate]) -> None:
+    """Refuses NOT over ``sum``, ``avg``, ``min`` or ``max`` in HAVING or an output of a query without GROUP BY.
 
     Without GROUP BY, these aggregates over no row are ``None`` (NULL). A comparison with ``None`` is false (see
     :func:`~system.query_processing.arithmetic.compare`), so NOT of it would be true and keep the row, while in DuckDB
-    it is NULL and keeps no row. ``count`` is never NULL.
+    it is NULL and keeps no row; in a condition of a CASE in an output, NOT of it would choose the branch, which
+    DuckDB does not. ``count`` is never NULL.
 
-    :param having: The conjuncts of HAVING.
+    :param expressions: The conjuncts of HAVING and the values of the outputs.
     :raises UnsupportedSQLError: For such a NOT, e.g. in ``HAVING NOT (sum(o.total) > 1)``.
     """
-    pending: list[Expression] = list(having)
+    pending: list[Expression] = list(expressions)
     while pending:
         expression: Expression = pending.pop()
         if isinstance(expression, Not) and any(
@@ -1371,7 +1377,9 @@ def _predicate(expression: exp.Expr, relations: _Relations) -> Predicate:
         ]
         return And(*parts) if isinstance(expression, exp.And) else Or(*parts)
     if isinstance(expression, exp.Not):
-        return Not(_predicate(expression.this, relations))
+        negated: Predicate = _predicate(expression.this, relations)
+        _refuse_negated_case_without_else(negated)
+        return Not(negated)
     if type(expression) in _COMPARISONS:
         return _comparison(
             _COMPARISONS[type(expression)],
@@ -1410,6 +1418,38 @@ def _predicate(expression: exp.Expr, relations: _Relations) -> Predicate:
     raise UnsupportedSQLError(
         f"the condition {_sql(expression)} ({type(expression).__name__})"
     )
+
+
+def _refuse_negated_case_without_else(predicate: Predicate) -> None:
+    """Refuses NOT over a predicate with a CASE without ELSE, which may be ``None`` (NULL).
+
+    A comparison with ``None`` is false (see :func:`~system.query_processing.arithmetic.compare`), so NOT of it would be
+    true, while in DuckDB it is NULL and keeps no row: ``WHERE NOT (CASE WHEN o.id = 1 THEN 1 END = 1)``.
+
+    :param predicate: The predicate to negate.
+    :raises UnsupportedSQLError: If a node of the predicate is a :class:`Case` without a default.
+    """
+    if _holds_case_without_else(predicate):
+        raise UnsupportedSQLError(
+            "NOT over a CASE without ELSE",
+            f"NOT ({predicate}): NULL, the value of a CASE without a true condition, is not modelled; add ELSE",
+        )
+
+
+def _holds_case_without_else(expression: Expression) -> bool:
+    """Whether an expression is or holds a :class:`Case` without a default, which may be ``None`` (NULL), also inside
+    the argument of an aggregate.
+
+    :param expression: The expression.
+    :return: True if a node of its tree is such a CASE.
+    """
+    pending: list[Expression] = [expression]
+    while pending:
+        node: Expression = pending.pop()
+        if isinstance(node, Case) and node.default is None:
+            return True
+        pending.extend(node.children())
+    return False
 
 
 def _like(expression: exp.Like, relations: _Relations) -> Predicate:
@@ -1561,7 +1601,10 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
         return _column(expression, relations)
     if type(expression) in _AGGREGATES:
         return _aggregate(expression, relations)
-    if expression.find(exp.Column, exp.AggFunc) is None:
+    if isinstance(expression, exp.Case):
+        return _case(expression, relations)
+    # a CASE is never folded, even over constants: it becomes a Case, whose conditions are evaluated per row:
+    if expression.find(exp.Column, exp.AggFunc, exp.Case) is None:
         return Constant(_constant(expression))
     if isinstance(expression, exp.Neg):
         operand: Value = _expression(expression.this, relations)
@@ -1633,6 +1676,184 @@ def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
             f"DuckDB has no {function} of {_with_article(what)}: {_sql(expression)}"
         )
     return AggregateCall(function, value)
+
+
+@dataclass(frozen=True)
+class _NumberType:
+    """The type of a number as far as it decides the type of a CASE: DuckDB's INTEGER (also BIGINT and HUGEINT),
+    DECIMAL with its scale, or DOUBLE."""
+
+    #: integer, decimal or double:
+    kind: Literal["integer", "decimal", "double"]
+    #: the digits after the point of a DECIMAL; 0 for the other kinds:
+    scale: int = 0
+
+
+def _case(expression: exp.Case, relations: _Relations) -> Case:
+    """Translates ``CASE WHEN p THEN v … ELSE d END``, or ``CASE x WHEN y THEN v … END``, into a :class:`Case` whose
+    results have one type, as in DuckDB.
+
+    The simple form ``CASE x WHEN y`` tests ``x = y`` for each branch, as DuckDB does. The results must be of one
+    kind; numbers of different types get DuckDB's common type: a DOUBLE if one is a DOUBLE, else a DECIMAL with the
+    largest scale if one is a DECIMAL (an integer has scale 0), else an integer. Each result of another type is
+    converted by adding a zero of the common type, which DuckDB computes with that type too: a constant at once
+    (``0`` becomes ``0.0000`` next to ``DECIMAL(18,4)``), any other result as ``Add(result, 0.00)`` or
+    ``Add(result, 0.0)``.
+
+    :param expression: The CASE.
+    :param relations: The relations of the query.
+    :return: The CASE expression.
+    :raises UnsupportedSQLError: For a NULL result, a string literal next to a result of another kind (DuckDB casts
+        the literal, e.g. ``'2024-05-05'`` to a DATE), or a condition or result the translation does not know.
+    :raises ValueError: For results of different kinds that DuckDB does not mix, e.g. a VARCHAR column and a number,
+        or a condition or result that DuckDB rejects.
+    """
+    operand: exp.Expr | None = expression.this
+    subject: Value | None = None if operand is None else _expression(operand, relations)
+    branches: list[tuple[Predicate, Value]] = []
+    for branch in expression.args.get("ifs") or []:
+        condition: Predicate = (
+            _predicate(branch.this, relations)
+            if subject is None
+            else _comparison(
+                Eq, subject, _expression(branch.this, relations), relations
+            )
+        )
+        branches.append((condition, _expression(branch.args["true"], relations)))
+    if not branches:
+        raise ValueError(f"CASE needs at least one WHEN: {_sql(expression)}")
+    default_expression: exp.Expr | None = expression.args.get("default")
+    default: Value | None = (
+        None
+        if default_expression is None
+        else _expression(default_expression, relations)
+    )
+    results: list[Value] = [result for _, result in branches]
+    results += [] if default is None else [default]
+    _check_result_kinds(results, expression, relations)
+    if _kind(results[0], relations) != "number":
+        return Case(branches, default)
+    common: _NumberType = _common_number_type(
+        [_number_type(result, relations) for result in results]
+    )
+    return Case(
+        [
+            (condition, _converted(result, common, relations))
+            for condition, result in branches
+        ],
+        None if default is None else _converted(default, common, relations),
+    )
+
+
+def _check_result_kinds(
+    results: list[Value], expression: exp.Case, relations: _Relations
+) -> None:
+    """Refuses results of a CASE of different kinds (number, string, date), as DuckDB does.
+
+    :param results: The results, the default last.
+    :param expression: The CASE, for the message.
+    :param relations: The relations of the query, for the types of columns.
+    :raises UnsupportedSQLError: For a string literal next to results of one other kind, which DuckDB casts to it.
+    :raises ValueError: For results of two kinds that are no string literals, which DuckDB does not mix.
+    """
+    kinds: set[str] = {_kind(result, relations) for result in results}
+    if len(kinds) == 1:
+        return
+    # the kinds of the results that are no string literals: DuckDB casts a string literal, but nothing else:
+    other_kinds: set[str] = {
+        _kind(result, relations)
+        for result in results
+        if not (isinstance(result, Constant) and isinstance(result.value, str))
+    }
+    if len(other_kinds) == 1:
+        kind: str = next(iter(other_kinds))
+        raise UnsupportedSQLError(
+            f"a string literal next to {_with_article(kind)} in CASE",
+            f"{_sql(expression)}: DuckDB casts the literal to {_with_article(kind)}; write it as one",
+        )
+    raise ValueError(
+        f"DuckDB cannot mix values of the kinds {', '.join(sorted(kinds))} in CASE: {_sql(expression)}"
+    )
+
+
+def _number_type(value: Value, relations: _Relations) -> _NumberType:
+    """The type DuckDB gives a number: an INT column is an integer, a DECIMAL column a DECIMAL of its scale, a
+    constant by its Python type; ``+`` and ``-`` take the larger scale, ``*`` adds the scales, ``/`` gives a DOUBLE,
+    and any DOUBLE operand makes a DOUBLE; ``count`` is an integer, ``avg`` a DOUBLE, ``sum``, ``min`` and ``max``
+    have the type of their argument, a CASE the type of its results.
+
+    :param value: A value of the kind number.
+    :param relations: The relations of the query, for the types of columns.
+    :return: The type.
+    """
+    if isinstance(value, QualifiedColumn):
+        column_type: Any = _column_type(value, relations)
+        if column_type.kind == TypeKind.DECIMAL:
+            return _NumberType("decimal", column_type.scale)
+        return _NumberType("integer")
+    if isinstance(value, Constant):
+        if isinstance(value.value, float):
+            return _NumberType("double")
+        if isinstance(value.value, Decimal):
+            exponent: int = int(value.value.as_tuple().exponent)
+            return _NumberType("decimal", max(0, -exponent))
+        return _NumberType("integer")
+    if isinstance(value, AggregateCall):
+        if value.function == "count":
+            return _NumberType("integer")
+        if value.function == "avg" or value.argument is None:
+            return _NumberType("double")
+        return _number_type(value.argument, relations)
+    if isinstance(value, Case):
+        # the translation has given every result the same type:
+        return _number_type(value.results()[0], relations)
+    if isinstance(value, Neg):
+        return _number_type(value.operand, relations)
+    if isinstance(value, Div):
+        return _NumberType("double")
+    assert isinstance(value, (Add, Sub, Mul))
+    left: _NumberType = _number_type(value.left, relations)
+    right: _NumberType = _number_type(value.right, relations)
+    if isinstance(value, Mul) and "double" not in (left.kind, right.kind):
+        kind: Literal["integer", "decimal"] = (
+            "decimal" if "decimal" in (left.kind, right.kind) else "integer"
+        )
+        return _NumberType(kind, left.scale + right.scale)
+    return _common_number_type([left, right])
+
+
+def _common_number_type(types: list[_NumberType]) -> _NumberType:
+    """DuckDB's common type of numbers: a DOUBLE if one is, else a DECIMAL of the largest scale if one is, else an
+    integer.
+
+    :param types: The types, at least one.
+    :return: The common type.
+    """
+    kinds: set[str] = {number_type.kind for number_type in types}
+    if "double" in kinds:
+        return _NumberType("double")
+    if "decimal" in kinds:
+        return _NumberType("decimal", max(number_type.scale for number_type in types))
+    return _NumberType("integer")
+
+
+def _converted(value: Value, target: _NumberType, relations: _Relations) -> Value:
+    """A number converted to a type by adding a zero of that type, as DuckDB computes ``x + 0.00`` with the larger
+    scale and ``x + 0e0`` as a DOUBLE; a constant is converted at once.
+
+    :param value: The number.
+    :param target: The type, the common type of a CASE, which has at least the scale of the number.
+    :param relations: The relations of the query, for the types of columns.
+    :return: The value itself if it has the type already, else the converted value.
+    :raises ValueError: For a constant whose conversion has more than 38 digits or is too large for a ``float``.
+    """
+    if _number_type(value, relations) == target:
+        return value
+    # a Decimal zero of the scale, e.g. 0.0000 for scale 4:
+    zero: Number = 0.0 if target.kind == "double" else Decimal(0).scaleb(-target.scale)
+    if isinstance(value, Constant):
+        return Constant(arithmetic.add(cast(Number, value.value), zero))
+    return Add(value, Constant(zero))
 
 
 def _check_number(operand: Value, expression: exp.Expr, relations: _Relations) -> None:
@@ -1779,7 +2000,7 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
         not cast, ``integer`` or ``number`` for a literal or column of that kind (an INT column is an integer, a
         DECIMAL column a number), the kind of the argument for ``min`` and ``max`` (but ``string`` for a string
         literal: ``min('2024-01-01')`` is a VARCHAR, which DuckDB does not cast), ``number`` for ``count``, ``sum``
-        and ``avg``, else ``other``.
+        and ``avg``, the kind of its results for a CASE (see :func:`_case_kind`), else ``other``.
     """
     operand = _unwrap(operand)
     if _is_date_literal(operand):
@@ -1798,6 +2019,9 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
         return "string" if kind == "string literal" else kind
     if type(operand) in _AGGREGATES:
         return "number"
+    # a CASE has the kind of its results, found without translating it, so a nesting of CASEs takes linear time:
+    if isinstance(operand, exp.Case) and relations is not None:
+        return _case_kind(operand, relations)
     if isinstance(operand, exp.Column) and relations is not None:
         return {
             TypeKind.INT: "integer",
@@ -1805,6 +2029,33 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
             TypeKind.DATE: "date",
             TypeKind.VARCHAR: "string",
         }[_column_type(_column(operand, relations), relations).kind]
+    return "other"
+
+
+def _case_kind(case: exp.Case, relations: _Relations) -> str:
+    """The kind of a CASE in date arithmetic, from the kinds of its results, see :func:`_date_operand_kind`.
+
+    :param case: The CASE.
+    :param relations: The relations of the query.
+    :return: ``integer`` if all results are integers, ``number`` if all are numbers, ``date``, ``interval`` or
+        ``string`` if one result is of that kind and the others are string literals (as DuckDB casts them) or of the
+        same kind, ``string`` for string literals only (a CASE of literals is a VARCHAR), else ``other``.
+    """
+    results: list[exp.Expr] = [
+        branch.args["true"] for branch in case.args.get("ifs") or []
+    ]
+    default: exp.Expr | None = case.args.get("default")
+    results += [] if default is None else [default]
+    kinds: set[str] = {_date_operand_kind(result, relations) for result in results}
+    if kinds == {"integer"}:
+        return "integer"
+    if kinds <= {"integer", "number"}:
+        return "number"
+    others: set[str] = kinds - {"string literal"}
+    if not others:
+        return "string"
+    if len(others) == 1 and next(iter(others)) in ("date", "interval", "string"):
+        return next(iter(others))
     return "other"
 
 
@@ -1901,6 +2152,9 @@ def _kind(value: Value, relations: _Relations) -> str:
         if value.function in ("min", "max") and value.argument is not None:
             return _kind(value.argument, relations)
         return "number"
+    if isinstance(value, Case):
+        # the translation has given every result the same kind:
+        return _kind(value.results()[0], relations)
     if isinstance(value, QualifiedColumn):
         kind: TypeKind = _column_type(value, relations).kind
         return {

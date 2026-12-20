@@ -45,6 +45,7 @@ from system.query_processing.expressions import (
     Add,
     AggregateCall,
     And,
+    Case,
     Column,
     Constant,
     Div,
@@ -701,6 +702,150 @@ class TestAggregateCall(unittest.TestCase):
                     ),
                     False,
                 )
+
+
+class TestCaseExpression(unittest.TestCase):
+    """CASE gives the result of its first true condition, else its default, else None, interpreted and compiled."""
+
+    #: CASE WHEN a > 2 THEN a * 2 WHEN a > 0 THEN 1.50 ELSE 0.00 END:
+    GRADED: Case = Case(
+        [
+            (Gt(Column("a"), 2), Mul(Column("a"), 2)),
+            (Gt(Column("a"), 0), Constant(Decimal("1.50"))),
+        ],
+        Constant(Decimal("0.00")),
+    )
+
+    def test_first_true_condition_or_default(self) -> None:
+        """The first true condition chooses its result, also when a later one is true too; else the default."""
+        cases: list[tuple[int, Any]] = [
+            (5, 10),
+            (1, Decimal("1.50")),
+            (0, Decimal("0.00")),
+        ]
+        for a, expected in cases:
+            with self.subTest(a=a):
+                row: dict[str, Any] = {"a": a}
+                self.assertEqual(self.GRADED.evaluate(row), expected)
+                self.assertEqual(eval_compiled(self.GRADED, row), expected)
+
+    def test_without_default_none(self) -> None:
+        """Without a default and without a true condition, the value is None (NULL); a condition that compares with
+        None is false, so it does not choose its branch."""
+        case: Case = Case([(Gt(Column("a"), 2), Constant("big"))])
+        for row in ({"a": 1}, {"a": None}):
+            with self.subTest(row=row):
+                self.assertIsNone(case.evaluate(row))
+                self.assertIsNone(eval_compiled(case, row))
+
+    def test_only_the_chosen_result_is_evaluated(self) -> None:
+        """A result whose condition is false is not evaluated: here it reads a column the row does not have."""
+        case: Case = Case([(Eq(Column("a"), 1), Column("missing"))], Column("a"))
+        self.assertEqual(case.evaluate({"a": 2}), 2)
+        self.assertEqual(eval_compiled(case, {"a": 2}), 2)
+
+    def test_compile_sql_and_repr(self) -> None:
+        """The compiled code is a chain of conditional expressions; the text is SQL."""
+        self.assertEqual(
+            self.GRADED.compile(),
+            "(arithmetic.mul(tup['a'], 2) if arithmetic.compare('>', tup['a'], 2) else "
+            "Decimal('1.50') if arithmetic.compare('>', tup['a'], 0) else Decimal('0.00'))",
+        )
+        self.assertEqual(
+            str(self.GRADED),
+            "CASE WHEN a > 2 THEN a * 2 WHEN a > 0 THEN 1.50 ELSE 0.00 END",
+        )
+        self.assertEqual(
+            repr(Case([(Gt(Column("a"), 1), Constant(1))])),
+            "Case([(Gt(Column('a'), Constant(1)), Constant(1))], None)",
+        )
+
+        # a connective as a condition and a nested CASE as a result need no parentheses of their own:
+        nested: Case = Case(
+            [
+                (
+                    Or(Lt(Column("a"), 0), Gt(Column("a"), 9)),
+                    Case([(Eq(Column("b"), 1), Constant("x"))]),
+                )
+            ],
+            Constant("y"),
+        )
+        self.assertEqual(
+            str(nested),
+            "CASE WHEN a < 0 OR a > 9 THEN CASE WHEN b = 1 THEN 'x' END ELSE 'y' END",
+        )
+        for row, expected in (
+            ({"a": -1, "b": 1}, "x"),
+            ({"a": 10, "b": 2}, None),
+            ({"a": 5, "b": 1}, "y"),
+        ):
+            with self.subTest(row=row):
+                self.assertEqual(nested.evaluate(row), expected)
+                self.assertEqual(eval_compiled(nested, row), expected)
+
+    def test_children_columns_and_imports(self) -> None:
+        """The children are each condition before its result, the default last; columns and imports are theirs."""
+        condition: Gt = Gt(Column("a"), 2)
+        self.assertEqual(
+            self.GRADED.children(),
+            (
+                condition,
+                Mul(Column("a"), 2),
+                Gt(Column("a"), 0),
+                Constant(Decimal("1.50")),
+                Constant(Decimal("0.00")),
+            ),
+        )
+        self.assertEqual(
+            Case([(condition, Column("b"))]).children(), (condition, Column("b"))
+        )
+        self.assertEqual(
+            Case([(condition, Column("b"))], Column("c")).columns(), {"a", "b", "c"}
+        )
+        self.assertEqual(
+            self.GRADED.imports(),
+            {
+                "from decimal import Decimal",
+                "from system.query_processing import arithmetic",
+            },
+        )
+
+    def test_equality_and_hash(self) -> None:
+        """Two CASE expressions are equal if conditions, results and defaults are; a missing default differs."""
+        condition: Gt = Gt(Column("a"), 2)
+        with_default: Case = Case([(condition, Constant(1))], Constant(0))
+        self.assertEqual(with_default, Case([(condition, Constant(1))], Constant(0)))
+        self.assertEqual(
+            hash(with_default), hash(Case([(condition, Constant(1))], Constant(0)))
+        )
+        self.assertNotEqual(with_default, Case([(condition, Constant(1))]))
+        self.assertNotEqual(with_default, Case([(condition, Constant(1))], Constant(2)))
+        # with a default the number of children is odd, without one even, so these two differ:
+        self.assertNotEqual(
+            Case([(condition, Constant(1)), (condition, Constant(0))]),
+            Case([(condition, Constant(1))], Constant(0)),
+        )
+
+    def test_refused_parts(self) -> None:
+        """No branch is a ValueError; a condition that is no predicate, a result or default that is no value a
+        TypeError."""
+        condition: Gt = Gt(Column("a"), 2)
+        with self.assertRaises(ValueError):
+            Case([])
+        cases: list[Callable[[], Any]] = [
+            lambda: Case([(Column("a"), Constant(1))]),  # type: ignore[list-item]
+            lambda: Case([(condition, condition)]),  # type: ignore[list-item]
+            lambda: Case([(condition, 1)]),  # type: ignore[list-item]
+            lambda: Case([(condition, Constant(1))], 0),  # type: ignore[arg-type]
+        ]
+        for build in cases:
+            with self.assertRaises(TypeError):
+                build()
+
+    def test_immutable(self) -> None:
+        """A CASE cannot be changed."""
+        with self.assertRaises(AttributeError):
+            self.GRADED.default = None  # type: ignore[misc]
 
 
 class TestImmutable(unittest.TestCase):

@@ -25,6 +25,13 @@ this takes four steps:
 The **outputs** of the `SELECT` list are columns, constants or arithmetic over them, e.g. `o.total * 2 AS doubled`.
 An output that is no column needs a name with `AS`: DuckDB would call it `(o.total * 2)`, which is no valid name here.
 
+A **`CASE`** chooses a value per row: `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ELSE d END` gives the value of the first
+true condition, else `d`, or NULL (`None`) without `ELSE`; `CASE x WHEN 1 THEN …` tests `x = 1`. It may stand
+wherever a value may, also inside an aggregate, as in TPC-H Q14's
+`sum(CASE WHEN p_type LIKE 'PROMO%' THEN l_extendedprice * (1 - l_discount) ELSE 0 END)`. As in DuckDB, all values
+of a `CASE` get one type: next to a `DECIMAL` with scale 4 the `0` becomes `0.0000`, next to a `DOUBLE` a `DOUBLE`.
+A column of another type gets a zero of the common type added (`o.id + 0.00`), which computes the same.
+
 A query may **group** its rows: `GROUP BY` lists the **group keys**, columns whose equal values form a group, and the
 outputs may hold the **aggregates** `count(*)`, `count`, `sum`, `avg`, `min` and `max` over a column, a constant or
 arithmetic, also inside arithmetic, e.g. `sum(o.total) / count(*) AS mean`. `HAVING` is a condition per group; it is
@@ -60,7 +67,8 @@ enumeration algorithms can use.
 - **Design decisions:** [`docs/changes/sql-query-graph/DECISION.md`](../../changes/sql-query-graph/DECISION.md),
   for GROUP BY and aggregates
   [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md), for
-  ORDER BY and LIMIT [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md).
+  ORDER BY and LIMIT [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
+  for CASE [`docs/changes/sql-case-when/DECISION.md`](../../changes/sql-case-when/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -69,16 +77,19 @@ tables written without one (`orders` means `shop.orders` with `namespace="shop"`
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
 `construct` names the reason: explicit `JOIN … ON`, `GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
 aggregate, window functions, `ORDER BY ALL`, `NULLS FIRST`, `ORDER BY +1` (a constant in DuckDB, which does not
-sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`, `CASE`,
-other functions, and computed outputs without a name (also `count(*)` without `AS`). An expression as a group key
-(`GROUP BY n.id + 1`) and an `ORDER BY` value that is no output (`SELECT o.id … ORDER BY o.total`) are refused after
-the tables are looked up.
+sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`, functions
+other than `CASE` and the aggregates, and computed outputs without a name (also `count(*)` without `AS`). An
+expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output
+(`SELECT o.id … ORDER BY o.total`), a `NULL` in a `CASE`, a string literal next to a number or date in a `CASE`
+(DuckDB casts it) and `NOT` over a `CASE` without `ELSE` (NULL is not modelled) are refused after the tables are
+looked up.
 The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
 string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
 refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
 `ValueError`: an unknown table or column, an ambiguous column, a repeated alias, arithmetic on a string or a date
 (`n.name + 1`, `sum(n.name)`), a column that is neither a group key nor inside an aggregate, an `ORDER BY` number out
-of range, a `LIMIT` that DuckDB rejects (`-1`, `'abc'`, `o.id`), or a comparison of values that cannot be compared.
+of range, a `LIMIT` that DuckDB rejects (`-1`, `'abc'`, `o.id`), a comparison of values that cannot be compared, or a
+`CASE` whose values DuckDB does not mix (a VARCHAR column and a number).
 A date has to be written as a date (with `store` and `t` of "Try it" below):
 
 ```python

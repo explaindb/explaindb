@@ -947,6 +947,86 @@ def sort_positions(graph: QueryGraph) -> list[int]:
     return [names.index(key.attribute) for key in graph.order_by]
 
 
+class ShopCaseSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with CASE return the rows of DuckDB in both modes, with DuckDB's types and scales."""
+
+    #: the queries over nation n, customer c and orders o that are compared:
+    QUERIES: list[str] = [
+        # the common type of the results: DECIMAL(18,4) with a 0 (0.0000), an INTEGER column next to a DECIMAL(15,2),
+        # a DOUBLE, a DECIMAL constant next to an INTEGER column:
+        "SELECT o.id, CASE WHEN o.total > 1 THEN o.total * (1 - o.total) ELSE 0 END AS a, "
+        "CASE WHEN o.total > 1 THEN o.id ELSE o.total END AS b, "
+        "CASE WHEN o.total > 1 THEN o.total ELSE 1e0 END AS c, "
+        "CASE WHEN o.total > 1 THEN o.id ELSE 1.5 END AS d FROM orders o",
+        # without ELSE, the simple form, strings and dates:
+        "SELECT o.id, CASE WHEN o.total > 1 THEN o.total END AS a, "
+        "CASE o.customer_id WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'many' END AS b, "
+        "CASE WHEN o.id > 3 THEN o.order_date ELSE DATE '2000-01-01' END AS c FROM orders o",
+        # the first true condition wins, also when a later one is true too; a CASE over constants:
+        "SELECT o.id, CASE WHEN o.id = 1 THEN 1 WHEN o.id < 3 THEN 2 ELSE 3 END AS a, "
+        "CASE WHEN 1 = 1 THEN 'yes' ELSE 'no' END AS b FROM orders o",
+        # inside aggregates, also over the rows of the ELSE only (0.00, not 0), and NULL skipped by count and min:
+        "SELECT sum(CASE WHEN o.total > 1 THEN o.total * o.total ELSE 0 END) AS a, "
+        "sum(CASE WHEN o.total > 1000 THEN o.total ELSE 0 END) AS b FROM orders o",
+        "SELECT o.customer_id, sum(CASE WHEN o.total > 1 THEN 1 ELSE 0 END) AS high, "
+        "count(CASE WHEN o.id > 3 THEN 1 END) AS c, min(CASE WHEN o.id > 3 THEN o.total END) AS m "
+        "FROM orders o GROUP BY o.customer_id",
+        # over aggregates, in arithmetic, in WHERE and as a join predicate:
+        "SELECT o.customer_id, CASE WHEN sum(o.total) > 5 THEN sum(o.total) ELSE 0 END AS s "
+        "FROM orders o GROUP BY o.customer_id",
+        "SELECT o.id, 100.00 * CASE WHEN o.id > 3 THEN o.total ELSE 0 END / o.total AS r FROM orders o "
+        "WHERE CASE WHEN o.id > 3 THEN o.total ELSE 0 END > 0.2",
+        "SELECT o.id, c.id AS c_id FROM orders o, customer c "
+        "WHERE c.id = o.customer_id AND CASE c.nation_id WHEN 1 THEN o.id ELSE c.id END > 2",
+        # sum, avg and max over a CASE without ELSE, with a group of NULLs only; NULL through arithmetic and in WHERE:
+        "SELECT o.customer_id, sum(CASE WHEN o.id > 4 THEN o.total END) AS s, "
+        "avg(CASE WHEN o.id > 4 THEN o.total END) AS a, max(CASE WHEN o.id > 4 THEN o.total END) AS m "
+        "FROM orders o GROUP BY o.customer_id",
+        "SELECT o.id, o.total + CASE WHEN o.id > 3 THEN o.total END AS t FROM orders o "
+        "WHERE CASE WHEN o.id > 3 THEN o.total END <> 5",
+        # results next to ELSE 0 of other types, a nested CASE, and a CASE in HAVING:
+        "SELECT o.id, CASE WHEN o.id > 2 THEN o.total + 0.125 ELSE 0 END AS a, "
+        "CASE WHEN o.id > 2 THEN -o.total ELSE 0 END AS b, CASE WHEN o.id > 2 THEN o.id / 2 ELSE 0 END AS c, "
+        "CASE WHEN o.id > 1 THEN CASE WHEN o.id > 5 THEN 1 ELSE 2 END ELSE o.total END AS d FROM orders o",
+        "SELECT o.customer_id, avg(o.id) AS a FROM orders o GROUP BY o.customer_id "
+        "HAVING CASE WHEN count(*) > 1 THEN sum(o.total) ELSE 0 END > 2",
+        # NOT over a CASE with ELSE:
+        "SELECT o.id FROM orders o WHERE NOT (CASE WHEN o.id = 1 THEN 1 ELSE 0 END = 1)",
+    ]
+
+    def test_case_returns_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, interpreted and compiled."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInAnyOrder(rows, expected, 0.0)
+
+    def test_case_without_else_sorts_its_null_last(self) -> None:
+        """A CASE without ELSE is NULL where no condition holds; ORDER BY puts it after every value, ascending and
+        descending, as DuckDB."""
+        for direction in ("ASC", "DESC"):
+            sql: str = (
+                "SELECT o.id, CASE WHEN o.id > 3 THEN o.total END AS a FROM orders o "
+                f"ORDER BY a {direction}, o.id"
+            )
+            expected: list[tuple[Any, ...]] = self.connection.execute(sql).fetchall()
+            graph: QueryGraph = self.graph_of(sql)
+            for mode, rows in (
+                ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+            ):
+                with self.subTest(direction=direction, mode=mode):
+                    self.assertEqual(typed_rows(rows), typed_rows(expected))
+
+
 class TpchSimplePlanTest(DuckDBRowsTestCase):
     """Simple plans of the select-project-join parts of TPC-H queries select the same rows as DuckDB.
 

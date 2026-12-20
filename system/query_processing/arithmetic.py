@@ -24,9 +24,9 @@ give a ``float``, as DuckDB's DOUBLE. A ``float`` computes as IEEE 754 does, as 
 gives an infinity or NaN, and NaN equals NaN and is larger than every other number in DuckDB's order. The generated
 code of a plan calls these functions too, so the interpreter and the generated code compute alike.
 
-``None`` is SQL's NULL, which only an aggregate over no row gives (e.g. ``sum`` without GROUP BY over an empty input):
-arithmetic with a ``None`` operand gives ``None``, and a comparison with it is false, as DuckDB's NULL never makes a
-condition true.
+``None`` is SQL's NULL, which an aggregate over no row gives (e.g. ``sum`` without GROUP BY over an empty input), and
+a CASE without ELSE when no condition is true: arithmetic with a ``None`` operand gives ``None``, and a comparison with
+it is false, as DuckDB's NULL never makes a condition true.
 """
 
 from __future__ import annotations

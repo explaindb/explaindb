@@ -31,7 +31,7 @@ import re
 import textwrap
 import unittest
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import duckdb
 import sqlglot
@@ -53,6 +53,7 @@ from system.query_processing.expressions import (
     Add,
     AggregateCall,
     And,
+    Case,
     Constant,
     Div,
     Eq,
@@ -1161,6 +1162,249 @@ class ArithmeticOverColumnsTest(ShopTestCase):
                     self.assertEqual(raised.exception.construct, "date arithmetic")
 
 
+class CaseTest(ShopTestCase):
+    """CASE becomes a :class:`Case` whose results have DuckDB's common type."""
+
+    def outputs_of(self, sql: str) -> list[Any]:
+        """Translates a query and returns the values of its outputs.
+
+        :param sql: The query.
+        :return: The value of every output, in SELECT order.
+        """
+        return [output.value for output in self.translate(sql).outputs]
+
+    def test_searched_and_simple_form(self) -> None:
+        """``CASE WHEN p THEN v`` keeps its conditions; ``CASE x WHEN y`` tests ``x = y``; without ELSE there is no
+        default."""
+        total: QualifiedColumn = col("o", "total")
+        customer_id: QualifiedColumn = col("o", "customer_id")
+        self.assertEqual(
+            self.outputs_of(
+                "SELECT CASE WHEN o.total > 1 AND o.id < 5 THEN o.total WHEN o.id = 7 THEN 0.50 ELSE 0.25 END AS a, "
+                "CASE o.customer_id WHEN 1 THEN 'one' WHEN 1 + 1 THEN 'two' END AS b FROM orders o"
+            ),
+            [
+                Case(
+                    [
+                        (And(Gt(total, 1), Lt(col("o", "id"), 5)), total),
+                        (Eq(col("o", "id"), 7), Constant(Decimal("0.50"))),
+                    ],
+                    Constant(Decimal("0.25")),
+                ),
+                # the WHEN value is folded as any constant:
+                Case(
+                    [
+                        (Eq(customer_id, 1), Constant("one")),
+                        (Eq(customer_id, 2), Constant("two")),
+                    ]
+                ),
+            ],
+        )
+
+    def test_results_get_duckdbs_common_type(self) -> None:
+        """A constant of another type is converted at once, any other result gets a zero of the common type added.
+
+        DuckDB gives ``o.total * o.total`` the type DECIMAL(18,4), so the ELSE 0 is 0.0000; an INTEGER next to a
+        DECIMAL(15,2) becomes a DECIMAL with scale 2; any DOUBLE makes all a DOUBLE.
+        """
+        total: QualifiedColumn = col("o", "total")
+        order_id: QualifiedColumn = col("o", "id")
+        condition: Gt = Gt(order_id, 1)
+        # compared by repr, which shows the scale of a Decimal (Constant(Decimal('0.0000')) equals Constant(0)):
+        self.assertEqual(
+            [
+                repr(value)
+                for value in self.outputs_of(
+                    "SELECT CASE WHEN o.id > 1 THEN o.total * o.total ELSE 0 END AS a, "
+                    "CASE WHEN o.id > 1 THEN o.id ELSE o.total END AS b, "
+                    "CASE WHEN o.id > 1 THEN o.total ELSE 1e0 END AS c, "
+                    "CASE WHEN o.id > 1 THEN 1 ELSE 1.5 END AS d, "
+                    "CASE WHEN o.id > 1 THEN o.id ELSE 2 END AS e FROM orders o"
+                )
+            ],
+            [
+                repr(value)
+                for value in (
+                    Case([(condition, Mul(total, total))], Constant(Decimal("0.0000"))),
+                    Case([(condition, Add(order_id, Decimal("0.00")))], total),
+                    Case([(condition, Add(total, 0.0))], Constant(1.0)),
+                    Case(
+                        [(condition, Constant(Decimal("1.0")))],
+                        Constant(Decimal("1.5")),
+                    ),
+                    # integers stay as they are:
+                    Case([(condition, order_id)], Constant(2)),
+                )
+            ],
+        )
+
+        # the zero added to a column is written with the digits of the scale:
+        self.assertEqual(
+            str(
+                self.outputs_of(
+                    "SELECT CASE WHEN o.id > 1 THEN o.id ELSE o.total END AS b FROM orders o"
+                )[0]
+            ),
+            "CASE WHEN o.id > 1 THEN o.id + 0.00 ELSE o.total END",
+        )
+
+    def test_the_common_type_follows_the_types_of_computations(self) -> None:
+        """The type of a result follows DuckDB through arithmetic and aggregates: ``+`` keeps the larger scale, ``*``
+        adds the scales, ``/`` and ``avg`` give a DOUBLE, ``count`` an integer, ``sum`` the type of its argument.
+        """
+        cases: list[tuple[str, Constant]] = [
+            ("o.total + 0.125", Constant(Decimal("0.000"))),
+            ("o.total * 1.5", Constant(Decimal("0.000"))),
+            ("-o.total", Constant(Decimal("0.00"))),
+            ("o.id / 2", Constant(0.0)),
+            ("o.id * 2", Constant(0)),
+        ]
+        for result, default in cases:
+            with self.subTest(result=result):
+                (value,) = self.outputs_of(
+                    f"SELECT CASE WHEN o.id > 1 THEN {result} ELSE 0 END AS a FROM orders o"
+                )
+                # compared by repr, which shows the scale of a Decimal:
+                self.assertEqual(repr(cast(Case, value).default), repr(default))
+
+        # a result of the smaller scale gets the zero of the larger one added:
+        (value,) = self.outputs_of(
+            "SELECT CASE WHEN o.id > 1 THEN o.total ELSE o.total * 1.5 END AS a FROM orders o"
+        )
+        self.assertEqual(
+            repr(cast(Case, value).branches[0][1]),
+            repr(Add(col("o", "total"), Decimal("0.000"))),
+        )
+
+        # aggregates, with GROUP BY:
+        aggregates: list[tuple[str, Constant]] = [
+            ("sum(o.total)", Constant(Decimal("0.00"))),
+            ("avg(o.id)", Constant(0.0)),
+            ("count(*)", Constant(0)),
+            ("max(o.total * o.total)", Constant(Decimal("0.0000"))),
+        ]
+        for result, default in aggregates:
+            with self.subTest(result=result):
+                _, value = self.outputs_of(
+                    f"SELECT o.customer_id, CASE WHEN o.customer_id > 1 THEN {result} ELSE 0 END AS a "
+                    "FROM orders o GROUP BY o.customer_id"
+                )
+                # compared by repr, which shows the scale of a Decimal:
+                self.assertEqual(repr(cast(Case, value).default), repr(default))
+
+    def test_case_in_aggregates_arithmetic_and_conditions(self) -> None:
+        """A CASE may stand inside an aggregate and arithmetic, and in WHERE as a filter or a join predicate."""
+        total: QualifiedColumn = col("o", "total")
+        promo: Case = Case(
+            [(Gt(total, 1), Mul(total, total))], Constant(Decimal("0.0000"))
+        )
+        graph: QueryGraph = self.translate(
+            "SELECT 100.00 * sum(CASE WHEN o.total > 1 THEN o.total * o.total ELSE 0 END) / sum(o.total) AS share "
+            "FROM orders o, customer c WHERE c.id = o.customer_id "
+            "AND CASE WHEN o.id > 2 THEN o.total ELSE 0 END > 1 "
+            "AND CASE c.nation_id WHEN 1 THEN o.id ELSE c.id END = 2"
+        )
+        self.assertEqual(
+            graph.outputs[0].value,
+            Div(
+                Mul(Decimal("100.00"), AggregateCall("sum", promo)),
+                AggregateCall("sum", total),
+            ),
+        )
+
+        # over one relation a filter, over two a join predicate:
+        self.assertEqual(
+            graph.node("o").filters,
+            (Gt(Case([(Gt(col("o", "id"), 2), total)], Constant(Decimal("0.00"))), 1),),
+        )
+        self.assertEqual(
+            [join.predicate for join in graph.join_predicates],
+            [
+                Eq(
+                    Case(
+                        [(Eq(col("c", "nation_id"), 1), col("o", "id"))], col("c", "id")
+                    ),
+                    2,
+                )
+            ],
+        )
+
+    def test_case_without_a_column_is_not_folded(self) -> None:
+        """A CASE over constants is a Case, evaluated per row, not a constant."""
+        self.assertEqual(
+            self.outputs_of(
+                "SELECT CASE WHEN 1 = 1 THEN 1 ELSE 2 END AS x FROM orders o"
+            ),
+            [Case([(Eq(1, 1), Constant(1))], Constant(2))],
+        )
+
+    def test_nested_case_gets_the_common_type_of_its_results(self) -> None:
+        """A CASE inside a CASE is a result like any other: an integer inner CASE next to a DECIMAL gets 0.00 added."""
+        (value,) = self.outputs_of(
+            "SELECT CASE WHEN o.id > 1 THEN CASE WHEN o.id > 5 THEN 1 ELSE 2 END ELSE o.total END AS a FROM orders o"
+        )
+        inner: Case = Case([(Gt(col("o", "id"), 5), Constant(1))], Constant(2))
+        self.assertEqual(
+            repr(value),
+            repr(
+                Case(
+                    [(Gt(col("o", "id"), 1), Add(inner, Decimal("0.00")))],
+                    col("o", "total"),
+                )
+            ),
+        )
+
+    def test_nested_case_in_date_arithmetic_is_translated_in_linear_time(self) -> None:
+        """Deciding whether ``+`` is date arithmetic does not translate a CASE: 18 nested levels translate at once,
+        which would take seconds if every level translated its inner CASE twice."""
+        nested: str = "o.id"
+        for _ in range(18):
+            nested = f"CASE WHEN o.id > 1 THEN ({nested}) + 1 ELSE 0 END"
+        (value,) = self.outputs_of(f"SELECT {nested} AS a FROM orders o")
+        self.assertIsInstance(value, Case)
+
+    def test_date_plus_a_decimal_case_is_a_value_error(self) -> None:
+        """A DATE plus a CASE of DECIMALs is a ValueError, as DuckDB has no DATE + DECIMAL."""
+        sql: str = (
+            "SELECT o.order_date + CASE WHEN o.id = 1 THEN o.total ELSE 0 END AS d FROM orders o"
+        )
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        for statement in ArithmeticOverColumnsTest.DUCKDB_TABLES:
+            connection.execute(statement)
+        with self.assertRaises(duckdb.BinderException):
+            connection.execute(sql)
+        with self.assertRaises(ValueError) as raised:
+            self.translate(sql)
+        self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+
+    def test_results_that_duckdb_does_not_mix_are_a_value_error(self) -> None:
+        """Results of two kinds that are no string literals are a ValueError, as DuckDB's Binder Error; also when a
+        string literal is a third result."""
+        expressions: list[str] = [
+            "CASE WHEN o.id = 1 THEN c.name ELSE 1 END",
+            "CASE WHEN o.id = 1 THEN o.order_date ELSE 1 END",
+            "CASE WHEN o.id = 1 THEN o.order_date ELSE c.name END",
+            "CASE WHEN o.id = 1 THEN o.order_date WHEN o.id = 2 THEN o.id ELSE 'x' END",
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        for statement in ArithmeticOverColumnsTest.DUCKDB_TABLES:
+            connection.execute(statement)
+        for expression in expressions:
+            sql: str = (
+                f"SELECT {expression} AS x FROM orders o, customer c WHERE c.id = o.customer_id"
+            )
+            with self.subTest(sql=sql):
+                # DuckDB rejects it before it reads a row:
+                with self.assertRaisesRegex(duckdb.BinderException, "Cannot mix"):
+                    connection.execute(sql)
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn("in CASE", str(raised.exception))
+
+
 class GroupByTest(ShopTestCase):
     """GROUP BY, HAVING and the aggregates count, sum, avg, min and max become the grouping of the query graph."""
 
@@ -2068,9 +2312,10 @@ class RefusalTest(ShopTestCase):
             "SELECT id FROM nation WHERE name LIKE ANY (SELECT name FROM nation)",
             "subquery",
         ),
+        # a CASE as the whole condition, which DuckDB takes as a boolean value:
         (
             "SELECT id FROM nation WHERE CASE WHEN id > 1 THEN TRUE ELSE FALSE END",
-            "CASE",
+            "the condition CASE WHEN nation.id > 1 THEN TRUE ELSE FALSE END (Case)",
         ),
         ("SELECT id FROM nation WHERE upper(name) = 'X'", "the function UPPER"),
         ("SELECT stddev(id) AS s FROM nation", "the function STDDEV"),
@@ -2223,6 +2468,67 @@ class RefusalTest(ShopTestCase):
         ),
         ("SELECT o.order_date - o.order_date AS days FROM orders o", "date arithmetic"),
         ("SELECT o.order_date + o.id AS later FROM orders o", "date arithmetic"),
+        # date arithmetic with an integer CASE or a CASE of dates, which DuckDB accepts:
+        (
+            "SELECT o.order_date + CASE WHEN o.id = 1 THEN 1 ELSE 2 END AS d FROM orders o",
+            "date arithmetic",
+        ),
+        (
+            "SELECT CASE WHEN o.id = 1 THEN o.order_date END + 1 AS d FROM orders o",
+            "date arithmetic",
+        ),
+        # CASE with a NULL, which no expression holds, and with a string literal that DuckDB casts to the type of the
+        # other results:
+        (
+            "SELECT CASE WHEN o.id = 1 THEN NULL ELSE 2 END AS x FROM orders o",
+            "the expression NULL (Null)",
+        ),
+        (
+            "SELECT CASE WHEN o.id = 1 THEN o.order_date ELSE '2024-05-05' END AS x FROM orders o",
+            "a string literal next to a date in CASE",
+        ),
+        (
+            "SELECT CASE WHEN o.id = 1 THEN 'a' ELSE o.total END AS x FROM orders o",
+            "a string literal next to a number in CASE",
+        ),
+        # NOT over a CASE without ELSE, whose NULL is not modelled, also as NOT IN, NOT BETWEEN, in a condition of a
+        # CASE and inside an aggregate in HAVING:
+        (
+            "SELECT o.id FROM orders o WHERE NOT (CASE WHEN o.id = 1 THEN 1 END = 1)",
+            "NOT over a CASE without ELSE",
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE CASE WHEN o.id = 1 THEN 1 END NOT IN (1, 2)",
+            "NOT over a CASE without ELSE",
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE CASE WHEN o.id = 1 THEN 1 END NOT BETWEEN 1 AND 2",
+            "NOT over a CASE without ELSE",
+        ),
+        (
+            "SELECT CASE WHEN NOT (CASE WHEN o.id = 1 THEN 1 END = 1) THEN 1 ELSE 0 END AS x FROM orders o",
+            "NOT over a CASE without ELSE",
+        ),
+        (
+            "SELECT o.customer_id FROM orders o GROUP BY o.customer_id "
+            "HAVING NOT (sum(CASE WHEN o.id > 3 THEN o.total END) > 1)",
+            "NOT over a CASE without ELSE",
+        ),
+        # NOT over an aggregate that may be NULL, in a condition of a CASE in an output:
+        (
+            "SELECT CASE WHEN NOT (sum(o.total) > 1) THEN 1 ELSE 0 END AS x FROM orders o",
+            "NOT over sum, avg, min or max without GROUP BY",
+        ),
+        # the function IF, also inside a CASE or as the subject of a simple CASE:
+        ("SELECT IF(o.id = 1, 1, 2) AS x FROM orders o", "the function IF"),
+        (
+            "SELECT CASE WHEN o.id = 1 THEN 1 ELSE IF(o.id = 2, 1, 2) END AS x FROM orders o",
+            "the function IF",
+        ),
+        (
+            "SELECT CASE IF(o.id = 1, 1, 2) WHEN 1 THEN 1 END AS x FROM orders o",
+            "the function IF",
+        ),
     ]
 
     def test_every_refusal_names_its_construct(self) -> None:
@@ -2921,14 +3227,13 @@ class TpchTest(unittest.TestCase):
     EXPECTED: dict[int, str] = {
         **{number: "subquery" for number in (2, 7, 8, 9, 11, 17, 18, 20)},
         **{number: "EXISTS" for number in (4, 21, 22)},
-        **{number: "CASE" for number in (12, 14)},
         13: "explicit JOIN",
         15: "WITH",
         16: "DISTINCT inside an aggregate",
     }
 
     #: the queries whose full text is translated, with GROUP BY, ORDER BY and LIMIT:
-    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 10, 19)
+    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 10, 12, 14, 19)
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 14, 19, 21)
