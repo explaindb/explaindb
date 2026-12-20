@@ -164,19 +164,123 @@ class RelationNode:
         check_name("alias", self.sql_alias)
         if not isinstance(self.schema, TableSchema):
             raise TypeError(f"the schema is a TableSchema, not {self.schema!r}")
-        for predicate in self.filters:
-            if not isinstance(predicate, Predicate):
-                raise TypeError(f"a filter is a Predicate, not {predicate!r}")
-            if not relations_of(predicate):
-                raise ValueError(
-                    f"the filter {predicate} of {self.name} reads no column"
-                )
-            if relations_of(predicate) != {self.name}:
-                raise ValueError(
-                    f"the filter {predicate} of {self.name} reads other relations than {self.name}"
-                )
-            for column in _qualified_columns(predicate):
-                self.schema.column(column.column)
+        _check_filters(self)
+
+    def check_column(self, column: str) -> None:
+        """Checks that the relation has a column.
+
+        :param column: The name of the column, e.g. ``name``.
+        :raises ValueError: If the schema of the table has no column of this name.
+        """
+        self.schema.column(column)
+
+
+@dataclass(frozen=True)
+class DerivedTableNode:
+    """A derived table: a query in FROM with an alias, e.g. ``(SELECT … ) AS shipping``, with the filters that read
+    only it.
+
+    The outer query reads it like a table whose columns are the outputs of the inner query, in order; column aliases
+    such as ``AS t(a, b)`` rename the first of them. The inner query is a query graph of its own, whose relation names
+    differ from those of the outer query.
+    """
+
+    #: the name of the relation, unique in the whole query; qualified columns use it:
+    name: RelationName
+    #: the alias as written in the query, for display:
+    sql_alias: str
+    #: the graph of the inner query:
+    query: QueryGraph
+    #: the names of the columns the outer query reads, one per output of ``query``, in the order of its outputs:
+    columns: tuple[str, ...]
+    #: the conjuncts of the WHERE clause that read only this relation, e.g. ``shipping.l_year > 1995``:
+    filters: tuple[Predicate, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Checks the names, the inner query, the columns and the filters.
+
+        :raises ValueError: If a name does not match ``[a-z_][a-z0-9_]*``, the inner query is a graph of numbered
+            relations, its relations include one named as the derived table, the number of columns differs from that
+            of its outputs, a column name repeats, or a filter reads no column, a column of another relation or a
+            column that the derived table does not have.
+        :raises TypeError: If the inner query is no :class:`QueryGraph`, a filter is no :class:`Predicate`, or a
+            filter reads a plain :class:`Column`.
+        """
+        object.__setattr__(self, "filters", _tuple_of("the filters", self.filters))
+        object.__setattr__(self, "columns", _tuple_of("the columns", self.columns))
+        check_name("relation", self.name)
+        check_name("alias", self.sql_alias)
+        if not isinstance(self.query, QueryGraph):
+            raise TypeError(f"the inner query is a QueryGraph, not {self.query!r}")
+        if not self.query.nodes or not self.query.outputs:
+            raise ValueError(
+                "the inner query is the graph of a query, with relations and outputs"
+            )
+        if self.name in _relation_names_of(self.query.nodes):
+            raise ValueError(
+                f"the inner query of the derived table {self.name} has a relation of the same name"
+            )
+        for column in self.columns:
+            check_name("column", column)
+        if len(self.columns) != len(self.query.outputs):
+            raise ValueError(
+                f"the derived table {self.name} has {len(self.columns)} columns for "
+                f"{len(self.query.outputs)} outputs of its query"
+            )
+        if len(set(self.columns)) != len(self.columns):
+            raise ValueError(
+                f"a column name of the derived table {self.name} occurs twice: {list(self.columns)}"
+            )
+        _check_filters(self)
+
+    def check_column(self, column: str) -> None:
+        """Checks that the derived table has a column.
+
+        :param column: The name of the column, e.g. ``volume``.
+        :raises ValueError: If no output of the inner query has this column name.
+        """
+        if column not in self.columns:
+            raise ValueError(
+                f"the derived table {self.name} has no column {column!r}: {list(self.columns)}"
+            )
+
+
+#: a node of the graph of a query: an occurrence of a table or a derived table:
+type Node = RelationNode | DerivedTableNode
+
+
+def _relation_names_of(nodes: Iterable[Node]) -> list[RelationName]:
+    """The names of the relations of nodes, followed by those of the queries of derived tables, at any depth.
+
+    :param nodes: The nodes.
+    :return: The names, with repetitions.
+    """
+    names: list[RelationName] = []
+    for node in nodes:
+        names.append(node.name)
+        if isinstance(node, DerivedTableNode):
+            names.extend(_relation_names_of(node.query.nodes))
+    return names
+
+
+def _check_filters(node: Node) -> None:
+    """Checks the filters of a node: each a predicate that reads columns of this node only.
+
+    :param node: The node.
+    :raises ValueError: If a filter reads no column, a column of another relation or a column the node does not have.
+    :raises TypeError: If a filter is no :class:`Predicate` or reads a plain :class:`Column`.
+    """
+    for predicate in node.filters:
+        if not isinstance(predicate, Predicate):
+            raise TypeError(f"a filter is a Predicate, not {predicate!r}")
+        if not relations_of(predicate):
+            raise ValueError(f"the filter {predicate} of {node.name} reads no column")
+        if relations_of(predicate) != {node.name}:
+            raise ValueError(
+                f"the filter {predicate} of {node.name} reads other relations than {node.name}"
+            )
+        for column in _qualified_columns(predicate):
+            node.check_column(column.column)
 
 
 @dataclass(frozen=True)
@@ -341,7 +445,7 @@ class QueryGraph:
             Problem.create_all_false_bit_sequence(number_of_relations)
             for _ in range(number_of_relations)
         ]
-        self._nodes: tuple[RelationNode, ...] = ()
+        self._nodes: tuple[Node, ...] = ()
         self._edges: tuple[JoinEdge, ...] = ()
         self._join_predicates: tuple[JoinPredicate, ...] = ()
         self._outputs: tuple[OutputColumn, ...] = ()
@@ -369,7 +473,7 @@ class QueryGraph:
         )
 
     @property
-    def nodes(self) -> tuple[RelationNode, ...]:
+    def nodes(self) -> tuple[Node, ...]:
         """The relations of a query; the position of a node is its relation id; empty for numbered relations."""
         return self._nodes
 
@@ -426,7 +530,7 @@ class QueryGraph:
     @classmethod
     def of_query(
         cls,
-        nodes: Iterable[RelationNode],
+        nodes: Iterable[Node],
         edges: Iterable[JoinEdge],
         join_predicates: Iterable[JoinPredicate],
         outputs: Iterable[OutputColumn],
@@ -465,18 +569,20 @@ class QueryGraph:
         group_tuple: tuple[Any, ...] = _tuple_of("the group keys", group_by)
         having_tuple: tuple[Any, ...] = _tuple_of("the having conjuncts", having)
         order_tuple: tuple[Any, ...] = _tuple_of("the sort keys", order_by)
-        for parts, kind in (
-            (node_tuple, RelationNode),
-            (edge_tuple, JoinEdge),
-            (predicate_tuple, JoinPredicate),
-            (output_tuple, OutputColumn),
-            (group_tuple, QualifiedColumn),
-            (having_tuple, Predicate),
-            (order_tuple, SortKey),
-        ):
+        kinds: tuple[tuple[tuple[Any, ...], tuple[type, ...]], ...] = (
+            (node_tuple, (RelationNode, DerivedTableNode)),
+            (edge_tuple, (JoinEdge,)),
+            (predicate_tuple, (JoinPredicate,)),
+            (output_tuple, (OutputColumn,)),
+            (group_tuple, (QualifiedColumn,)),
+            (having_tuple, (Predicate,)),
+            (order_tuple, (SortKey,)),
+        )
+        for parts, kind in kinds:
             for part in parts:
                 if not isinstance(part, kind):
-                    raise TypeError(f"expected {kind.__name__}, not {part!r}")
+                    expected: str = " or ".join(k.__name__ for k in kind)
+                    raise TypeError(f"expected {expected}, not {part!r}")
 
         # the nodes: at least one, no name twice:
         if len(node_tuple) == 0:
@@ -490,6 +596,12 @@ class QueryGraph:
         if len(graph._ids) != len(graph.nodes):
             raise ValueError(
                 f"a node name occurs twice: {[node.name for node in graph.nodes]}"
+            )
+        # also with the relations of derived tables, so the plan of a derived table can name its columns after it:
+        everywhere: list[RelationName] = _relation_names_of(graph.nodes)
+        if len(set(everywhere)) != len(everywhere):
+            raise ValueError(
+                f"a relation name occurs twice, counting the queries of derived tables: {everywhere}"
             )
 
         # the edges and join predicates: at most one edge per pair (in either direction), known ends, left before
@@ -719,9 +831,9 @@ class QueryGraph:
         :raises ValueError: If a relation or a column does not exist.
         """
         for column in columns:
-            self.node(column.relation).schema.column(column.column)
+            self.node(column.relation).check_column(column.column)
 
-    def node(self, name: RelationName) -> RelationNode:
+    def node(self, name: RelationName) -> Node:
         """The node of a relation name.
 
         :param name: The name of the relation.
@@ -849,14 +961,31 @@ class QueryGraph:
             order by:
               customer DESC
             limit: 10
+
+        A derived table shows its columns and, indented below ``subquery:``, the graph of its query, e.g.::
+
+            nodes:
+              0 t: (subquery) AS t(customer_id, s)
+                subquery:
+                  nodes:
+                    0 o: shop.orders AS o
+                  …
+                filter: t.s > 10
         """
         if not self.nodes:
             return self._numbered_as_text()
         lines: list[str] = ["nodes:"]
         for position, node in enumerate(self.nodes):
-            lines.append(
-                f"  {position} {node.name}: {node.schema.namespace}.{node.schema.name} AS {node.sql_alias}"
-            )
+            if isinstance(node, DerivedTableNode):
+                lines.append(
+                    f"  {position} {node.name}: (subquery) AS {node.sql_alias}({', '.join(node.columns)})"
+                )
+                lines.append("    subquery:")
+                lines.extend(f"      {line}" for line in str(node.query).splitlines())
+            else:
+                lines.append(
+                    f"  {position} {node.name}: {node.schema.namespace}.{node.schema.name} AS {node.sql_alias}"
+                )
             lines.extend(f"    filter: {predicate}" for predicate in node.filters)
         lines.append("edges:")
         lines.extend(f"  {edge.left} - {edge.right}: {edge}" for edge in self.edges)

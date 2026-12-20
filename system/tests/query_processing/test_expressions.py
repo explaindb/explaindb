@@ -51,6 +51,7 @@ from system.query_processing.expressions import (
     Div,
     Eq,
     Expression,
+    ExtractYear,
     Gt,
     Gte,
     IsNull,
@@ -846,6 +847,54 @@ class TestCaseExpression(unittest.TestCase):
         """A CASE cannot be changed."""
         with self.assertRaises(AttributeError):
             self.GRADED.default = None  # type: ignore[misc]
+
+
+class TestExtractYear(unittest.TestCase):
+    """``extract(year FROM date)`` gives the year of a date, interpreted and compiled."""
+
+    def test_evaluate_compile_and_text(self) -> None:
+        """The year of a date column is an int, also in the compiled code; the text is SQL."""
+        year: ExtractYear = ExtractYear(QualifiedColumn("o", "order_date"))
+        row: dict[str, Any] = {"o.order_date": datetime.date(1995, 3, 1)}
+        self.assertEqual(year.evaluate(row), 1995)
+        self.assertEqual(eval_compiled(year, row), 1995)
+        self.assertEqual(str(year), "extract(year FROM o.order_date)")
+        self.assertEqual(year.columns(), frozenset({"o.order_date"}))
+
+        # over a date constant, which needs the import of datetime in the compiled code:
+        constant: ExtractYear = ExtractYear(Constant(datetime.date(2024, 12, 31)))
+        self.assertEqual(eval_compiled(constant, {}), 2024)
+        self.assertEqual(constant.imports(), frozenset({"import datetime"}))
+
+    def test_none_gives_none(self) -> None:
+        """The year of NULL, e.g. of ``min`` over no row, is NULL, interpreted and compiled."""
+        year: ExtractYear = ExtractYear(
+            AggregateCall("min", QualifiedColumn("o", "order_date"))
+        )
+        row: dict[str, Any] = {"min(o.order_date)": None}
+        self.assertIsNone(year.evaluate(row))
+        self.assertIsNone(eval_compiled(year, row))
+
+    def test_repr_equality_and_hash(self) -> None:
+        """Two extractions are equal if their operands are equal."""
+        year: ExtractYear = ExtractYear(Column("d"))
+        self.assertEqual(repr(year), "ExtractYear(Column('d'))")
+        self.assertEqual(year, ExtractYear(Column("d")))
+        self.assertEqual(hash(year), hash(ExtractYear(Column("d"))))
+        self.assertNotEqual(year, ExtractYear(Column("e")))
+        self.assertNotEqual(year, Column("d"))
+
+    def test_operand_that_is_no_date_value_is_refused(self) -> None:
+        """A predicate or a constant that is no date cannot be the operand."""
+        operands: list[Any] = [
+            Eq(Column("d"), 1),
+            Constant(1995),
+            Constant("1995-01-01"),
+        ]
+        for operand in operands:
+            with self.subTest(operand=operand):
+                with self.assertRaises(TypeError):
+                    ExtractYear(operand)
 
 
 class TestImmutable(unittest.TestCase):

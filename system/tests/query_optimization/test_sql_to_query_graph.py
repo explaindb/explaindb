@@ -42,7 +42,12 @@ from system.catalog.schema import Column, PrimaryKey, TableSchema
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.catalog.types import DATE, INT, VARCHAR, decimal as decimal_type
 from system.datasets.tpch import tpch_schemas
-from system.query_optimization.query_graph import QueryGraph
+from system.query_optimization.query_graph import (
+    DerivedTableNode,
+    JoinEdge,
+    QueryGraph,
+    RelationNode,
+)
 from system.query_optimization.sql_to_query_graph import (
     UnsupportedSQLError,
     _like,
@@ -57,6 +62,7 @@ from system.query_processing.expressions import (
     Constant,
     Div,
     Eq,
+    ExtractYear,
     Gt,
     Gte,
     Like,
@@ -378,7 +384,7 @@ class SqlToQueryGraphTest(ShopTestCase):
         graph: QueryGraph = self.translate(
             "SELECT n.name FROM shop.nation n", namespace="other"
         )
-        self.assertEqual(graph.node("n").schema, NATION)
+        self.assertEqual(cast(RelationNode, graph.node("n")).schema, NATION)
 
         # nation alone is looked up in the namespace of the parameter, where it does not exist:
         with self.assertRaisesRegex(ValueError, "table other.nation does not exist"):
@@ -1708,6 +1714,194 @@ class GroupByTest(ShopTestCase):
                 self.assertIn(message, str(raised.exception))
 
 
+class DerivedTableTest(ShopTestCase):
+    """A derived table, ``(SELECT …) AS t``, is a node with the graph of its query; the outer query reads its columns
+    like those of a table."""
+
+    def derived(self, graph: QueryGraph, name: str) -> DerivedTableNode:
+        """The node of a derived table.
+
+        :param graph: The query graph.
+        :param name: The name of the relation of the derived table.
+        :return: The node, checked to be a derived table.
+        """
+        node: object = graph.node(name)
+        self.assertIsInstance(node, DerivedTableNode)
+        return cast(DerivedTableNode, node)
+
+    def test_derived_table_is_a_node_with_the_graph_of_its_query(self) -> None:
+        """The inner query becomes the graph of the node, the outer query groups and filters its columns."""
+        graph: QueryGraph = self.translate(
+            "SELECT t.c, sum(t.s) AS total FROM (SELECT o.customer_id AS c, o.total * 2 AS s FROM orders o "
+            "WHERE o.id > 1) AS t WHERE t.s > 3 GROUP BY t.c"
+        )
+
+        # the node of the derived table holds the graph of the inner query and the filter on its column:
+        node: DerivedTableNode = self.derived(graph, "t")
+        self.assertEqual(node.columns, ("c", "s"))
+        self.assertEqual(node.filters, (Gt(col("t", "s"), 3),))
+        self.assertEqual(
+            [(output.name, output.value) for output in node.query.outputs],
+            [("c", col("o", "customer_id")), ("s", Mul(col("o", "total"), 2))],
+        )
+        self.assertEqual(node.query.node("o").filters, (Gt(col("o", "id"), 1),))
+
+        # the outer query reads the columns of the derived table:
+        self.assertEqual(graph.group_by, (col("t", "c"),))
+        self.assertEqual(
+            [output.value for output in graph.outputs],
+            [col("t", "c"), AggregateCall("sum", col("t", "s"))],
+        )
+
+    def test_unqualified_columns_and_star_read_the_derived_table(self) -> None:
+        """An unqualified name, ``*`` and ``t.*`` read the columns of a derived table, as of a table."""
+        for sql in (
+            "SELECT id, d FROM (SELECT o.id, o.total * 2 AS d FROM orders o) t",
+            "SELECT * FROM (SELECT o.id, o.total * 2 AS d FROM orders o) t",
+            "SELECT t.* FROM (SELECT o.id, o.total * 2 AS d FROM orders o) t",
+        ):
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    [(output.name, output.value) for output in graph.outputs],
+                    [("id", col("t", "id")), ("d", col("t", "d"))],
+                )
+
+    def test_column_aliases_rename_the_first_columns(self) -> None:
+        """``AS t(a, b)`` names all columns, ``AS t(a)`` only the first, as in DuckDB."""
+        all_named: QueryGraph = self.translate(
+            "SELECT t.a, t.b FROM (SELECT o.id, o.total FROM orders o) AS t(a, b)"
+        )
+        self.assertEqual(self.derived(all_named, "t").columns, ("a", "b"))
+        first_named: QueryGraph = self.translate(
+            "SELECT * FROM (SELECT o.id, o.total FROM orders o) AS t(a)"
+        )
+        self.assertEqual(self.derived(first_named, "t").columns, ("a", "total"))
+
+        # two columns that show the same column of the query:
+        same: QueryGraph = self.translate(
+            "SELECT t.a, t.b FROM (SELECT o.id AS x, o.id AS y FROM orders o) t(a, b)"
+        )
+        self.assertEqual(
+            [output.value for output in same.outputs], [col("t", "a"), col("t", "b")]
+        )
+
+    def test_derived_table_joins_a_table_and_another_derived_table(self) -> None:
+        """An equality of a column of a derived table and another column is a join edge, as between tables."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.name, t.n, u.s FROM customer c, "
+            "(SELECT o.customer_id AS cid, count(*) AS n FROM orders o GROUP BY o.customer_id) t, "
+            "(SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o GROUP BY o.customer_id) u "
+            "WHERE c.id = t.cid AND t.cid = u.cid"
+        )
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge("c", "t", ((col("c", "id"), col("t", "cid")),)),
+                JoinEdge("t", "u", ((col("t", "cid"), col("u", "cid")),)),
+            ),
+        )
+
+        # the two queries read orders under two names, as relation names are unique in the whole query:
+        self.assertEqual(
+            [self.derived(graph, name).query.nodes[0].name for name in ("t", "u")],
+            ["o", "o_1"],
+        )
+
+    def test_items_of_from_keep_their_names_before_the_relations_of_derived_tables(
+        self,
+    ) -> None:
+        """A derived table named ``t`` over a relation named ``t`` keeps its name; the inner relation gets ``t_1``."""
+        graph: QueryGraph = self.translate(
+            "SELECT t.id FROM (SELECT t.id FROM nation t) t"
+        )
+        node: DerivedTableNode = self.derived(graph, "t")
+        self.assertEqual(node.query.nodes[0].name, "t_1")
+        self.assertEqual(node.query.nodes[0].sql_alias, "t")
+        self.assertEqual(node.query.outputs[0].value, col("t_1", "id"))
+
+    def test_output_names_in_group_by_and_having_are_no_outer_columns(self) -> None:
+        """In GROUP BY and HAVING of a derived table, an output name wins over a column of the outer FROM, as in
+        DuckDB."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id, t.n FROM orders o, (SELECT c.nation_id AS customer_id, count(*) AS n FROM customer c "
+            "GROUP BY customer_id HAVING customer_id > 1) t WHERE o.customer_id = t.n"
+        )
+        node: DerivedTableNode = self.derived(graph, "t")
+        self.assertEqual(node.query.group_by, (col("c", "nation_id"),))
+        self.assertEqual(node.query.having, (Gt(col("c", "nation_id"), 1),))
+
+    def test_nested_derived_tables(self) -> None:
+        """A derived table may read a derived table."""
+        graph: QueryGraph = self.translate(
+            "SELECT * FROM (SELECT a.id FROM (SELECT o.id FROM orders o) a) b"
+        )
+        inner: DerivedTableNode = self.derived(self.derived(graph, "b").query, "a")
+        self.assertEqual(inner.query.outputs[0].value, col("o", "id"))
+        self.assertEqual(graph.outputs[0].value, col("b", "id"))
+
+    def test_types_of_derived_columns_are_checked_in_the_outer_query(self) -> None:
+        """The columns of a derived table keep the kinds of their values: a string, a date or a number."""
+        graph: QueryGraph = self.translate(
+            "SELECT t.name FROM (SELECT n.name, min(o.order_date) AS first, count(*) AS c "
+            "FROM nation n, customer c, orders o WHERE n.id = c.nation_id AND c.id = o.customer_id "
+            "GROUP BY n.name) t WHERE t.name LIKE 'A%' AND t.first > DATE '2024-01-01' AND t.c > 1"
+        )
+        self.assertEqual(len(self.derived(graph, "t").filters), 3)
+
+        # a computed number compares with numbers only:
+        with self.assertRaisesRegex(
+            ValueError, re.escape("t.s is a number, the literal 'x' is a string")
+        ):
+            self.translate(
+                "SELECT t.s FROM (SELECT o.total * 2 AS s FROM orders o) t WHERE t.s = 'x'"
+            )
+
+
+class ExtractYearTest(ShopTestCase):
+    """``extract(year FROM date)`` is the year of a date, a BIGINT in DuckDB."""
+
+    def test_extract_over_a_column_and_over_a_literal(self) -> None:
+        """Over a column it is an expression; over a date literal it is folded into an int."""
+        graph: QueryGraph = self.translate(
+            "SELECT extract(year FROM o.order_date) AS y, extract(year FROM DATE '1995-06-01') AS c "
+            "FROM orders o WHERE extract(year FROM o.order_date) >= 1995 - 1"
+        )
+        self.assertEqual(
+            [output.value for output in graph.outputs],
+            [ExtractYear(col("o", "order_date")), Constant(1995)],
+        )
+        self.assertEqual(
+            graph.node("o").filters,
+            (Gte(ExtractYear(col("o", "order_date")), Constant(1994)),),
+        )
+
+    def test_units_of_the_year(self) -> None:
+        """DuckDB reads ``year``, ``years``, ``y``, ``yr`` and ``yrs`` in any case, as a word or a string."""
+        for unit in ("year", "YEARS", "y", "Yr", "yrs", "'year'", "'YEAR'"):
+            with self.subTest(unit=unit):
+                graph: QueryGraph = self.translate(
+                    f"SELECT extract({unit} FROM o.order_date) AS y FROM orders o"
+                )
+                self.assertEqual(
+                    graph.outputs[0].value, ExtractYear(col("o", "order_date"))
+                )
+
+    def test_extract_inside_and_around_aggregates(self) -> None:
+        """The year of an aggregate of dates and an aggregate of years."""
+        graph: QueryGraph = self.translate(
+            "SELECT extract(year FROM min(o.order_date)) AS first, max(extract(year FROM o.order_date)) AS last "
+            "FROM orders o"
+        )
+        self.assertEqual(
+            [output.value for output in graph.outputs],
+            [
+                ExtractYear(AggregateCall("min", col("o", "order_date"))),
+                AggregateCall("max", ExtractYear(col("o", "order_date"))),
+            ],
+        )
+
+
 class OrderByLimitTest(ShopTestCase):
     """ORDER BY and LIMIT become the sort keys and the limit of the query graph; every case is checked in DuckDB."""
 
@@ -2299,7 +2493,7 @@ class RefusalTest(ShopTestCase):
             "SELECT id FROM nation WHERE id IN (SELECT nation_id FROM customer)",
             "subquery",
         ),
-        ("SELECT x.id FROM (SELECT id FROM nation) x", "subquery"),
+        ("SELECT x.id FROM nation x WHERE x.id IN (SELECT 1 FROM nation)", "subquery"),
         ("SELECT id FROM nation WHERE id = (SELECT 1 FROM customer)", "subquery"),
         ("SELECT id FROM nation WHERE name ILIKE 'f%'", "ILIKE"),
         ("SELECT id FROM nation WHERE name LIKE 'f!%' ESCAPE '!'", "LIKE … ESCAPE"),
@@ -2375,6 +2569,104 @@ class RefusalTest(ShopTestCase):
             "a column name with three or more parts",
         ),
         ("SELECT a FROM (VALUES (1)) v(a)", "(VALUES (1)) AS v(a) in FROM"),
+        # derived tables that are not translated; DuckDB accepts them:
+        ("SELECT * FROM (SELECT o.id FROM orders o)", "a derived table without a name"),
+        (
+            "SELECT * FROM ((SELECT o.id FROM orders o)) t",
+            "((SELECT o.id FROM orders AS o)) AS t in FROM",
+        ),
+        ("SELECT * FROM (SELECT o.id FROM orders o) t TABLESAMPLE 10%", "TABLESAMPLE"),
+        (
+            "SELECT * FROM orders o, LATERAL (SELECT o.id AS a FROM nation n) t",
+            "LATERAL",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o ORDER BY o.id) t",
+            "ORDER BY in a derived table",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o LIMIT 1) t",
+            "LIMIT in a derived table",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o FETCH FIRST 1 ROWS ONLY) t",
+            "LIMIT in a derived table",
+        ),
+        (
+            "SELECT * FROM (SELECT o.total * 2 FROM orders o) t",
+            "a computed output without a name",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id, o.total FROM orders o) t(total)",
+            "the column name total for two columns of the derived table t",
+        ),
+        (
+            'SELECT * FROM (SELECT o.id FROM orders o) t("A b")',
+            "the column name 'a b' of the derived table t",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o) t, (SELECT o.id FROM orders o) u",
+            "the output name id for two columns",
+        ),
+        # a derived table that reads a relation of the FROM clause around it, which DuckDB reads as LATERAL:
+        (
+            "SELECT * FROM orders o, (SELECT o.id AS a FROM nation n) t",
+            "a correlated derived table (LATERAL)",
+        ),
+        (
+            "SELECT * FROM orders o, (SELECT n.id FROM nation n WHERE n.id = customer_id) t",
+            "a correlated derived table (LATERAL)",
+        ),
+        # DuckDB reads customer_id from orders, not as the output of the same name:
+        (
+            "SELECT * FROM orders o, (SELECT n.id AS customer_id FROM nation n WHERE customer_id = 1) t",
+            "a correlated derived table (LATERAL)",
+        ),
+        # DuckDB reads o.customer_id from the outer orders o, past the inner nation o, which has no such column:
+        (
+            "SELECT * FROM orders o, (SELECT o.customer_id AS a FROM nation o) t",
+            "a correlated derived table (LATERAL)",
+        ),
+        # in HAVING, a name that is neither a column of the derived table's FROM nor an output reads the outer one:
+        (
+            "SELECT * FROM orders o, (SELECT n.id AS x FROM nation n GROUP BY n.id HAVING customer_id > 1) t",
+            "a correlated derived table (LATERAL)",
+        ),
+        # DuckDB reads o.customer_id from the outermost FROM, past the inner nation o:
+        (
+            "SELECT * FROM orders o, (SELECT * FROM nation o, "
+            "(SELECT o.customer_id AS a FROM customer c) t2) t",
+            "a correlated derived table (LATERAL)",
+        ),
+        # extract of another part than the year:
+        (
+            "SELECT o.id FROM orders o WHERE extract(month FROM o.order_date) = 1",
+            "extract of MONTH",
+        ),
+        (
+            "SELECT extract('decade' FROM o.order_date) AS d FROM orders o",
+            "extract of 'decade'",
+        ),
+        (
+            "SELECT date_part('year', o.order_date) AS d FROM orders o",
+            "the function DATE_PART",
+        ),
+        # date arithmetic with a computed number of a derived table, whose DuckDB type may be an INTEGER:
+        (
+            "SELECT t.d + DATE '2024-01-01' AS x FROM (SELECT o.id + 1 AS d FROM orders o) t",
+            "date arithmetic",
+        ),
+        # a join key that may be a DOUBLE on one side and a DECIMAL on the other:
+        (
+            "SELECT o.id FROM (SELECT avg(o.total) AS a FROM orders o GROUP BY o.customer_id) t, orders o "
+            "WHERE t.a = o.total",
+            "the join of t.a and o.total, which may be a DOUBLE and a DECIMAL",
+        ),
+        (
+            "SELECT t.a FROM (SELECT avg(o.total) AS a FROM orders o) t, (SELECT sum(o.total) AS s FROM orders o) u "
+            "WHERE t.a = u.s",
+            "the join of t.a and u.s, which may be a DOUBLE and a DECIMAL",
+        ),
         # conditions and operands the expression trees cannot express:
         (
             "SELECT id FROM nation WHERE id BETWEEN SYMMETRIC 5 AND 1",
@@ -2696,6 +2988,79 @@ class InvalidSQLTest(ShopTestCase):
             "SELECT o.id FROM orders o WHERE o.order_date = CAST('2024-W01-1' AS DATE)",
             "'2024-W01-1' is no date of the form yyyy-mm-dd",
         ),
+        # derived tables that DuckDB rejects:
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o) t(a, b)",
+            'table "t" has 1 columns available but 2 columns specified',
+        ),
+        (
+            "SELECT * FROM (SELECT n.id FROM nation n WHERE n.id = o.customer_id) t, orders o",
+            "Column 'customer_id' could not be resolved for table: 'o'",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o) t WHERE o.id = 1",
+            "Column 'id' could not be resolved for table: 'o'",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o) t, nation t",
+            "the alias t occurs twice",
+        ),
+        (
+            "SELECT * FROM orders o, (SELECT n.id FROM nation n WHERE o.no_such = 1) t",
+            "Column 'no_such' could not be resolved",
+        ),
+        (
+            "SELECT * FROM nation n, customer c, (SELECT o.total AS x FROM orders o WHERE name = 'x') t",
+            "Column 'name' could not be resolved",
+        ),
+        (
+            "SELECT sum(t.name) AS s FROM (SELECT n.name FROM nation n) t",
+            "DuckDB has no sum of a VARCHAR",
+        ),
+        # extract of a value that is no date, and dates plus a year, a BIGINT:
+        (
+            "SELECT extract(year FROM o.id) AS y FROM orders o",
+            "extract needs a date, not a number",
+        ),
+        (
+            "SELECT extract(year FROM n.name) AS y FROM nation n",
+            "extract needs a date, not a string",
+        ),
+        (
+            "SELECT extract(year FROM '1995-01-01') AS y FROM orders o",
+            "extract needs a date, not the literal '1995-01-01'",
+        ),
+        (
+            "SELECT o.order_date + extract(year FROM o.order_date) AS d FROM orders o",
+            "DuckDB has no + of a date and a number",
+        ),
+        (
+            "SELECT o.order_date + t.y AS d FROM orders o, "
+            "(SELECT extract(year FROM o.order_date) AS y, o.id FROM orders o) t WHERE o.id = t.id",
+            "DuckDB has no + of a date and a number",
+        ),
+        (
+            "SELECT o.order_date + t.c AS d FROM orders o, "
+            "(SELECT count(*) AS c, o.id FROM orders o GROUP BY o.id) t WHERE o.id = t.id",
+            "DuckDB has no + of a date and a number",
+        ),
+        # the year of a date literal is a BIGINT, too, also as the argument of min:
+        (
+            "SELECT o.order_date + t.y AS d FROM orders o, "
+            "(SELECT extract(year FROM DATE '1995-01-01') AS y, o.id FROM orders o) t WHERE o.id = t.id",
+            "DuckDB has no + of a date and a number",
+        ),
+        (
+            "SELECT o.order_date + t.y AS d FROM orders o, "
+            "(SELECT min(extract(year FROM DATE '1995-01-01')) AS y, o.id FROM orders o GROUP BY o.id) t "
+            "WHERE o.id = t.id",
+            "DuckDB has no + of a date and a number",
+        ),
+        (
+            "SELECT o.order_date + t.y AS d FROM orders o, "
+            "(SELECT o.*, extract(year FROM DATE '1995-01-01') AS y FROM orders o) t WHERE o.id = t.id",
+            "DuckDB has no + of a date and a number",
+        ),
     ]
 
     def test_every_error_is_a_value_error(self) -> None:
@@ -2910,7 +3275,7 @@ class TransactionVisibilityTest(unittest.TestCase):
         graph: QueryGraph = sql_to_query_graph(
             "SELECT r.name FROM region r", self.store, TA_id, "shop"
         )
-        self.assertEqual(graph.node("r").schema, REGION)
+        self.assertEqual(cast(RelationNode, graph.node("r")).schema, REGION)
 
     def test_table_of_another_uncommitted_transaction_is_not_visible(self) -> None:
         """A table that another transaction has created but not committed does not exist for the caller.
@@ -2943,7 +3308,7 @@ class TransactionVisibilityTest(unittest.TestCase):
         graph: QueryGraph = sql_to_query_graph(
             "SELECT n.name FROM nation n", self.store, None, "shop"
         )
-        self.assertEqual(graph.node("n").schema, NATION)
+        self.assertEqual(cast(RelationNode, graph.node("n")).schema, NATION)
 
 
 class EvaluationTest(ShopTestCase):
@@ -3225,7 +3590,7 @@ class TpchTest(unittest.TestCase):
 
     #: the construct each query is refused for: the first one in the fixed order of the checks:
     EXPECTED: dict[int, str] = {
-        **{number: "subquery" for number in (2, 7, 8, 9, 11, 17, 18, 20)},
+        **{number: "subquery" for number in (2, 11, 17, 18, 20)},
         **{number: "EXISTS" for number in (4, 21, 22)},
         13: "explicit JOIN",
         15: "WITH",
@@ -3233,7 +3598,7 @@ class TpchTest(unittest.TestCase):
     }
 
     #: the queries whose full text is translated, with GROUP BY, ORDER BY and LIMIT:
-    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 10, 12, 14, 19)
+    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 7, 8, 9, 10, 12, 14, 19)
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 14, 19, 21)
@@ -3598,7 +3963,7 @@ def graph_as_count_query(graph: QueryGraph) -> str:
     :return: ``SELECT count(*) FROM t1 AS r1, … WHERE <filters, edges and join predicates>``.
     """
     tables: str = ", ".join(
-        f"{node.schema.name} AS {node.name}" for node in graph.nodes
+        f"{cast(RelationNode, node).schema.name} AS {node.name}" for node in graph.nodes
     )
     conditions: list[str] = [
         f"({predicate})" for node in graph.nodes for predicate in node.filters

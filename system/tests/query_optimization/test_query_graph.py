@@ -37,6 +37,7 @@ from system.query_optimization.problems import Problem
 from system.query_optimization.query_graph import (
     ChainQueryFactory,
     CliqueQueryFactory,
+    DerivedTableNode,
     JoinEdge,
     JoinPredicate,
     OutputColumn,
@@ -956,7 +957,7 @@ class TestRefusals(unittest.TestCase):
         cases: list[tuple[str, str, Callable[[], object]]] = [
             (
                 "nodes",
-                "expected RelationNode, not 'n1'",
+                "expected RelationNode or DerivedTableNode, not 'n1'",
                 lambda: QueryGraph.of_query((text,), (), (), (output,)),
             ),
             (
@@ -1428,6 +1429,180 @@ class TestRefusals(unittest.TestCase):
                             left, right
                         ),
                     )
+
+
+class TestDerivedTableNode(unittest.TestCase):
+    """A derived table is a node whose relation is the result of a query graph of its own."""
+
+    @staticmethod
+    def inner_graph() -> QueryGraph:
+        """The graph of ``SELECT o.customer_id, sum(o.total) AS s FROM shop.orders o GROUP BY o.customer_id``.
+
+        :return: The query graph.
+        """
+        return QueryGraph.of_query(
+            (RelationNode("o", "o", ORDERS),),
+            (),
+            (),
+            (
+                OutputColumn("customer_id", col("o", "customer_id")),
+                OutputColumn("s", AggregateCall("sum", col("o", "total"))),
+            ),
+            group_by=(col("o", "customer_id"),),
+        )
+
+    def test_derived_table_joined_with_a_table(self) -> None:
+        """A derived table joins a table over its columns, filters read its columns, and the text shows its query."""
+        # (SELECT …) AS t(c, s) joined with customer, and a filter on the sum:
+        derived: DerivedTableNode = DerivedTableNode(
+            "t", "t", self.inner_graph(), ("c", "s"), (Gt(col("t", "s"), 10),)
+        )
+        graph: QueryGraph = QueryGraph.of_query(
+            (derived, RelationNode("cu", "cu", CUSTOMER)),
+            (JoinEdge("t", "cu", ((col("t", "c"), col("cu", "id")),)),),
+            (),
+            (OutputColumn("name", col("cu", "name")), OutputColumn("s", col("t", "s"))),
+        )
+        self.assertEqual(graph.node("t"), derived)
+        self.assertTrue(graph.is_connected())
+
+        # the text shows the columns of the derived table and, indented, the graph of its query:
+        self.assertEqual(
+            str(graph).splitlines(),
+            [
+                "nodes:",
+                "  0 t: (subquery) AS t(c, s)",
+                "    subquery:",
+                "      nodes:",
+                "        0 o: shop.orders AS o",
+                "      edges:",
+                "        (none)",
+                "      join predicates:",
+                "        (none)",
+                "      group by:",
+                "        o.customer_id",
+                "      outputs:",
+                "        o.customer_id AS customer_id",
+                "        sum(o.total) AS s",
+                "    filter: t.s > 10",
+                "  1 cu: shop.customer AS cu",
+                "edges:",
+                "  t - cu: t.c = cu.id",
+                "join predicates:",
+                "  (none)",
+                "outputs:",
+                "  cu.name AS name",
+                "  t.s AS s",
+            ],
+        )
+
+    def test_check_column(self) -> None:
+        """A derived table has the columns it names, a table node those of its schema."""
+        derived: DerivedTableNode = DerivedTableNode(
+            "t", "t", self.inner_graph(), ("c", "s")
+        )
+        derived.check_column("s")
+        RelationNode("o", "o", ORDERS).check_column("total")
+        for node, column in (
+            (derived, "customer_id"),
+            (RelationNode("o", "o", ORDERS), "s"),
+        ):
+            with self.subTest(node=node.name):
+                with self.assertRaises(ValueError):
+                    node.check_column(column)
+
+    def test_refusals(self) -> None:
+        """A derived table needs the graph of a query without a relation of its own name, one valid and distinct name
+        per output and filters over its columns."""
+        inner: QueryGraph = self.inner_graph()
+        # values of the wrong type:
+        text: Any = "cs"
+        query_text: Any = "SELECT 1"
+        cases: list[tuple[Callable[[], Any], type[Exception], str]] = [
+            (
+                lambda: DerivedTableNode("t", "t", QueryGraph(1), ("c",)),
+                ValueError,
+                "the graph of a query",
+            ),
+            (
+                lambda: DerivedTableNode("t", "t", query_text, ("c",)),
+                TypeError,
+                "the inner query is a QueryGraph",
+            ),
+            (
+                lambda: DerivedTableNode("t", "t", inner, ("c",)),
+                ValueError,
+                "has 1 columns for 2 outputs",
+            ),
+            (
+                lambda: DerivedTableNode("t", "t", inner, ("c", "c")),
+                ValueError,
+                "occurs twice",
+            ),
+            (
+                lambda: DerivedTableNode("t", "t", inner, ("c", "S x")),
+                ValueError,
+                "does not match",
+            ),
+            (
+                lambda: DerivedTableNode("t", "T", inner, ("c", "s")),
+                ValueError,
+                "alias name 'T'",
+            ),
+            (
+                lambda: DerivedTableNode("t", "t", inner, text),
+                TypeError,
+                "not the string 'cs'",
+            ),
+            (
+                lambda: DerivedTableNode("o", "o", inner, ("c", "s")),
+                ValueError,
+                "has a relation of the same name",
+            ),
+            (
+                lambda: DerivedTableNode(
+                    "t", "t", inner, ("c", "s"), (Gt(col("t", "x"), 1),)
+                ),
+                ValueError,
+                "has no column 'x'",
+            ),
+            (
+                lambda: DerivedTableNode(
+                    "t", "t", inner, ("c", "s"), (Gt(col("o", "id"), 1),)
+                ),
+                ValueError,
+                "reads other relations than t",
+            ),
+        ]
+        for build, error, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaises(error) as raised:
+                    build()
+                self.assertIn(message, str(raised.exception))
+
+    def test_relation_names_are_unique_also_inside_derived_tables(self) -> None:
+        """A relation of the outer query cannot have the name of a relation of a derived table's query."""
+        derived: DerivedTableNode = DerivedTableNode(
+            "t", "t", self.inner_graph(), ("c", "s")
+        )
+        with self.assertRaises(ValueError) as raised:
+            QueryGraph.of_query(
+                (derived, RelationNode("o", "o", ORDERS)),
+                (JoinEdge("t", "o", ((col("t", "c"), col("o", "customer_id")),)),),
+                (),
+                (OutputColumn("s", col("t", "s")),),
+            )
+        self.assertIn("a relation name occurs twice", str(raised.exception))
+
+    def test_unknown_column_of_a_derived_table_is_refused(self) -> None:
+        """An output that reads a column the derived table does not have is refused."""
+        derived: DerivedTableNode = DerivedTableNode(
+            "t", "t", self.inner_graph(), ("c", "s")
+        )
+        with self.assertRaises(ValueError):
+            QueryGraph.of_query(
+                (derived,), (), (), (OutputColumn("x", col("t", "customer_id")),)
+            )
 
 
 class TestJoinsOfQueryGraph(unittest.TestCase):

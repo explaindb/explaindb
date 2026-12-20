@@ -18,7 +18,8 @@
 #
 #
 """From SQL text to a query graph, for select-project-join queries with grouping, order and limit: ``SELECT outputs
-FROM tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs LIMIT n``.
+FROM tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs LIMIT n``; a table in FROM may be a
+derived table, ``(SELECT …) AS name``, which is translated into a query graph of its own.
 
 sqlglot parses the text, lower-cases the identifiers (as DuckDB does) and resolves every column to its table; the
 translation into a :class:`QueryGraph` is done here. Every sqlglot node type that is not listed here is refused, so
@@ -30,6 +31,7 @@ integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` an
 ``Mul``, ``Div``, ``Neg``), which computes with the same types when the plan runs. The aggregates ``count``, ``sum``,
 ``avg``, ``min`` and ``max`` become :class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in
 HAVING. ORDER BY sorts by outputs, named by their name, their number or their value; LIMIT takes an integer.
+``extract(year FROM date)`` becomes :class:`~system.query_processing.expressions.ExtractYear`.
 """
 
 from __future__ import annotations
@@ -50,10 +52,12 @@ from sqlglot.optimizer.qualify import qualify
 from system.catalog import catalog
 from system.catalog.schema import CATALOG_NAMESPACE, TableSchema, check_name
 from system.catalog.schema_checking_store import SchemaCheckingStore
-from system.catalog.types import TypeKind
+from system.catalog.types import DATE, INT, VARCHAR, ColumnType, TypeKind
 from system.query_optimization.query_graph import (
+    DerivedTableNode,
     JoinEdge,
     JoinPredicate,
+    Node,
     OutputColumn,
     QueryGraph,
     RelationName,
@@ -74,6 +78,7 @@ from system.query_processing.expressions import (
     Div,
     Eq,
     Expression,
+    ExtractYear,
     Gt,
     Gte,
     Like,
@@ -236,6 +241,13 @@ _GROUPING_FORMS: dict[type[exp.Expr], str] = {
 #: the pattern of an output name, for the message of a refusal:
 _NAME_PATTERN: str = "[a-z_][a-z0-9_]*"
 
+# the namespace of the placeholder tables that stand for derived tables when sqlglot qualifies a query; it has a
+# space, so it is no namespace of the catalog:
+_DERIVED_NAMESPACE: str = "derived table"
+
+# the units of extract that DuckDB reads as the year, in lower case:
+_YEAR_UNITS: frozenset[str] = frozenset({"year", "years", "y", "yr", "yrs"})
+
 
 class UnsupportedSQLError(ValueError):
     """Valid SQL that cannot be translated into a query graph yet, e.g. a query with DISTINCT."""
@@ -247,12 +259,54 @@ class UnsupportedSQLError(ValueError):
         :param detail: Further explanation, appended to the message.
         """
         message: str = (
-            f"{construct} is not supported: only SELECT outputs FROM tables WHERE condition GROUP BY columns "
-            "HAVING condition ORDER BY outputs LIMIT n is translated"
+            f"{construct} is not supported: only SELECT outputs FROM tables or derived tables WHERE condition "
+            "GROUP BY columns HAVING condition ORDER BY outputs LIMIT n is translated"
         )
         super().__init__(f"{message}; {detail}" if detail else message)
         #: the construct that is not supported, e.g. ``"DISTINCT"``:
         self.construct: str = construct
+
+
+@dataclass(frozen=True)
+class _DerivedColumn:
+    """A column of a derived table, with what the checks of the outer query need to know of its type."""
+
+    #: the name of the column in the outer query:
+    name: str
+    #: its type if the catalog can name it (a column, a constant, ``extract``, ``count``, ``min`` or ``max`` of
+    #: them); None for a number of another type, e.g. arithmetic (a DECIMAL of any precision or a DOUBLE) or ``sum``:
+    type: ColumnType | None
+    #: its kind as an operand of date arithmetic, see :func:`_date_operand_kind`:
+    operand_kind: str
+    #: for a number whose type the catalog cannot name, its DuckDB type, which decides the type of a CASE over it;
+    #: else None:
+    number_type: _NumberType | None = None
+
+
+@dataclass(frozen=True)
+class _DerivedSchema:
+    """The schema of a derived table: the graph of its query and its columns, read like the schema of a table."""
+
+    #: the placeholder namespace of every derived table, under which sqlglot finds its columns:
+    namespace: str
+    #: the name of the relation, also the name of its placeholder table:
+    name: RelationName
+    #: the graph of the query of the derived table:
+    query: QueryGraph
+    #: the columns, one per output of the query:
+    columns: tuple[_DerivedColumn, ...]
+
+    def column(self, name: str) -> _DerivedColumn:
+        """The column of a name.
+
+        :param name: The name of the column.
+        :return: The column.
+        :raises ValueError: If the derived table has no column of this name.
+        """
+        for column in self.columns:
+            if column.name == name:
+                return column
+        raise ValueError(f"the derived table {self.name} has no column {name!r}")
 
 
 @dataclass(frozen=True)
@@ -261,8 +315,8 @@ class _Relations:
 
     #: the graph-wide name of every alias of the FROM clause:
     names: dict[str, RelationName]
-    #: the schema of every relation name, in the order of the FROM clause:
-    schemas: dict[RelationName, TableSchema]
+    #: the schema of every relation name, a table or a derived table, in the order of the FROM clause:
+    schemas: dict[RelationName, TableSchema | _DerivedSchema]
 
     def position(self, name: RelationName) -> int:
         """The position of a relation in the FROM clause, which is its position in the nodes of the graph.
@@ -334,25 +388,69 @@ def _translate(
     :return: The query graph.
     :raises RecursionError: If an expression is nested too deeply.
     """
-    # refuse what cannot be translated, before any lookup in the catalog:
+    # refuse what cannot be translated, before any lookup in the catalog; the query and its derived tables:
     tree: exp.Select = _refuse_unsupported(_parse(sql))
-    _check_structure(tree)
-    _check_aggregate_places(tree)
-    _check_group_numbers(tree)
+    selects: list[exp.Select] = list(tree.find_all(exp.Select))
+    for select in selects:
+        _check_structure(select)
+        _check_aggregate_places(select)
+        _check_group_numbers(select)
+    # a derived table has no ORDER BY and no LIMIT (see _refuse_unsupported), so these are those of the query:
     _check_order_numbers(tree, sql)
     limit: int | None = _limit(tree)
-    _drop_parentheses_around_columns(tree)
+    for select in selects:
+        _drop_parentheses_around_columns(select)
 
-    # look up the tables, then let sqlglot resolve every column to its table:
+    # translate the query, and its derived tables on the way:
     tree = normalize_identifiers(tree, dialect="duckdb")
-    relations: _Relations = _look_up_tables(tree, store, TA_id, namespace)
+    graph, _, _ = _translate_select(
+        tree, store, TA_id, namespace, RelationNames(), (), limit
+    )
+    return graph
+
+
+#: the relations of the enclosing SELECTs that a derived table could read, the innermost SELECT first: for each, the
+#: aliases of the items of its FROM clause before the derived table, with the names of their columns:
+type _Scopes = tuple[dict[str, frozenset[str]], ...]
+
+
+def _translate_select(
+    select: exp.Select,
+    store: SchemaCheckingStore,
+    TA_id: int | None,
+    namespace: str,
+    relation_names: RelationNames,
+    outer: _Scopes,
+    limit: int | None,
+) -> tuple[QueryGraph, _Relations, list[str]]:
+    """Translates one SELECT, the query or the query of a derived table, whose checks before the lookup have passed.
+
+    :param select: The SELECT with lower-case identifiers; its derived tables are replaced by placeholder tables.
+    :param store: The store whose catalog has the tables.
+    :param TA_id: The transaction the tables are looked up in.
+    :param namespace: The namespace of a table that is written without one.
+    :param relation_names: The names given to the relations of the whole query so far.
+    :param outer: The relations of the enclosing SELECTs, empty for the query itself.
+    :param limit: The number of rows of LIMIT, or None.
+    :return: The query graph, the relations of the SELECT and the kinds of its outputs as written, before constants
+        are computed, as operands of date arithmetic (see :func:`_date_operand_kind`).
+    :raises RecursionError: If an expression is nested too deeply.
+    """
+    # look up the tables, translate the derived tables, then let sqlglot resolve every column to its relation:
+    relations: _Relations = _look_up_tables(
+        select, store, TA_id, namespace, relation_names, outer
+    )
+    _refuse_correlation(select, relations, outer)
+    tree: exp.Select = select
     _qualify_having_columns(tree, relations)
     _refuse_output_names_in_aggregates(tree, relations)
-    # the schemas in sqlglot's form {namespace: {table: {column: type}}}:
+    # the schemas in sqlglot's form {namespace: {table: {column: type}}}; a computed number of a derived table, whose
+    # type the catalog cannot name, is a DOUBLE for sqlglot, which uses the types only to resolve the columns:
     tables_of: dict[str, dict[str, dict[str, str]]] = {}
     for schema in relations.schemas.values():
         tables_of.setdefault(schema.namespace, {})[schema.name] = {
-            column.name: str(column.type) for column in schema.columns
+            column.name: "DOUBLE" if column.type is None else str(column.type)
+            for column in schema.columns
         }
     sqlglot_schema: dict[str, object] = dict(tables_of)
     try:
@@ -375,6 +473,9 @@ def _translate(
 
     # the grouping: the group keys, the conjuncts of HAVING and the aggregates of the outputs and of HAVING:
     outputs: list[OutputColumn] = _outputs(tree, relations)
+    written_kinds: list[str] = [
+        _date_operand_kind(item.unalias(), relations) for item in tree.expressions
+    ]
     group_by: list[QualifiedColumn] = _group_keys(tree, relations)
     having: exp.Expr | None = tree.args.get("having")
     having_conjuncts: list[Predicate] = (
@@ -388,9 +489,10 @@ def _translate(
     order_by: list[SortKey] = _sort_keys(
         tree, outputs, group_by, having_conjuncts, relations
     )
-    return _build_graph(
+    graph: QueryGraph = _build_graph(
         conjuncts, outputs, relations, group_by, having_conjuncts, order_by, limit
     )
+    return graph, relations, written_kinds
 
 
 def _parse(sql: str) -> exp.Expr:
@@ -465,8 +567,10 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
     operations, explicit JOIN; GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
     ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT; EXISTS;
-    other subqueries; ILIKE, LIKE … ESCAPE, functions other than CASE and the aggregates ``count``, ``sum``, ``avg``,
-    ``min`` and ``max``; in the SELECT list, ``*`` with a name and a computed output (no column) without a name.
+    LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM); ORDER BY and LIMIT
+    in a derived table; ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``, ``avg``,
+    ``min`` and ``max`` and ``extract`` of the year; in every SELECT list, ``*`` with a name and a computed output (no
+    column) without a name.
 
     :param tree: The tree of the statement.
     :return: The tree, which is a SELECT: a set operation is refused.
@@ -494,11 +598,23 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
     if any(select.args.get("distinct") for select in selects):
         raise UnsupportedSQLError("DISTINCT")
 
-    # subqueries, EXISTS first:
+    # subqueries, EXISTS and LATERAL first; a derived table is the only subquery that is translated:
     if tree.find(exp.Exists) is not None:
         raise UnsupportedSQLError("EXISTS")
-    if len(selects) > 1:
-        raise UnsupportedSQLError("subquery")
+    if tree.find(exp.Lateral) is not None:
+        raise UnsupportedSQLError(
+            "LATERAL", "a derived table cannot read the other tables of FROM"
+        )
+    for select in selects[1:]:
+        if not _is_derived_table(select):
+            raise UnsupportedSQLError("subquery")
+        # DuckDB keeps no order of a derived table, and a LIMIT without order keeps any rows:
+        if select.args.get("order") is not None:
+            raise UnsupportedSQLError(
+                "ORDER BY in a derived table", "sort the rows of the outer query"
+            )
+        if select.args.get("limit") is not None:
+            raise UnsupportedSQLError("LIMIT in a derived table")
 
     # predicates and functions without a counterpart in the expression trees; AND, OR and XOR are no functions:
     if tree.find(exp.ILike) is not None:
@@ -518,6 +634,9 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
             or type(function) in _AGGREGATES
         ):
             continue
+        if isinstance(function, exp.Extract):
+            _check_year_unit(function)
+            continue
         # sqlglot calls every function it does not know ANONYMOUS; its name is the one in the query:
         name: str = (
             function.name.upper()
@@ -526,26 +645,62 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
         )
         raise UnsupportedSQLError(
             f"the function {name}",
-            "only CASE, CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd' and the aggregates count, sum, avg, min and "
-            "max are translated",
+            "only CASE, CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd', extract(year FROM …) and the aggregates "
+            "count, sum, avg, min and max are translated",
         )
 
-    # the SELECT list: * and a.* without a name, as they stand for several columns; an output that is no column with
-    # a name, as DuckDB's name for it, e.g. (o.total * 2), is no valid name here:
-    for expression in tree.expressions:
-        named: bool = isinstance(expression, exp.Alias)
-        value: exp.Expr = _unwrap(expression.this if named else expression)
-        is_star: bool = isinstance(value, exp.Star) or (
-            isinstance(value, exp.Column) and isinstance(value.this, exp.Star)
-        )
-        if named and is_star:
-            raise UnsupportedSQLError("* with a name", _sql(expression))
-        if not named and not isinstance(value, (exp.Column, exp.Star)):
-            raise UnsupportedSQLError(
-                "a computed output without a name",
-                f"{_sql(expression)}: name it with AS",
+    # every SELECT list: * and a.* without a name, as they stand for several columns; an output that is no column
+    # with a name, as DuckDB's name for it, e.g. (o.total * 2), is no valid name here:
+    for select in selects:
+        for expression in select.expressions:
+            named: bool = isinstance(expression, exp.Alias)
+            value: exp.Expr = _unwrap(expression.this if named else expression)
+            is_star: bool = isinstance(value, exp.Star) or (
+                isinstance(value, exp.Column) and isinstance(value.this, exp.Star)
             )
+            if named and is_star:
+                raise UnsupportedSQLError("* with a name", _sql(expression))
+            if not named and not isinstance(value, (exp.Column, exp.Star)):
+                raise UnsupportedSQLError(
+                    "a computed output without a name",
+                    f"{_sql(expression)}: name it with AS",
+                )
     return tree
+
+
+def _is_derived_table(select: exp.Select) -> bool:
+    """Whether a SELECT is the query of a derived table: in parentheses, maybe several, as an item of FROM.
+
+    :param select: A SELECT inside the statement.
+    :return: True for e.g. the inner SELECT of ``FROM (SELECT …) AS t`` or ``FROM orders o, ((SELECT …)) t``.
+    """
+    node: exp.Expr | None = select.parent
+    if not isinstance(node, exp.Subquery):
+        return False
+    while isinstance(node, exp.Subquery):
+        node = node.parent
+    return isinstance(node, (exp.From, exp.Join))
+
+
+def _check_year_unit(extract: exp.Extract) -> None:
+    """Refuses ``extract`` of another part of a date than the year, e.g. ``extract(month FROM …)``.
+
+    DuckDB reads ``year``, ``years``, ``y``, ``yr`` and ``yrs`` as the year, in any case, as a word or as a string.
+
+    :param extract: The call of extract.
+    :raises UnsupportedSQLError: For any other unit, which DuckDB may accept, e.g. ``month`` or ``decade``.
+    """
+    unit: exp.Expr = extract.this
+    text: str | None = (
+        unit.name
+        if isinstance(unit, exp.Var)
+        or (isinstance(unit, exp.Literal) and unit.is_string)
+        else None
+    )
+    if text is None or text.lower() not in _YEAR_UNITS:
+        raise UnsupportedSQLError(
+            f"extract of {_sql(unit)}", "only extract(year FROM date) is translated"
+        )
 
 
 def _refuse_unsupported_grouping(tree: exp.Select) -> None:
@@ -864,8 +1019,12 @@ def _set_arguments(node: exp.Expr) -> list[str]:
 def _check_structure(select: exp.Select) -> None:
     """Refuses every argument of the SELECT, its FROM list, its tables and its SELECT list that is not translated.
 
+    An item of FROM is a table or a derived table: a SELECT in one pair of parentheses with a name, maybe with column
+    aliases, e.g. ``(SELECT …) AS t(a, b)``; column aliases of a table are refused.
+
     :param select: The SELECT statement, already checked by :func:`_refuse_unsupported`.
-    :raises UnsupportedSQLError: For an argument that is not translated, e.g. OFFSET or a table function.
+    :raises UnsupportedSQLError: For an argument that is not translated, e.g. OFFSET or a table function, a derived
+        table without a name or in two pairs of parentheses.
     """
     nodes: list[exp.Expr] = [select, select.args["from_"]]
     nodes.extend(select.args.get("joins") or [])
@@ -877,11 +1036,17 @@ def _check_structure(select: exp.Select) -> None:
     order: exp.Expr | None = select.args.get("order")
     clauses.extend(order.expressions if order is not None else [])
     for source in list(nodes[1:]):
+        if isinstance(source.this, exp.Subquery) and isinstance(
+            source.this.this, exp.Select
+        ):
+            _check_derived_table(source.this)
+            continue
         if not isinstance(source.this, exp.Table) or not isinstance(
             source.this.this, exp.Identifier
         ):
             raise UnsupportedSQLError(
-                f"{_sql(source.this)} in FROM", "FROM lists tables only"
+                f"{_sql(source.this)} in FROM",
+                "FROM lists tables and derived tables only",
             )
         nodes.append(source.this)
         if source.this.args.get("alias") is not None:
@@ -915,51 +1080,282 @@ def _check_structure(select: exp.Select) -> None:
                 raise UnsupportedSQLError(_ARGUMENT_WORDS.get(key, key.upper()))
 
 
+def _check_derived_table(subquery: exp.Subquery) -> None:
+    """Refuses a derived table without a name and every argument of it that is not translated.
+
+    :param subquery: The derived table, an item of FROM.
+    :raises UnsupportedSQLError: For a derived table without a name (DuckDB calls it ``unnamed_subquery``) or with an
+        argument other than its query and its name, e.g. TABLESAMPLE.
+    """
+    alias: exp.Expr | None = subquery.args.get("alias")
+    if alias is None or not alias.name:
+        raise UnsupportedSQLError(
+            "a derived table without a name", "name it with AS, e.g. (SELECT …) AS t"
+        )
+    for node, allowed in ((subquery, {"this", "alias"}), (alias, {"this", "columns"})):
+        for key in _set_arguments(node):
+            if key not in allowed:
+                raise UnsupportedSQLError(_ARGUMENT_WORDS.get(key, key.upper()))
+
+
 def _look_up_tables(
-    select: exp.Expr,
+    select: exp.Select,
     store: SchemaCheckingStore,
     TA_id: int | None,
     namespace: str,
+    relation_names: RelationNames,
+    outer: _Scopes,
 ) -> _Relations:
-    """Looks up every table of the FROM list in the catalog and gives every relation its graph-wide name.
+    """Looks up every table of the FROM list in the catalog, translates every derived table and gives every relation
+    its name, unique in the whole query.
 
-    A table written without a namespace gets ``namespace``, so sqlglot later resolves it to that table.
+    A table written without a namespace gets ``namespace``, so sqlglot later resolves it to that table. Every item of
+    FROM gets its name before the relations of a derived table's query, so an item keeps its alias as its name. A
+    derived table is replaced in ``select`` by a placeholder table of the namespace ``derived table``, whose columns
+    sqlglot finds in the schema of the derived table.
 
-    :param select: The SELECT statement with lower-case identifiers.
+    :param select: The SELECT statement with lower-case identifiers, changed in place.
     :param store: The store whose catalog has the tables.
     :param TA_id: The transaction the tables are looked up in.
     :param namespace: The namespace of a table written without one.
+    :param relation_names: The names given to the relations of the whole query so far.
+    :param outer: The relations of the enclosing SELECTs, see :data:`_Scopes`.
     :return: The names and schemas of the relations, in the order of the FROM list.
-    :raises ValueError: If a name is malformed, an alias repeats, the namespace is ``catalog``, or a table does not
-        exist.
+    :raises ValueError: If a name is malformed, an alias repeats, the namespace is ``catalog``, a table does not
+        exist, or the query of a derived table is invalid, see :func:`_derived_schema`.
+    :raises UnsupportedSQLError: If the query of a derived table cannot be translated, see :func:`_derived_schema`.
     """
-    tables: list[exp.Table] = [select.args["from_"].this] + [
+    sources: list[exp.Expr] = [select.args["from_"].this] + [
         join.this for join in select.args.get("joins") or []
     ]
+    # the names of the items first, in the order of FROM:
     names: dict[str, RelationName] = {}
-    schemas: dict[RelationName, TableSchema] = {}
-    relation_names: RelationNames = RelationNames()
-    for table in tables:
-        table_namespace: str = table.db or namespace
-        check_name("namespace", table_namespace)
-        if table_namespace == CATALOG_NAMESPACE:
-            raise ValueError(
-                f"the namespace {CATALOG_NAMESPACE} is reserved for the catalog"
-            )
-        table.set("db", exp.to_identifier(table_namespace))
-        alias: str = table.alias_or_name
+    for source in sources:
+        if isinstance(source, exp.Table):
+            table_namespace: str = source.db or namespace
+            check_name("namespace", table_namespace)
+            if table_namespace == CATALOG_NAMESPACE:
+                raise ValueError(
+                    f"the namespace {CATALOG_NAMESPACE} is reserved for the catalog"
+                )
+            source.set("db", exp.to_identifier(table_namespace))
+        alias: str = source.alias_or_name
         check_name("alias", alias)
         if alias in names:
             raise ValueError(f"the alias {alias} occurs twice in FROM")
-        schema: TableSchema | None = catalog.table(
-            store, table_namespace, table.name, TA_id
-        )
-        if schema is None:
-            raise ValueError(f"table {table_namespace}.{table.name} does not exist")
-        name: RelationName = relation_names.fresh(alias)
-        names[alias] = name
+        names[alias] = relation_names.fresh(alias)
+
+    # then the schemas: of a table from the catalog, of a derived table from its query, which may read the items
+    # before it (and is refused then):
+    schemas: dict[RelationName, TableSchema | _DerivedSchema] = {}
+    earlier: dict[str, frozenset[str]] = {}
+    for source in sources:
+        alias = source.alias_or_name
+        name: RelationName = names[alias]
+        schema: TableSchema | _DerivedSchema | None
+        if isinstance(source, exp.Subquery):
+            schema = _derived_schema(
+                source,
+                name,
+                store,
+                TA_id,
+                namespace,
+                relation_names,
+                (dict(earlier), *outer),
+            )
+            source.replace(
+                exp.Table(
+                    this=exp.to_identifier(name),
+                    db=exp.Identifier(this=_DERIVED_NAMESPACE, quoted=True),
+                    alias=exp.TableAlias(this=exp.to_identifier(alias)),
+                )
+            )
+        else:
+            table: exp.Table = cast(exp.Table, source)
+            schema = catalog.table(store, table.db, table.name, TA_id)
+            if schema is None:
+                raise ValueError(f"table {table.db}.{table.name} does not exist")
         schemas[name] = schema
+        earlier[alias] = frozenset(column.name for column in schema.columns)
     return _Relations(names, schemas)
+
+
+def _derived_schema(
+    subquery: exp.Subquery,
+    name: RelationName,
+    store: SchemaCheckingStore,
+    TA_id: int | None,
+    namespace: str,
+    relation_names: RelationNames,
+    outer: _Scopes,
+) -> _DerivedSchema:
+    """Translates the query of a derived table and gives its columns their names and types.
+
+    The columns are the outputs of the query, in order; column aliases, e.g. ``AS t(a, b)``, rename the first of
+    them, as in DuckDB.
+
+    :param subquery: The derived table, with lower-case identifiers.
+    :param name: The name of its relation.
+    :param store: The store whose catalog has the tables.
+    :param TA_id: The transaction the tables are looked up in.
+    :param namespace: The namespace of a table that is written without one.
+    :param relation_names: The names given to the relations of the whole query so far.
+    :param outer: The relations of the enclosing SELECTs, the SELECT of the derived table first.
+    :return: The schema of the derived table.
+    :raises ValueError: If the query is invalid, see :func:`sql_to_query_graph`, or there are more column aliases
+        than outputs.
+    :raises UnsupportedSQLError: If the query cannot be translated, reads a relation outside of it (see
+        :func:`_refuse_correlation`), or two columns get the same name or a name that does not match
+        ``[a-z_][a-z0-9_]*``.
+    """
+    alias: exp.Expr = subquery.args["alias"]
+    query, relations, written_kinds = _translate_select(
+        cast(exp.Select, subquery.this).copy(),
+        store,
+        TA_id,
+        namespace,
+        relation_names,
+        outer,
+        None,
+    )
+    renamed: list[str] = [column.name for column in alias.args.get("columns") or []]
+    if len(renamed) > len(query.outputs):
+        raise ValueError(
+            f'table "{alias.name}" has {len(query.outputs)} columns available but {len(renamed)} columns specified'
+        )
+    columns: list[str] = renamed + [
+        output.name for output in query.outputs[len(renamed) :]
+    ]
+    for column in renamed:
+        try:
+            check_name("column", column)
+        except ValueError as error:
+            raise UnsupportedSQLError(
+                f"the column name {column!r} of the derived table {alias.name}",
+                f"a column name matches {_NAME_PATTERN}",
+            ) from error
+    for column in columns:
+        if columns.count(column) > 1:
+            raise UnsupportedSQLError(
+                f"the column name {column} for two columns of the derived table {alias.name}",
+                "give them different names",
+            )
+    return _DerivedSchema(
+        _DERIVED_NAMESPACE,
+        name,
+        query,
+        tuple(
+            _DerivedColumn(
+                column,
+                _output_type(output.value, relations),
+                _derived_operand_kind(kind, output.value, relations),
+                _derived_number_type(output.value, relations),
+            )
+            for column, output, kind in zip(
+                columns, query.outputs, written_kinds, strict=True
+            )
+        ),
+    )
+
+
+def _derived_number_type(value: Value, relations: _Relations) -> _NumberType | None:
+    """The DuckDB type of an output of the query of a derived table that is a number the catalog cannot name.
+
+    :param value: The translated output.
+    :param relations: The relations of that query.
+    :return: The type, see :func:`_number_type`; None for an output of another kind or of a type the catalog names.
+    """
+    if (
+        _output_type(value, relations) is not None
+        or _kind(value, relations) != "number"
+    ):
+        return None
+    return _number_type(value, relations)
+
+
+def _derived_operand_kind(written: str, value: Value, relations: _Relations) -> str:
+    """The kind of an output of the query of a derived table as an operand of date arithmetic.
+
+    The output as written decides, as computing constants loses DuckDB's type: ``extract(year FROM DATE
+    '1995-01-01')`` is the ``int`` 1995, but a BIGINT, which DuckDB does not add to a date, while the literal ``1995``
+    is an INTEGER, which it adds.
+
+    :param written: The kind of the output as written, see :func:`_date_operand_kind`.
+    :param value: The translated output.
+    :param relations: The relations of the query of the derived table.
+    :return: The kind as written (``string`` for a string literal, now a VARCHAR column); if that is ``other``, the
+        kind of the translated output, see :func:`_value_operand_kind`.
+    """
+    if written == "string literal":
+        return "string"
+    return _value_operand_kind(value, relations) if written == "other" else written
+
+
+def _refuse_correlation(
+    select: exp.Select, relations: _Relations, outer: _Scopes
+) -> None:
+    """Refuses the query of a derived table that reads a relation of an enclosing SELECT, as DuckDB's LATERAL does.
+
+    A column ``x.c`` reads such a relation if the relation ``x`` of the SELECT has no column ``c`` (or there is no
+    such relation) and an earlier item of an enclosing FROM with the alias ``x`` has one; an unqualified ``c`` if no
+    relation of the SELECT has a column ``c`` and the innermost enclosing SELECT that has one has it in exactly one of
+    its relations. As in DuckDB, an unqualified ``c`` in WHERE is read from the outer relation also when an output of
+    the derived table has the name ``c``, while in GROUP BY and in HAVING (outside of an aggregate) that output wins.
+    Any other unknown column is left to sqlglot, which rejects it, as DuckDB does.
+
+    :param select: The SELECT of a derived table, whose own derived tables are replaced by placeholder tables.
+    :param relations: The relations of the SELECT.
+    :param outer: The relations of the enclosing SELECTs; empty for the query itself, which is not checked.
+    :raises UnsupportedSQLError: For a column that reads a relation of an enclosing SELECT.
+    """
+    if not outer:
+        return
+    own_columns: set[str] = {
+        column.name
+        for schema in relations.schemas.values()
+        for column in schema.columns
+    }
+    output_names: set[str] = {output.alias for output in select.expressions}
+    for column in select.find_all(exp.Column):
+        if isinstance(column.this, exp.Star):
+            continue
+        reads_outer: bool
+        if column.table:
+            has_own_column: bool = column.table in relations.names and any(
+                own.name == column.name
+                for own in relations.schemas[relations.names[column.table]].columns
+            )
+            reads_outer = not has_own_column and any(
+                column.name in scope.get(column.table, frozenset()) for scope in outer
+            )
+        elif column.name in output_names and _names_an_output(column):
+            reads_outer = False
+        else:
+            holders: list[str] = next(
+                (
+                    [alias for alias, names in scope.items() if column.name in names]
+                    for scope in outer
+                    if any(column.name in names for names in scope.values())
+                ),
+                [],
+            )
+            reads_outer = column.name not in own_columns and len(holders) == 1
+        if reads_outer:
+            raise UnsupportedSQLError(
+                "a correlated derived table (LATERAL)",
+                f"{_sql(column)} reads a relation of FROM outside of the derived table",
+            )
+
+
+def _names_an_output(column: exp.Column) -> bool:
+    """Whether an unqualified column stands where DuckDB reads an output name before an outer column.
+
+    :param column: An unqualified column of a SELECT.
+    :return: True in GROUP BY and in HAVING outside of an aggregate, else False.
+    """
+    if column.find_ancestor(exp.AggFunc) is not None:
+        return False
+    return column.find_ancestor(exp.Group, exp.Having) is not None
 
 
 def _qualify_having_columns(select: exp.Select, relations: _Relations) -> None:
@@ -1534,9 +1930,8 @@ def _check_string_column(
     :raises ValueError: If the column is no VARCHAR.
     """
     if _kind(column, relations) != "string":
-        column_type: Any = relations.schemas[column.relation].column(column.column).type
         raise ValueError(
-            f"{role}{column} is {_with_article(str(column_type))}: LIKE needs a string"
+            f"{role}{column} is {_with_article(_type_name(column, relations))}: LIKE needs a string"
         )
 
 
@@ -1606,6 +2001,8 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
     # a CASE is never folded, even over constants: it becomes a Case, whose conditions are evaluated per row:
     if expression.find(exp.Column, exp.AggFunc, exp.Case) is None:
         return Constant(_constant(expression))
+    if isinstance(expression, exp.Extract):
+        return _extract_year(expression, relations)
     if isinstance(expression, exp.Neg):
         operand: Value = _expression(expression.this, relations)
         _check_number(operand, expression, relations)
@@ -1633,6 +2030,25 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
             f"{_sql(expression)}: write the number without quotes",
         )
     return _ARITHMETIC[operator](left, right)
+
+
+def _extract_year(expression: exp.Extract, relations: _Relations) -> ExtractYear:
+    """Translates ``extract(year FROM value)`` over a column or an aggregate into :class:`ExtractYear`.
+
+    :func:`_refuse_unsupported` has refused every other unit than the year.
+
+    :param expression: The call of extract.
+    :param relations: The relations of the query.
+    :return: The year of the value.
+    :raises ValueError: For a value that is no date, e.g. an INT or VARCHAR column, which DuckDB rejects.
+    """
+    operand: Value = _expression(expression.expression, relations)
+    kind: str = _kind(operand, relations)
+    if kind != "date":
+        raise ValueError(
+            f"extract needs a date, not {_with_article(kind)}: {_sql(expression)}"
+        )
+    return ExtractYear(operand)
 
 
 def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
@@ -1668,7 +2084,7 @@ def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
     value: Value = _expression(argument, relations)
     if function in ("sum", "avg") and _kind(value, relations) != "number":
         what: str = (
-            str(_column_type(value, relations))
+            _type_name(value, relations)
             if isinstance(value, QualifiedColumn)
             else _kind(value, relations)
         )
@@ -1780,13 +2196,19 @@ def _number_type(value: Value, relations: _Relations) -> _NumberType:
     """The type DuckDB gives a number: an INT column is an integer, a DECIMAL column a DECIMAL of its scale, a
     constant by its Python type; ``+`` and ``-`` take the larger scale, ``*`` adds the scales, ``/`` gives a DOUBLE,
     and any DOUBLE operand makes a DOUBLE; ``count`` is an integer, ``avg`` a DOUBLE, ``sum``, ``min`` and ``max``
-    have the type of their argument, a CASE the type of its results.
+    have the type of their argument, a CASE the type of its results, ``extract`` an integer (a BIGINT); a column of a
+    derived table has the type of the output it shows.
 
     :param value: A value of the kind number.
     :param relations: The relations of the query, for the types of columns.
     :return: The type.
     """
     if isinstance(value, QualifiedColumn):
+        schema: TableSchema | _DerivedSchema = relations.schemas[value.relation]
+        if isinstance(schema, _DerivedSchema):
+            number_type: _NumberType | None = schema.column(value.column).number_type
+            if number_type is not None:
+                return number_type
         column_type: Any = _column_type(value, relations)
         if column_type.kind == TypeKind.DECIMAL:
             return _NumberType("decimal", column_type.scale)
@@ -1807,6 +2229,8 @@ def _number_type(value: Value, relations: _Relations) -> _NumberType:
     if isinstance(value, Case):
         # the translation has given every result the same type:
         return _number_type(value.results()[0], relations)
+    if isinstance(value, ExtractYear):
+        return _NumberType("integer")
     if isinstance(value, Neg):
         return _number_type(value.operand, relations)
     if isinstance(value, Div):
@@ -1867,7 +2291,7 @@ def _check_number(operand: Value, expression: exp.Expr, relations: _Relations) -
     kind: str = _kind(operand, relations)
     if kind != "number":
         what: str = (
-            f"{operand}, {_with_article(str(_column_type(operand, relations)))}"
+            f"{operand}, {_with_article(_type_name(operand, relations))}"
             if isinstance(operand, QualifiedColumn)
             else f"{operand}, {_with_article(kind)}"
         )
@@ -1929,6 +2353,14 @@ def _constant(expression: exp.Expr) -> _ConstantValue:
         return _date(expression.this.this)
     if isinstance(expression, exp.Neg):
         return arithmetic.neg(_number(expression.this))
+    # extract of a date literal; DuckDB rejects any other constant, also a string literal:
+    if isinstance(expression, exp.Extract):
+        date: _ConstantValue = _constant(expression.expression)
+        if not isinstance(date, datetime.date):
+            raise ValueError(
+                f"extract needs a date, not the literal {Constant(date)}: {_sql(expression)}"
+            )
+        return date.year
     operator: str | None = _operator(expression)
     if operator is None:
         raise _unsupported_expression(expression)
@@ -2000,7 +2432,8 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
         not cast, ``integer`` or ``number`` for a literal or column of that kind (an INT column is an integer, a
         DECIMAL column a number), the kind of the argument for ``min`` and ``max`` (but ``string`` for a string
         literal: ``min('2024-01-01')`` is a VARCHAR, which DuckDB does not cast), ``number`` for ``count``, ``sum``
-        and ``avg``, the kind of its results for a CASE (see :func:`_case_kind`), else ``other``.
+        and ``avg`` and for ``extract`` (a BIGINT), the kind of its results for a CASE (see :func:`_case_kind`), the
+        kind of its column for a column of a derived table (see :func:`_value_operand_kind`), else ``other``.
     """
     operand = _unwrap(operand)
     if _is_date_literal(operand):
@@ -2017,18 +2450,13 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
     if type(operand) in (exp.Min, exp.Max) and isinstance(operand.this, exp.Expr):
         kind: str = _date_operand_kind(operand.this, relations)
         return "string" if kind == "string literal" else kind
-    if type(operand) in _AGGREGATES:
+    if type(operand) in _AGGREGATES or isinstance(operand, exp.Extract):
         return "number"
     # a CASE has the kind of its results, found without translating it, so a nesting of CASEs takes linear time:
     if isinstance(operand, exp.Case) and relations is not None:
         return _case_kind(operand, relations)
     if isinstance(operand, exp.Column) and relations is not None:
-        return {
-            TypeKind.INT: "integer",
-            TypeKind.DECIMAL: "number",
-            TypeKind.DATE: "date",
-            TypeKind.VARCHAR: "string",
-        }[_column_type(_column(operand, relations), relations).kind]
+        return _column_operand_kind(_column(operand, relations), relations)
     return "other"
 
 
@@ -2057,6 +2485,86 @@ def _case_kind(case: exp.Case, relations: _Relations) -> str:
     if len(others) == 1 and next(iter(others)) in ("date", "interval", "string"):
         return next(iter(others))
     return "other"
+
+
+def _column_operand_kind(column: QualifiedColumn, relations: _Relations) -> str:
+    """The kind of a column as an operand of date arithmetic, see :func:`_date_operand_kind`.
+
+    :param column: The column.
+    :param relations: The relations of the query.
+    :return: ``integer`` for an INT column, ``number`` for a DECIMAL, ``date`` for a DATE, ``string`` for a VARCHAR
+        column of a table; for a column of a derived table the kind of the value it shows, see
+        :func:`_value_operand_kind`.
+    """
+    schema: TableSchema | _DerivedSchema = relations.schemas[column.relation]
+    if isinstance(schema, _DerivedSchema):
+        return schema.column(column.column).operand_kind
+    return {
+        TypeKind.INT: "integer",
+        TypeKind.DECIMAL: "number",
+        TypeKind.DATE: "date",
+        TypeKind.VARCHAR: "string",
+    }[schema.column(column.column).type.kind]
+
+
+def _value_operand_kind(value: Value, relations: _Relations) -> str:
+    """The kind of a translated value as an operand of date arithmetic, for a column of a derived table that shows it.
+
+    :param value: An output of the query of a derived table.
+    :param relations: The relations of that query.
+    :return: For a column its kind; for a constant ``integer`` (an int, DuckDB's INTEGER), ``number`` (a DECIMAL or
+        DOUBLE), ``date`` or ``string`` (a VARCHAR column now, which DuckDB does not cast); ``number`` for
+        ``extract`` (a BIGINT), ``count``, ``sum`` and ``avg``, the kind of the argument for ``min`` and ``max``; else,
+        for arithmetic, whose DuckDB type may be INTEGER, ``other``.
+    """
+    if isinstance(value, QualifiedColumn):
+        return _column_operand_kind(value, relations)
+    if isinstance(value, Constant):
+        if isinstance(value.value, str):
+            return "string"
+        if isinstance(value.value, datetime.date):
+            return "date"
+        return "integer" if isinstance(value.value, int) else "number"
+    if isinstance(value, AggregateCall):
+        if value.function in ("min", "max") and value.argument is not None:
+            return _value_operand_kind(value.argument, relations)
+        return "number"
+    if isinstance(value, ExtractYear):
+        return "number"
+    return "other"
+
+
+def _output_type(value: Value, relations: _Relations) -> ColumnType | None:
+    """The type of an output of the query of a derived table, for the column of the derived table that shows it.
+
+    :param value: The output's value.
+    :param relations: The relations of the query.
+    :return: The type of a column; INT, VARCHAR or DATE for a constant of that kind; INT for ``extract`` and
+        ``count`` (BIGINT, which INT is); the type of the argument for ``min`` and ``max``; for a CASE the type of its
+        results if they all have one; None for any other value, a number whose DuckDB type the catalog cannot name (a
+        DECIMAL constant or arithmetic of any precision, a DOUBLE, ``sum`` and ``avg``).
+    """
+    if isinstance(value, QualifiedColumn):
+        return _column_type(value, relations)
+    if isinstance(value, Constant):
+        if isinstance(value.value, str):
+            return VARCHAR
+        if isinstance(value.value, datetime.date):
+            return DATE
+        return INT if isinstance(value.value, int) else None
+    if isinstance(value, ExtractYear):
+        return INT
+    if isinstance(value, AggregateCall):
+        if value.function == "count":
+            return INT
+        if value.function in ("min", "max") and value.argument is not None:
+            return _output_type(value.argument, relations)
+    if isinstance(value, Case):
+        types: set[ColumnType | None] = {
+            _output_type(result, relations) for result in value.results()
+        }
+        return types.pop() if len(types) == 1 else None
+    return None
 
 
 def _literal(literal: exp.Literal) -> _ConstantValue:
@@ -2127,22 +2635,35 @@ def _comparison(
     return comparison(left, right)
 
 
-def _column_type(column: QualifiedColumn, relations: _Relations) -> Any:
+def _column_type(column: QualifiedColumn, relations: _Relations) -> ColumnType | None:
     """The type of a column in the schema of its relation.
 
     :param column: The column.
     :param relations: The relations of the query.
-    :return: The type, e.g. ``DECIMAL(15,2)``.
+    :return: The type, e.g. ``DECIMAL(15,2)``; None for a column of a derived table that shows a number whose type
+        the catalog cannot name, see :func:`_output_type`.
     """
     return relations.schemas[column.relation].column(column.column).type
+
+
+def _type_name(column: QualifiedColumn, relations: _Relations) -> str:
+    """The name of the type of a column, for messages.
+
+    :param column: The column.
+    :param relations: The relations of the query.
+    :return: E.g. ``DECIMAL(15,2)``; ``number`` for a number whose type the catalog cannot name.
+    """
+    column_type: ColumnType | None = _column_type(column, relations)
+    return "number" if column_type is None else str(column_type)
 
 
 def _kind(value: Value, relations: _Relations) -> str:
     """The kind of a value for comparisons and arithmetic: ``number`` (INT, DECIMAL), ``string`` or ``date``.
 
     Numbers of all types can be compared with each other, so a ``float`` constant fits an INT and a DECIMAL column.
-    Arithmetic, which the translation builds only over numbers, is a number; so are ``count``, ``sum`` and ``avg``,
-    while ``min`` and ``max`` have the kind of their argument.
+    Arithmetic, which the translation builds only over numbers, is a number; so are ``extract``, ``count``, ``sum``
+    and ``avg``, while ``min`` and ``max`` have the kind of their argument. A column of a derived table whose type the
+    catalog cannot name is a number.
 
     :param value: The column, constant, aggregate or arithmetic.
     :param relations: The relations of the query, for the types of columns.
@@ -2156,13 +2677,15 @@ def _kind(value: Value, relations: _Relations) -> str:
         # the translation has given every result the same kind:
         return _kind(value.results()[0], relations)
     if isinstance(value, QualifiedColumn):
-        kind: TypeKind = _column_type(value, relations).kind
+        column_type: ColumnType | None = _column_type(value, relations)
+        if column_type is None:
+            return "number"
         return {
             TypeKind.INT: "number",
             TypeKind.DECIMAL: "number",
             TypeKind.DATE: "date",
             TypeKind.VARCHAR: "string",
-        }[kind]
+        }[column_type.kind]
     if not isinstance(value, Constant):
         return "number"
     if isinstance(value.value, (int, Decimal, float)):
@@ -2194,8 +2717,9 @@ def _type_mismatch(
     descriptions: list[str] = []
     for side in (left, right):
         if isinstance(side, QualifiedColumn):
-            column_type: Any = relations.schemas[side.relation].column(side.column).type
-            descriptions.append(f"{side} is {_with_article(str(column_type))}")
+            descriptions.append(
+                f"{side} is {_with_article(_type_name(side, relations))}"
+            )
         elif not isinstance(side, Constant):
             descriptions.append(f"{side} is {_with_article(_kind(side, relations))}")
         else:
@@ -2238,6 +2762,33 @@ def _column_pair(
         key=lambda column: (relations.position(column.relation), column.column),
     )
     return first, second
+
+
+def _refuse_inexact_join_key(
+    pair: tuple[QualifiedColumn, QualifiedColumn], relations: _Relations
+) -> None:
+    """Refuses a join key whose values may be a ``float`` on one side and a ``Decimal`` on the other.
+
+    A column of a derived table that shows a computed number (see :func:`_output_type`) may hold ``float`` values
+    (DuckDB's DOUBLE, e.g. of ``avg``). DuckDB compares a DOUBLE with a DECIMAL as two DOUBLEs, so ``10.1`` and
+    ``10.10`` are equal; the hash table of a join compares them exactly, where they differ.
+
+    :param pair: The two columns of an equality between two relations.
+    :param relations: The relations of the query.
+    :raises UnsupportedSQLError: If one column is such a computed number and the other a DECIMAL or another computed
+        number.
+    """
+    types: list[ColumnType | None] = [
+        _column_type(column, relations) for column in pair
+    ]
+    if None in types and all(
+        column_type is None or column_type.kind == TypeKind.DECIMAL
+        for column_type in types
+    ):
+        raise UnsupportedSQLError(
+            f"the join of {pair[0]} and {pair[1]}, which may be a DOUBLE and a DECIMAL",
+            "a join key may be a computed number of a derived table only if the other side is an integer",
+        )
 
 
 def _canonical(predicate: Predicate, relations: _Relations) -> Predicate:
@@ -2369,6 +2920,7 @@ def _build_graph(
             conjunct, relations
         )
         if pair is not None:
+            _refuse_inexact_join_key(pair, relations)
             edges.setdefault((names[0], names[1]), []).append(pair)
         else:
             join_predicates.append(JoinPredicate(names[0], names[1], conjunct))
@@ -2377,10 +2929,21 @@ def _build_graph(
     edge_list: list[JoinEdge] = [
         JoinEdge(left, right, tuple(pairs)) for (left, right), pairs in edges.items()
     ]
-    nodes: list[RelationNode] = [
-        RelationNode(name, alias, relations.schemas[name], tuple(filters[name]))
-        for alias, name in relations.names.items()
-    ]
+    nodes: list[Node] = []
+    for alias, name in relations.names.items():
+        schema: TableSchema | _DerivedSchema = relations.schemas[name]
+        if isinstance(schema, _DerivedSchema):
+            nodes.append(
+                DerivedTableNode(
+                    name,
+                    alias,
+                    schema.query,
+                    tuple(column.name for column in schema.columns),
+                    tuple(filters[name]),
+                )
+            )
+        else:
+            nodes.append(RelationNode(name, alias, schema, tuple(filters[name])))
     return QueryGraph.of_query(
         tuple(nodes),
         tuple(edge_list),

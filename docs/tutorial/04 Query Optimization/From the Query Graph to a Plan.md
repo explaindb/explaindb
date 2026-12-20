@@ -30,6 +30,11 @@ with a fixed order already runs every select-project-join query whose relations 
    `Limit` above the `Sort`, which passes on the first rows of the sorted order.
 8. **Project.** The output columns are kept, in the order of the `SELECT` list.
 
+A **derived table** takes the place of a scan: its plan is the plan of its query, steps 1 to 7, followed by a `Map`
+that copies every output into a column named after the derived table, e.g. `shipping.volume = volume` or
+`per.customers = count(*)`, and a `Project` on these columns. Its filters stand above it, and it is joined like any
+relation: it probes if it comes first in `FROM`, else it builds a hash table, which then holds the rows of its query.
+
 Because each hash table holds one filtered base relation and the first relation streams through all joins, the plan
 is a **right-deep tree** (in ExplainDB the left child of a hash join is its build side): no intermediate result is
 stored. The order ignores sizes, so a bad `FROM` order costs time but never changes the result.
@@ -42,10 +47,11 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
 - **Tests:**
   [`system/tests/query_optimization/test_simple_plan.py`](../../../system/tests/query_optimization/test_simple_plan.py)
   compare every result with DuckDB, on a small shop and on the select-project-join parts of the TPC-H queries at
-  scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q10 and Q19 also in full, with their
-  grouping, `ORDER BY` and `LIMIT`. A sorted result is compared in DuckDB's order, as far as the order is determined:
+  scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q7, Q8, Q9, Q10, Q12, Q14 and Q19 also
+  in full, with their grouping, `ORDER BY`, `LIMIT` and, for Q7, Q8 and Q9, a derived table.
+  A sorted result is compared in DuckDB's order, as far as the order is determined:
   rows with equal sort keys may come in any order, and under a `LIMIT` any of the rows tied at the cut may be kept.
-  These six queries also run with other constants, as TPC-H runs each query with other parameters:
+  These queries also run with other constants, as TPC-H runs each query with other parameters:
   [`tpch_variants.py`](../../../system/tests/query_optimization/tpch_variants.py) shifts their dates, moves their
   numbers by a few steps and draws their names from the data, all at run time.
 - **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md),
@@ -53,7 +59,8 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
   for the order and the limit
   [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
   for the variants with other constants
-  [`docs/changes/tpch-parameter-variants/DECISION.md`](../../changes/tpch-parameter-variants/DECISION.md).
+  [`docs/changes/tpch-parameter-variants/DECISION.md`](../../changes/tpch-parameter-variants/DECISION.md), for derived
+  tables [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which
@@ -144,3 +151,30 @@ ITALY has one customer only, so `HAVING` drops its group. The sum of integers is
 of a DECIMAL(15,2) column would be a `Decimal` with two digits after the point, and `avg` gives a `float`.
 Drop `HAVING` and add `ORDER BY points DESC LIMIT 1`: a `Sort` on `sum(c.id * 10) DESC` and a `Limit` to one row
 appear below the `Project`, and only the nation with the most points is left.
+
+Count the customers per nation in a derived table and join it with `nation`:
+
+```python
+graph = sql_to_query_graph(
+    "SELECT n.name, per.customers FROM nation n, "
+    "(SELECT c.nation_id, count(*) AS customers FROM customer c GROUP BY c.nation_id) AS per "
+    "WHERE n.id = per.nation_id",
+    store, t, "shop",
+)
+simple_plan(graph, store, t).dump()
+print(run_simple_plan(graph, store, t))
+```
+
+```text
+Collect
+  Project on `n.name, per.customers`
+    SHJ on `per.nation_id=n.id`
+      Project on `per.nation_id, per.customers`
+        Map computing `per.nation_id = c.nation_id, per.customers = count(*)`
+          GroupBy `c.nation_id` computing `count(*) AS count(*)`
+            TableScan(shop.customer AS c)
+      TableScan(shop.nation AS n)
+[('SPAIN', 2), ('ITALY', 1)]
+```
+
+`per` comes second in `FROM`, so the counts build the hash table and `nation` probes it.

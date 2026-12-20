@@ -25,12 +25,18 @@ from typing import Any
 from system.interfaces.query_processing.operators import Operator
 from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_optimization.query_graph import (
+    DerivedTableNode,
     JoinEdge,
+    Node,
     OutputColumn,
     QueryGraph,
-    RelationNode,
 )
-from system.query_processing.expressions import AggregateCall, QualifiedColumn, Value
+from system.query_processing.expressions import (
+    AggregateCall,
+    Column,
+    QualifiedColumn,
+    Value,
+)
 from system.query_processing.operators import (
     SHJ,
     Aggregate,
@@ -100,27 +106,42 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     occurs in the SELECT list, and a :class:`Collect`. If two outputs show the same column, the collected rows therefore
     have fewer values than the query has outputs: :func:`run_simple_plan` gives the rows of the query.
 
+    A derived table is planned like a relation: the plan of its query (see :func:`_derived_scan`) takes the place of
+    the scan.
+
     :param graph: A query graph of :meth:`QueryGraph.of_query`.
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the scans read in.
     :return: The root of the plan, not yet opened.
     :raises ValueError: If the graph has no relations or no outputs (a graph of numbered relations), or a relation
-        has no edge to the others: a cross product is not supported, and a join predicate gives no key to hash on.
+        has no edge to the others, also in the query of a derived table: a cross product is not supported, and a join
+        predicate gives no key to hash on.
     """
     if not graph.nodes or not graph.outputs:
         raise ValueError(
             "a simple plan needs a query graph of a query, with relations and outputs"
         )
+    return Collect(Project(_rows(graph, store, TA_id), _projected_columns(graph)))
 
+
+def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
+    """The plan of a query graph below its projection: joins, grouping, HAVING, computed outputs, sort and limit.
+
+    :param graph: A query graph of a query, with relations and outputs.
+    :param store: The store holding the tables of the graph.
+    :param TA_id: The id of the open transaction that the scans read in.
+    :return: The topmost operator, whose rows hold the attributes of all outputs (see :func:`attribute_of`).
+    :raises ValueError: If a relation has no edge to the others, see :func:`simple_plan`.
+    """
     # the first relation is the probe side of all joins:
-    first: RelationNode = graph.nodes[0]
+    first: Node = graph.nodes[0]
     plan: Operator = _filtered_scan(first, store, TA_id)
     joined: set[str] = {first.name}
-    remaining: list[RelationNode] = list(graph.nodes[1:])
+    remaining: list[Node] = list(graph.nodes[1:])
 
     # join the first remaining relation with an edge to those joined so far, until none remains:
     while remaining:
-        node: RelationNode
+        node: Node
         edges: tuple[JoinEdge, ...] = ()
         for node in remaining:
             edges = graph.edges_between(joined, {node.name})
@@ -170,7 +191,7 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
         )
     if graph.limit is not None:
         plan = Limit(plan, graph.limit)
-    return Collect(Project(plan, _projected_columns(graph)))
+    return plan
 
 
 def _grouped(plan: Operator, graph: QueryGraph) -> Operator:
@@ -243,20 +264,47 @@ def _argument_name(argument: Value, taken: set[str]) -> str:
     return name
 
 
-def _filtered_scan(node: RelationNode, store: ReadableStore, TA_id: int) -> Operator:
-    """The scan of a relation with one :class:`Filter` per filter of its node above it.
+def _filtered_scan(node: Node, store: ReadableStore, TA_id: int) -> Operator:
+    """The scan of a relation, or the plan of a derived table, with one :class:`Filter` per filter of its node above it.
 
     :param node: The node of the relation.
     :param store: The store holding its table.
     :param TA_id: The id of the open transaction that the scan reads in.
-    :return: The scan, or the topmost filter above it.
+    :return: The scan or the plan of the derived table, or the topmost filter above it.
+    :raises ValueError: If the query of a derived table needs a cross product, see :func:`simple_plan`.
     """
-    plan: Operator = TableScan(
-        store, node.schema.namespace, node.schema.name, TA_id, relation=node.name
+    plan: Operator = (
+        _derived_scan(node, store, TA_id)
+        if isinstance(node, DerivedTableNode)
+        else TableScan(
+            store, node.schema.namespace, node.schema.name, TA_id, relation=node.name
+        )
     )
     for predicate in node.filters:
         plan = Filter(plan, predicate)
     return plan
+
+
+def _derived_scan(node: DerivedTableNode, store: ReadableStore, TA_id: int) -> Operator:
+    """The plan of a derived table, whose rows hold its columns under qualified names, as the rows of a table scan do.
+
+    The plan of its query (without the projection) is followed by a :class:`Map` that copies the attribute of every
+    output into the qualified name of its column, e.g. ``shipping.supp_nation = n1.n_name`` or ``shipping.volume =
+    volume``, and a :class:`Project` on these names. Relation names are unique in the whole query, so the new names
+    cannot clash with the attributes of the inner plan.
+
+    :param node: The node of the derived table.
+    :param store: The store holding the tables of its query.
+    :param TA_id: The id of the open transaction that the scans read in.
+    :return: The projection.
+    :raises ValueError: If the query needs a cross product, see :func:`simple_plan`.
+    """
+    names: dict[str, Value] = {
+        QualifiedColumn(node.name, column).name: Column(attribute_of(output))
+        for column, output in zip(node.columns, node.query.outputs, strict=True)
+    }
+    plan: Operator = Map(_rows(node.query, store, TA_id), names)
+    return Project(plan, list(names))
 
 
 def _join_key(edges: tuple[JoinEdge, ...], new: str) -> tuple[list[str], list[str]]:

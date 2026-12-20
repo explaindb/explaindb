@@ -33,7 +33,7 @@ import duckdb
 
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.datasets.tpch import load_tpch
-from system.query_optimization.query_graph import QueryGraph
+from system.query_optimization.query_graph import QueryGraph, RelationNode
 from system.query_optimization.simple_plan import (
     attribute_of,
     run_simple_plan,
@@ -223,7 +223,8 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
 
                 # the query selects some but not all rows of the cross product of its tables:
                 tables: list[str] = [
-                    node.schema.name for node in self.graph_of(sql).nodes
+                    cast(RelationNode, node).schema.name
+                    for node in self.graph_of(sql).nodes
                 ]
                 self.assertGreater(len(expected), 0)
                 self.assertLess(
@@ -915,6 +916,142 @@ class ShopOrderByLimitSimplePlanTest(ShopDuckDBTestCase):
                 "        Map computing `m = max(o.id) * 2`",
                 "          GroupBy `o.customer_id` computing `sum(o.total) AS sum(o.total), max(o.id) AS max(o.id)`",
                 "            TableScan(shop.orders AS o)",
+            ],
+        )
+
+
+class ShopDerivedTableSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with derived tables and ``extract(year …)`` return the rows of DuckDB in both modes."""
+
+    #: the queries over nation n, customer c and orders o that are compared, each with the tolerance of its floats;
+    #: those with ORDER BY are compared in order:
+    QUERIES: list[tuple[str, float]] = [
+        # the shape of TPC-H Q7: the revenue per nation and year of a derived table of a join:
+        (
+            "SELECT nation, year, sum(volume) AS revenue FROM (SELECT n.name AS nation, "
+            "extract(year FROM o.order_date) AS year, o.total * (1 - 0.1) AS volume FROM nation n, customer c, "
+            "orders o WHERE n.id = c.nation_id AND c.id = o.customer_id) AS shipping "
+            "GROUP BY nation, year ORDER BY nation, year DESC",
+            0.0,
+        ),
+        # a derived table first in FROM (the probe side) and second (a build side), joined with a table:
+        (
+            "SELECT t.cid, c.name, t.s FROM (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o "
+            "GROUP BY o.customer_id) t, customer c WHERE t.cid = c.id",
+            0.0,
+        ),
+        (
+            "SELECT c.name, t.n FROM customer c, (SELECT o.customer_id AS cid, count(*) AS n FROM orders o "
+            "GROUP BY o.customer_id) t WHERE c.id = t.cid AND t.n > 1",
+            0.0,
+        ),
+        # two derived tables joined, column aliases, a filter on a computed column:
+        (
+            "SELECT t.a, u.b, t.total FROM (SELECT o.id, o.total FROM orders o) t(a), "
+            "(SELECT o.id, o.total * 2 AS d FROM orders o WHERE o.total > 1) u(b, d) "
+            "WHERE t.a = u.b AND u.d < 50",
+            0.0,
+        ),
+        # nested derived tables, a star over them, and a column shown twice by the inner query:
+        (
+            "SELECT * FROM (SELECT a.x, a.y, a.x * 2 AS z FROM (SELECT o.id AS x, o.id AS y FROM orders o) a) b",
+            0.0,
+        ),
+        # the year of a column, of an aggregate, and an aggregate of years:
+        (
+            "SELECT extract(year FROM o.order_date) AS y, extract(year FROM DATE '1995-06-01') AS c FROM orders o "
+            "WHERE extract(year FROM o.order_date) > 2023",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id, extract(year FROM min(o.order_date)) AS first, "
+            "max(extract(year FROM o.order_date)) AS last FROM orders o GROUP BY o.customer_id",
+            0.0,
+        ),
+        # the year of min over no row is NULL:
+        (
+            "SELECT extract(year FROM min(o.order_date)) AS y FROM orders o WHERE o.id > 100",
+            0.0,
+        ),
+        # an output name in GROUP BY and HAVING of a derived table, beside a column of that name in the outer FROM,
+        # and a count as a join key:
+        (
+            "SELECT o.id, t.customer_id, t.n FROM orders o, (SELECT c.nation_id AS customer_id, count(*) AS n "
+            "FROM customer c GROUP BY customer_id HAVING customer_id > 1) t WHERE o.customer_id = t.n",
+            0.0,
+        ),
+        # an average of a derived table's average, ordered by it:
+        (
+            "SELECT t.nation_id, avg(t.a) AS a FROM (SELECT c.nation_id, c.id, avg(o.total) AS a "
+            "FROM customer c, orders o WHERE c.id = o.customer_id GROUP BY c.nation_id, c.id) t "
+            "GROUP BY t.nation_id ORDER BY a DESC",
+            REL_TOL,
+        ),
+        # the shape of TPC-H Q8: a CASE over a computed number of a derived table, whose ELSE 0 takes its DECIMAL type:
+        (
+            "SELECT year, sum(CASE WHEN nation = 'SPAIN' THEN volume ELSE 0 END) AS spain, sum(volume) AS total "
+            "FROM (SELECT n.name AS nation, extract(year FROM o.order_date) AS year, o.total * (1 - 0.1) AS volume "
+            "FROM nation n, customer c, orders o WHERE n.id = c.nation_id AND c.id = o.customer_id) AS all_nations "
+            "GROUP BY year ORDER BY year",
+            0.0,
+        ),
+        # a CASE over a year, an integer, inside and outside of a derived table:
+        (
+            "SELECT t.y, CASE WHEN t.y > 2024 THEN t.y ELSE 0.5 END AS z FROM (SELECT CASE WHEN o.id > 2 "
+            "THEN extract(year FROM o.order_date) ELSE 0 END AS y FROM orders o) t",
+            0.0,
+        ),
+        # a CASE of strings in a derived table is a string in the outer query:
+        (
+            "SELECT t.size, count(*) AS n FROM (SELECT CASE WHEN o.total > 5 THEN 'big' ELSE 'small' END AS size "
+            "FROM orders o) t WHERE t.size = 'big' GROUP BY t.size",
+            0.0,
+        ),
+    ]
+
+    def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, in DuckDB's order if it sorts, interpreted and
+        compiled."""
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertGreater(len(expected), 0)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        if graph.order_by:
+                            self.assertSameRowsInSortOrder(
+                                rows, expected, sort_positions(graph), None, rel_tol
+                            )
+                        else:
+                            self.assertSameRowsInAnyOrder(rows, expected, rel_tol)
+
+    def test_derived_table_is_its_plan_with_its_columns_renamed(self) -> None:
+        """The plan of a derived table takes the place of a scan: its rows get the qualified names of its columns."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT c.name, t.s FROM customer c, (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o "
+            "GROUP BY o.customer_id) t WHERE c.id = t.cid AND t.s > 2"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `c.name, t.s`",
+                "    SHJ on `t.cid=c.id`",
+                "      Filter on `t.s > 2`",
+                "        Project on `t.cid, t.s`",
+                "          Map computing `t.cid = o.customer_id, t.s = sum(o.total)`",
+                "            GroupBy `o.customer_id` computing `sum(o.total) AS sum(o.total)`",
+                "              TableScan(shop.orders AS o)",
+                "      TableScan(shop.customer AS c)",
             ],
         )
 

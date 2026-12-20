@@ -469,6 +469,57 @@ class Neg(_Arithmetic):
         return f"-({self.operand})"
 
 
+class ExtractYear(Value):
+    """``extract(year FROM operand)``: the year of a date, an ``int``, as DuckDB's BIGINT; ``None`` for ``None``."""
+
+    def __init__(self, operand: Value):
+        """Create the year of a date.
+
+        :param operand: The date, a value expression, e.g. ``QualifiedColumn('o', 'order_date')``.
+        :raises TypeError: If the operand is no :class:`Value`, e.g. a predicate, or a constant that is no date.
+        """
+        if not isinstance(operand, Value) or (
+            isinstance(operand, Constant)
+            and type(operand.value)
+            is not datetime.date  # pylint: disable=unidiomatic-typecheck
+        ):
+            raise TypeError(f"extract(year FROM …) needs a date, not {operand!r}")
+        self.operand: Value
+        object.__setattr__(self, "operand", operand)
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.operand,)
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`."""
+        value: Any = self.operand.evaluate(_object)
+        return None if value is None else value.year
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; the operand is computed twice, once for the test for ``None``."""
+        operand: str = self.operand.compile()
+        return f"(None if {operand} is None else ({operand}).year)"
+
+    def __str__(self) -> str:
+        """E.g. ``extract(year FROM o.order_date)``."""
+        return f"extract(year FROM {self.operand})"
+
+    def __repr__(self) -> str:
+        """E.g. ``ExtractYear(Column('order_date'))``."""
+        return f"ExtractYear({self.operand!r})"
+
+    def __eq__(self, other: object) -> bool:
+        """Two extractions are equal if their operands are equal."""
+        if not isinstance(other, ExtractYear):
+            return NotImplemented
+        return other.operand == self.operand
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((ExtractYear, self.operand))
+
+
 # the aggregate functions of SQL that a grouping computes:
 AggregateFunction = Literal["count", "sum", "min", "max", "avg"]
 

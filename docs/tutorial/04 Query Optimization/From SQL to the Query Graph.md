@@ -50,6 +50,16 @@ the first `n` rows; `n` is an integer of 0 or more. As in DuckDB, NULL (`None`) 
 descending. The graph keeps the sort keys, by output name, and the limit. Sorting by a value that is no output,
 `NULLS FIRST`, `OFFSET` and a limit that is no integer are refused.
 
+A table in `FROM` may be a **derived table**, a query in parentheses with a name: `FROM (SELECT …) AS shipping`. The
+inner query becomes a query graph of its own, and the derived table one node of the outer graph whose columns are the
+outputs of the inner query, in order; **column aliases** such as `AS t(a, b)` rename the first of them, as in DuckDB.
+The outer query reads these columns like those of a table: `shipping.volume`, `volume` without the name, `*` and
+`shipping.*`; conditions on them become filters, edges and join predicates as for a table. Relation names are unique
+in the whole query, so in `FROM (SELECT t.id FROM nation t) t` the outer `t` keeps its name and the inner one becomes
+`t_1`. Only a derived table that reads nothing but its own `FROM` is translated: DuckDB lets it read the tables
+before it in the outer `FROM` (a **correlated** derived table, as with `LATERAL`), which is refused. `extract(year
+FROM date)` gives the year of a date as an integer, DuckDB's `BIGINT`.
+
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
 `c.id = o.customer_id`: inside the `OR` it is just part of a join predicate, outside it is a join edge, which the
@@ -68,7 +78,8 @@ enumeration algorithms can use.
   for GROUP BY and aggregates
   [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md), for
   ORDER BY and LIMIT [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
-  for CASE [`docs/changes/sql-case-when/DECISION.md`](../../changes/sql-case-when/DECISION.md).
+  for CASE [`docs/changes/sql-case-when/DECISION.md`](../../changes/sql-case-when/DECISION.md), for derived tables
+  [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -77,9 +88,11 @@ tables written without one (`orders` means `shop.orders` with `namespace="shop"`
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
 `construct` names the reason: explicit `JOIN … ON`, `GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
 aggregate, window functions, `ORDER BY ALL`, `NULLS FIRST`, `ORDER BY +1` (a constant in DuckDB, which does not
-sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`, functions
-other than `CASE` and the aggregates, and computed outputs without a name (also `count(*)` without `AS`). An
-expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output
+sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `EXISTS`, `LATERAL` and subqueries other than derived
+tables, a derived table without a name or with `ORDER BY` or `LIMIT`, `ILIKE`, `LIKE … ESCAPE`, functions other than
+`CASE`, the aggregates and `extract` of the year, and computed outputs without a name (also `count(*)` without `AS`,
+also inside a derived table). A correlated derived table, a join of a computed number of a derived table (which may be
+a `float`) with a DECIMAL, an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output
 (`SELECT o.id … ORDER BY o.total`), a `NULL` in a `CASE`, a string literal next to a number or date in a `CASE`
 (DuckDB casts it) and `NOT` over a `CASE` without `ELSE` (NULL is not modelled) are refused after the tables are
 looked up.
@@ -112,11 +125,12 @@ Arithmetic over columns computes with the same types when the plan runs: `o.tota
 
 Three queries derived from TPC-H show the graphs the translation builds. TPC-H's query texts are not part of this
 repository; the tests fetch them from DuckDB at run time and keep their select-project-join part: they drop
-`GROUP BY`, `ORDER BY`, `LIMIT` and conditions with `EXISTS`; of the `SELECT` list they keep columns and arithmetic
-over columns, and an aggregate such as `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
+`GROUP BY`, `ORDER BY`, `LIMIT` and conditions with `EXISTS`, take the query of a derived table (Q7, Q8, Q9) instead
+of the outer query; of the `SELECT` list they keep columns and arithmetic over columns, and an aggregate such as
+`sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
 printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
 dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
-Q1, Q3, Q5, Q6, Q10 and Q19 translate as they are, with their grouping, `ORDER BY` and `LIMIT`.
+Q1, Q3, Q5, Q6, Q7, Q8, Q9, Q10, Q12, Q14 and Q19 translate as they are, with their grouping, `ORDER BY` and `LIMIT`.
 To see the constants, load TPC-H and run the tests' helpers yourself:
 
 ```python
@@ -197,6 +211,41 @@ outputs:
 
 Without the join predicate, `n1` and `n2` would only be connected through the long path over supplier, lineitem,
 orders and customer; with it, the graph also joins them directly.
+
+The full text of Q7 is a query over this part: the part is a derived table named `shipping`, whose outputs compute
+the year of the ship date with `extract(year FROM l_shipdate) AS l_year`, and the outer query sums `volume` per pair
+of nations and year. Its graph has one node, the derived table, with the graph of the part below `subquery:`:
+
+```text
+nodes:
+  0 shipping: (subquery) AS shipping(supp_nation, cust_nation, l_year, volume)
+    subquery:
+      nodes:
+        0 supplier: tpch.supplier AS supplier
+        …
+      outputs:
+        n1.n_name AS supp_nation
+        n2.n_name AS cust_nation
+        extract(year FROM lineitem.l_shipdate) AS l_year
+        lineitem.l_extendedprice * (<constant> - lineitem.l_discount) AS volume
+edges:
+  (none)
+join predicates:
+  (none)
+group by:
+  shipping.supp_nation
+  shipping.cust_nation
+  shipping.l_year
+outputs:
+  shipping.supp_nation AS supp_nation
+  shipping.cust_nation AS cust_nation
+  shipping.l_year AS l_year
+  sum(shipping.volume) AS revenue
+order by:
+  supp_nation ASC
+  cust_nation ASC
+  l_year ASC
+```
 
 **Q1, derived from TPC-H**, reports the prices of the shipped line items per return flag and line status. Its full
 text reads one relation with one filter; the two group keys and the eight aggregates make up the outputs, some of them
