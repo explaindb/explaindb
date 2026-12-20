@@ -78,9 +78,13 @@ NumpyColumn.from_values(["b", "a", None, "b"])
 The operator **`ToPython`** marks the boundary: it turns every numpy batch into a Python batch, whose columns are
 Python lists again, so that the join and
 the sinks above it run in plain Python. Its values leave numpy through `tolist()` and have the Python types bool,
-int, float and str again, exactly as in the tuple-at-a-time plan. numpy has its own pitfalls here: it compares an
-int with a float by turning the int into a float, which rounds every int beyond 2⁵³. The numpy filter therefore
-compares such values exactly, as Python does.
+int, float and str again, exactly as in the tuple-at-a-time plan.
+
+The numpy filter keeps the same rows as the other filters, which compare as DuckDB does
+(`arithmetic.compare`). numpy follows IEEE 754 instead, where every comparison with NaN is false except `!=`; in
+DuckDB, NaN equals NaN and is larger than every other number, infinity included. The numpy filter therefore finds
+the NaN rows with `np.isnan` and gives them DuckDB's result. An int compared with a float is compared as a float, as
+DuckDB casts an integer to DOUBLE, so `2**53 + 1 = 2.0**53` holds.
 
 ## In this repo
 

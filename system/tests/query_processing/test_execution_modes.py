@@ -24,6 +24,7 @@
 """Tests that the interpreted, the compiled, the vectorized and the numpy execution of a plan return the same rows."""
 
 import keyword
+import math
 import os
 import random
 import string
@@ -32,8 +33,11 @@ import unittest
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import duckdb
+
 from system.query_processing.expressions import And, Column, IsNull, Not, Predicate
 from system.query_processing.operators import Collect, Filter, Scan
+from system.tests.duckdb_rows import DuckDBRowsTestCase
 from system.tests.query_processing.plan_descriptions import (
     COMPARISONS,
     FilterDesc,
@@ -58,6 +62,10 @@ SEEDS: list[int] = [0, 1, 2, 3, 4, 5, 6, 7]
 
 # the comparison operators a generated filter uses:
 FILTER_OPS: tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
+
+# the smallest and the largest value of DuckDB's BIGINT:
+INT64_MIN: int = -(2**63)
+INT64_MAX: int = 2**63 - 1
 
 # an execution mode: runs a plan over the relations stored in a folder and returns its rows:
 type Mode = Callable[[PlanDesc, str], list[Row]]
@@ -1067,6 +1075,105 @@ class ExecutionModesAgreeTest(unittest.TestCase):
                         self.assertEqual(
                             typed_rows(run_code(code)), typed_rows(expected)
                         )
+
+
+class FilterLikeDuckDBTest(DuckDBRowsTestCase):
+    """Runs one filter in every execution mode and compares the rows with DuckDB's, for NaN, the infinities and ints
+    beyond 2**53."""
+
+    #: the values of a DOUBLE column: NaN, the infinities, both zeros, None and floats at the bounds of 2**53 and 2**63:
+    DOUBLES: list[float | None] = [
+        1.5,
+        -0.0,
+        0.0,
+        math.nan,
+        math.inf,
+        -math.inf,
+        None,
+        2.0**53,
+        -(2.0**53),
+        2.0**63,
+        -2.25,
+    ]
+
+    #: the values of a BIGINT column: ints beyond 2**53, which no float holds exactly, and the bounds of int64:
+    BIGINTS: list[int | None] = [
+        2**53 + 1,
+        2**53,
+        -(2**53) - 1,
+        3,
+        -2,
+        None,
+        INT64_MAX,
+        INT64_MIN,
+    ]
+
+    #: the float constants, DuckDB's DOUBLE:
+    FLOAT_CONSTANTS: list[float] = [
+        math.nan,
+        math.inf,
+        -math.inf,
+        2.0,
+        -0.0,
+        1.5,
+        2.0**53,
+        -(2.0**53),
+        2.0**63,
+        -(2.0**63),
+    ]
+
+    #: the int constants, DuckDB's BIGINT:
+    INT_CONSTANTS: list[int] = [2, 2**53 + 1, -(2**53) - 1, INT64_MAX, INT64_MIN]
+
+    def assert_like_duckdb(
+        self, sql_type: str, values: list[Any], constants: Sequence[int | float]
+    ) -> None:
+        """Run ``x op c`` over a relation with the one column ``x`` in every mode and compare with DuckDB.
+
+        :param sql_type: DuckDB's type of the column, ``DOUBLE`` or ``BIGINT``.
+        :param values: The values of the column; ``None`` is NULL.
+        :param constants: The constants ``c``; a ``float`` is a DOUBLE in DuckDB, an ``int`` a BIGINT.
+        """
+        connection: duckdb.DuckDBPyConnection = duckdb.connect()
+        self.addCleanup(connection.close)
+        connection.execute(f"CREATE TABLE t (x {sql_type})")
+        connection.executemany(
+            "INSERT INTO t VALUES (?)", [[value] for value in values]
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            store_relations({"t": [{"x": value} for value in values]}, folder)
+            for constant in constants:
+                for op in FILTER_OPS:
+                    # DuckDB's rows, with the constant cast to the type it has here:
+                    constant_type: str = (
+                        "DOUBLE" if isinstance(constant, float) else "BIGINT"
+                    )
+                    sql_op: str = {"==": "=", "!=": "<>"}.get(op, op)
+                    expected: list[Row] = connection.execute(
+                        f"SELECT x FROM t WHERE x {sql_op} CAST('{constant!r}' AS {constant_type})"
+                    ).fetchall()
+
+                    # every mode keeps the same rows:
+                    desc: FilterDesc = FilterDesc(ScanDesc("t"), "x", op, constant)
+                    for mode, run in MODES.items():
+                        with self.subTest(constant=constant, op=op, mode=mode):
+                            self.assertSameRowsInAnyOrder(run(desc, folder), expected)
+
+    def test_double_column_with_double_constants(self) -> None:
+        """A DOUBLE column against DOUBLE constants: NaN equals NaN and is larger than every number, inf included."""
+        self.assert_like_duckdb("DOUBLE", self.DOUBLES, self.FLOAT_CONSTANTS)
+
+    def test_double_column_with_bigint_constants(self) -> None:
+        """A DOUBLE column against BIGINT constants: the constant is compared as a DOUBLE."""
+        self.assert_like_duckdb("DOUBLE", self.DOUBLES, self.INT_CONSTANTS)
+
+    def test_bigint_column_with_double_constants(self) -> None:
+        """A BIGINT column against DOUBLE constants: every value is compared as a DOUBLE and lies below NaN."""
+        self.assert_like_duckdb("BIGINT", self.BIGINTS, self.FLOAT_CONSTANTS)
+
+    def test_bigint_column_with_bigint_constants(self) -> None:
+        """A BIGINT column against BIGINT constants is compared exactly."""
+        self.assert_like_duckdb("BIGINT", self.BIGINTS, self.INT_CONSTANTS)
 
 
 if __name__ == "__main__":

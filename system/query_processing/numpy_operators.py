@@ -37,6 +37,10 @@ How a column is stored depends on the values the scan reads for it, over all tup
 - a column holding only ``None`` has no type at all (:class:`NullColumn`);
 - a column whose values have different types, e.g. ints and strings, or ints beyond the range of ``int64``, stays a
   Python list (:class:`PythonColumn`) and is compared in Python.
+
+Every comparison follows :func:`~system.query_processing.arithmetic.compare`, as the other filters do, and thus
+DuckDB: NaN equals NaN and is larger than every other number, ``inf`` included, and an int compared with a float is
+compared as a float, as DuckDB casts an integer to DOUBLE.
 """
 
 import bisect
@@ -50,6 +54,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from system.query_processing import arithmetic
 from system.query_processing.vectorized_operators import (
     PythonBatch,
     VectorizedOperator,
@@ -67,9 +72,6 @@ type Mask = npt.NDArray[np.bool_]
 _INT64_MIN: int = int(np.iinfo(np.int64).min)
 _INT64_MAX: int = int(np.iinfo(np.int64).max)
 
-# every int between these bounds is exactly a float64, so comparing it as a float gives the exact result:
-_FLOAT64_EXACT_INT: int = 2**53
-
 # the comparisons a numpy filter applies to a whole array at once; each returns one truth value per element:
 _NUMPY_COMPARISONS: dict[str, Callable[[npt.NDArray[Any], Any], Mask]] = {
     "<": operator.lt,
@@ -82,18 +84,40 @@ _NUMPY_COMPARISONS: dict[str, Callable[[npt.NDArray[Any], Any], Mask]] = {
 
 
 def _compare_in_python(values: list[Any], op: str, constant: Any) -> Mask:
-    """Compare every value with the constant in Python; ``None`` never qualifies.
+    """Compare every value with the constant in Python by :func:`~system.query_processing.arithmetic.compare`;
+    ``None`` never qualifies.
 
     :param values: The values to compare.
     :param op: One of the six comparisons.
     :param constant: The value every value is compared with.
     :return: One truth value per value.
     """
-    compare: Callable[[Any, Any], bool] = comparison(op, constant)
     return np.array(
-        [value is not None and compare(value, constant) for value in values],
+        [arithmetic.compare(op, value, constant) for value in values],
         dtype=np.bool_,
     )
+
+
+def _compare_floats(values: npt.NDArray[np.float64], op: str, constant: float) -> Mask:
+    """Compare float64 values with a float constant in DuckDB's order: NaN equals NaN and is larger than every number.
+
+    numpy compares a NaN as IEEE 754 does, where only ``!=`` holds, so the NaN rows are found by ``np.isnan`` and get
+    the result of DuckDB's order instead.
+
+    :param values: The float64 values to compare.
+    :param op: One of the six comparisons.
+    :param constant: The float the values are compared with; it may be NaN or an infinity.
+    :return: One truth value per value, without regard to the validity mask.
+    """
+    compare: Callable[[npt.NDArray[Any], Any], Mask] = _NUMPY_COMPARISONS[op]
+    nan: Mask = np.isnan(values)
+    if math.isnan(constant):
+        # every NaN row equals the constant and every other row is smaller, so compare the ranks, 1 for a NaN and 0
+        # for any other number, with the rank of the constant:
+        return compare(nan.astype(np.int8), 1)
+    # a NaN row is larger than the constant, so it qualifies exactly for these comparisons, whatever numpy says:
+    nan_qualifies: bool = op in (">", ">=", "!=")
+    return np.where(nan, nan_qualifies, compare(values, constant))
 
 
 def _incomparable(valid: Mask, op: str, constant: Any, kind: str) -> Mask:
@@ -192,6 +216,10 @@ class NumpyColumn:
     ) -> Mask:
         """Compare the rows at ``positions`` with the constant; a row holding ``None`` never qualifies.
 
+        The comparison follows :func:`~system.query_processing.arithmetic.compare`: a float column, or an int column
+        compared with a float constant, is compared as float64 in DuckDB's order of NaN; an int column with an int
+        constant exactly.
+
         :param positions: The rows to compare.
         :param op: One of the six comparisons.
         :param constant: The value the rows are compared with.
@@ -207,14 +235,30 @@ class NumpyColumn:
             return _incomparable(valid, op, constant, str(self.values.dtype))
         if isinstance(constant, int):
             if self.values.dtype == np.float64:
-                # an int that is no exact float64 would be rounded by numpy, or overflow, so Python compares it:
-                if abs(constant) > _FLOAT64_EXACT_INT:
+                # the int is compared as a float, as DuckDB casts an integer to DOUBLE; one too large for a float,
+                # which no type of DuckDB holds, is compared in Python:
+                try:
+                    as_float: float = float(constant)
+                except OverflowError:
                     return _compare_in_python(values.tolist(), op, constant) & valid
-            elif not _INT64_MIN <= constant <= _INT64_MAX:
+                # astype changes nothing here but tells the type checker that the values are float64:
+                return (
+                    _compare_floats(values.astype(np.float64, copy=False), op, as_float)
+                    & valid
+                )
+            if not _INT64_MIN <= constant <= _INT64_MAX:
                 # every bool and int64 value lies inside the range of int64, so the side of the constant decides:
                 return _beyond_int64(valid, op, constant > 0)
-        elif isinstance(constant, float) and self.values.dtype == np.int64:
-            return _compare_ints_with_float(values, valid, op, constant)
+        elif isinstance(constant, float) and self.values.dtype in (
+            np.float64,
+            np.int64,
+        ):
+            # a float64 column in DuckDB's order of NaN, an int64 column as float64, as DuckDB casts an integer to
+            # DOUBLE; a bool is no number of DuckDB, and arithmetic.compare compares it by Python's operator, as numpy:
+            return (
+                _compare_floats(values.astype(np.float64, copy=False), op, constant)
+                & valid
+            )
         return _NUMPY_COMPARISONS[op](values, constant) & valid
 
     def _compare_codes(self, codes: npt.NDArray[Any], op: str, constant: str) -> Mask:
@@ -280,39 +324,6 @@ def _with_placeholder(
     )
 
 
-def _compare_ints_with_float(
-    values: npt.NDArray[Any], valid: Mask, op: str, constant: float
-) -> Mask:
-    """Compare int64 values exactly with a float constant, as Python compares an int with a float.
-
-    numpy would turn the ints into floats first, which rounds every int beyond 2**53: ``2**53 + 1 > float(2**53)``
-    is ``True`` in Python but ``False`` in numpy. So the constant is turned into an int instead: a whole number
-    becomes that int, and a fraction such as ``2.5`` is replaced by the int just below it (``<``, ``<=``) or just
-    above it (``>``, ``>=``), which keeps the same rows.
-
-    :param values: The int64 values to compare.
-    :param valid: Their validity mask.
-    :param op: One of the six comparisons.
-    :param constant: The float the values are compared with.
-    :return: One truth value per value.
-    """
-    if math.isnan(constant):
-        # no comparison with nan holds, except `!=`:
-        return valid.copy() if op == "!=" else np.zeros(len(valid), dtype=np.bool_)
-    if math.isinf(constant) or not _INT64_MIN <= constant <= _INT64_MAX:
-        return _beyond_int64(valid, op, constant > 0)
-    if constant.is_integer():
-        return _NUMPY_COMPARISONS[op](values, int(constant)) & valid
-    # a fraction lies strictly between two ints, so no int equals it:
-    if op == "==":
-        return np.zeros(len(valid), dtype=np.bool_)
-    if op == "!=":
-        return valid.copy()
-    if op in ("<", "<="):
-        return (values <= math.floor(constant)) & valid
-    return (values >= math.ceil(constant)) & valid
-
-
 def _beyond_int64(valid: Mask, op: str, constant_is_above: bool) -> Mask:
     """Compare values inside the range of int64 with a constant outside of it.
 
@@ -367,7 +378,8 @@ class PythonColumn:
     def compare(
         self, positions: Positions, op: str, constant: int | float | str
     ) -> Mask:
-        """See :meth:`NumpyColumn.compare`; compares row by row in Python, as ``VectorizedFilter`` does."""
+        """See :meth:`NumpyColumn.compare`; compares row by row by :func:`~system.query_processing.arithmetic.compare`,
+        as ``VectorizedFilter`` does."""
         return _compare_in_python(self.to_list(positions), op, constant)
 
     def to_list(self, positions: Positions) -> list[Any]:
@@ -468,8 +480,10 @@ class NumpyFilter(VectorizedOperator[NumpyBatch]):
     Filter operator that keeps the rows of each numpy batch for which ``attribute op constant`` holds.
 
     It compares all alive rows of the column at once with numpy and keeps the same rows as
-    :class:`~system.query_processing.vectorized_operators.VectorizedFilter`; in particular, a value ``None`` never
-    qualifies, for all six comparisons, as ``NULL`` in SQL.
+    :class:`~system.query_processing.vectorized_operators.VectorizedFilter`, as
+    :func:`~system.query_processing.arithmetic.compare` and DuckDB do: a NaN equals NaN and is larger than every other
+    number, an int compared with a float is compared as a float, and a value ``None`` never qualifies, for all six
+    comparisons, as ``NULL`` in SQL.
     """
 
     # the list with the one child operator, never None as __init__ always sets it:

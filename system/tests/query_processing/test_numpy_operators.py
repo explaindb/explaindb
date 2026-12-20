@@ -36,6 +36,7 @@ from typing import Any
 
 import numpy as np
 
+from system.query_processing import arithmetic
 from system.query_processing.numpy_operators import (
     NullColumn,
     NumpyBatch,
@@ -55,7 +56,7 @@ from system.query_processing.vectorized_operators import (
     comparison,
 )
 
-# the six comparisons of a filter, with the Python operator that gives the expected result:
+# the six comparisons of a filter, with the Python operator of each:
 OPS: dict[str, Callable[[Any, Any], bool]] = {
     "<": operator.lt,
     "<=": operator.le,
@@ -258,12 +259,14 @@ class NumpyOperatorsTest(unittest.TestCase):
             ],
         )
 
-    def assert_like_python(
+    def assert_like_compare(
         self, values: list[Any], op: str, constant: int | float | str
     ) -> None:
-        """Check that the numpy filter keeps exactly the values that Python keeps for ``value op constant``.
+        """Check that the numpy filter keeps exactly the values for which ``arithmetic.compare(op, value, constant)``
+        holds, the comparison of the tuple and the vectorized filter.
 
-        ``None`` never qualifies. If Python raises a ``TypeError`` for a value, the numpy filter must raise one, too.
+        ``None`` never qualifies. If ``compare`` raises a ``TypeError`` for a value, the numpy filter must raise one,
+        too.
 
         :param values: The values of the single column ``x``.
         :param op: The comparison of the filter.
@@ -272,9 +275,7 @@ class NumpyOperatorsTest(unittest.TestCase):
         tuples: list[dict[str, Any]] = [{"x": value} for value in values]
         try:
             expected: list[Row] = [
-                (value,)
-                for value in values
-                if value is not None and OPS[op](value, constant)
+                (value,) for value in values if arithmetic.compare(op, value, constant)
             ]
         except TypeError:
             with self.assertRaises(TypeError):
@@ -288,11 +289,12 @@ class NumpyOperatorsTest(unittest.TestCase):
             [type(row[0]) for row in rows], [type(row[0]) for row in expected]
         )
 
-    def test_int_column_with_float_constant_is_exact(self) -> None:
-        """An int column compares with a float constant exactly as Python does, for all six comparisons.
+    def test_int_column_with_float_constant_compares_as_float(self) -> None:
+        """An int column compares with a float constant as a float, as DuckDB casts an integer to DOUBLE, for all six
+        comparisons.
 
-        Covers ints beyond 2**53, which numpy would round to a float, fractions, nan, the infinities, and floats at
-        and beyond the bounds of int64.
+        Covers ints beyond 2**53, which become the nearest float (``2**53 + 1 == 2.0**53``), fractions, nan, the
+        infinities, and floats at and beyond the bounds of int64.
         """
         values: list[Any] = [
             2**53 + 1,
@@ -327,20 +329,64 @@ class NumpyOperatorsTest(unittest.TestCase):
         for constant in constants:
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
-    def test_nan_constant_holds_only_for_not_equal(self) -> None:
-        """A comparison of an int column with nan holds for every non-None value with ``!=`` and never otherwise."""
+    def test_every_int_is_below_a_nan_constant(self) -> None:
+        """Every int lies below nan, as NaN is larger than every other number in DuckDB."""
         tuples: list[dict[str, Any]] = [{"x": 1}, {"x": None}, {"x": 2}]
 
-        # only != holds, and None still never qualifies:
-        self.assertEqual(self.run_filter(tuples, "x", "!=", math.nan), [(1,), (2,)])
-        for op in ("<", "<=", ">", ">=", "=="):
+        # <, <= and != hold for every value, and None still never qualifies:
+        for op in ("<", "<=", "!="):
+            with self.subTest(op=op):
+                self.assertEqual(
+                    self.run_filter(tuples, "x", op, math.nan), [(1,), (2,)]
+                )
+        for op in (">", ">=", "=="):
             with self.subTest(op=op):
                 self.assertEqual(self.run_filter(tuples, "x", op, math.nan), [])
 
-    def test_float_column_with_huge_int_constant_is_exact(self) -> None:
-        """A float column compares with an int constant beyond 2**53, or beyond float64, exactly as Python does."""
+    def test_nan_rows_of_a_float_column(self) -> None:
+        """A nan row equals a nan constant and is larger than every other number, the infinity included."""
+        tuples: list[dict[str, Any]] = [
+            {"x": math.inf},
+            {"x": math.nan},
+            {"x": None},
+            {"x": 2.0},
+        ]
+
+        # nan is larger than 2 and than inf:
+        self.assertEqual(repr(self.run_filter(tuples, "x", ">", 2)), "[(inf,), (nan,)]")
+        self.assertEqual(repr(self.run_filter(tuples, "x", ">", math.inf)), "[(nan,)]")
+
+        # nan equals nan, and every other row lies below it:
+        self.assertEqual(repr(self.run_filter(tuples, "x", "==", math.nan)), "[(nan,)]")
+        self.assertEqual(
+            repr(self.run_filter(tuples, "x", "<", math.nan)), "[(inf,), (2.0,)]"
+        )
+
+    def test_python_column_of_ints_and_floats(self) -> None:
+        """A column of ints and floats is compared in Python as the other filters compare: an int as a float, nan
+        larger than every number."""
+        values: list[Any] = [2**53 + 1, math.nan, None, 1.5, 3, math.inf]
+        self.assertIsInstance(NumpyColumn.from_values(values), PythonColumn)
+        for constant in (2.0**53, 2**53, math.nan, math.inf, 2):
+            for op in OPS:
+                with self.subTest(op=op, constant=constant):
+                    self.assert_like_compare(values, op, constant)
+
+        # 2**53 + 1 equals the float 2.0**53, and nan lies above inf:
+        self.assertEqual(
+            repr(self.run_filter([{"x": v} for v in values], "x", "==", 2.0**53)),
+            f"[({2**53 + 1},)]",
+        )
+        self.assertEqual(
+            repr(self.run_filter([{"x": v} for v in values], "x", ">", math.inf)),
+            "[(nan,)]",
+        )
+
+    def test_float_column_with_huge_int_constant_compares_as_float(self) -> None:
+        """A float column compares with an int constant beyond 2**53 as a float, as DuckDB casts an integer to
+        DOUBLE, and with an int beyond the range of float64 exactly."""
         values: list[Any] = [
             float(2**53),
             2.0**60,
@@ -351,10 +397,18 @@ class NumpyOperatorsTest(unittest.TestCase):
             -math.inf,
             math.nan,
         ]
-        for constant in (2**53 + 1, -(2**53) - 1, 2**60 + 1, 2**70, -(2**70), 10**400):
+        for constant in (
+            2**53 + 1,
+            -(2**53) - 1,
+            2**60 + 1,
+            2**70,
+            -(2**70),
+            10**400,
+            -(10**400),
+        ):
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
     def test_int_column_with_int_constant_beyond_int64(self) -> None:
         """An int column compares with int constants at and beyond the bounds of int64 as Python does."""
@@ -362,7 +416,7 @@ class NumpyOperatorsTest(unittest.TestCase):
         for constant in (2**70, -(2**70), INT64_MAX + 1, INT64_MIN - 1, INT64_MAX):
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
     def test_str_column_with_constant_outside_the_dictionary(self) -> None:
         """A str column compares with any string as Python does, whether or not the string is in the dictionary.
@@ -374,7 +428,7 @@ class NumpyOperatorsTest(unittest.TestCase):
         for constant in ("", "a", "ab", "abc", "b", "c", "d", "e", "ä", "ää"):
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
     def test_str_column_with_number_constant(self) -> None:
         """A str column against a number: ``==`` keeps no row, ``!=`` every non-None row, ordering raises."""
@@ -428,13 +482,14 @@ class NumpyOperatorsTest(unittest.TestCase):
                 self.assertEqual(self.run_filter(only_none, "x", op, "a"), [])
 
     def test_bool_column_with_all_comparisons(self) -> None:
-        """A bool column compares with the ints 0 and 1, a fraction and a huge int as Python does, for all six
-        comparisons."""
+        """A bool column compares with the ints 0 and 1, a fraction, a huge int, nan and the infinities as Python
+        does, for all six comparisons: a bool is no number of DuckDB, so nan is not larger than it.
+        """
         values: list[Any] = [True, False, None, True]
-        for constant in (0, 1, -1, 2, 0.5, 2**70):
+        for constant in (0, 1, -1, 2, 0.5, 2**70, math.nan, math.inf, -math.inf):
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
     def test_null_column_with_every_comparison(self) -> None:
         """A column of only ``None`` passes no comparison, for all six and constants of every type."""
@@ -453,16 +508,16 @@ class NumpyOperatorsTest(unittest.TestCase):
         for constant in (1, "a"):
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
     def test_float_column_with_float_constant(self) -> None:
-        """A float column compares with a float constant exactly as Python does, including nan, the infinities and
-        -0.0 in the column and as the constant."""
+        """A float column compares with a float constant in DuckDB's order, including nan, the infinities and -0.0
+        in the column and as the constant."""
         values: list[Any] = [1.5, -0.0, 0.0, math.nan, math.inf, -math.inf, None, -2.25]
         for constant in (0.0, -0.0, 1.5, math.nan, math.inf, -math.inf, 2):
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
     def test_filters_over_several_batches(self) -> None:
         """Two filters over several batches keep a different subset in each batch, drop a batch with no qualifying
@@ -491,7 +546,7 @@ class NumpyOperatorsTest(unittest.TestCase):
         for constant in (1, 1.5, 2**70, -(2**70) - 1, math.inf):
             for op in OPS:
                 with self.subTest(op=op, constant=constant):
-                    self.assert_like_python(values, op, constant)
+                    self.assert_like_compare(values, op, constant)
 
     def test_python_column_keeps_python_types(self) -> None:
         """``ToPython`` returns the values of a Python column with their own types: an int stays int, a bool bool."""
