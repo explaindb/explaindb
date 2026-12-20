@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:e8b2d1500937c859",
+      "sha256": "sha256:c50dbcc6b9198345",
       "sources": [],
       "path": "README.md"
     },
@@ -108,7 +108,7 @@
       "path": "src/indexes/adaptive_radix_tree.rs"
     },
     {
-      "sha256": "sha256:b33f24f4147b1f91",
+      "sha256": "sha256:2aa7b3eabecc7cba",
       "sources": [
         {
           "sha256": "sha256:ab03a4853639c30e",
@@ -195,7 +195,7 @@
       "path": "src/interfaces/bit_sequence.rs"
     },
     {
-      "sha256": "sha256:36dac000bbe80cb7",
+      "sha256": "sha256:c94aebaf899a4517",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -313,7 +313,7 @@
       "path": "tests/common/mod.rs"
     },
     {
-      "sha256": "sha256:a43f5f3fbb42fd00",
+      "sha256": "sha256:75663642072acdbd",
       "sources": [
         {
           "sha256": "sha256:ab03a4853639c30e",
@@ -376,7 +376,7 @@
       "path": "tests/indexes/test_adaptive_radix_tree.rs"
     },
     {
-      "sha256": "sha256:c63861c7380d4101",
+      "sha256": "sha256:25970b3a24c82fa8",
       "sources": [
         {
           "sha256": "sha256:d1dcbc8664dc4458",

@@ -19,12 +19,15 @@
 //
 //
 
-//! Concrete bit-sequence implementations: integer-backed and bit-list (Python: `system/indexes/bit_sequences.py`).
+//! Concrete bit-sequence implementations: integer-backed, bit-list, and WAH-compressed (Python:
+//! `system/indexes/bit_sequences.py`).
 
 use std::fmt;
 
 use crate::error::StoreError;
-use crate::interfaces::bit_sequence::{BitSequence, UncompressedBitSequence, write_as_set};
+use crate::interfaces::bit_sequence::{
+    BitSequence, CompressedBitSequence, UncompressedBitSequence, write_as_set,
+};
 
 /// A whole number of any size that is at least 0, as Python's `int` of the bit sequences, stored as 64-bit words, the
 /// least significant word first, without zero words at the end (so that equal numbers have equal words). It has the
@@ -1009,5 +1012,973 @@ impl Iterator for BitListSetBitsReverseIterator<'_> {
         }
         self.bits_left -= 1;
         Some(self.bits_left)
+    }
+}
+
+/// Compressed bit sequence implementing Word-Aligned-Hybrid (WAH) encoding (Python: `WAHBitSequence`).
+///
+/// The bits are cut into chunks of `WORD_LENGTH - 1` bits. A chunk whose bits are all equal becomes a fill word: its
+/// last bit (`WORD_LENGTH - 1`) is set, the bit before (`WORD_LENGTH - 2`) is the repeated bit, and the remaining
+/// `WORD_LENGTH - 2` bits count how many such chunks follow each other. Any other chunk becomes a literal word, whose
+/// last bit is unset and whose other bits are the chunk. A last chunk of fewer bits is always a literal.
+///
+/// The words are uncompressed bit sequences of the type `W` (Python: `bit_sequence_type`). Python's class attribute
+/// `WORD_LENGTH` (64 bits per word, which tests set to 4) is the const parameter `WORD_LENGTH`, 64 if not given; the
+/// compiler refuses a word length outside 3..=64, as the number of fills is a `u64`. Bit sequences of two word lengths
+/// have two types and cannot be combined. The methods for which Python's class raises `NotImplementedError` are those
+/// of [`UncompressedBitSequence`], which this type does not implement.
+///
+/// A word length outside 3..=64 does not compile, neither for a bit sequence nor for the helpers of its words:
+///
+/// ```compile_fail
+/// use explaindb::{BitSequence, IntegerBitSequence, WahBitSequence};
+///
+/// let bits: WahBitSequence<IntegerBitSequence, 2> = WahBitSequence::create_all_false_bit_sequence(5);
+/// ```
+///
+/// ```compile_fail
+/// use explaindb::{BitSequence, IntegerBitSequence, WahBitSequence};
+///
+/// let bits: WahBitSequence<IntegerBitSequence, 65> = WahBitSequence::create_all_false_bit_sequence(5);
+/// ```
+///
+/// ```compile_fail
+/// use explaindb::{IntegerBitSequence, WahBitSequence};
+///
+/// let largest_count: u64 = WahBitSequence::<IntegerBitSequence, 2>::max_number_of_merged_fills_in_one_word();
+/// ```
+#[derive(Clone, Debug)]
+pub struct WahBitSequence<W, const WORD_LENGTH: usize = 64> {
+    /// The number of bits represented by this bit sequence.
+    represented_number_of_bits: usize,
+    /// The words represented by bit sequences, each of `WORD_LENGTH` bits.
+    pub words: Vec<W>,
+}
+
+/// A function that combines a literal word with a fill word and adds the result to a word list creator (Python: the
+/// parameter `literal_fill_operation` of `_perform_binary_operation`, e.g. `WAHBitSequence.and_literal_fill`).
+type LiteralFillOperation<W, const WORD_LENGTH: usize> =
+    fn(&W, &W, &mut WordListCreator<W, WORD_LENGTH>);
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> WahBitSequence<W, WORD_LENGTH> {
+    /// Returns a new compressed bit sequence of the words `words` that represents `represented_number_of_bits` bits.
+    pub fn new(represented_number_of_bits: usize, words: Vec<W>) -> WahBitSequence<W, WORD_LENGTH> {
+        check_word_length::<WORD_LENGTH>();
+        WahBitSequence {
+            represented_number_of_bits,
+            words,
+        }
+    }
+
+    /// Returns the maximal number of fill words that can be merged into a single fill word.
+    pub fn max_number_of_merged_fills_in_one_word() -> u64 {
+        check_word_length::<WORD_LENGTH>();
+        // In a fill word, we have (word_length) bits, 1 bit is used for identifying a fill word, 1 bit is used to decide
+        // whether the fill word represent 1's or 0's and the remaining (word_length - 2) represent the number of
+        // merged fill words
+        (1u64 << (WORD_LENGTH - 2)) - 1
+    }
+
+    /// Creates a fill word representing (WORD_LENGTH - 1) of the represented bit `represented_bit` and returns it; its
+    /// count of fills is 0.
+    ///
+    /// A word length outside 3..=64 does not compile:
+    ///
+    /// ```compile_fail
+    /// # use explaindb::{IntegerBitSequence, WahBitSequence};
+    /// let fill: IntegerBitSequence = WahBitSequence::<IntegerBitSequence, 65>::create_fill_word(true);
+    /// ```
+    pub fn create_fill_word(represented_bit: bool) -> W {
+        check_word_length::<WORD_LENGTH>();
+        let mut new_fill_word: W = W::create_all_false_bit_sequence(WORD_LENGTH);
+
+        // Fill words are signaled with the last bit set to 1
+        new_fill_word.set(WORD_LENGTH - 1, true);
+
+        // The second-to-last bit represents which bit the fill represents
+        new_fill_word.set(WORD_LENGTH - 2, represented_bit);
+        new_fill_word
+    }
+
+    /// Creates a literal word representing (WORD_LENGTH - 1) bits and returns it.
+    ///
+    /// A word length outside 3..=64 does not compile:
+    ///
+    /// ```compile_fail
+    /// # use explaindb::{IntegerBitSequence, WahBitSequence};
+    /// let literal: IntegerBitSequence = WahBitSequence::<IntegerBitSequence, 2>::create_literal_word();
+    /// ```
+    pub fn create_literal_word() -> W {
+        check_word_length::<WORD_LENGTH>();
+        // We do not need to set anything, as literals are represented by a 0 at the last bit, and an empty
+        // bit sequence has no set bits by default
+        W::create_all_false_bit_sequence(WORD_LENGTH)
+    }
+
+    /// Returns the represented bit of the fill word `fill_word`: `true` if 1 is represented, `false` if 0 is
+    /// represented. Assumes that the passed word is a fill!
+    ///
+    /// # Panics
+    ///
+    /// If the word of a list type has fewer than `WORD_LENGTH - 1` bits (Python: `IndexError`).
+    ///
+    /// A word length outside 3..=64 does not compile:
+    ///
+    /// ```compile_fail
+    /// # use explaindb::{BitSequence, IntegerBitSequence, WahBitSequence};
+    /// let word: IntegerBitSequence = IntegerBitSequence::create_all_false_bit_sequence(2);
+    /// let bit: bool = WahBitSequence::<IntegerBitSequence, 2>::get_represented_bit_of_fill_word(&word);
+    /// ```
+    pub fn get_represented_bit_of_fill_word(fill_word: &W) -> bool {
+        check_word_length::<WORD_LENGTH>();
+        fill_word.get(WORD_LENGTH - 2)
+    }
+
+    /// Returns the number of fills represented by the fill word `fill_word`. Assumes that the passed word is a fill!
+    ///
+    /// # Panics
+    ///
+    /// If the word has fewer than `WORD_LENGTH - 2` bits (Python: `ValueError`).
+    ///
+    /// A word length outside 3..=64 does not compile:
+    ///
+    /// ```compile_fail
+    /// # use explaindb::{BitSequence, IntegerBitSequence, WahBitSequence};
+    /// let word: IntegerBitSequence = IntegerBitSequence::create_all_false_bit_sequence(65);
+    /// let count: u64 =
+    ///     WahBitSequence::<IntegerBitSequence, 65>::get_number_of_fills_represented_by_fill_word(&word);
+    /// ```
+    pub fn get_number_of_fills_represented_by_fill_word(fill_word: &W) -> u64 {
+        check_word_length::<WORD_LENGTH>();
+        fill_word
+            .get_bit_sequence_for_range(0, WORD_LENGTH - 3, None)
+            .expect("a fill word holds its count of fills in its first WORD_LENGTH - 2 bits")
+            .get_represented_integer()
+    }
+
+    /// Checks if the word `word` is a fill word and returns `true` if it is.
+    ///
+    /// # Panics
+    ///
+    /// If the word of a list type has fewer than `WORD_LENGTH` bits (Python: `IndexError`).
+    ///
+    /// A word length outside 3..=64 does not compile:
+    ///
+    /// ```compile_fail
+    /// # use explaindb::{BitSequence, IntegerBitSequence, WahBitSequence};
+    /// let word: IntegerBitSequence = IntegerBitSequence::create_all_false_bit_sequence(2);
+    /// let fill: bool = WahBitSequence::<IntegerBitSequence, 2>::is_fill(&word);
+    /// ```
+    pub fn is_fill(word: &W) -> bool {
+        check_word_length::<WORD_LENGTH>();
+        // A fill is represented by a set last bit
+        word.get(WORD_LENGTH - 1)
+    }
+
+    /// Computes the logical xor between the literal word `literal` and the fill word `fill` and adds the resulting
+    /// word, a literal, to `word_list_creator`.
+    ///
+    /// # Panics
+    ///
+    /// If the literal has fewer than `WORD_LENGTH` bits, or the fill word of a list type fewer than `WORD_LENGTH - 1`
+    /// (see [`WahBitSequence::get_represented_bit_of_fill_word`]).
+    pub fn xor_literal_fill(
+        literal: &W,
+        fill: &W,
+        word_list_creator: &mut WordListCreator<W, WORD_LENGTH>,
+    ) {
+        if WahBitSequence::<W, WORD_LENGTH>::get_represented_bit_of_fill_word(fill) {
+            // X ^ 1 = ~X
+            let mut inverted_literal: W = literal.invert();
+
+            // Unset last bit since it still represents a literal
+            inverted_literal
+                .unset_bit(WORD_LENGTH - 1)
+                .expect("a literal word has WORD_LENGTH bits");
+            word_list_creator.add_literal(inverted_literal);
+        } else {
+            // X ^ 0 = X
+            word_list_creator.add_literal(literal.clone());
+        }
+    }
+
+    /// Computes the logical and between the literal word `literal` and the fill word `fill` and adds the resulting
+    /// word, a literal or a fill, to `word_list_creator`.
+    ///
+    /// # Panics
+    ///
+    /// If the fill word of a list type has fewer than `WORD_LENGTH - 1` bits (see
+    /// [`WahBitSequence::get_represented_bit_of_fill_word`]).
+    pub fn and_literal_fill(
+        literal: &W,
+        fill: &W,
+        word_list_creator: &mut WordListCreator<W, WORD_LENGTH>,
+    ) {
+        if WahBitSequence::<W, WORD_LENGTH>::get_represented_bit_of_fill_word(fill) {
+            // X & 1 = X
+            word_list_creator.add_literal(literal.clone());
+        } else {
+            // X & 0 = 0
+            word_list_creator.add_fills(false, 1);
+        }
+    }
+
+    /// Computes the logical or between the literal word `literal` and the fill word `fill` and adds the resulting
+    /// word, a literal or a fill, to `word_list_creator`.
+    ///
+    /// # Panics
+    ///
+    /// If the fill word of a list type has fewer than `WORD_LENGTH - 1` bits (see
+    /// [`WahBitSequence::get_represented_bit_of_fill_word`]).
+    pub fn or_literal_fill(
+        literal: &W,
+        fill: &W,
+        word_list_creator: &mut WordListCreator<W, WORD_LENGTH>,
+    ) {
+        if WahBitSequence::<W, WORD_LENGTH>::get_represented_bit_of_fill_word(fill) {
+            // X | 1 = 1
+            word_list_creator.add_fills(true, 1);
+        } else {
+            // X | 0 = X
+            word_list_creator.add_literal(literal.clone());
+        }
+    }
+
+    /// Combines this and the `other` WAH-compressed bit sequence with a bitwise operation and returns the resulting
+    /// WAH-compressed bit sequence (Python: `_perform_binary_operation`). `operation` is applied to two literal words
+    /// (to their 64-bit words) and to the bits of two fill words (as the words 0 and 1); `literal_fill_operation` is
+    /// the specialised handler for combining a literal word with a fill word.
+    ///
+    /// Walks both compressed word lists in lockstep, tracking how many fills of each fill word remain, and combines
+    /// aligned words. Both sequences must represent the same number of bits.
+    ///
+    /// # Panics
+    ///
+    /// If the two bit sequences have different lengths (Python: `AssertionError`), or if a fill word that counts 0
+    /// fills meets a literal word (Python goes on with a negative count of fills).
+    fn perform_binary_operation(
+        &self,
+        other: &WahBitSequence<W, WORD_LENGTH>,
+        operation: fn(u64, u64) -> u64,
+        literal_fill_operation: LiteralFillOperation<W, WORD_LENGTH>,
+    ) -> WahBitSequence<W, WORD_LENGTH> {
+        // The general idea of the algorithm is as follows:
+        // Traverse both compressed bit sequences word by word (storing an index for both operands)
+        // and apply the bitwise-operation on both of these words.
+        // The resulting bit sequences are then further processed by the word list creator in order to compress them.
+        // Special consideration have to made for operations involving both a literal and a fill, for which dedicated
+        // operation functions have been implemented to optimize the computation.
+        // Another important factor is how many fills of a fill word have been processed already, such that when you
+        // compare two words of the compressed bit sequence, they always refer to the same bits in the respective
+        // uncompressed bit sequence. For this, another index is established. In order to manage both indices for both
+        // operands, a dedicated index helper struct, defined below, is utilized.
+        assert_eq!(
+            self.len(),
+            other.len(),
+            "Both compressed bit sequences must have the same length"
+        );
+
+        // Create helper structures to store additional information we need about both lists during the traversal
+        let mut self_index_helper: IndexHelper<'_, W, WORD_LENGTH> = IndexHelper::new(&self.words);
+        let mut other_index_helper: IndexHelper<'_, W, WORD_LENGTH> =
+            IndexHelper::new(&other.words);
+
+        // Helper structure to create the final word list
+        let mut word_list_creator: WordListCreator<W, WORD_LENGTH> = WordListCreator::new();
+
+        // Go through each word of both indices, as long as both are still within bounds
+        while self_index_helper.index_within_bounds() && other_index_helper.index_within_bounds() {
+            // Which words are fills
+            let self_word: &W = self_index_helper.get_current_word();
+            let other_word: &W = other_index_helper.get_current_word();
+            let self_fill: bool = WahBitSequence::<W, WORD_LENGTH>::is_fill(self_word);
+            let other_fill: bool = WahBitSequence::<W, WORD_LENGTH>::is_fill(other_word);
+
+            // Check which kind of words we are dealing with
+            if !self_fill && !other_fill {
+                // Easy case, both are literals, just perform the binary operation on both
+                let mut result_word: W = self_word.perform_binary_operation(other_word, operation);
+
+                // Ignore last bit in word
+                result_word.update_represented_number_of_bits(WORD_LENGTH - 1);
+
+                // Use word list creator in order to deal with any compression techniques
+                word_list_creator.add_from_uncompressed_bit_sequence(result_word);
+            } else if self_fill && other_fill {
+                // Both are fills
+
+                // This decides how many merged fills can be processed within this single step
+                let min_remaining_fills: u64 = self_index_helper
+                    .remaining_fills
+                    .min(other_index_helper.remaining_fills);
+
+                // Add resulting fill to word list
+                let resulting_bit: u64 = operation(
+                    u64::from(
+                        WahBitSequence::<W, WORD_LENGTH>::get_represented_bit_of_fill_word(
+                            self_word,
+                        ),
+                    ),
+                    u64::from(
+                        WahBitSequence::<W, WORD_LENGTH>::get_represented_bit_of_fill_word(
+                            other_word,
+                        ),
+                    ),
+                );
+                word_list_creator.add_fills(resulting_bit != 0, min_remaining_fills);
+
+                // Never below 0, because we took the minimum of both
+                self_index_helper.remaining_fills -= min_remaining_fills;
+                other_index_helper.remaining_fills -= min_remaining_fills;
+            } else if self_fill {
+                // Other is literal
+                // Perform dedicated operation combining a literal and a fill
+                literal_fill_operation(other_word, self_word, &mut word_list_creator);
+                self_index_helper.remaining_fills = self_index_helper
+                    .remaining_fills
+                    .checked_sub(1)
+                    .expect("a fill word that meets a literal word counts at least one fill");
+            } else {
+                // Self is literal
+                // Perform dedicated operation combining a literal and a fill
+                literal_fill_operation(self_word, other_word, &mut word_list_creator);
+                other_index_helper.remaining_fills = other_index_helper
+                    .remaining_fills
+                    .checked_sub(1)
+                    .expect("a fill word that meets a literal word counts at least one fill");
+            }
+
+            // Now increase indexes, and adapt remaining fills
+            self_index_helper.go_to_next_word_if_done();
+            other_index_helper.go_to_next_word_if_done();
+        }
+
+        // Computation is finished, as both indexes are exhausted
+        WahBitSequence::new(self.len(), word_list_creator.get_resulting_word_list())
+    }
+}
+
+/// Stops the compilation for a word length `WORD_LENGTH` outside 3..=64 (Python takes any length from 3 on): a fill
+/// word needs a bit for the kind of word, a bit for the repeated bit and at least one bit for the count of fills, and
+/// that count must fit into a `u64`.
+const fn check_word_length<const WORD_LENGTH: usize>() {
+    const {
+        assert!(
+            WORD_LENGTH >= 3 && WORD_LENGTH <= 64,
+            "the word length of a WAH bit sequence lies in 3..=64"
+        );
+    }
+}
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> PartialEq
+    for WahBitSequence<W, WORD_LENGTH>
+{
+    /// See [`BitSequence`]: equal iff `other` has an identical word list; the represented length is not compared.
+    fn eq(&self, other: &WahBitSequence<W, WORD_LENGTH>) -> bool {
+        self.words == other.words
+    }
+}
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> fmt::Display
+    for WahBitSequence<W, WORD_LENGTH>
+{
+    /// See [`write_as_set`].
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_as_set(self, formatter)
+    }
+}
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> BitSequence
+    for WahBitSequence<W, WORD_LENGTH>
+{
+    /// See [`BitSequence::len`].
+    fn len(&self) -> usize {
+        self.represented_number_of_bits
+    }
+
+    /// See [`BitSequence::and`]: operates directly on the compressed word lists.
+    ///
+    /// # Panics
+    ///
+    /// If the two bit sequences have different lengths (Python: `AssertionError`), or if a fill word that counts 0
+    /// fills meets a literal word (Python goes on with a negative count of fills).
+    fn and(&self, other: &WahBitSequence<W, WORD_LENGTH>) -> WahBitSequence<W, WORD_LENGTH> {
+        self.perform_binary_operation(
+            other,
+            |x, y| x & y,
+            WahBitSequence::<W, WORD_LENGTH>::and_literal_fill,
+        )
+    }
+
+    /// See [`BitSequence::or`]: operates directly on the compressed word lists.
+    ///
+    /// # Panics
+    ///
+    /// If the two bit sequences have different lengths (Python: `AssertionError`), or if a fill word that counts 0
+    /// fills meets a literal word (Python goes on with a negative count of fills).
+    fn or(&self, other: &WahBitSequence<W, WORD_LENGTH>) -> WahBitSequence<W, WORD_LENGTH> {
+        self.perform_binary_operation(
+            other,
+            |x, y| x | y,
+            WahBitSequence::<W, WORD_LENGTH>::or_literal_fill,
+        )
+    }
+
+    /// See [`BitSequence::xor`]: operates directly on the compressed word lists.
+    ///
+    /// # Panics
+    ///
+    /// If the two bit sequences have different lengths (Python: `AssertionError`), or if a fill word that counts 0
+    /// fills meets a literal word (Python goes on with a negative count of fills).
+    fn xor(&self, other: &WahBitSequence<W, WORD_LENGTH>) -> WahBitSequence<W, WORD_LENGTH> {
+        self.perform_binary_operation(
+            other,
+            |x, y| x ^ y,
+            WahBitSequence::<W, WORD_LENGTH>::xor_literal_fill,
+        )
+    }
+
+    /// See [`BitSequence::invert`]: inverts each word on a copy: literal words have every bit but the signal bit
+    /// flipped, the bits beyond the length in the last word included; fill words only have their represented bit
+    /// flipped.
+    fn invert(&self) -> WahBitSequence<W, WORD_LENGTH> {
+        // Go through each word invert it. We have two cases there:
+        // 1. We have a literal word -> invert everything except the signal bit
+        // 2. We have a fill word -> invert only the bit signaling whether we have a 0- or 1-fill
+
+        // Position in fill words that represents which bit was compressed
+        let fill_bit_position: usize = WORD_LENGTH - 2;
+
+        // Iterate through each word
+        let inverted_words: Vec<W> = self
+            .words
+            .iter()
+            .map(|word| {
+                if WahBitSequence::<W, WORD_LENGTH>::is_fill(word) {
+                    // We have a fill -> copy original word and invert represented bit
+                    let mut inverted_word: W = word.clone();
+                    inverted_word.set(fill_bit_position, !word.get(fill_bit_position));
+                    inverted_word
+                } else {
+                    // We have a literal -> invert all bits but the signal bit
+                    let mut inverted_word: W = word.invert();
+                    inverted_word.set(WORD_LENGTH - 1, false);
+                    inverted_word
+                }
+            })
+            .collect();
+        WahBitSequence::new(self.len(), inverted_words)
+    }
+
+    /// See [`BitSequence::get_number_of_bits`]: returns the number of bits physically stored, i.e. `WORD_LENGTH` times
+    /// the number of words, including any padding bits; this can be larger than the represented length returned by
+    /// [`len`](BitSequence::len).
+    fn get_number_of_bits(&self) -> usize {
+        WORD_LENGTH * self.words.len()
+    }
+
+    /// See [`BitSequence::iter`].
+    fn iter(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        Box::new(WahSetBitsIterator::new(self))
+    }
+
+    /// See [`BitSequence::create_all_false_bit_sequence`]: compresses an all-false bit sequence of the word type `W`
+    /// and the given length. Python always compresses an all-false `IntegerBitSequence`, whose words are
+    /// `IntegerBitSequence` objects whatever the type of other sequences.
+    fn create_all_false_bit_sequence(number_of_bits: usize) -> WahBitSequence<W, WORD_LENGTH> {
+        WahBitSequence::compress_bit_sequence(&W::create_all_false_bit_sequence(number_of_bits))
+    }
+}
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> CompressedBitSequence<W>
+    for WahBitSequence<W, WORD_LENGTH>
+{
+    /// See [`CompressedBitSequence::compress_bit_sequence`]: traverses the uncompressed sequence in chunks of
+    /// `WORD_LENGTH - 1` bits, encoding each chunk as a fill or literal word via a [`WordListCreator`].
+    fn compress_bit_sequence(bit_sequence: &W) -> WahBitSequence<W, WORD_LENGTH> {
+        // The compression works as follows:
+        // Traverse the bit sequence above in chunks of (WORD_LENGTH - 1) bits, and decide for each whether it is
+        // possible to compress it into a fill, or whether a literal is required to present it.
+        // In order to simplify the logic, a helper struct called a word list creator is utilized in order to deal with
+        // deciding how chunks can be processes, so this function only traverses the uncompressed bit sequence and lets
+        // the word list creator deal with the rest
+        check_word_length::<WORD_LENGTH>();
+
+        // Left range index (including) of the bit sequence
+        let mut lower_bit_sequence_idx: usize = 0;
+
+        // Right range index (including) of the bit sequence. Note that the compressed bit sequence has words of length
+        // WORD_LENGTH, meaning the uncompressed bit sequence will be split along (WORD_LENGTH - 1)!
+        let mut upper_bit_sequence_idx: usize = WORD_LENGTH - 2;
+
+        // Helper structure to create the final list of words
+        let mut word_list_creator: WordListCreator<W, WORD_LENGTH> = WordListCreator::new();
+
+        // Traverse through all bit sequence chunks
+        while upper_bit_sequence_idx < bit_sequence.len() {
+            let chunk: W = bit_sequence
+                .get_bit_sequence_for_range(lower_bit_sequence_idx, upper_bit_sequence_idx, None)
+                .expect("the chunk lies inside the bit sequence");
+            word_list_creator.add_from_uncompressed_bit_sequence(chunk);
+
+            // We switch to a new chunk in the uncompressed bit sequence, i.e., the new lower end of the range starts
+            // right after the previous upper end, whereas the new upper end has to be increased by the number of bits
+            // than can be compressed by a single word, which is (WORD_LENGTH - 1)
+            lower_bit_sequence_idx = upper_bit_sequence_idx + 1;
+            upper_bit_sequence_idx += WORD_LENGTH - 1;
+        }
+
+        // There might be one chunk left, which does not contain (WORD_LENGTH - 1)
+        // which will be treated as a literal, as all words must have the same length
+        if lower_bit_sequence_idx < bit_sequence.len() {
+            // The upper idx should be at the position where the uncompressed bit sequence ends
+            // That means we take current lower index - 1, and add how much of the uncompressed bit sequence is left
+            // (at least one bit, so the subtraction comes last and stays at or above 0)
+            let last_upper_bit_sequence_idx: usize =
+                lower_bit_sequence_idx + bit_sequence.len() % (WORD_LENGTH - 1) - 1;
+
+            let last_chunk: W = bit_sequence
+                .get_bit_sequence_for_range(
+                    lower_bit_sequence_idx,
+                    last_upper_bit_sequence_idx,
+                    Some(WORD_LENGTH - 1),
+                )
+                .expect("the last chunk lies inside the bit sequence and fits into a word");
+            word_list_creator.add_uncompressed_bit_sequence_as_literal(last_chunk);
+        }
+
+        // Bit sequence is compressed now
+        WahBitSequence::new(
+            bit_sequence.len(),
+            word_list_creator.get_resulting_word_list(),
+        )
+    }
+}
+
+/// Helper to create a list of words, used during compression and bit-wise operations (Python:
+/// `WAHBitSequence.WordListCreator`). The idea is that we keep an inner counter that tracks how many consecutive fills
+/// we already found. Whenever we find a new represented fill bit, a literal is found, or the fill word becomes full,
+/// we add the count of all these fills to the last fill word of the list of words.
+#[derive(Clone, Debug)]
+pub struct WordListCreator<W, const WORD_LENGTH: usize = 64> {
+    /// The current word list, will later be used to create the compressed bit sequence.
+    words: Vec<W>,
+    /// How many fills can be stored within one fill word?
+    max_number_of_merged_fills_in_one_word: u64,
+    /// Used to determine when to create a new fill word merging all consecutive fills.
+    current_number_of_consecutive_equal_fills: u64,
+}
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> Default
+    for WordListCreator<W, WORD_LENGTH>
+{
+    /// See [`WordListCreator::new`].
+    fn default() -> WordListCreator<W, WORD_LENGTH> {
+        WordListCreator::new()
+    }
+}
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> WordListCreator<W, WORD_LENGTH> {
+    /// Creates an empty word-list creator, whose words will be of the type `W` (Python: the parameter
+    /// `bit_sequence_type`, the uncompressed bit-sequence type used to represent the individual words).
+    pub fn new() -> WordListCreator<W, WORD_LENGTH> {
+        check_word_length::<WORD_LENGTH>();
+        WordListCreator {
+            words: Vec::new(),
+            max_number_of_merged_fills_in_one_word:
+                WahBitSequence::<W, WORD_LENGTH>::max_number_of_merged_fills_in_one_word(),
+            current_number_of_consecutive_equal_fills: 0,
+        }
+    }
+
+    /// Adds all consecutive equal fills to the last word in the word list. Assumes that all fills fit into this single
+    /// fill word.
+    ///
+    /// # Panics
+    ///
+    /// If the fills do not fit into the last fill word.
+    fn merge_consecutive_equal_fills(&mut self) {
+        // Only if we already a fill at the last position is it possible to actually combine them
+        if let Some(last_word) = self.words.last_mut()
+            && WahBitSequence::<W, WORD_LENGTH>::is_fill(last_word)
+        {
+            last_word
+                .increase_represented_integer(self.current_number_of_consecutive_equal_fills)
+                .expect("the merged fills fit into the fill word");
+        }
+
+        // We just merged all current fills, so our number of consecutive fills must be 0 now
+        self.current_number_of_consecutive_equal_fills = 0;
+    }
+
+    /// Creates a new fill word if necessary, or increments current number of consecutive fills if possible:
+    /// `new_fill_bit` is the bit represented by the new fill word (`true` if it represents a 1-fill, `false`
+    /// otherwise), `number_of_added_fills` the number of consecutive fills to add (Python's default: 1).
+    pub fn add_fills(&mut self, new_fill_bit: bool, mut number_of_added_fills: u64) {
+        // Decide whether we need to create a fill word. This is the case, if the previous word is a
+        // literal or not existent, if the last fill word is full,
+        // or if the new fill to be inserted represents different bits than the existing one.
+        let needs_new_fill_word: bool = match self.words.last() {
+            // No words created yet
+            None => true,
+            Some(last_word) => {
+                // The last bit sequence is not a fill
+                !WahBitSequence::<W, WORD_LENGTH>::is_fill(last_word)
+                    // The last fill represents a different fill
+                    || WahBitSequence::<W, WORD_LENGTH>::get_represented_bit_of_fill_word(last_word)
+                        != new_fill_bit
+                    // No more fills can merge
+                    || self.current_number_of_consecutive_equal_fills
+                        == self.max_number_of_merged_fills_in_one_word
+            }
+        };
+        if needs_new_fill_word {
+            self.merge_consecutive_equal_fills();
+            self.words
+                .push(WahBitSequence::<W, WORD_LENGTH>::create_fill_word(
+                    new_fill_bit,
+                ));
+        }
+
+        // Add new fill words, until all added fills were merged, or can be merged in the future (Python compares the
+        // sum of the two counts with the largest count; the difference here cannot overflow a `u64`, as the current
+        // count never exceeds the largest one)
+        while number_of_added_fills
+            > self.max_number_of_merged_fills_in_one_word
+                - self.current_number_of_consecutive_equal_fills
+        {
+            // Add as many fills as possible to the current fill chain
+            let number_of_fills_fitting_into_current_word: u64 = self
+                .max_number_of_merged_fills_in_one_word
+                - self.current_number_of_consecutive_equal_fills;
+            self.current_number_of_consecutive_equal_fills +=
+                number_of_fills_fitting_into_current_word;
+            self.merge_consecutive_equal_fills();
+            self.words
+                .push(WahBitSequence::<W, WORD_LENGTH>::create_fill_word(
+                    new_fill_bit,
+                ));
+            number_of_added_fills -= number_of_fills_fitting_into_current_word;
+        }
+
+        // Increase number of consecutive same fills, assumes will not be overflown by than number!
+        self.current_number_of_consecutive_equal_fills += number_of_added_fills;
+    }
+
+    /// Obtains the final compressed word list.
+    pub fn get_resulting_word_list(mut self) -> Vec<W> {
+        // Merge any remaining fills
+        self.merge_consecutive_equal_fills();
+        self.words
+    }
+
+    /// Adds the given literal word `literal_word` to the word list.
+    pub fn add_literal(&mut self, literal_word: W) {
+        // Upon seeing a new literal, we need to merge all previous fills.
+        self.merge_consecutive_equal_fills();
+        self.words.push(literal_word);
+    }
+
+    /// Adds the given uncompressed bit sequence `uncompressed_bit_sequence` as literal to the word list.
+    pub fn add_uncompressed_bit_sequence_as_literal(&mut self, mut uncompressed_bit_sequence: W) {
+        // Make it a literal, i.e., add another represented bit, which is just 0.
+        uncompressed_bit_sequence.update_represented_number_of_bits(WORD_LENGTH);
+        self.add_literal(uncompressed_bit_sequence);
+    }
+
+    /// Obtains a bit sequence `bit_sequence` of length (WORD_LENGTH - 1) and either compresses it into a literal or
+    /// fill word.
+    pub fn add_from_uncompressed_bit_sequence(&mut self, bit_sequence: W) {
+        if bit_sequence.all_bits_set_to_false() {
+            // We found a 0-fill
+            self.add_fills(false, 1);
+        } else if bit_sequence.all_bits_set_to_true() {
+            // We found a 1-fill word
+            self.add_fills(true, 1);
+        } else {
+            // No fill word can be identified, create a literal word
+            self.add_uncompressed_bit_sequence_as_literal(bit_sequence);
+        }
+    }
+}
+
+/// Stores at which index one operand of a binary operation of two WAH bit sequences is, and how many of its current
+/// fills (if any) still need to be processed (Python: the class `IndexHelper` inside
+/// `WAHBitSequence._perform_binary_operation`).
+#[derive(Clone, Debug)]
+struct IndexHelper<'a, W, const WORD_LENGTH: usize> {
+    /// What is the current index in the word index.
+    word_index: usize,
+    /// The words of the corresponding operand.
+    words: &'a [W],
+    /// How many fills of the current fill word still need to be processed.
+    remaining_fills: u64,
+}
+
+impl<'a, W: UncompressedBitSequence, const WORD_LENGTH: usize> IndexHelper<'a, W, WORD_LENGTH> {
+    /// Returns the helper of the operand with the words `words`, at its first word.
+    fn new(words: &'a [W]) -> IndexHelper<'a, W, WORD_LENGTH> {
+        let mut index_helper: IndexHelper<'a, W, WORD_LENGTH> = IndexHelper {
+            word_index: 0,
+            words,
+            remaining_fills: 0,
+        };
+        // how many fills of the current fill word still need to be processed; a bit sequence of
+        // length 0 has no words, so there is no current word and nothing to process:
+        index_helper.count_fills_of_current_word();
+        index_helper
+    }
+
+    /// Decides whether the current word index is within the bounds of the word list: returns `true` if it is.
+    fn index_within_bounds(&self) -> bool {
+        self.word_index < self.words.len()
+    }
+
+    /// Returns the word at the current index in the word list.
+    fn get_current_word(&self) -> &'a W {
+        &self.words[self.word_index]
+    }
+
+    /// Sets the remaining fills to the number of fills of the current word if it is a fill word (Python: the code
+    /// that `__init__` and the loop of `_perform_binary_operation` share).
+    fn count_fills_of_current_word(&mut self) {
+        if self.index_within_bounds()
+            && WahBitSequence::<W, WORD_LENGTH>::is_fill(self.get_current_word())
+        {
+            // Process all fills in the word
+            self.remaining_fills =
+                WahBitSequence::<W, WORD_LENGTH>::get_number_of_fills_represented_by_fill_word(
+                    self.get_current_word(),
+                );
+        }
+    }
+
+    /// Goes to the next word if the current one is done, i.e. no fills of it remain (Python: the loop at the end of
+    /// each step of `_perform_binary_operation`).
+    fn go_to_next_word_if_done(&mut self) {
+        if self.remaining_fills == 0 {
+            // We either processed a literal, or the current fill has no remaining fills to process
+            // -> go the next word
+            self.word_index += 1;
+
+            // Update remaining fills in case the next word is a fill
+            self.count_fills_of_current_word();
+        }
+    }
+}
+
+/// An iterator to traverse a fill word of 1-bits: it yields the positions of all bits that the fills of the word
+/// represent (Python: `WAHBitSequence.FillIterator`). A position past `usize::MAX` is given as `usize::MAX`.
+#[derive(Clone, Debug)]
+pub struct FillIterator<const WORD_LENGTH: usize = 64> {
+    /// How many fills are represented by this word?
+    number_of_fills: u64,
+    /// The position of the next bit.
+    bit_idx: usize,
+    /// The index of the current fill we are processing.
+    curr_fill_idx: u64,
+    /// Which bit are we processing in the current fill?
+    idx_within_curr_fill: usize,
+}
+
+impl<const WORD_LENGTH: usize> FillIterator<WORD_LENGTH> {
+    /// Creates an iterator over the single fill word `fill_word` that starts at the absolute bit position `bit_index`.
+    ///
+    /// # Panics
+    ///
+    /// If the word has fewer than `WORD_LENGTH - 2` bits.
+    ///
+    /// A word length outside 3..=64 does not compile:
+    ///
+    /// ```compile_fail
+    /// # use explaindb::{BitSequence, IntegerBitSequence};
+    /// # use explaindb::indexes::bit_sequences::FillIterator;
+    /// let word: IntegerBitSequence = IntegerBitSequence::create_all_false_bit_sequence(65);
+    /// let iterator: FillIterator<65> = FillIterator::new(&word, 0);
+    /// ```
+    pub fn new<W: UncompressedBitSequence>(
+        fill_word: &W,
+        bit_index: usize,
+    ) -> FillIterator<WORD_LENGTH> {
+        check_word_length::<WORD_LENGTH>();
+        FillIterator {
+            number_of_fills:
+                WahBitSequence::<W, WORD_LENGTH>::get_number_of_fills_represented_by_fill_word(
+                    fill_word,
+                ),
+            bit_idx: bit_index,
+            curr_fill_idx: 0,
+            idx_within_curr_fill: 0,
+        }
+    }
+}
+
+impl<const WORD_LENGTH: usize> Iterator for FillIterator<WORD_LENGTH> {
+    type Item = usize;
+
+    /// Yields each represented bit position of the fill in turn, advancing across the fills merged into this word.
+    fn next(&mut self) -> Option<usize> {
+        if self.idx_within_curr_fill == WORD_LENGTH - 1 {
+            // We have processed all bits of a fill -> move to next fill
+            self.curr_fill_idx += 1;
+            self.idx_within_curr_fill = 0;
+        }
+
+        // Check whether all fills have been processed
+        if self.curr_fill_idx == self.number_of_fills {
+            return None;
+        }
+
+        // Move to next bit
+        let result_bit: usize = self.bit_idx;
+        self.bit_idx = self.bit_idx.saturating_add(1);
+        self.idx_within_curr_fill += 1;
+        Some(result_bit)
+    }
+}
+
+/// An iterator to traverse a literal word: it yields the positions of its set bits, offset by the position at which
+/// the word starts (Python: `WAHBitSequence.LiteralIterator`). A position past `usize::MAX` is given as `usize::MAX`.
+pub struct LiteralIterator<'a> {
+    /// The iterator over the set bits of the literal word.
+    set_bit_iterator: Box<dyn Iterator<Item = usize> + 'a>,
+    /// The absolute bit position at which the literal word starts.
+    bit_idx: usize,
+}
+
+impl<'a> LiteralIterator<'a> {
+    /// Creates an iterator over the single literal word `literal_word` that starts at the absolute bit position
+    /// `bit_index`.
+    pub fn new<W: UncompressedBitSequence>(
+        literal_word: &'a W,
+        bit_index: usize,
+    ) -> LiteralIterator<'a> {
+        LiteralIterator {
+            // Use regular iterator of an uncompressed bit sequence
+            set_bit_iterator: literal_word.iter(),
+            // Set starting index
+            bit_idx: bit_index,
+        }
+    }
+}
+
+impl Iterator for LiteralIterator<'_> {
+    type Item = usize;
+
+    /// Yields the literal's set-bit positions offset by the word's starting bit index.
+    fn next(&mut self) -> Option<usize> {
+        self.set_bit_iterator
+            .next()
+            .map(|bit| self.bit_idx.saturating_add(bit))
+    }
+}
+
+/// An iterator over the positions of the set bits of a [`WahBitSequence`], from low to high (Python:
+/// `WAHBitSequence.SetBitsIterator`): it delegates to a [`FillIterator`] or a [`LiteralIterator`] per word, skipping
+/// 0-fill words.
+pub struct WahSetBitsIterator<'a, W, const WORD_LENGTH: usize = 64> {
+    /// The bit sequence to iterate.
+    compressed_bit_sequence: &'a WahBitSequence<W, WORD_LENGTH>,
+    /// The index of the current word, `None` before the first word (Python: -1).
+    curr_word_idx: Option<usize>,
+    /// The position of the first bit of the current word. We require a second idx in order to account for offsets
+    /// created by fill words storing multiple fills; this index is only used to decide which bits are represented by
+    /// the current word (Python starts it at `-(WORD_LENGTH - 1)`, so that it is 0 at the first word).
+    bit_idx: usize,
+    /// Either iterating through a fill, where it just repeats the represented bit as many times as represented by the
+    /// fill or a literal, which is just a literal iterator; `None` once all words were traversed.
+    curr_word_iterator: Option<Box<dyn Iterator<Item = usize> + 'a>>,
+}
+
+impl<'a, W: UncompressedBitSequence, const WORD_LENGTH: usize>
+    WahSetBitsIterator<'a, W, WORD_LENGTH>
+{
+    /// Returns an iterator over the set bits of `compressed_bit_sequence`.
+    pub fn new(
+        compressed_bit_sequence: &'a WahBitSequence<W, WORD_LENGTH>,
+    ) -> WahSetBitsIterator<'a, W, WORD_LENGTH> {
+        let mut iterator: WahSetBitsIterator<'a, W, WORD_LENGTH> = WahSetBitsIterator {
+            compressed_bit_sequence,
+            curr_word_idx: None,
+            bit_idx: 0,
+            curr_word_iterator: None,
+        };
+        iterator.curr_word_iterator = iterator.get_next_iterator();
+        iterator
+    }
+
+    /// Returns the iterator of the next word that has set bits, or `None` if no word is left. Skipped 0-fill words are
+    /// traversed with a loop, as in Python, where recursing once per skipped word would exceed its recursion limit.
+    /// A position past `usize::MAX` becomes `usize::MAX`; as it lies past the length, the iteration skips it, as
+    /// Python skips its larger number.
+    fn get_next_iterator(&mut self) -> Option<Box<dyn Iterator<Item = usize> + 'a>> {
+        let compressed_bit_sequence: &'a WahBitSequence<W, WORD_LENGTH> =
+            self.compressed_bit_sequence;
+        let words: &'a [W] = &compressed_bit_sequence.words;
+        loop {
+            match self.curr_word_idx {
+                Some(word_idx) if WahBitSequence::<W, WORD_LENGTH>::is_fill(&words[word_idx]) => {
+                    // Advance this index by as many fills are represented by this fill word
+                    let number_of_fills: u64 =
+                        WahBitSequence::<W, WORD_LENGTH>::get_number_of_fills_represented_by_fill_word(
+                            &words[word_idx],
+                        );
+                    let number_of_bits: usize = usize::try_from(number_of_fills)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(WORD_LENGTH - 1);
+                    self.bit_idx = self.bit_idx.saturating_add(number_of_bits);
+                }
+                // We have a literal, thus we also only have to move one step here
+                Some(_) => self.bit_idx = self.bit_idx.saturating_add(WORD_LENGTH - 1),
+                // before the first word, the first word starts at the position 0:
+                None => {}
+            }
+
+            // Move to next word in list
+            let word_idx: usize = self.curr_word_idx.map_or(0, |word_idx| word_idx + 1);
+            self.curr_word_idx = Some(word_idx);
+
+            // Do have traversed all words?
+            let word: &'a W = words.get(word_idx)?;
+
+            // Check whether we have to traverse a fill or a literal
+            if WahBitSequence::<W, WORD_LENGTH>::is_fill(word) {
+                if WahBitSequence::<W, WORD_LENGTH>::get_represented_bit_of_fill_word(word) {
+                    // If we have a fill representing 1's, create an iterator for it
+                    return Some(Box::new(FillIterator::<WORD_LENGTH>::new(
+                        word,
+                        self.bit_idx,
+                    )));
+                }
+
+                // Only 0's are represented, so skip this word entirely and try the next
+                continue;
+            }
+
+            // Return literal iterator
+            return Some(Box::new(LiteralIterator::new(word, self.bit_idx)));
+        }
+    }
+}
+
+impl<W: UncompressedBitSequence, const WORD_LENGTH: usize> Iterator
+    for WahSetBitsIterator<'_, W, WORD_LENGTH>
+{
+    type Item = usize;
+
+    /// Yields set-bit positions across the whole compressed sequence, advancing to the next word's iterator when the
+    /// current one is exhausted or yields a bit at or beyond the represented length (Python raises `StopIteration`
+    /// for such a bit inside its `try`, which its own `except` catches).
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            // No next iterator was found -> we are done
+            let next_bit: Option<usize> = self.curr_word_iterator.as_mut()?.next();
+            match next_bit {
+                // The last word might contain too many bits, which we should not iterate
+                Some(bit) if bit < self.compressed_bit_sequence.len() => return Some(bit),
+                // When the current iterator has completed its run, move to the next
+                _ => self.curr_word_iterator = self.get_next_iterator(),
+            }
+        }
     }
 }

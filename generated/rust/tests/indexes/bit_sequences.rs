@@ -25,7 +25,9 @@
 //! `u128`, a carry across the border of two words, represented integers above 64 bits, the messages of the errors, the
 //! panics of the integer type where Python's constructor refuses the result of an operation, the list type outside its
 //! list and on lists of different lengths, the text, the equality, sequences of length 0, bits past the length of an
-//! integer sequence and growing sequences.
+//! integer sequence and growing sequences; for the WAH (Word-Aligned Hybrid) compressed sequence, the operations on
+//! random bits at the word lengths 3, 4, 5 and 64 compared with the uncompressed ones, merged fills, the word list
+//! creator, the length and the equality, operands of different lengths, the iteration, list words and the text.
 
 use std::any::Any;
 use std::any::type_name;
@@ -36,12 +38,18 @@ use std::panic::catch_unwind;
 
 use explaindb::BitListBitSequence;
 use explaindb::BitSequence;
+use explaindb::CompressedBitSequence;
 use explaindb::IntegerBitSequence;
 use explaindb::StoreError;
 use explaindb::UncompressedBitSequence;
+use explaindb::WahBitSequence;
+use explaindb::indexes::bit_sequences::FillIterator;
+use explaindb::indexes::bit_sequences::LiteralIterator;
+use explaindb::indexes::bit_sequences::WordListCreator;
 
 use crate::test_bit_sequences::bit_sequence_with;
 use crate::test_bit_sequences::set_of;
+use crate::test_indexing::SplitMix64;
 
 /// The message of the error of [`IntegerBitSequence::new`] for a number that needs more bits than the given length.
 const NUMBER_TOO_WIDE: &str =
@@ -888,4 +896,631 @@ fn check_growing<U: UncompressedBitSequence>() {
 fn growing_keeps_the_bits_and_adds_false_bits() {
     check_growing::<IntegerBitSequence>();
     check_growing::<BitListBitSequence>();
+}
+
+// the WAH (Word-Aligned Hybrid) compressed sequence, first compared with the uncompressed one on random bits:
+
+/// A WAH sequence of integer words at the word length 4, i.e. of three bits per word.
+type Wah4 = WahBitSequence<IntegerBitSequence, 4>;
+
+/// A function that combines a literal word with a fill word at the word length 4, e.g. `Wah4::and_literal_fill`.
+type LiteralFill4 =
+    fn(&IntegerBitSequence, &IntegerBitSequence, &mut WordListCreator<IntegerBitSequence, 4>);
+
+/// The message of the panic of a binary operation of two WAH sequences of different lengths.
+const DIFFERENT_LENGTHS: &str = "Both compressed bit sequences must have the same length";
+
+/// Describes each of the WAH words `words` at the word length `WORD_LENGTH`: a fill word as its bit and its count of
+/// fills, e.g. `1x3` for three 1-fills, and a literal word as its set bits, e.g. `{0, 2}`.
+fn describe_words<U: UncompressedBitSequence, const WORD_LENGTH: usize>(
+    words: &[U],
+) -> Vec<String> {
+    words
+        .iter()
+        .map(|word| {
+            if WahBitSequence::<U, WORD_LENGTH>::is_fill(word) {
+                let bit: u8 = u8::from(
+                    WahBitSequence::<U, WORD_LENGTH>::get_represented_bit_of_fill_word(word),
+                );
+                let count: u64 =
+                    WahBitSequence::<U, WORD_LENGTH>::get_number_of_fills_represented_by_fill_word(
+                        word,
+                    );
+                format!("{bit}x{count}")
+            } else {
+                word.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Describes each of the WAH words `words` of integers at the word length 4, as [`describe_words`] does.
+fn describe4(words: &[IntegerBitSequence]) -> Vec<String> {
+    describe_words::<IntegerBitSequence, 4>(words)
+}
+
+/// Returns the number of chunks of `WORD_LENGTH - 1` bits that the WAH words `words` stand for: one per literal word
+/// and as many as each fill word counts.
+fn number_of_chunks<U: UncompressedBitSequence, const WORD_LENGTH: usize>(words: &[U]) -> u64 {
+    words
+        .iter()
+        .map(|word| {
+            if WahBitSequence::<U, WORD_LENGTH>::is_fill(word) {
+                WahBitSequence::<U, WORD_LENGTH>::get_number_of_fills_represented_by_fill_word(word)
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+/// Returns a bit sequence of the type `U` of `number_of_bits` bits with `count` (at most `number_of_bits`) set bits at
+/// positions that `rng` draws.
+fn random_bits<U: UncompressedBitSequence>(
+    rng: &mut SplitMix64,
+    number_of_bits: usize,
+    count: usize,
+) -> U {
+    // shuffle all positions and keep the first ones:
+    let mut positions: Vec<usize> = (0..number_of_bits).collect();
+    rng.shuffle(&mut positions);
+    bit_sequence_with(&positions[..count.min(number_of_bits)], number_of_bits)
+}
+
+/// Returns a bit sequence of the type `U` of `number_of_bits` bits made of long runs: `rng` draws `number_of_borders`
+/// borders, and the bits switch between unset and set at each border, starting unset.
+fn random_runs<U: UncompressedBitSequence>(
+    rng: &mut SplitMix64,
+    number_of_bits: usize,
+    number_of_borders: usize,
+) -> U {
+    // draw the borders and sort them:
+    let mut borders: Vec<usize> = (0..number_of_bits).collect();
+    rng.shuffle(&mut borders);
+    borders.truncate(number_of_borders);
+    borders.sort_unstable();
+
+    // a bit is set if an odd number of borders lies at or below it:
+    let set_bits: Vec<usize> = (0..number_of_bits)
+        .filter(|bit| borders.partition_point(|border| border <= bit) % 2 == 1)
+        .collect();
+    bit_sequence_with(&set_bits, number_of_bits)
+}
+
+/// Checks that the operations on `x` and `y` of the type `U`, compressed at the word length `WORD_LENGTH`, give the
+/// length and the set bits of the same operations on the uncompressed sequences, also after an inversion, which sets
+/// the padding bits of a partial last literal; each result stands for one chunk per `WORD_LENGTH - 1` bits. `context`
+/// names the case in the assertion messages.
+fn check_wah_against_uncompressed<U: UncompressedBitSequence, const WORD_LENGTH: usize>(
+    x: &U,
+    y: &U,
+    context: &str,
+) {
+    // the compressed operands (c for compressed) and the inversions of all four (not):
+    let cx: WahBitSequence<U, WORD_LENGTH> = WahBitSequence::compress_bit_sequence(x);
+    let cy: WahBitSequence<U, WORD_LENGTH> = WahBitSequence::compress_bit_sequence(y);
+    let (not_x, not_y): (U, U) = (x.invert(), y.invert());
+    let not_cx: WahBitSequence<U, WORD_LENGTH> = cx.invert();
+    let not_cy: WahBitSequence<U, WORD_LENGTH> = cy.invert();
+
+    // the compression, the operations, and operations on inverted operands, also inverted or combined once more:
+    let results: [(&str, WahBitSequence<U, WORD_LENGTH>, U); 13] = [
+        ("x", cx.clone(), x.clone()),
+        ("x & y", cx.and(&cy), x.and(y)),
+        ("x | y", cx.or(&cy), x.or(y)),
+        ("x ^ y", cx.xor(&cy), x.xor(y)),
+        ("x - y", cx.sub(&cy), x.sub(y)),
+        ("x + y", cx.add(&cy), x.add(y)),
+        ("~x", not_cx.clone(), not_x.clone()),
+        ("~x & y", not_cx.and(&cy), not_x.and(y)),
+        ("~x ^ y", not_cx.xor(&cy), not_x.xor(y)),
+        ("~x | ~y", not_cx.or(&not_cy), not_x.or(&not_y)),
+        ("~x & ~y", not_cx.and(&not_cy), not_x.and(&not_y)),
+        ("~(~x & ~y)", not_cx.and(&not_cy).invert(), x.or(y)),
+        (
+            "(~x & ~y) | x",
+            not_cx.and(&not_cy).or(&cx),
+            not_x.and(&not_y).or(x),
+        ),
+    ];
+
+    // each result has the length, the set bits and the chunks of the uncompressed one:
+    let chunks: u64 = x.len().div_ceil(WORD_LENGTH - 1) as u64;
+    for (operation, compressed, uncompressed) in results {
+        let message: String = format!("{context}, {operation}");
+        let compressed_chunks: u64 = number_of_chunks::<U, WORD_LENGTH>(&compressed.words);
+        assert_eq!(compressed.len(), uncompressed.len(), "{message}");
+        assert_eq!(compressed.as_set(), uncompressed.as_set(), "{message}");
+        assert_eq!(compressed_chunks, chunks, "{message}");
+    }
+}
+
+/// Checks [`check_wah_against_uncompressed`] at the word length `WORD_LENGTH` for pairs of sequences of the type `U`
+/// of each of the lengths `lengths`, drawn by a generator with the seed `seed`: sparse and half-full sets, long runs
+/// of set and unset bits (several fills merged into one word), no set bits and all bits set.
+fn check_random_operations<U: UncompressedBitSequence, const WORD_LENGTH: usize>(
+    seed: u64,
+    lengths: &[usize],
+) {
+    let mut rng: SplitMix64 = SplitMix64::new(seed);
+    for &number_of_bits in lengths {
+        // a tenth and a half of the bits set, runs between three and between four borders, none and all bits set:
+        let sparse: U = random_bits(&mut rng, number_of_bits, number_of_bits / 10 + 1);
+        let half: U = random_bits(&mut rng, number_of_bits, number_of_bits / 2);
+        let runs: U = random_runs(&mut rng, number_of_bits, 3);
+        let other_runs: U = random_runs(&mut rng, number_of_bits, 4);
+        let none: U = U::create_all_false_bit_sequence(number_of_bits);
+        let all: U = none.invert();
+
+        // pairs of them, each kind of word meeting each other kind:
+        let pairs: [(&str, &U, &U); 6] = [
+            ("sparse, half", &sparse, &half),
+            ("runs, sparse", &runs, &sparse),
+            ("runs, other runs", &runs, &other_runs),
+            ("half, other runs", &half, &other_runs),
+            ("none, runs", &none, &runs),
+            ("all, half", &all, &half),
+        ];
+        for (pair, x, y) in pairs {
+            let context: String = format!(
+                "{}, word length {WORD_LENGTH}, {number_of_bits} bits, {pair}",
+                type_name::<U>()
+            );
+            check_wah_against_uncompressed::<U, WORD_LENGTH>(x, y, &context);
+        }
+    }
+}
+
+/// The operations `and`, `or`, `xor`, `invert`, `sub` and `add` of WAH sequences, also after an inversion, give the
+/// set bits of the uncompressed operations, for both word types at the word lengths 3, 4, 5 and 64, for lengths from
+/// 0 to 1000 bits with and without a partial last literal, on sparse sets and on long runs of set and unset bits.
+///
+/// Would fail if the walk over two word lists lost the alignment of merged fills of different counts, a literal met
+/// by a fill were combined wrongly, or the padding bits that an inversion sets showed up as set bits.
+#[test]
+fn wah_operations_match_the_uncompressed_ones_on_random_bits() {
+    // lengths around the word length, a partial last literal at most of them, and longer sequences:
+    check_random_operations::<IntegerBitSequence, 3>(3, &[0, 1, 2, 3, 7, 50, 200]);
+    check_random_operations::<BitListBitSequence, 3>(30, &[0, 1, 2, 3, 7, 51, 200]);
+    check_random_operations::<IntegerBitSequence, 4>(4, &[0, 1, 2, 3, 4, 7, 50, 200]);
+    check_random_operations::<BitListBitSequence, 4>(40, &[0, 1, 2, 3, 4, 7, 50, 201]);
+    check_random_operations::<IntegerBitSequence, 5>(5, &[0, 1, 2, 4, 5, 7, 50, 200, 1000]);
+    check_random_operations::<BitListBitSequence, 5>(50, &[0, 1, 2, 4, 5, 7, 50, 200, 1000]);
+    check_random_operations::<IntegerBitSequence, 64>(64, &[0, 1, 2, 63, 64, 7, 50, 200, 1000]);
+    check_random_operations::<BitListBitSequence, 64>(640, &[0, 1, 2, 63, 64, 7, 50, 200, 1000]);
+}
+
+// merged fills, the word list creator and the combination of a literal with a fill:
+
+/// Checks that seven 1-fills followed by one more bit, unset, give seven fill words of one fill each at the word
+/// length 3, and fill words of 3, 3 and 1 fills at the word length 4, both followed by a literal word without set bits.
+fn check_merged_fills<U: UncompressedBitSequence>() {
+    let context: &str = type_name::<U>();
+
+    // seven fills of two bits each at the word length 3:
+    let ones: Vec<usize> = (0..14).collect();
+    let at_three: WahBitSequence<U, 3> =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&ones, 15));
+    let mut expected: Vec<&str> = vec!["1x1"; 7];
+    expected.push("set()");
+    let described: Vec<String> = describe_words::<U, 3>(&at_three.words);
+    assert_eq!(described, expected, "{context}");
+    assert_eq!(at_three.as_set(), set_of(&ones), "{context}");
+
+    // seven fills of three bits each at the word length 4:
+    let ones: Vec<usize> = (0..21).collect();
+    let at_four: WahBitSequence<U, 4> =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&ones, 22));
+    let described: Vec<String> = describe_words::<U, 4>(&at_four.words);
+    assert_eq!(described, ["1x3", "1x3", "1x1", "set()"], "{context}");
+    assert_eq!(at_four.invert().as_set(), set_of(&[21]), "{context}");
+}
+
+/// A fill word counts at most `2^(WORD_LENGTH - 2) - 1` fills: 1 at the word length 3, 3 at 4 and `2^62 - 1` at 64;
+/// a run of seven fills thus takes seven fill words at the word length 3 and three at 4, for both word types.
+///
+/// Would fail if the count of a fill word ran into its fill bit, or a full fill word took one more fill.
+#[test]
+fn fill_words_merge_at_most_the_fills_that_their_count_holds() {
+    // the largest count at the word lengths 3, 4 and 64:
+    assert_eq!(
+        WahBitSequence::<IntegerBitSequence, 3>::max_number_of_merged_fills_in_one_word(),
+        1
+    );
+    assert_eq!(Wah4::max_number_of_merged_fills_in_one_word(), 3);
+    let at_64: u64 =
+        WahBitSequence::<BitListBitSequence, 64>::max_number_of_merged_fills_in_one_word();
+    assert_eq!(at_64, (1 << 62) - 1);
+
+    // seven fills in a row, for both word types:
+    check_merged_fills::<IntegerBitSequence>();
+    check_merged_fills::<BitListBitSequence>();
+}
+
+/// The word list creator spreads added fills over as many fill words as needed, starts a new fill word when the fill
+/// bit changes or a literal comes between, and merges the last fills into their word when the list is taken; a
+/// creator from `default` works as one from `new`.
+///
+/// Would fail if added fills overflowed a fill word, fills of another bit or after a literal joined the fill word
+/// before, the last count were lost, or `default` had another largest count than `new`.
+#[test]
+fn word_list_creator_merges_fills_and_starts_new_fill_words() {
+    let mut creator: WordListCreator<IntegerBitSequence, 4> = WordListCreator::new();
+
+    // eight 1-fills take three fill words, two and one more 0-fills one fill word of their own:
+    creator.add_fills(true, 8);
+    creator.add_fills(false, 2);
+    creator.add_fills(false, 1);
+
+    // a literal, then one more 0-fill, which starts a new fill word after the literal:
+    creator.add_literal(bit_sequence_with(&[0, 2], 4));
+    creator.add_fills(false, 1);
+    let words: Vec<IntegerBitSequence> = creator.get_resulting_word_list();
+    assert_eq!(
+        describe4(&words),
+        ["1x3", "1x3", "1x2", "0x3", "{0, 2}", "0x1"]
+    );
+
+    // three 0-fills at the word length 3 take three fill words, from `default` as from `new`:
+    let mut from_default: WordListCreator<BitListBitSequence, 3> = WordListCreator::default();
+    let mut from_new: WordListCreator<BitListBitSequence, 3> = WordListCreator::new();
+    from_default.add_fills(false, 3);
+    from_new.add_fills(false, 3);
+    let default_words: Vec<BitListBitSequence> = from_default.get_resulting_word_list();
+    let described: Vec<String> = describe_words::<BitListBitSequence, 3>(&default_words);
+    assert_eq!(described, ["0x1", "0x1", "0x1"]);
+    assert_eq!(default_words, from_new.get_resulting_word_list());
+}
+
+/// At the word length 64, fills beyond the largest count of a fill word, 2^62 - 1, spread over several fill words
+/// without an overflow: one 1-fill and then 2^64 - 1 more take four full fill words and one of 4 fills, and
+/// 2^64 - 1 0-fills take four full ones and one of 3, as in Python.
+///
+/// Would fail if the creator added the new fills to the count of the open fill word before comparing the sum with the
+/// largest count, which overflows a `u64`.
+#[test]
+fn word_list_creator_takes_fills_up_to_the_largest_u64() {
+    let full: String = ((1u64 << 62) - 1).to_string();
+
+    // one 1-fill, then 2^64 - 1 more:
+    let mut ones: WordListCreator<IntegerBitSequence> = WordListCreator::new();
+    ones.add_fills(true, 1);
+    ones.add_fills(true, u64::MAX);
+    let words: Vec<IntegerBitSequence> = ones.get_resulting_word_list();
+    let full_one_fill: String = format!("1x{full}");
+    let expected: [&str; 5] = [
+        &full_one_fill,
+        &full_one_fill,
+        &full_one_fill,
+        &full_one_fill,
+        "1x4",
+    ];
+    assert_eq!(describe_words::<IntegerBitSequence, 64>(&words), expected);
+
+    // 2^64 - 1 0-fills at once:
+    let mut zeros: WordListCreator<BitListBitSequence> = WordListCreator::new();
+    zeros.add_fills(false, u64::MAX);
+    let words: Vec<BitListBitSequence> = zeros.get_resulting_word_list();
+    let full_zero_fill: String = format!("0x{full}");
+    let expected: [&str; 5] = [
+        &full_zero_fill,
+        &full_zero_fill,
+        &full_zero_fill,
+        &full_zero_fill,
+        "0x3",
+    ];
+    assert_eq!(describe_words::<BitListBitSequence, 64>(&words), expected);
+}
+
+/// A new literal word has `WORD_LENGTH` bits, none of them set, so it is no fill word; this holds for both word types
+/// and the word lengths 4 and 64.
+///
+/// Would fail if the literal word had another length than a fill word, or its last bit, the signal of a fill, were set.
+#[test]
+fn new_literal_word_has_the_word_length_and_no_set_bit() {
+    // the word lengths 4 and 64, for the integer type:
+    let integer_four: IntegerBitSequence = Wah4::create_literal_word();
+    let integer_sixty_four: IntegerBitSequence =
+        WahBitSequence::<IntegerBitSequence>::create_literal_word();
+    assert_eq!(
+        (integer_four.len(), integer_four.as_set()),
+        (4, set_of(&[]))
+    );
+    assert_eq!(integer_sixty_four.len(), 64);
+    assert!(!Wah4::is_fill(&integer_four));
+
+    // the list type:
+    let list: BitListBitSequence = WahBitSequence::<BitListBitSequence, 4>::create_literal_word();
+    assert_eq!((list.len(), list.as_set()), (4, set_of(&[])));
+    assert!(!WahBitSequence::<BitListBitSequence, 4>::is_fill(&list));
+}
+
+/// A literal word combined with a fill word gives: with `and`, the literal for a 1-fill and a 0-fill for a 0-fill;
+/// with `or`, a 1-fill for a 1-fill and the literal for a 0-fill; with `xor`, the literal with its bits flipped but
+/// its signal bit unset for a 1-fill, and the literal for a 0-fill.
+///
+/// Would fail if a combination added the wrong kind of word, or `xor` with a 1-fill turned the literal into a fill.
+#[test]
+fn literal_combined_with_a_fill_depends_on_the_fill_bit() {
+    let literal: IntegerBitSequence = bit_sequence_with(&[0, 2], 4);
+    let one_fill: IntegerBitSequence = Wah4::create_fill_word(true);
+    let zero_fill: IntegerBitSequence = Wah4::create_fill_word(false);
+
+    // each function with each fill, and the words it adds:
+    let cases: [(&str, LiteralFill4, &IntegerBitSequence, &str); 6] = [
+        ("and, 1-fill", Wah4::and_literal_fill, &one_fill, "{0, 2}"),
+        ("and, 0-fill", Wah4::and_literal_fill, &zero_fill, "0x1"),
+        ("or, 1-fill", Wah4::or_literal_fill, &one_fill, "1x1"),
+        ("or, 0-fill", Wah4::or_literal_fill, &zero_fill, "{0, 2}"),
+        ("xor, 1-fill", Wah4::xor_literal_fill, &one_fill, "{1}"),
+        ("xor, 0-fill", Wah4::xor_literal_fill, &zero_fill, "{0, 2}"),
+    ];
+    for (case, combine, fill, expected) in cases {
+        let mut creator: WordListCreator<IntegerBitSequence, 4> = WordListCreator::new();
+        combine(&literal, fill, &mut creator);
+        let words: Vec<IntegerBitSequence> = creator.get_resulting_word_list();
+        assert_eq!(describe4(&words), [expected], "{case}");
+    }
+}
+
+/// An operation on two literal words whose result has all bits of the chunk set, or all unset, gives a fill word,
+/// which merges with the fills after it.
+///
+/// Would fail if such a result stayed a literal word, which keeps the bits but loses the compression.
+#[test]
+fn uniform_result_of_two_literals_becomes_a_fill() {
+    // nine bits at the word length 4: x starts with a literal of the bits 0 and 1, y with a literal of bit 2, and two
+    // 1-fills follow in both:
+    let x: Wah4 =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&[0, 1, 3, 4, 5, 6, 7, 8], 9));
+    let y: Wah4 =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&[2, 3, 4, 5, 6, 7, 8], 9));
+    assert_eq!(describe4(&x.words), ["{0, 1}", "1x2"]);
+
+    // the union sets all bits of the first chunk, and the exclusive or of x with itself unsets them:
+    assert_eq!(describe4(&x.or(&y).words), ["1x3"]);
+    assert_eq!(describe4(&x.xor(&x).words), ["0x3"]);
+}
+
+// the length, the equality, operands of different lengths, the iteration, list words and the text:
+
+/// The length of a WAH sequence is the number of bits it represents, and `get_number_of_bits` the number of bits of
+/// its words; two sequences with the same words are equal whatever their lengths (as in Python), and inverting twice
+/// gives the same words again.
+///
+/// Would fail if `get_number_of_bits` returned the length, the equality compared the lengths, or an inversion
+/// changed the signal bit of a word.
+#[test]
+fn wah_length_number_of_bits_and_equality() {
+    // ten bits at the word length 4: two 1-fills, a 0-fill and the last literal with bit 9:
+    let ten: Wah4 =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&[0, 1, 2, 3, 4, 5, 9], 10));
+    assert_eq!(describe4(&ten.words), ["1x2", "0x1", "{0}"]);
+    assert_eq!((ten.len(), ten.get_number_of_bits()), (10, 12));
+    assert_eq!(ten.invert().invert(), ten);
+
+    // seven and eight unset bits give the same words, a 0-fill of two fills and an empty literal; six bits do not:
+    let seven: Wah4 = WahBitSequence::create_all_false_bit_sequence(7);
+    let eight: Wah4 = WahBitSequence::create_all_false_bit_sequence(8);
+    assert_eq!((seven.len(), eight.len()), (7, 8));
+    assert_eq!(seven, eight);
+    assert_ne!(seven, Wah4::create_all_false_bit_sequence(6));
+
+    // no bits take no words:
+    let empty: Wah4 = WahBitSequence::create_all_false_bit_sequence(0);
+    assert_eq!((empty.words.len(), empty.get_number_of_bits()), (0, 0));
+}
+
+/// `and`, `or`, `xor`, `sub` and `add` of two WAH sequences of different lengths panic, even if their words are the
+/// same.
+///
+/// Would fail if the operations compared the words instead of the lengths, or combined sequences of different lengths.
+#[test]
+fn wah_binary_operations_of_different_lengths_panic() {
+    // seven and eight unset bits have the same words at the word length 4:
+    let seven: Wah4 = WahBitSequence::create_all_false_bit_sequence(7);
+    let eight: Wah4 = WahBitSequence::create_all_false_bit_sequence(8);
+
+    // each binary operation panics with the message of Python's assertion:
+    let messages: [Option<String>; 5] = [
+        panic_message(|| seven.and(&eight)),
+        panic_message(|| seven.or(&eight)),
+        panic_message(|| eight.xor(&seven)),
+        panic_message(|| seven.sub(&eight)),
+        panic_message(|| eight.add(&seven)),
+    ];
+    for message in messages {
+        let text: String = message.unwrap_or_default();
+        assert!(text.contains(DIFFERENT_LENGTHS), "{text}");
+    }
+}
+
+/// A fill word that counts 0 fills (as `create_fill_word` makes it) panics in `and`, `or` and `xor` when it meets a
+/// literal word, in either order and in every build; Python goes on with a negative count of fills and gives {0},
+/// {0, 1, 2} and {1, 2} for the sequences below.
+///
+/// Would fail if the count of fills were lowered below 0 without a check, which panics only in a debug build and
+/// wraps around in a release build.
+#[test]
+fn fill_word_of_no_fills_meeting_a_literal_panics() {
+    // a 1-fill word of no fills and the literal {1}, against the literal {0}, three bits at the word length 4:
+    let with_empty_fill: Wah4 = Wah4::new(
+        3,
+        vec![Wah4::create_fill_word(true), bit_sequence_with(&[1], 4)],
+    );
+    let literal: Wah4 = Wah4::new(3, vec![bit_sequence_with(&[0], 4)]);
+
+    // each operation in both orders:
+    let operations: [fn(&Wah4, &Wah4) -> Wah4; 3] = [Wah4::and, Wah4::or, Wah4::xor];
+    for (number, operation) in operations.into_iter().enumerate() {
+        for (x, y) in [(&with_empty_fill, &literal), (&literal, &with_empty_fill)] {
+            let message: Option<String> = panic_message(|| operation(x, y));
+            let expected: &str = "a fill word that meets a literal word counts at least one fill";
+            assert_eq!(message.as_deref(), Some(expected), "operation {number}");
+        }
+    }
+}
+
+/// A fill word that counts more bits than a `usize` holds moves the positions after it to `usize::MAX`, past the
+/// length, so iterating skips them in every build and gives Python's {} and {1, 2}; the literal and the fill iterator
+/// give a position past `usize::MAX` as `usize::MAX`.
+///
+/// Would fail if the position of a word after such a fill overflowed, which panics in a debug build and wraps around
+/// in a release build.
+#[test]
+fn positions_past_the_largest_usize_are_skipped() {
+    // 2^62 - 1 0-fills of 63 bits each at the word length 64, and three 1-fills:
+    let mut huge_zero_fill: IntegerBitSequence =
+        WahBitSequence::<IntegerBitSequence>::create_fill_word(false);
+    huge_zero_fill
+        .increase_represented_integer((1 << 62) - 1)
+        .unwrap();
+    let mut three_one_fills: IntegerBitSequence =
+        WahBitSequence::<IntegerBitSequence>::create_fill_word(true);
+    three_one_fills.increase_represented_integer(3).unwrap();
+
+    // ten bits: the huge fill and an empty literal, then a literal before it and a literal and the 1-fills after it:
+    let empty_after: Vec<IntegerBitSequence> =
+        vec![huge_zero_fill.clone(), bit_sequence_with(&[], 64)];
+    let fill_and_empty_literal: WahBitSequence<IntegerBitSequence> =
+        WahBitSequence::new(10, empty_after);
+    assert_eq!(fill_and_empty_literal.as_set(), set_of(&[]));
+    let words: Vec<IntegerBitSequence> = vec![
+        bit_sequence_with(&[1, 2], 64),
+        huge_zero_fill,
+        bit_sequence_with(&[0, 1], 64),
+        three_one_fills,
+    ];
+    let literals_around_the_fill: WahBitSequence<IntegerBitSequence> =
+        WahBitSequence::new(10, words);
+    assert_eq!(literals_around_the_fill.as_set(), set_of(&[1, 2]));
+
+    // the iterators of single words two positions below `usize::MAX`:
+    let literal: IntegerBitSequence = bit_sequence_with(&[0, 5], 8);
+    let literal_positions: Vec<usize> = LiteralIterator::new(&literal, usize::MAX - 2).collect();
+    assert_eq!(literal_positions, [usize::MAX - 2, usize::MAX]);
+    let mut one_one_fill: IntegerBitSequence = Wah4::create_fill_word(true);
+    one_one_fill.increase_represented_integer(1).unwrap();
+    let fill_positions: Vec<usize> =
+        FillIterator::<4>::new(&one_one_fill, usize::MAX - 1).collect();
+    assert_eq!(fill_positions, [usize::MAX - 1, usize::MAX, usize::MAX]);
+}
+
+/// Iterating a WAH sequence skips its 0-fill words, starts each later word after all bits of the fills before it, and
+/// yields each set bit once, in ascending order.
+///
+/// Would fail if a skipped 0-fill word counted as one fill instead of its count, or a 1-fill yielded too few bits.
+#[test]
+fn wah_iteration_skips_zero_fills_and_counts_their_bits() {
+    // at the word length 4: six 0-fills in two words, a literal with bit 19, a 0-fill, the 1-fill of the bits 24 to
+    // 26 and the last literal with bit 27:
+    let compressed: Wah4 =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&[19, 24, 25, 26, 27], 28));
+    assert_eq!(
+        describe4(&compressed.words),
+        ["0x3", "0x3", "{1}", "0x1", "1x1", "{0}"]
+    );
+    let positions: Vec<usize> = compressed.iter().collect();
+    assert_eq!(positions, [19, 24, 25, 26, 27]);
+}
+
+/// Checks that the inversion of the all-false WAH sequence at the word length `WORD_LENGTH` yields exactly the
+/// positions below its length, for every length up to three words.
+fn check_inverted_all_false_iteration<const WORD_LENGTH: usize>() {
+    // each length from no bits to three words, with and without a partial last literal:
+    for number_of_bits in 0..=3 * WORD_LENGTH {
+        let all_false: WahBitSequence<IntegerBitSequence, WORD_LENGTH> =
+            WahBitSequence::create_all_false_bit_sequence(number_of_bits);
+        let positions: Vec<usize> = all_false.invert().iter().collect();
+        let expected: Vec<usize> = (0..number_of_bits).collect();
+        assert_eq!(
+            positions, expected,
+            "word length {WORD_LENGTH}, {number_of_bits} bits"
+        );
+    }
+}
+
+/// Iterating the inversion of an all-false WAH sequence yields exactly the positions below its length, although the
+/// inversion sets the padding bits of a partial last literal, at the word lengths 3, 4, 5 and 64.
+///
+/// Would fail if the iteration yielded the padding bits past the length, or stopped before the last word.
+#[test]
+fn wah_iteration_of_an_inversion_stops_at_the_length() {
+    // seven bits at the word length 4: the last literal of the inversion has the bit 6 and two padding bits set:
+    let inverted: Wah4 = Wah4::create_all_false_bit_sequence(7).invert();
+    assert_eq!(describe4(&inverted.words), ["1x2", "{0, 1, 2}"]);
+
+    // every length up to three words at each word length:
+    check_inverted_all_false_iteration::<3>();
+    check_inverted_all_false_iteration::<4>();
+    check_inverted_all_false_iteration::<5>();
+    check_inverted_all_false_iteration::<64>();
+}
+
+/// A fill iterator yields all bits of the fills of its word from its start position on, and a literal iterator the
+/// set bits of its word moved by its start position.
+///
+/// Would fail if a fill iterator yielded the bits of one fill only, or an iterator ignored its start position.
+#[test]
+fn fill_and_literal_iterators_start_at_their_position() {
+    // a 1-fill word of two fills at the word length 4 stands for six bits:
+    let mut fill_word: IntegerBitSequence = Wah4::create_fill_word(true);
+    fill_word.increase_represented_integer(2).unwrap();
+    let fill_bits: Vec<usize> = FillIterator::<4>::new(&fill_word, 10).collect();
+    assert_eq!(fill_bits, [10, 11, 12, 13, 14, 15]);
+
+    // a 1-fill word of one fill of list words at the word length 64 stands for 63 bits:
+    let mut long_fill_word: BitListBitSequence =
+        WahBitSequence::<BitListBitSequence, 64>::create_fill_word(true);
+    long_fill_word.increase_represented_integer(1).unwrap();
+    let long_fill_bits: Vec<usize> = FillIterator::<64>::new(&long_fill_word, 5).collect();
+    assert_eq!(long_fill_bits, (5..68).collect::<Vec<usize>>());
+
+    // a literal word with the bits 0 and 2, from the position 6 on:
+    let literal: IntegerBitSequence = bit_sequence_with(&[0, 2], 4);
+    let literal_bits: Vec<usize> = LiteralIterator::new(&literal, 6).collect();
+    assert_eq!(literal_bits, [6, 8]);
+}
+
+/// The all-false WAH sequence of list words has list words of `WORD_LENGTH` bits and equals the compressed all-false
+/// list sequence, so that it combines with other sequences of list words; Python always builds integer words here.
+///
+/// Would fail if the words had another length than the word length, or the all-false sequence other words than the
+/// compression of the all-false list sequence.
+#[test]
+fn all_false_wah_sequence_of_list_words_has_list_words() {
+    // seven unset bits at the word length 4: a 0-fill of two fills and an empty literal, both lists of four bits:
+    let all_false: WahBitSequence<BitListBitSequence, 4> =
+        WahBitSequence::create_all_false_bit_sequence(7);
+    let compressed: WahBitSequence<BitListBitSequence, 4> = WahBitSequence::compress_bit_sequence(
+        &BitListBitSequence::create_all_false_bit_sequence(7),
+    );
+    assert_eq!(all_false, compressed);
+    let described: Vec<String> = describe_words::<BitListBitSequence, 4>(&all_false.words);
+    let word_lengths: Vec<usize> = all_false.words.iter().map(BitSequence::len).collect();
+    assert_eq!(described, ["0x2", "set()"]);
+    assert_eq!(word_lengths, [4, 4]);
+
+    // the union with a sequence of list words gives its bits:
+    let other: WahBitSequence<BitListBitSequence, 4> =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&[1, 6], 7));
+    assert_eq!(all_false.or(&other).as_set(), set_of(&[1, 6]));
+}
+
+/// A WAH sequence writes the positions of its set bits in ascending order, those of fill words included, and `set()`
+/// if no bit is set.
+///
+/// Would fail if the text left out the bits of fill words, or wrote `{}` for no set bits.
+#[test]
+fn wah_text_lists_the_set_bits_in_ascending_order() {
+    // a 1-fill and a literal at the word length 4, and three words at the word length 64:
+    let short: Wah4 = WahBitSequence::compress_bit_sequence(&bit_sequence_with(&[9, 0, 1, 2], 10));
+    assert_eq!(short.to_string(), "{0, 1, 2, 9}");
+    let long: WahBitSequence<BitListBitSequence> =
+        WahBitSequence::compress_bit_sequence(&bit_sequence_with(&[127, 0, 64], 128));
+    assert_eq!(long.to_string(), "{0, 64, 127}");
+
+    // no set bits, and no bits at all:
+    assert_eq!(Wah4::create_all_false_bit_sequence(5).to_string(), "set()");
+    assert_eq!(Wah4::create_all_false_bit_sequence(0).to_string(), "set()");
 }
