@@ -17,24 +17,28 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 #
-"""The query graph: relations, filters, joins, grouping, output columns, order and limit; factories for chain, star,
-cycle and clique queries."""
+"""The query graph: relations, filters, joins, grouping, output columns, order, limit and scalar subqueries; factories
+for chain, star, cycle and clique queries."""
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Collection, Iterable, Iterator
-from typing import Any, Deque
+from collections.abc import Collection, Iterable, Iterator, Sequence
+from typing import Any, Deque, cast
 from dataclasses import dataclass
 
 from system.catalog.schema import TableSchema, check_name
 from system.query_optimization.problems import Problem
 from system.query_processing.expressions import (
     AggregateCall,
+    Case,
     Column,
+    Constant,
     Expression,
+    Null,
     Predicate,
     QualifiedColumn,
     Value,
@@ -44,6 +48,119 @@ from system.query_processing.operators import SortKey
 
 # the name of a relation in a query, unique in the whole query, e.g. "n1" or "lineitem_2":
 type RelationName = str
+
+
+class ScalarSubquery(Value):
+    """The value of a scalar subquery of a query, e.g. ``(SELECT max(o.total) FROM orders o)``.
+
+    The subquery is the query graph ``subqueries[number - 1]`` of the graph that holds this value. It reads no column
+    of the outer query (it is uncorrelated), so it runs once, before the outer query, and
+    :meth:`QueryGraph.bind_subqueries` replaces it by its value; it is never evaluated on a row.
+    """
+
+    def __init__(self, number: int):
+        """Create the value of a subquery.
+
+        :param number: The number of the subquery in its graph, from 1, in the order of the SQL text.
+        :raises TypeError: If the number is not exactly an ``int``.
+        :raises ValueError: If the number is below 1.
+        """
+        # `type(...) is int` refuses bool, a subclass of int:
+        if type(number) is not int:  # pylint: disable=unidiomatic-typecheck
+            raise TypeError(f"the number of a subquery is an int, not {number!r}")
+        if number < 1:
+            raise ValueError(f"subqueries are numbered from 1, not {number}")
+        self.number: int
+        object.__setattr__(self, "number", number)
+
+    def evaluate(self, _object: Any) -> Any:
+        """Refused: a subquery runs before its query, see :meth:`QueryGraph.bind_subqueries`.
+
+        :raises TypeError: Always.
+        """
+        raise TypeError(
+            f"{self} runs before its query: bind its value with QueryGraph.bind_subqueries"
+        )
+
+    def compile(self) -> str:
+        """Refused, see :meth:`evaluate`.
+
+        :raises TypeError: Always.
+        """
+        raise TypeError(
+            f"{self} runs before its query: bind its value with QueryGraph.bind_subqueries"
+        )
+
+    def __str__(self) -> str:
+        """E.g. ``(subquery 1)``."""
+        return f"(subquery {self.number})"
+
+    def __repr__(self) -> str:
+        """E.g. ``ScalarSubquery(1)``."""
+        return f"ScalarSubquery({self.number})"
+
+    def __eq__(self, other: object) -> bool:
+        """Two values are equal if they are the same subquery of a graph, i.e. have the same number."""
+        if not isinstance(other, ScalarSubquery):
+            return NotImplemented
+        return other.number == self.number
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((ScalarSubquery, self.number))
+
+
+def subqueries_in(expression: Expression) -> list[ScalarSubquery]:
+    """Collects the scalar subqueries of an expression, walking its sub-expressions.
+
+    :param expression: The expression, e.g. ``Gt(QualifiedColumn('o', 'total'), ScalarSubquery(1))``.
+    :return: The subqueries, e.g. ``[ScalarSubquery(1)]``, in the order they occur, with repetitions.
+    """
+    if isinstance(expression, ScalarSubquery):
+        return [expression]
+    return [
+        subquery for child in expression.children() for subquery in subqueries_in(child)
+    ]
+
+
+def _bound[E: Expression](expression: E, values: Sequence[Any]) -> E:
+    """An expression in which every scalar subquery is replaced by its value.
+
+    :param expression: The expression.
+    :param values: The value of subquery ``n`` at position ``n - 1``; ``None`` (NULL) becomes :class:`Null`.
+    :return: The expression itself if it holds no subquery, else a new one of the same class over the bound
+        sub-expressions.
+    """
+    if isinstance(expression, ScalarSubquery):
+        value: Any = values[expression.number - 1]
+        return cast(E, Null() if value is None else Constant(value))
+    if not subqueries_in(expression):
+        return expression
+    if isinstance(expression, AggregateCall):
+        argument: Value | None = expression.argument
+        return cast(
+            E,
+            AggregateCall(
+                expression.function,
+                None if argument is None else _bound(argument, values),
+            ),
+        )
+    if isinstance(expression, Case):
+        default: Value | None = expression.default
+        return cast(
+            E,
+            Case(
+                [
+                    (_bound(condition, values), _bound(result, values))
+                    for condition, result in expression.branches
+                ],
+                None if default is None else _bound(default, values),
+            ),
+        )
+    # arithmetic, comparisons, AND, OR, NOT and unary minus take their sub-expressions in the order of children():
+    return cast(
+        E, type(expression)(*(_bound(child, values) for child in expression.children()))
+    )
 
 
 def _qualified_columns(expression: Expression) -> list[QualifiedColumn]:
@@ -427,6 +544,11 @@ class QueryGraph:
 
           graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, order_by=keys, limit=10)
 
+      a query with scalar subqueries has a graph for each; its filters, join predicates, outputs and HAVING show the
+      value of subquery ``n`` as :class:`ScalarSubquery` ``(n)``::
+
+          graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, subqueries=[subquery_graph])
+
     The methods that take or give names (:meth:`node`, :meth:`relation_id`, :meth:`name_of`,
     :meth:`edges_between`, :meth:`predicates_between`) need the graph of a query.
 
@@ -454,6 +576,7 @@ class QueryGraph:
         self._aggregates: tuple[AggregateCall, ...] = ()
         self._order_by: tuple[SortKey, ...] = ()
         self._limit: int | None = None
+        self._subqueries: tuple[QueryGraph, ...] = ()
         # the relation id of every node name:
         self._ids: dict[RelationName, int] = {}
 
@@ -527,6 +650,15 @@ class QueryGraph:
         """The number of rows of LIMIT, 0 or larger; None without LIMIT."""
         return self._limit
 
+    @property
+    def subqueries(self) -> tuple[QueryGraph, ...]:
+        """The graphs of the scalar subqueries, subquery ``n`` at position ``n - 1``; empty without subqueries.
+
+        Each has exactly one output and reads no column of this query, so it runs once, before this query, see
+        :meth:`bind_subqueries`.
+        """
+        return self._subqueries
+
     @classmethod
     def of_query(
         cls,
@@ -539,6 +671,7 @@ class QueryGraph:
         having: Iterable[Predicate] = (),
         order_by: Iterable[SortKey] = (),
         limit: int | None = None,
+        subqueries: Iterable[QueryGraph] = (),
     ) -> QueryGraph:
         """Builds the graph of a query and checks that its parts fit together.
 
@@ -550,14 +683,16 @@ class QueryGraph:
         :param having: The conjuncts of HAVING; they may hold aggregate calls.
         :param order_by: The keys of ORDER BY, the most significant first; the attribute of each is an output name.
         :param limit: The number of rows of LIMIT; None for no LIMIT.
+        :param subqueries: The graphs of the scalar subqueries, subquery ``n`` at position ``n - 1``.
         :return: The graph; a pair that an edge and a join predicate (or several join predicates) connect is joined
             once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
             predicate names an unknown relation or has ``right`` before ``left`` in node order, two edges join the
             same pair, a column is not in the schema of its relation, a filter or join predicate holds an aggregate, a
             group key repeats, two different aggregates have the same text, in an aggregated query or one with
-            HAVING a column outside an aggregate is no group key, a sort key names no output, or the limit is
-            negative.
+            HAVING a column outside an aggregate is no group key, a sort key names no output, the limit is
+            negative, a subquery has not exactly one output, or a :class:`ScalarSubquery` has a number above the
+            number of subqueries.
         :raises TypeError: If a part has the wrong type, e.g. a limit that is not exactly an ``int`` (a ``bool``).
         """
         node_tuple: tuple[Any, ...] = _tuple_of("the nodes", nodes)
@@ -569,6 +704,7 @@ class QueryGraph:
         group_tuple: tuple[Any, ...] = _tuple_of("the group keys", group_by)
         having_tuple: tuple[Any, ...] = _tuple_of("the having conjuncts", having)
         order_tuple: tuple[Any, ...] = _tuple_of("the sort keys", order_by)
+        subquery_tuple: tuple[Any, ...] = _tuple_of("the subqueries", subqueries)
         kinds: tuple[tuple[tuple[Any, ...], tuple[type, ...]], ...] = (
             (node_tuple, (RelationNode, DerivedTableNode)),
             (edge_tuple, (JoinEdge,)),
@@ -577,6 +713,7 @@ class QueryGraph:
             (group_tuple, (QualifiedColumn,)),
             (having_tuple, (Predicate,)),
             (order_tuple, (SortKey,)),
+            (subquery_tuple, (QueryGraph,)),
         )
         for parts, kind in kinds:
             for part in parts:
@@ -642,7 +779,79 @@ class QueryGraph:
 
         graph._set_grouping(group_tuple, having_tuple)
         graph._set_order_and_limit(order_tuple, limit)
+        graph._set_subqueries(subquery_tuple)
         return graph
+
+    def _set_subqueries(self, subqueries: tuple[QueryGraph, ...]) -> None:
+        """Sets the scalar subqueries of a query graph and checks them.
+
+        :param subqueries: The graphs of the subqueries.
+        :raises ValueError: If a subquery has not exactly one output, or a :class:`ScalarSubquery` of the filters,
+            join predicates, outputs or HAVING has a number above the number of subqueries.
+        """
+        for number, subquery in enumerate(subqueries, start=1):
+            if len(subquery.outputs) != 1:
+                raise ValueError(
+                    f"subquery {number} returns {len(subquery.outputs)} columns instead of one"
+                )
+        for expression in self._expressions():
+            for subquery in subqueries_in(expression):
+                if subquery.number > len(subqueries):
+                    raise ValueError(
+                        f"{subquery} is no subquery of the graph, which has {len(subqueries)}"
+                    )
+        self._subqueries = subqueries
+
+    def _expressions(self) -> list[Expression]:
+        """The expressions of a query graph that may hold a scalar subquery: filters, join predicates, outputs, HAVING.
+
+        :return: The expressions, in this order.
+        """
+        expressions: list[Expression] = [
+            predicate for node in self.nodes for predicate in node.filters
+        ]
+        expressions.extend(join.predicate for join in self.join_predicates)
+        expressions.extend(output.value for output in self.outputs)
+        expressions.extend(self.having)
+        return expressions
+
+    def bind_subqueries(self, values: Sequence[Any]) -> QueryGraph:
+        """The graph in which every scalar subquery is replaced by its value, after the subqueries have run.
+
+        E.g. the filter ``o.total > (subquery 1)`` becomes ``o.total > 42`` for the value 42. The new graph has no
+        subqueries, so it can be planned and run as any other.
+
+        :param values: The value of subquery ``n`` at position ``n - 1``: an ``int``, ``float``, ``str``, ``Decimal``
+            or ``datetime.date`` becomes a :class:`Constant`, ``None`` (NULL, e.g. no row) a :class:`Null`.
+        :return: The new graph.
+        :raises ValueError: If there is not one value per subquery.
+        :raises TypeError: If a value has a type that a :class:`Constant` refuses, e.g. ``bool``.
+        """
+        if len(values) != len(self.subqueries):
+            raise ValueError(
+                f"the graph has {len(self.subqueries)} subqueries, not {len(values)}"
+            )
+        return QueryGraph.of_query(
+            [
+                dataclasses.replace(
+                    node, filters=tuple(_bound(f, values) for f in node.filters)
+                )
+                for node in self.nodes
+            ],
+            self.edges,
+            [
+                dataclasses.replace(join, predicate=_bound(join.predicate, values))
+                for join in self.join_predicates
+            ],
+            [
+                dataclasses.replace(output, value=_bound(output.value, values))
+                for output in self.outputs
+            ],
+            group_by=self.group_by,
+            having=[_bound(conjunct, values) for conjunct in self.having],
+            order_by=self.order_by,
+            limit=self.limit,
+        )
 
     def _set_order_and_limit(
         self, order_by: tuple[SortKey, ...], limit: int | None
@@ -946,7 +1155,7 @@ class QueryGraph:
               1 - 2
 
         The graph of a query shows one line per node, filter, edge, join predicate and output, and, only if set, per
-        group key, conjunct of HAVING and sort key, and the limit, e.g.::
+        group key, conjunct of HAVING and sort key, the limit, and the text of each scalar subquery, indented, e.g.::
 
             nodes:
               0 n1: shop.nation AS n1
@@ -1014,6 +1223,9 @@ class QueryGraph:
             )
         if self.limit is not None:
             lines.append(f"limit: {self.limit}")
+        for number, subquery in enumerate(self.subqueries, start=1):
+            lines.append(f"subquery {number}:")
+            lines.extend(f"  {line}" for line in str(subquery).splitlines())
         return "\n".join(lines)
 
     def _numbered_as_text(self) -> str:

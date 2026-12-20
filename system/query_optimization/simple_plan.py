@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
@@ -58,16 +59,20 @@ def run_simple_plan(
     """Runs the simple plan of a query graph and returns the rows of the query.
 
     This is the entry point to run a query graph. Read the graph and run the plan in the same open transaction, so
-    the catalog and the rows come from one snapshot. The rows come in the order of ORDER BY, rows with equal sort keys
-    in no particular order; without ORDER BY in no particular order at all.
+    the catalog and the rows come from one snapshot. The scalar subqueries run first, each by its own simple plan,
+    and their values become constants of the graph, see :func:`with_subquery_values`. The rows come in the order of
+    ORDER BY, rows with equal sort keys in no particular order; without ORDER BY in no particular order at all.
 
     :param graph: A query graph of :meth:`QueryGraph.of_query`, e.g. of :func:`sql_to_query_graph`.
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the plan reads in.
     :return: One tuple per row of the result, with one value per output of the graph, in SELECT order; an output
         that shows the same column as an earlier one repeats its value.
-    :raises ValueError: As :func:`simple_plan`.
+    :raises ValueError: As :func:`simple_plan` and :func:`with_subquery_values`.
     """
+    graph = with_subquery_values(
+        graph, lambda subquery: run_simple_plan(subquery, store, TA_id)
+    )
     root: Collect = simple_plan(graph, store, TA_id)
     root.interpret_open()
     root.interpret_close()
@@ -77,6 +82,34 @@ def run_simple_plan(
         columns.index(attribute_of(output)) for output in graph.outputs
     ]
     return [tuple(row[position] for position in positions) for row in root.result]
+
+
+def with_subquery_values(
+    graph: QueryGraph, run: Callable[[QueryGraph], list[tuple[Any, ...]]]
+) -> QueryGraph:
+    """Runs the scalar subqueries of a graph and gives the graph with their values as constants.
+
+    A subquery reads no column of the outer query, so it runs once, before it, as DuckDB's result is the same for
+    every row. As in DuckDB, a subquery without a row gives NULL, and one with more than one row is an error.
+
+    :param graph: The query graph.
+    :param run: Runs a graph and gives its rows, e.g. interpreted (:func:`run_simple_plan`) or compiled; it runs each
+        subquery, which may have subqueries of its own.
+    :return: The graph of :meth:`QueryGraph.bind_subqueries`; the graph itself if it has no subquery.
+    :raises ValueError: If a subquery gives more than one row.
+    """
+    if not graph.subqueries:
+        return graph
+    values: list[Any] = []
+    for number, subquery in enumerate(graph.subqueries, start=1):
+        rows: list[tuple[Any, ...]] = run(subquery)
+        if len(rows) > 1:
+            raise ValueError(
+                f"More than one row returned by subquery {number}, used as an expression - scalar subqueries can "
+                "only return a single row"
+            )
+        values.append(rows[0][0] if rows else None)
+    return graph.bind_subqueries(values)
 
 
 def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
@@ -113,13 +146,19 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the scans read in.
     :return: The root of the plan, not yet opened.
-    :raises ValueError: If the graph has no relations or no outputs (a graph of numbered relations), or a relation
-        has no edge to the others, also in the query of a derived table: a cross product is not supported, and a join
-        predicate gives no key to hash on.
+    :raises ValueError: If the graph has no relations or no outputs (a graph of numbered relations), a relation has no
+        edge to the others, also in the query of a derived table (a cross product is not supported, and a join
+        predicate gives no key to hash on), or the graph has scalar subqueries, whose values must be bound first, see
+        :func:`with_subquery_values`.
     """
     if not graph.nodes or not graph.outputs:
         raise ValueError(
             "a simple plan needs a query graph of a query, with relations and outputs"
+        )
+    if graph.subqueries:
+        raise ValueError(
+            "the scalar subqueries run before the plan of their query: bind their values first, see "
+            "with_subquery_values"
         )
     return Collect(Project(_rows(graph, store, TA_id), _projected_columns(graph)))
 

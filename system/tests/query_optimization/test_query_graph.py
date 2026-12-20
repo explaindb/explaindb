@@ -44,7 +44,9 @@ from system.query_optimization.query_graph import (
     QueryGraph,
     RelationNames,
     RelationNode,
+    ScalarSubquery,
     relations_of,
+    subqueries_in,
 )
 from system.query_optimization.utils import randomize_cardinalities
 from system.query_processing.expressions import Column as PlainColumn
@@ -52,6 +54,7 @@ from system.query_processing.expressions import (
     Add,
     AggregateCall,
     And,
+    Case,
     Div,
     Constant,
     Eq,
@@ -63,6 +66,7 @@ from system.query_processing.expressions import (
     Ne,
     Neg,
     Not,
+    Null,
     Predicate,
     QualifiedColumn,
     Sub,
@@ -753,6 +757,164 @@ class TestOrderAndLimitOfQueryGraph(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 with self.assertRaisesRegex(error, re.escape(message)):
                     self.ordered(**arguments)
+
+
+class TestSubqueriesOfQueryGraph(unittest.TestCase):
+    """The scalar subqueries of a query graph: one graph of one output each, bound to their values before planning."""
+
+    #: the subquery ``SELECT max(o.total) AS m FROM orders o``:
+    SUBQUERY: QueryGraph = QueryGraph.of_query(
+        (RelationNode("o", "o", ORDERS),),
+        (),
+        (),
+        (OutputColumn("m", AggregateCall("max", col("o", "total"))),),
+    )
+
+    def with_subqueries(self, subqueries: Any = (SUBQUERY,)) -> QueryGraph:
+        """Builds the graph of a query over c and o with subquery 1 in a filter, a join predicate, an output and
+        HAVING.
+
+        :param subqueries: The graphs of the subqueries.
+        :return: The graph.
+        """
+        return QueryGraph.of_query(
+            (
+                RelationNode(
+                    "o", "o", ORDERS, (Gt(col("o", "total"), ScalarSubquery(1)),)
+                ),
+                RelationNode("c", "c", CUSTOMER),
+            ),
+            (JoinEdge("o", "c", ((col("o", "customer_id"), col("c", "id")),)),),
+            (
+                JoinPredicate(
+                    "o",
+                    "c",
+                    Lt(Add(col("o", "id"), col("c", "id")), ScalarSubquery(1)),
+                ),
+            ),
+            (
+                OutputColumn("c_id", col("c", "id")),
+                OutputColumn("gap", Neg(ScalarSubquery(1))),
+            ),
+            group_by=(col("c", "id"),),
+            having=(Not(Eq(AggregateCall("count", None), ScalarSubquery(1))),),
+            subqueries=subqueries,
+        )
+
+    def test_subqueries_as_parts_and_text(self) -> None:
+        """The subqueries are parts of the graph; the text shows each after the rest, indented."""
+        graph: QueryGraph = self.with_subqueries()
+        self.assertEqual(graph.subqueries, (self.SUBQUERY,))
+        self.assertTrue(
+            str(graph).endswith(
+                "outputs:\n"
+                "  c.id AS c_id\n"
+                "  -((subquery 1)) AS gap\n"
+                "subquery 1:\n"
+                "  nodes:\n"
+                "    0 o: shop.orders AS o\n"
+                "  edges:\n"
+                "    (none)\n"
+                "  join predicates:\n"
+                "    (none)\n"
+                "  outputs:\n"
+                "    max(o.total) AS m"
+            ),
+            str(graph),
+        )
+
+    def test_bind_subqueries_puts_in_the_values(self) -> None:
+        """Binding replaces every subquery by its value: a constant, or NULL for ``None``; the rest stays."""
+        graph: QueryGraph = self.with_subqueries()
+
+        # a Decimal becomes a constant everywhere:
+        bound: QueryGraph = graph.bind_subqueries([Decimal("9.99")])
+        nine: Constant = Constant(Decimal("9.99"))
+        self.assertEqual(bound.subqueries, ())
+        self.assertEqual(bound.node("o").filters, (Gt(col("o", "total"), nine),))
+        self.assertEqual(
+            bound.join_predicates[0].predicate,
+            Lt(Add(col("o", "id"), col("c", "id")), nine),
+        )
+        self.assertEqual(bound.outputs[1].value, Neg(nine))
+        self.assertEqual(bound.having, (Not(Eq(AggregateCall("count", None), nine)),))
+        self.assertEqual((bound.edges, bound.group_by), (graph.edges, graph.group_by))
+
+        # None becomes NULL; no subquery is left anywhere:
+        bound = graph.bind_subqueries([None])
+        self.assertEqual(bound.outputs[1].value, Neg(Null()))
+        self.assertEqual(
+            [subqueries_in(predicate) for predicate in bound.node("o").filters], [[]]
+        )
+
+    def test_bind_subqueries_inside_a_case(self) -> None:
+        """Binding replaces a subquery in a condition, a result and the default of a CASE."""
+        case: Case = Case(
+            [(Gt(col("o", "total"), ScalarSubquery(1)), ScalarSubquery(1))],
+            Add(ScalarSubquery(1), Constant(1)),
+        )
+        graph: QueryGraph = QueryGraph.of_query(
+            (RelationNode("o", "o", ORDERS),),
+            (),
+            (),
+            (OutputColumn("x", case),),
+            subqueries=(self.SUBQUERY,),
+        )
+        nine: Constant = Constant(Decimal("9.99"))
+        self.assertEqual(
+            graph.bind_subqueries([Decimal("9.99")]).outputs[0].value,
+            Case([(Gt(col("o", "total"), nine), nine)], Add(nine, Constant(1))),
+        )
+
+    def test_subquery_refusals(self) -> None:
+        """A subquery number above the number of subqueries, a subquery of two outputs, a wrong number of values and
+        a value that is no constant are refused; a subquery value is never evaluated on a row.
+        """
+        two_outputs: QueryGraph = QueryGraph.of_query(
+            (RelationNode("o", "o", ORDERS),),
+            (),
+            (),
+            (OutputColumn("a", col("o", "id")), OutputColumn("b", col("o", "total"))),
+        )
+        cases: list[tuple[Callable[[], Any], type[Exception], str]] = [
+            (
+                lambda: self.with_subqueries(()),
+                ValueError,
+                "(subquery 1) is no subquery of the graph, which has 0",
+            ),
+            (
+                lambda: self.with_subqueries((two_outputs,)),
+                ValueError,
+                "subquery 1 returns 2 columns instead of one",
+            ),
+            (
+                lambda: self.with_subqueries(("SELECT 1",)),
+                TypeError,
+                "expected QueryGraph",
+            ),
+            (
+                lambda: self.with_subqueries().bind_subqueries([1, 2]),
+                ValueError,
+                "the graph has 1 subqueries, not 2",
+            ),
+            (
+                lambda: self.with_subqueries().bind_subqueries([True]),
+                TypeError,
+                "a constant cannot be of type bool",
+            ),
+            (lambda: ScalarSubquery(0), ValueError, "numbered from 1, not 0"),
+            (lambda: ScalarSubquery(True), TypeError, "an int, not True"),
+            (
+                lambda: ScalarSubquery(1).evaluate({}),
+                TypeError,
+                "runs before its query",
+            ),
+            (lambda: ScalarSubquery(1).compile(), TypeError, "runs before its query"),
+        ]
+        for build, error, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(error, re.escape(message)):
+                    build()
 
 
 class TestRefusals(unittest.TestCase):

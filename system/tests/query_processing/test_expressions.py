@@ -62,6 +62,7 @@ from system.query_processing.expressions import (
     Ne,
     Neg,
     Not,
+    Null,
     Or,
     Predicate,
     QualifiedColumn,
@@ -286,6 +287,35 @@ class TestNanAndNone(unittest.TestCase):
                 # the comparison is false in both modes:
                 self.assertIs(predicate.evaluate(row), False)
                 self.assertIs(eval_compiled(predicate, row), False)
+
+    def test_null_is_none_in_arithmetic_and_comparisons(self) -> None:
+        """The value Null is None in both modes: arithmetic over it is None, a comparison with it false."""
+        row: dict[str, Any] = {"x": 2}
+
+        # Null itself, arithmetic over it and its negation are None:
+        for value in (
+            Null(),
+            Add(Column("x"), Null()),
+            Mul(Null(), 2),
+            Neg(Null()),
+        ):
+            with self.subTest(value=str(value)):
+                self.assertIsNone(value.evaluate(row))
+                self.assertIsNone(eval_compiled(value, row))
+
+        # a comparison with it is false, also = and <>:
+        for predicate in (Eq(Column("x"), Null()), Ne(Null(), Column("x"))):
+            with self.subTest(predicate=str(predicate)):
+                self.assertIs(predicate.evaluate(row), False)
+                self.assertIs(eval_compiled(predicate, row), False)
+
+    def test_null_text_and_equality(self) -> None:
+        """Null is written NULL in SQL and ``Null()`` as a repr; every Null equals every other, no constant."""
+        self.assertEqual(str(Gt(Column("x"), Null())), "x > NULL")
+        self.assertEqual(repr(Null()), "Null()")
+        self.assertEqual(Null(), Null())
+        self.assertEqual(hash(Null()), hash(Null()))
+        self.assertNotEqual(Null(), Constant(0))
 
 
 class TestCompile(unittest.TestCase):

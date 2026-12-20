@@ -47,6 +47,7 @@ from system.query_optimization.query_graph import (
     JoinEdge,
     QueryGraph,
     RelationNode,
+    ScalarSubquery,
 )
 from system.query_optimization.sql_to_query_graph import (
     UnsupportedSQLError,
@@ -2410,6 +2411,146 @@ class OrderByLimitTest(ShopTestCase):
                 self.assertEqual(raised.exception.construct, "a unary plus in ORDER BY")
 
 
+class ScalarSubqueryTest(ShopTestCase):
+    """A scalar subquery that reads no column of the outer query gets a graph of its own; the outer graph holds its
+    value as a :class:`ScalarSubquery`."""
+
+    def test_subquery_in_having_has_a_graph_of_its_own(self) -> None:
+        """A subquery in HAVING, shaped like that of TPC-H Q11: its unnamed output is named ``value``, its tables may
+        have the names of the outer query's, and the text form shows it below the outer graph.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT o.customer_id, sum(o.total) AS s FROM orders o GROUP BY o.customer_id "
+            "HAVING sum(o.total) > (SELECT sum(o.total) * 0.25 FROM orders o, customer c "
+            "WHERE o.customer_id = c.id AND c.nation_id = 1)"
+        )
+
+        # the exact text form:
+        self.assertEqual(
+            str(graph),
+            textwrap.dedent("""\
+                nodes:
+                  0 o: shop.orders AS o
+                edges:
+                  (none)
+                join predicates:
+                  (none)
+                group by:
+                  o.customer_id
+                having:
+                  sum(o.total) > (subquery 1)
+                outputs:
+                  o.customer_id AS customer_id
+                  sum(o.total) AS s
+                subquery 1:
+                  nodes:
+                    0 o: shop.orders AS o
+                    1 c: shop.customer AS c
+                      filter: c.nation_id = 1
+                  edges:
+                    o - c: o.customer_id = c.id
+                  join predicates:
+                    (none)
+                  outputs:
+                    sum(o.total) * 0.25 AS value"""),
+        )
+
+    def test_subqueries_are_numbered_in_the_order_of_the_text(self) -> None:
+        """The subqueries of a query are numbered from 1 in the order of the SQL text; a subquery inside a subquery
+        belongs to the graph of that subquery and is numbered there."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id, (SELECT count(*) FROM nation n) AS k FROM orders o "
+            "WHERE o.total > (SELECT avg(x.total) FROM orders x WHERE x.id < (SELECT max(n.id) FROM nation n))"
+        )
+
+        # the output reads subquery 1, the filter subquery 2:
+        self.assertEqual(graph.outputs[1].value, ScalarSubquery(1))
+        (predicate,) = graph.node("o").filters
+        self.assertEqual(predicate, Gt(col("o", "total"), ScalarSubquery(2)))
+        self.assertEqual(len(graph.subqueries), 2)
+
+        # the subquery inside subquery 2 is subquery 1 of subquery 2:
+        (inner,) = graph.subqueries[1].node("x").filters
+        self.assertEqual(inner, Lt(col("x", "id"), ScalarSubquery(1)))
+        self.assertEqual(len(graph.subqueries[1].subqueries), 1)
+
+    def test_subquery_has_the_kind_of_its_output(self) -> None:
+        """A subquery compares and computes as its output does: a string with a string, a date with a date, a number
+        in arithmetic; a mismatch is rejected as for a column."""
+        # strings, dates and numbers:
+        for sql in (
+            "SELECT c.id FROM customer c WHERE c.name > (SELECT min(n.name) FROM nation n)",
+            "SELECT o.id FROM orders o WHERE o.order_date = (SELECT max(x.order_date) FROM orders x)",
+            "SELECT o.id, (SELECT max(x.total) FROM orders x) * 2 - o.total AS gap FROM orders o",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(len(self.translate(sql).subqueries), 1)
+
+        # a number against a date, a string in arithmetic:
+        for sql in (
+            "SELECT o.id FROM orders o WHERE o.order_date > (SELECT max(x.id) FROM orders x)",
+            "SELECT o.id, (SELECT min(n.name) FROM nation n) * 2 AS twice FROM orders o",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+
+    def test_subquery_with_other_than_one_column_is_rejected(self) -> None:
+        """A subquery gives one column, as in DuckDB; ``*`` over a table of two columns gives two, and unnamed computed
+        outputs are no exception."""
+        for sql in (
+            "SELECT n.id FROM nation n WHERE n.id = (SELECT c.id, c.nation_id FROM customer c)",
+            "SELECT n.id FROM nation n WHERE n.id = (SELECT count(*), max(c.id) FROM customer c)",
+            "SELECT n.id FROM nation n WHERE n.id = (SELECT * FROM nation x)",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaisesRegex(ValueError, "Subquery returns 2 columns"):
+                    self.translate(sql)
+
+    def test_columns_of_the_outer_query_are_refused(self) -> None:
+        """A column of a query around the subquery, qualified or not, makes it correlated, which is not translated;
+        a name of the subquery's own tables or outputs comes first, as in DuckDB."""
+        # correlated: by the outer alias, by a name only the outer table has, from a subquery inside a subquery:
+        for sql in (
+            "SELECT o.id FROM orders o WHERE o.total > (SELECT max(x.total) FROM orders x "
+            "WHERE x.customer_id = o.customer_id)",
+            "SELECT o.id FROM orders o WHERE o.id > (SELECT max(n.id) FROM nation n WHERE n.id = customer_id)",
+            "SELECT o.id FROM orders o WHERE o.id > (SELECT max(n.id) FROM nation n "
+            "WHERE n.id < (SELECT max(c.id) FROM customer c WHERE c.id = o.id))",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, "a correlated subquery")
+
+        # not correlated: the subquery's own alias o hides the outer o; id is a column of nation; a is an output name
+        # of the subquery:
+        for sql in (
+            "SELECT o.id FROM orders o WHERE o.id = (SELECT max(o.id) FROM orders o)",
+            "SELECT o.id FROM orders o WHERE o.id > (SELECT max(id) FROM nation)",
+            "SELECT o.id FROM orders o WHERE o.id = (SELECT n.id AS a FROM nation n WHERE a = 1)",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(len(self.translate(sql).subqueries), 1)
+
+    def test_names_that_duckdb_cannot_bind_are_rejected(self) -> None:
+        """A column that no query has, a column that the table of an outer alias lacks, and a name that is a column of
+        two outer tables are rejected, as in DuckDB."""
+        for sql in (
+            "SELECT o.id FROM orders o WHERE o.id > (SELECT max(n.id) FROM nation n WHERE nope = 1)",
+            "SELECT o.id FROM orders o WHERE o.id > (SELECT max(n.id) FROM nation n WHERE o.nope = 1)",
+            # the name value of an unnamed output is given only after the names are resolved:
+            "SELECT o.id FROM orders o WHERE o.id = (SELECT n.id + 1 FROM nation n WHERE value = 2)",
+            "SELECT n.id FROM nation n, customer c WHERE n.id = c.nation_id "
+            "AND n.id > (SELECT max(x.id) FROM orders x WHERE name = 'A')",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+
+
 class DeepConditionTest(ShopTestCase):
     """Long chains of AND and OR are translated; other deep nesting is refused instead of crashing."""
 
@@ -2494,7 +2635,46 @@ class RefusalTest(ShopTestCase):
             "subquery",
         ),
         ("SELECT x.id FROM nation x WHERE x.id IN (SELECT 1 FROM nation)", "subquery"),
-        ("SELECT id FROM nation WHERE id = (SELECT 1 FROM customer)", "subquery"),
+        # scalar subqueries in places and forms that are not translated:
+        (
+            "SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.id) FROM customer c WHERE c.nation_id = n.id)",
+            "a correlated subquery",
+        ),
+        # a derived table inside a subquery that reads the outer query, and a subquery inside a derived table:
+        (
+            "SELECT n.id FROM nation n WHERE n.id = (SELECT max(t.id) FROM "
+            "(SELECT c.id FROM customer c WHERE c.nation_id = n.id) t)",
+            "a correlated subquery",
+        ),
+        (
+            "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.id) FROM customer c)) t",
+            "a scalar subquery inside a derived table",
+        ),
+        (
+            "SELECT id FROM nation WHERE NOT (id = (SELECT max(id) FROM customer))",
+            "NOT over a scalar subquery",
+        ),
+        (
+            "SELECT id FROM nation ORDER BY (SELECT max(id) FROM customer)",
+            "a subquery in ORDER BY",
+        ),
+        (
+            "SELECT id FROM nation GROUP BY (SELECT max(id) FROM customer)",
+            "a subquery in GROUP BY",
+        ),
+        (
+            "SELECT id FROM nation LIMIT (SELECT max(id) FROM customer)",
+            "a subquery in LIMIT",
+        ),
+        (
+            "SELECT sum(id + (SELECT max(id) FROM customer)) AS s FROM nation",
+            "a subquery inside an aggregate",
+        ),
+        (
+            "SELECT id FROM nation WHERE id = (SELECT id FROM customer ORDER BY id LIMIT 1)",
+            "ORDER BY or LIMIT of a subquery",
+        ),
+        ("SELECT id FROM nation WHERE id = ?", "a parameter"),
         ("SELECT id FROM nation WHERE name ILIKE 'f%'", "ILIKE"),
         ("SELECT id FROM nation WHERE name LIKE 'f!%' ESCAPE '!'", "LIKE … ESCAPE"),
         # LIKE ANY over an array or a subquery is refused for the array or the subquery, before the lookup:
@@ -2842,6 +3022,9 @@ class RefusalTest(ShopTestCase):
             "SELECT x FROM missing ORDER BY x NULLS FIRST",
             "SELECT x FROM missing LIMIT 1.5",
             "SELECT x FROM missing WHERE x ILIKE 'a%'",
+            # inside a scalar subquery, too:
+            "SELECT x FROM missing WHERE x = (SELECT y FROM other OFFSET 1)",
+            "SELECT x FROM missing WHERE x = (SELECT y FROM other LIMIT 1)",
         ):
             with self.subTest(sql=sql):
                 with self.assertRaises(UnsupportedSQLError):
@@ -3588,17 +3771,25 @@ class TpchTest(unittest.TestCase):
     The tests run in CI and are skipped elsewhere when DuckDB cannot load its extension ``tpch``.
     """
 
-    #: the construct each query is refused for: the first one in the fixed order of the checks:
+    #: the construct each query is refused for before any lookup in the catalog: the first one in the fixed order of
+    #: the checks:
     EXPECTED: dict[int, str] = {
-        **{number: "subquery" for number in (2, 11, 17, 18, 20)},
+        **{number: "subquery" for number in (18, 20)},
         **{number: "EXISTS" for number in (4, 21, 22)},
         13: "explicit JOIN",
         15: "WITH",
         16: "DISTINCT inside an aggregate",
     }
 
-    #: the queries whose full text is translated, with GROUP BY, ORDER BY and LIMIT:
-    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 7, 8, 9, 10, 12, 14, 19)
+    #: the construct each query is refused for after the lookup of its tables, which shows a column of the outer
+    #: query in a subquery:
+    EXPECTED_AFTER_LOOKUP: dict[int, str] = {
+        number: "a correlated subquery" for number in (2, 17)
+    }
+
+    #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables and scalar
+    #: subqueries:
+    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 19)
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 14, 19, 21)
@@ -3640,11 +3831,12 @@ class TpchTest(unittest.TestCase):
         )
 
     def test_every_text_is_refused_for_its_first_unsupported_construct(self) -> None:
-        """Every text but those of FULL_QUERIES is refused before any catalog lookup, so an empty store suffices."""
+        """Every text of EXPECTED is refused before any catalog lookup, so an empty store suffices."""
         skip_unless_tpch_loads()
         self.assertEqual(sorted(self.texts), list(range(1, 23)))
         self.assertEqual(
-            sorted([*self.EXPECTED, *self.FULL_QUERIES]), list(range(1, 23))
+            sorted([*self.EXPECTED, *self.EXPECTED_AFTER_LOOKUP, *self.FULL_QUERIES]),
+            list(range(1, 23)),
         )
 
         # translate each in a store without any table:
@@ -3655,6 +3847,15 @@ class TpchTest(unittest.TestCase):
             with self.subTest(query=number):
                 with self.assertRaises(UnsupportedSQLError) as raised:
                     sql_to_query_graph(self.texts[number], store, None, "tpch")
+                self.assertEqual(raised.exception.construct, construct)
+
+    def test_correlated_subqueries_are_refused(self) -> None:
+        """The texts of EXPECTED_AFTER_LOOKUP are refused once the schemas show that a subquery reads a column of the
+        outer query."""
+        for number, construct in sorted(self.EXPECTED_AFTER_LOOKUP.items()):
+            with self.subTest(query=number):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    sql_to_query_graph(self.texts[number], self.store, None, "tpch")
                 self.assertEqual(raised.exception.construct, construct)
 
     def test_full_texts_are_translated(self) -> None:

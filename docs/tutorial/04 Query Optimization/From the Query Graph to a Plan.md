@@ -35,6 +35,12 @@ that copies every output into a column named after the derived table, e.g. `ship
 `per.customers = count(*)`, and a `Project` on these columns. Its filters stand above it, and it is joined like any
 relation: it probes if it comes first in `FROM`, else it builds a hash table, which then holds the rows of its query.
 
+A **scalar subquery** that reads no column of the outer query has the same value for every row, so it is no part of
+the plan of the outer query: `run_simple_plan` first runs the plan of each subquery, takes its single value (NULL if it
+has no row; more than one row is an error, as in DuckDB) and puts it into the graph as a constant
+(`QueryGraph.bind_subqueries`). Then the outer graph is planned as above, e.g. `o.total > (subquery 1)` becomes the
+`Filter` on `o.total > 49.995`. `simple_plan` refuses a graph whose subqueries have not run yet.
+
 Because each hash table holds one filtered base relation and the first relation streams through all joins, the plan
 is a **right-deep tree** (in ExplainDB the left child of a hash join is its build side): no intermediate result is
 stored. The order ignores sizes, so a bad `FROM` order costs time but never changes the result.
@@ -47,9 +53,9 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
 - **Tests:**
   [`system/tests/query_optimization/test_simple_plan.py`](../../../system/tests/query_optimization/test_simple_plan.py)
   compare every result with DuckDB, on a small shop and on the select-project-join parts of the TPC-H queries at
-  scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q7, Q8, Q9, Q10, Q12, Q14 and Q19 also
-  in full, with their grouping, `ORDER BY`, `LIMIT` and, for Q7, Q8 and Q9, a derived table.
-  A sorted result is compared in DuckDB's order, as far as the order is determined:
+  scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q14 and
+  Q19 also in full, with their grouping, `ORDER BY`, `LIMIT`, for Q7, Q8 and Q9 a derived table and for Q11 a scalar
+  subquery. A sorted result is compared in DuckDB's order, as far as the order is determined:
   rows with equal sort keys may come in any order, and under a `LIMIT` any of the rows tied at the cut may be kept.
   These queries also run with other constants, as TPC-H runs each query with other parameters:
   [`tpch_variants.py`](../../../system/tests/query_optimization/tpch_variants.py) shifts their dates, moves their
@@ -60,7 +66,8 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
   [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
   for the variants with other constants
   [`docs/changes/tpch-parameter-variants/DECISION.md`](../../changes/tpch-parameter-variants/DECISION.md), for derived
-  tables [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md).
+  tables [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
+  subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which

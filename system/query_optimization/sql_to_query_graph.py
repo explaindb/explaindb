@@ -31,11 +31,15 @@ integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` an
 ``Mul``, ``Div``, ``Neg``), which computes with the same types when the plan runs. The aggregates ``count``, ``sum``,
 ``avg``, ``min`` and ``max`` become :class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in
 HAVING. ORDER BY sorts by outputs, named by their name, their number or their value; LIMIT takes an integer.
-``extract(year FROM date)`` becomes :class:`~system.query_processing.expressions.ExtractYear`.
+``extract(year FROM date)`` becomes :class:`~system.query_processing.expressions.ExtractYear`. A scalar subquery
+``(SELECT one value FROM …)`` in the SELECT list, WHERE or HAVING that reads no column of the outer query gets a graph
+of its own and becomes a :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs
+it before the outer query.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import math
 import re
@@ -63,8 +67,10 @@ from system.query_optimization.query_graph import (
     RelationName,
     RelationNames,
     RelationNode,
+    ScalarSubquery,
     columns_outside_aggregates,
     relations_of,
+    subqueries_in,
 )
 from system.query_processing import arithmetic
 from system.query_processing.arithmetic import DECIMAL_DIGITS, Number
@@ -238,6 +244,13 @@ _GROUPING_FORMS: dict[type[exp.Expr], str] = {
     exp.Tuple: "GROUP BY ()",
 }
 
+# the clauses in which a scalar subquery is not translated, by their node of sqlglot:
+_CLAUSES_WITHOUT_SUBQUERIES: dict[type[exp.Expr], str] = {
+    exp.Group: "GROUP BY",
+    exp.Order: "ORDER BY",
+    exp.Limit: "LIMIT",
+}
+
 #: the pattern of an output name, for the message of a refusal:
 _NAME_PATTERN: str = "[a-z_][a-z0-9_]*"
 
@@ -317,6 +330,11 @@ class _Relations:
     names: dict[str, RelationName]
     #: the schema of every relation name, a table or a derived table, in the order of the FROM clause:
     schemas: dict[RelationName, TableSchema | _DerivedSchema]
+    #: the kind of the value of every scalar subquery (see :func:`_kind`), subquery ``n`` at position ``n - 1``:
+    subquery_kinds: tuple[str, ...] = ()
+    #: the DuckDB type of the value of every scalar subquery that is a number (see :func:`_number_type`), else None,
+    #: subquery ``n`` at position ``n - 1``:
+    subquery_number_types: tuple[_NumberType | None, ...] = ()
 
     def position(self, name: RelationName) -> int:
         """The position of a relation in the FROM clause, which is its position in the nodes of the graph.
@@ -325,6 +343,21 @@ class _Relations:
         :return: The position.
         """
         return list(self.schemas).index(name)
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """A SELECT that has passed every check before the lookup of its tables, with its scalar subqueries taken out."""
+
+    #: the SELECT, in which scalar subquery ``n`` is the placeholder ``$n``:
+    tree: exp.Select
+    #: the number of rows of LIMIT, or None:
+    limit: int | None
+    #: the scalar subqueries, subquery ``n`` at position ``n - 1``:
+    subqueries: tuple[_Prepared, ...]
+    #: whether the SELECT is a subquery with a single output that is neither a column nor named, e.g.
+    #: ``sum(…) * 0.0001`` of TPC-H Q11; it gets the name ``value`` once its names are resolved:
+    unnamed_output: bool = False
 
 
 def sql_to_query_graph(
@@ -342,7 +375,9 @@ def sql_to_query_graph(
     filter of its node, an equality of two columns of two relations a join edge, any other conjunct over two relations
     (also one with arithmetic) a join predicate. ``BETWEEN`` becomes two comparisons, ``IN (list)`` an OR of
     equalities, and arithmetic on numbers is folded into a constant with DuckDB's types. Conjuncts common to
-    all branches of an OR are pulled out of it.
+    all branches of an OR are pulled out of it. A scalar subquery ``(SELECT one value FROM …)`` in an output, WHERE or
+    HAVING that reads no column of the outer query is translated the same way into a graph of its own, see
+    :attr:`QueryGraph.subqueries`.
 
     :param sql: The query, in DuckDB's dialect.
     :param store: The store whose catalog has the tables.
@@ -350,15 +385,16 @@ def sql_to_query_graph(
         a store with autocommit.
     :param namespace: The namespace of a table that is written without one, e.g. ``tpch``.
     :return: The query graph.
-    :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet; ``construct`` names it.
+    :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet, e.g. a correlated subquery;
+        ``construct`` names it.
     :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column,
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
         literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, an
         integer too large for a ``float`` in a computation with a ``float``, an aggregate in WHERE or GROUP BY or inside
         another aggregate, ``count`` with two arguments, a GROUP BY or ORDER BY number out of range, a literal in ORDER
         BY that is no integer, a LIMIT that DuckDB rejects (negative or beyond a BIGINT, also after rounding, a column,
-        an aggregate), or in a query that groups its rows a column (also of ORDER BY) that is neither a group key nor
-        inside an aggregate.
+        an aggregate), in a query that groups its rows a column (also of ORDER BY) that is neither a group key nor
+        inside an aggregate, or a subquery of more than one column.
     """
     check_name("namespace", namespace)
     if namespace == CATALOG_NAMESPACE:
@@ -388,25 +424,90 @@ def _translate(
     :return: The query graph.
     :raises RecursionError: If an expression is nested too deeply.
     """
-    # refuse what cannot be translated, before any lookup in the catalog; the query and its derived tables:
-    tree: exp.Select = _refuse_unsupported(_parse(sql))
-    selects: list[exp.Select] = list(tree.find_all(exp.Select))
-    for select in selects:
-        _check_structure(select)
-        _check_aggregate_places(select)
-        _check_group_numbers(select)
-    # a derived table has no ORDER BY and no LIMIT (see _refuse_unsupported), so these are those of the query:
-    _check_order_numbers(tree, sql)
-    limit: int | None = _limit(tree)
-    for select in selects:
-        _drop_parentheses_around_columns(select)
-
-    # translate the query, and its derived tables on the way:
-    tree = normalize_identifiers(tree, dialect="duckdb")
-    graph, _, _ = _translate_select(
-        tree, store, TA_id, namespace, RelationNames(), (), limit
-    )
+    # refuse what cannot be translated, also in the subqueries and derived tables, before any lookup in the catalog:
+    prepared: _Prepared = _prepare(_parse(sql), sql, is_subquery=False)
+    graph, _ = _translate_prepared(prepared, store, TA_id, namespace, ())
     return graph
+
+
+def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
+    """Checks a SELECT, its derived tables and its scalar subqueries before any lookup in the catalog and takes the
+    subqueries out.
+
+    :param tree: The tree of the SELECT, or of a set operation, which is refused.
+    :param sql: The SQL text of the SELECT, whose tokens show a unary plus in ORDER BY.
+    :param is_subquery: Whether the SELECT is a scalar subquery, whose outputs need no names.
+    :return: The SELECT with its subqueries replaced by placeholders, its limit and its prepared subqueries.
+    :raises UnsupportedSQLError: For a construct that is not translated yet, also a scalar subquery inside a derived
+        table.
+    :raises ValueError: For SQL that DuckDB rejects, see :func:`sql_to_query_graph`.
+    """
+    select: exp.Select = _refuse_unsupported(tree, is_subquery)
+    unnamed_output: bool = (
+        is_subquery
+        and len(select.expressions) == 1
+        and not isinstance(
+            _unwrap(select.expressions[0]), (exp.Alias, exp.Column, exp.Star)
+        )
+    )
+    subtrees: list[exp.Select] = _extract_scalar_subqueries(select)
+    # the SELECT and its derived tables, whose scalar subqueries stay in them and are refused:
+    selects: list[exp.Select] = list(select.find_all(exp.Select))
+    for inner in selects[1:]:
+        if not _is_derived_table(inner):
+            raise UnsupportedSQLError(
+                "a scalar subquery inside a derived table", _sql(inner)
+            )
+    for each in selects:
+        _check_structure(each)
+        _check_aggregate_places(each)
+        _check_group_numbers(each)
+    # a derived table has no ORDER BY and no LIMIT (see _refuse_unsupported), so these are those of the SELECT:
+    _check_order_numbers(select, sql)
+    limit: int | None = _limit(select)
+    for each in selects:
+        _drop_parentheses_around_columns(each)
+    # a subquery has neither ORDER BY nor LIMIT, so its own SQL text suffices:
+    return _Prepared(
+        select,
+        limit,
+        tuple(
+            _prepare(subtree, _sql(subtree), is_subquery=True) for subtree in subtrees
+        ),
+        unnamed_output,
+    )
+
+
+def _translate_prepared(
+    prepared: _Prepared,
+    store: SchemaCheckingStore,
+    TA_id: int | None,
+    namespace: str,
+    around: tuple[_Relations, ...],
+) -> tuple[QueryGraph, _Relations]:
+    """Translates a prepared SELECT, the query or a scalar subquery, into its query graph.
+
+    :param prepared: The SELECT, see :func:`_prepare`.
+    :param store: The store whose catalog has the tables.
+    :param TA_id: The transaction the tables are looked up in.
+    :param namespace: The namespace of a table that is written without one.
+    :param around: The relations of the queries around a subquery, the innermost first; empty for the query itself.
+    :return: The query graph and the relations of the SELECT.
+    :raises UnsupportedSQLError: For a construct that is not translated yet, e.g. a correlated subquery.
+    :raises ValueError: For SQL that DuckDB rejects, see :func:`sql_to_query_graph`.
+    """
+    # translate the query, and its derived tables on the way:
+    tree: exp.Select = normalize_identifiers(prepared.tree, dialect="duckdb")
+    graph, relations, _ = _translate_select(
+        dataclasses.replace(prepared, tree=tree),
+        store,
+        TA_id,
+        namespace,
+        RelationNames(),
+        (),
+        around,
+    )
+    return graph, relations
 
 
 #: the relations of the enclosing SELECTs that a derived table could read, the innermost SELECT first: for each, the
@@ -415,33 +516,60 @@ type _Scopes = tuple[dict[str, frozenset[str]], ...]
 
 
 def _translate_select(
-    select: exp.Select,
+    prepared: _Prepared,
     store: SchemaCheckingStore,
     TA_id: int | None,
     namespace: str,
     relation_names: RelationNames,
     outer: _Scopes,
-    limit: int | None,
+    around: tuple[_Relations, ...],
 ) -> tuple[QueryGraph, _Relations, list[str]]:
-    """Translates one SELECT, the query or the query of a derived table, whose checks before the lookup have passed.
+    """Translates one SELECT, the query, a scalar subquery or the query of a derived table, whose checks before the
+    lookup have passed.
 
-    :param select: The SELECT with lower-case identifiers; its derived tables are replaced by placeholder tables.
+    :param prepared: The SELECT with lower-case identifiers, its limit and its scalar subqueries, see
+        :func:`_prepare`; its derived tables are replaced by placeholder tables.
     :param store: The store whose catalog has the tables.
     :param TA_id: The transaction the tables are looked up in.
     :param namespace: The namespace of a table that is written without one.
     :param relation_names: The names given to the relations of the whole query so far.
-    :param outer: The relations of the enclosing SELECTs, empty for the query itself.
-    :param limit: The number of rows of LIMIT, or None.
+    :param outer: The relations of the enclosing SELECTs, empty for the query itself and for a scalar subquery.
+    :param around: The relations of the queries around the scalar subquery that holds the SELECT, the innermost
+        first; empty outside of a scalar subquery.
     :return: The query graph, the relations of the SELECT and the kinds of its outputs as written, before constants
         are computed, as operands of date arithmetic (see :func:`_date_operand_kind`).
     :raises RecursionError: If an expression is nested too deeply.
     """
+    select: exp.Select = prepared.tree
     # look up the tables, translate the derived tables, then let sqlglot resolve every column to its relation:
     relations: _Relations = _look_up_tables(
-        select, store, TA_id, namespace, relation_names, outer
+        select, store, TA_id, namespace, relation_names, outer, around
     )
     _refuse_correlation(select, relations, outer)
+    if around:
+        _refuse_correlated_columns(select, relations, around)
     tree: exp.Select = select
+
+    # the scalar subqueries, each with a graph of its own, the kind of its value and the type of a number:
+    subquery_graphs: list[QueryGraph] = []
+    kinds: list[str] = []
+    number_types: list[_NumberType | None] = []
+    for subquery in prepared.subqueries:
+        subquery_graph, inner = _translate_prepared(
+            subquery, store, TA_id, namespace, (relations, *around)
+        )
+        subquery_graphs.append(subquery_graph)
+        value: Value = subquery_graph.outputs[0].value
+        kinds.append(_kind(value, inner))
+        number_types.append(
+            _number_type(value, inner) if kinds[-1] == "number" else None
+        )
+    relations = dataclasses.replace(
+        relations,
+        subquery_kinds=tuple(kinds),
+        subquery_number_types=tuple(number_types),
+    )
+
     _qualify_having_columns(tree, relations)
     _refuse_output_names_in_aggregates(tree, relations)
     # the schemas in sqlglot's form {namespace: {table: {column: type}}}; a computed number of a derived table, whose
@@ -464,6 +592,16 @@ def _translate_select(
         raise ValueError(str(error)) from error
     # a GROUP BY number or an output name may have brought an aggregate into GROUP BY or WHERE:
     _check_aggregate_places(tree)
+    # a scalar subquery gives one value; * may have stood for several columns; a derived table, also one inside a
+    # scalar subquery, always has enclosing SELECTs:
+    if around and not outer and len(tree.expressions) != 1:
+        raise ValueError(
+            f"Subquery returns {len(tree.expressions)} columns - expected 1: {_sql(tree)}"
+        )
+    # qualify has named an unnamed output _col_0; the name of a subquery's value does not matter, and no name of the
+    # query can read it now:
+    if prepared.unnamed_output:
+        tree.expressions[0].set("alias", exp.to_identifier("value"))
 
     # translate the condition and sort its conjuncts into filters, edges and join predicates:
     where: exp.Expr | None = tree.args.get("where")
@@ -486,11 +624,19 @@ def _translate_select(
     )
     if not group_by:
         _refuse_negated_null([*having_conjuncts, *(output.value for output in outputs)])
+    _refuse_negated_subqueries(conjuncts + having_conjuncts)
     order_by: list[SortKey] = _sort_keys(
         tree, outputs, group_by, having_conjuncts, relations
     )
     graph: QueryGraph = _build_graph(
-        conjuncts, outputs, relations, group_by, having_conjuncts, order_by, limit
+        conjuncts,
+        outputs,
+        relations,
+        group_by,
+        having_conjuncts,
+        order_by,
+        prepared.limit,
+        subquery_graphs,
     )
     return graph, relations, written_kinds
 
@@ -561,18 +707,20 @@ def _expression_around_star(star: exp.Star) -> exp.Expr | None:
     return node
 
 
-def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
+def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select:
     """Refuses the first construct that cannot be translated yet, searching the whole tree, also inside subqueries.
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
     operations, explicit JOIN; GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
     ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT; EXISTS;
-    LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM); ORDER BY and LIMIT
-    in a derived table; ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``, ``avg``,
-    ``min`` and ``max`` and ``extract`` of the year; in every SELECT list, ``*`` with a name and a computed output (no
-    column) without a name.
+    LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM) and scalar subqueries
+    (see :func:`_is_scalar_subquery`); ORDER BY and LIMIT in a derived table; parameters; ILIKE, LIKE … ESCAPE,
+    functions other than CASE, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max`` and ``extract`` of the
+    year; in the SELECT list and in that of every derived table, ``*`` with a name and a computed output (no column)
+    without a name.
 
     :param tree: The tree of the statement.
+    :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
     :return: The tree, which is a SELECT: a set operation is refused.
     :raises UnsupportedSQLError: For the first construct found.
     """
@@ -598,7 +746,8 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
     if any(select.args.get("distinct") for select in selects):
         raise UnsupportedSQLError("DISTINCT")
 
-    # subqueries, EXISTS and LATERAL first; a derived table is the only subquery that is translated:
+    # subqueries, EXISTS and LATERAL first; a derived table and a scalar subquery are translated, see
+    # _extract_scalar_subqueries:
     if tree.find(exp.Exists) is not None:
         raise UnsupportedSQLError("EXISTS")
     if tree.find(exp.Lateral) is not None:
@@ -606,15 +755,23 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
             "LATERAL", "a derived table cannot read the other tables of FROM"
         )
     for select in selects[1:]:
-        if not _is_derived_table(select):
-            raise UnsupportedSQLError("subquery")
-        # DuckDB keeps no order of a derived table, and a LIMIT without order keeps any rows:
-        if select.args.get("order") is not None:
+        if _is_derived_table(select):
+            # DuckDB keeps no order of a derived table, and a LIMIT without order keeps any rows:
+            if select.args.get("order") is not None:
+                raise UnsupportedSQLError(
+                    "ORDER BY in a derived table", "sort the rows of the outer query"
+                )
+            if select.args.get("limit") is not None:
+                raise UnsupportedSQLError("LIMIT in a derived table")
+        elif not _is_scalar_subquery(select):
             raise UnsupportedSQLError(
-                "ORDER BY in a derived table", "sort the rows of the outer query"
+                "subquery",
+                "only a derived table, (SELECT …) AS t in FROM, and a scalar subquery, (SELECT one value FROM …), "
+                "are translated",
             )
-        if select.args.get("limit") is not None:
-            raise UnsupportedSQLError("LIMIT in a derived table")
+    # a parameter ($1, ?) of a prepared statement; _extract_scalar_subqueries uses placeholders of its own:
+    if tree.find(exp.Placeholder, exp.Parameter) is not None:
+        raise UnsupportedSQLError("a parameter")
 
     # predicates and functions without a counterpart in the expression trees; AND, OR and XOR are no functions:
     if tree.find(exp.ILike) is not None:
@@ -649,9 +806,12 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
             "count, sum, avg, min and max are translated",
         )
 
-    # every SELECT list: * and a.* without a name, as they stand for several columns; an output that is no column
-    # with a name, as DuckDB's name for it, e.g. (o.total * 2), is no valid name here:
+    # the SELECT list of the query and of every derived table (a scalar subquery's when it is prepared): * and a.*
+    # without a name, as they stand for several columns; an output that is no column with a name, as DuckDB's name for
+    # it, e.g. (o.total * 2), is no valid name here, but the single value of a scalar subquery needs no name:
     for select in selects:
+        if select is not tree and not _is_derived_table(select):
+            continue
         for expression in select.expressions:
             named: bool = isinstance(expression, exp.Alias)
             value: exp.Expr = _unwrap(expression.this if named else expression)
@@ -660,7 +820,11 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
             )
             if named and is_star:
                 raise UnsupportedSQLError("* with a name", _sql(expression))
-            if not named and not isinstance(value, (exp.Column, exp.Star)):
+            if (
+                not named
+                and not (is_subquery and select is tree)
+                and not isinstance(value, (exp.Column, exp.Star))
+            ):
                 raise UnsupportedSQLError(
                     "a computed output without a name",
                     f"{_sql(expression)}: name it with AS",
@@ -701,6 +865,72 @@ def _check_year_unit(extract: exp.Extract) -> None:
         raise UnsupportedSQLError(
             f"extract of {_sql(unit)}", "only extract(year FROM date) is translated"
         )
+
+
+def _is_scalar_subquery(select: exp.Select) -> bool:
+    """Whether a SELECT is a scalar subquery: in parentheses, as a value of an expression.
+
+    :param select: A SELECT inside the query.
+    :return: True for e.g. ``(SELECT max(o.total) FROM orders o)`` in ``o.total = (…)``; False in FROM, after IN, ANY
+        or ALL, inside a set operation or a WITH.
+    """
+    if not isinstance(select.parent, exp.Subquery):
+        return False
+    top: exp.Expr = select.parent
+    while isinstance(top.parent, exp.Subquery):
+        top = top.parent
+    return top.arg_key != "query" and not isinstance(
+        top.parent, (exp.From, exp.Join, exp.Lateral, exp.Any, exp.All)
+    )
+
+
+def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
+    """Takes the scalar subqueries out of a SELECT: each becomes the placeholder ``$n``, numbered from 1 in the order of
+    the SQL text, which :func:`_expression` translates into a :class:`ScalarSubquery`.
+
+    A derived table stays in FROM. A subquery inside a subquery stays in it; it is taken out when that subquery is
+    prepared. The checks of the outer SELECT therefore see neither the columns nor the aggregates of a subquery.
+
+    :param select: The SELECT, checked by :func:`_refuse_unsupported`, changed in place.
+    :return: The SELECT of each subquery, subquery ``n`` at position ``n - 1``.
+    :raises UnsupportedSQLError: For a subquery in GROUP BY, ORDER BY or LIMIT, inside an aggregate, or with ORDER BY,
+        LIMIT or OFFSET of its own, all of which DuckDB accepts.
+    """
+    # the outermost parentheses of each subquery of this SELECT that is no derived table, in the order of the text:
+    tops: list[exp.Subquery] = [
+        node
+        for node in select.walk(
+            bfs=False, prune=lambda node: isinstance(node, exp.Subquery)
+        )
+        if isinstance(node, exp.Subquery)
+        and not isinstance(node.parent, (exp.From, exp.Join))
+    ]
+    subtrees: list[exp.Select] = []
+    for number, top in enumerate(tops, start=1):
+        ancestor: exp.Expr | None = top.parent
+        while ancestor is not None and ancestor is not select:
+            if type(ancestor) in _CLAUSES_WITHOUT_SUBQUERIES:
+                raise UnsupportedSQLError(
+                    f"a subquery in {_CLAUSES_WITHOUT_SUBQUERIES[type(ancestor)]}",
+                    _sql(top),
+                )
+            if isinstance(ancestor, exp.AggFunc):
+                raise UnsupportedSQLError(
+                    "a subquery inside an aggregate",
+                    f"{_sql(ancestor)}: aggregates do not skip NULL yet",
+                )
+            ancestor = ancestor.parent
+        inner: exp.Expr = top
+        while isinstance(inner, exp.Subquery):
+            if set(_set_arguments(inner)) != {"this"}:
+                raise UnsupportedSQLError("ORDER BY or LIMIT of a subquery", _sql(top))
+            inner = inner.this
+        subtree: exp.Select = cast(exp.Select, inner)
+        if any(subtree.args.get(key) for key in ("order", "limit", "offset")):
+            raise UnsupportedSQLError("ORDER BY or LIMIT of a subquery", _sql(top))
+        top.replace(exp.Placeholder(this=str(number)))
+        subtrees.append(subtree)
+    return subtrees
 
 
 def _refuse_unsupported_grouping(tree: exp.Select) -> None:
@@ -1002,9 +1232,17 @@ def _sql(expression: exp.Expr) -> str:
     """Writes an expression as SQL for a message, without the quotes that sqlglot puts around resolved names.
 
     :param expression: The expression, e.g. the column ``"o"."id"``.
-    :return: The SQL, e.g. ``o.id``.
+    :return: The SQL, e.g. ``o.id``; a scalar subquery that has been taken out is ``(subquery 1)``.
     """
-    return expression.sql("duckdb", identify=False, normalize=False).replace('"', "")
+    # the placeholder $n of a scalar subquery, see _extract_scalar_subqueries, is written as (subquery n):
+    shown: exp.Expr = expression.transform(
+        lambda node: (
+            exp.Var(this=f"(subquery {node.this})")
+            if isinstance(node, exp.Placeholder)
+            else node
+        )
+    )
+    return shown.sql("duckdb", identify=False, normalize=False).replace('"', "")
 
 
 def _set_arguments(node: exp.Expr) -> list[str]:
@@ -1105,6 +1343,7 @@ def _look_up_tables(
     namespace: str,
     relation_names: RelationNames,
     outer: _Scopes,
+    around: tuple[_Relations, ...],
 ) -> _Relations:
     """Looks up every table of the FROM list in the catalog, translates every derived table and gives every relation
     its name, unique in the whole query.
@@ -1120,6 +1359,8 @@ def _look_up_tables(
     :param namespace: The namespace of a table written without one.
     :param relation_names: The names given to the relations of the whole query so far.
     :param outer: The relations of the enclosing SELECTs, see :data:`_Scopes`.
+    :param around: The relations of the queries around the scalar subquery that holds the SELECT, see
+        :func:`_translate_select`.
     :return: The names and schemas of the relations, in the order of the FROM list.
     :raises ValueError: If a name is malformed, an alias repeats, the namespace is ``catalog``, a table does not
         exist, or the query of a derived table is invalid, see :func:`_derived_schema`.
@@ -1162,6 +1403,7 @@ def _look_up_tables(
                 namespace,
                 relation_names,
                 (dict(earlier), *outer),
+                around,
             )
             source.replace(
                 exp.Table(
@@ -1188,6 +1430,7 @@ def _derived_schema(
     namespace: str,
     relation_names: RelationNames,
     outer: _Scopes,
+    around: tuple[_Relations, ...],
 ) -> _DerivedSchema:
     """Translates the query of a derived table and gives its columns their names and types.
 
@@ -1201,6 +1444,8 @@ def _derived_schema(
     :param namespace: The namespace of a table that is written without one.
     :param relation_names: The names given to the relations of the whole query so far.
     :param outer: The relations of the enclosing SELECTs, the SELECT of the derived table first.
+    :param around: The relations of the queries around the scalar subquery that holds the derived table, see
+        :func:`_translate_select`.
     :return: The schema of the derived table.
     :raises ValueError: If the query is invalid, see :func:`sql_to_query_graph`, or there are more column aliases
         than outputs.
@@ -1210,13 +1455,13 @@ def _derived_schema(
     """
     alias: exp.Expr = subquery.args["alias"]
     query, relations, written_kinds = _translate_select(
-        cast(exp.Select, subquery.this).copy(),
+        _Prepared(cast(exp.Select, subquery.this).copy(), None, ()),
         store,
         TA_id,
         namespace,
         relation_names,
         outer,
-        None,
+        around,
     )
     renamed: list[str] = [column.name for column in alias.args.get("columns") or []]
     if len(renamed) > len(query.outputs):
@@ -1686,6 +1931,105 @@ def _refuse_negated_null(expressions: list[Value | Predicate]) -> None:
         pending.extend(expression.children())
 
 
+def _refuse_correlated_columns(
+    select: exp.Select, relations: _Relations, outer: tuple[_Relations, ...]
+) -> None:
+    """Refuses a column of a subquery that belongs to a query around it, as DuckDB binds it.
+
+    A name is looked up in the subquery first: a qualified column ``x.c`` whose alias ``x`` is in the FROM of the
+    subquery, an unqualified one that is a column of its tables or one of its output names belongs to the subquery.
+    Else the queries around it are searched, the innermost first: ``x.c`` belongs to the first with the alias ``x``,
+    if its table has the column ``c``; ``c`` to the first with a table that has it. A name found nowhere is left to
+    ``qualify``, which rejects it.
+
+    :param select: The SELECT of the subquery, with its own subqueries taken out.
+    :param relations: The relations of the subquery.
+    :param outer: The relations of the queries around it, the innermost first.
+    :raises UnsupportedSQLError: For a column of a query around the subquery: a correlated subquery.
+    :raises ValueError: For an unqualified name that is a column of several tables of the first query around the
+        subquery that has it, which is ambiguous.
+    """
+    output_names: set[str] = {
+        expression.alias
+        for expression in select.expressions
+        if isinstance(expression, exp.Alias)
+    }
+    for column in select.find_all(exp.Column):
+        if isinstance(column.this, exp.Star) or column.table in relations.names:
+            continue
+        if not column.table and (
+            column.name in output_names or _aliases_with(relations, column.name)
+        ):
+            continue
+        for scope in outer:
+            if column.table:
+                if column.table not in scope.names:
+                    continue
+                if _aliases_with(scope, column.name, column.table):
+                    raise _correlated(column)
+                # the alias names this query, whose table lacks the column: qualify rejects it:
+                break
+            aliases: list[str] = _aliases_with(scope, column.name)
+            if len(aliases) > 1:
+                raise ValueError(
+                    f"the column {column.name} is ambiguous: "
+                    + " or ".join(f"{alias}.{column.name}" for alias in aliases)
+                )
+            if aliases:
+                raise _correlated(column)
+
+
+def _correlated(column: exp.Column) -> UnsupportedSQLError:
+    """The refusal of a correlated subquery, which reads a column of a query around it.
+
+    :param column: The column.
+    :return: The error, to be raised.
+    """
+    return UnsupportedSQLError(
+        "a correlated subquery",
+        f"{_sql(column)} is a column of a query around the subquery",
+    )
+
+
+def _aliases_with(
+    relations: _Relations, column: str, alias: str | None = None
+) -> list[str]:
+    """The aliases of the relations of a query whose tables have a column.
+
+    :param relations: The relations of the query.
+    :param column: The name of the column.
+    :param alias: Only this alias, if given.
+    :return: The aliases, in the order of FROM.
+    """
+    return [
+        name
+        for name, relation in relations.names.items()
+        if (alias is None or name == alias)
+        and any(c.name == column for c in relations.schemas[relation].columns)
+    ]
+
+
+def _refuse_negated_subqueries(conjuncts: list[Predicate]) -> None:
+    """Refuses NOT over a predicate with a scalar subquery, in WHERE and HAVING.
+
+    A subquery without a row is NULL. A comparison with NULL is false (see
+    :func:`~system.query_processing.arithmetic.compare`), so NOT of it would be true and keep the row, while in DuckDB
+    it is NULL and keeps no row.
+
+    :param conjuncts: The conjuncts of WHERE and HAVING.
+    :raises UnsupportedSQLError: For such a NOT, e.g. in ``WHERE NOT (o.total > (SELECT …))``.
+    """
+    pending: list[Expression] = list(conjuncts)
+    while pending:
+        expression: Expression = pending.pop()
+        if isinstance(expression, Not) and subqueries_in(expression):
+            raise UnsupportedSQLError(
+                "NOT over a scalar subquery",
+                f"{expression}: NULL, the value of a subquery without a row, is not modelled",
+            )
+        pending.extend(expression.children())
+
+
 def _column(column: exp.Column, relations: _Relations) -> QualifiedColumn:
     """The qualified column of a column that sqlglot has resolved to the alias of its table.
 
@@ -1981,9 +2325,9 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
     :class:`Div` and :class:`Neg`.
 
     :param expression: The value, e.g. ``n1.name``, ``'SPAIN'``, ``DATE '2024-01-01'``, ``1 + 10``,
-        ``o.total * (1 - 0.05)`` or ``sum(o.total) / count(*)``.
+        ``o.total * (1 - 0.05)``, ``sum(o.total) / count(*)`` or the placeholder ``$1`` of a scalar subquery.
     :param relations: The relations of the query.
-    :return: The column, constant, aggregate or arithmetic.
+    :return: The column, constant, aggregate, scalar subquery or arithmetic.
     :raises UnsupportedSQLError: For date arithmetic or a string literal in arithmetic over a column (e.g.
         ``o.total + '1'``), which DuckDB may accept, or any other construct the translation does not know, e.g. ``%``.
     :raises ValueError: For an invalid date, arithmetic that DuckDB rejects (on a VARCHAR column, a date in ``* /`` or
@@ -1994,12 +2338,15 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
     expression = _unwrap(expression)
     if isinstance(expression, exp.Column):
         return _column(expression, relations)
+    if isinstance(expression, exp.Placeholder):
+        return ScalarSubquery(int(expression.this))
     if type(expression) in _AGGREGATES:
         return _aggregate(expression, relations)
     if isinstance(expression, exp.Case):
         return _case(expression, relations)
-    # a CASE is never folded, even over constants: it becomes a Case, whose conditions are evaluated per row:
-    if expression.find(exp.Column, exp.AggFunc, exp.Case) is None:
+    # a CASE is never folded, even over constants: it becomes a Case, whose conditions are evaluated per row; a
+    # subquery is no constant either: its value is known only when it has run:
+    if expression.find(exp.Column, exp.AggFunc, exp.Case, exp.Placeholder) is None:
         return Constant(_constant(expression))
     if isinstance(expression, exp.Extract):
         return _extract_year(expression, relations)
@@ -2231,6 +2578,12 @@ def _number_type(value: Value, relations: _Relations) -> _NumberType:
         return _number_type(value.results()[0], relations)
     if isinstance(value, ExtractYear):
         return _NumberType("integer")
+    if isinstance(value, ScalarSubquery):
+        subquery_type: _NumberType | None = relations.subquery_number_types[
+            value.number - 1
+        ]
+        assert subquery_type is not None
+        return subquery_type
     if isinstance(value, Neg):
         return _number_type(value.operand, relations)
     if isinstance(value, Div):
@@ -2433,7 +2786,8 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
         DECIMAL column a number), the kind of the argument for ``min`` and ``max`` (but ``string`` for a string
         literal: ``min('2024-01-01')`` is a VARCHAR, which DuckDB does not cast), ``number`` for ``count``, ``sum``
         and ``avg`` and for ``extract`` (a BIGINT), the kind of its results for a CASE (see :func:`_case_kind`), the
-        kind of its column for a column of a derived table (see :func:`_value_operand_kind`), else ``other``.
+        kind of its column for a column of a derived table (see :func:`_value_operand_kind`), ``date`` or ``string``
+        for a scalar subquery of that kind, else ``other``.
     """
     operand = _unwrap(operand)
     if _is_date_literal(operand):
@@ -2455,6 +2809,10 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
     # a CASE has the kind of its results, found without translating it, so a nesting of CASEs takes linear time:
     if isinstance(operand, exp.Case) and relations is not None:
         return _case_kind(operand, relations)
+    # a subquery's value is a number of a type that is not known here, a date or a string:
+    if isinstance(operand, exp.Placeholder) and relations is not None:
+        kind = relations.subquery_kinds[int(operand.this) - 1]
+        return kind if kind in ("date", "string") else "other"
     if isinstance(operand, exp.Column) and relations is not None:
         return _column_operand_kind(_column(operand, relations), relations)
     return "other"
@@ -2662,11 +3020,11 @@ def _kind(value: Value, relations: _Relations) -> str:
 
     Numbers of all types can be compared with each other, so a ``float`` constant fits an INT and a DECIMAL column.
     Arithmetic, which the translation builds only over numbers, is a number; so are ``extract``, ``count``, ``sum``
-    and ``avg``, while ``min`` and ``max`` have the kind of their argument. A column of a derived table whose type the
-    catalog cannot name is a number.
+    and ``avg``, while ``min`` and ``max`` have the kind of their argument, and a scalar subquery the kind of its
+    output. A column of a derived table whose type the catalog cannot name is a number.
 
-    :param value: The column, constant, aggregate or arithmetic.
-    :param relations: The relations of the query, for the types of columns.
+    :param value: The column, constant, aggregate, scalar subquery or arithmetic.
+    :param relations: The relations of the query, for the types of columns and the kinds of the subqueries.
     :return: The kind.
     """
     if isinstance(value, AggregateCall):
@@ -2676,6 +3034,8 @@ def _kind(value: Value, relations: _Relations) -> str:
     if isinstance(value, Case):
         # the translation has given every result the same kind:
         return _kind(value.results()[0], relations)
+    if isinstance(value, ScalarSubquery):
+        return relations.subquery_kinds[value.number - 1]
     if isinstance(value, QualifiedColumn):
         column_type: ColumnType | None = _column_type(value, relations)
         if column_type is None:
@@ -2877,6 +3237,7 @@ def _build_graph(
     having: list[Predicate],
     order_by: list[SortKey],
     limit: int | None,
+    subqueries: list[QueryGraph],
 ) -> QueryGraph:
     """Sorts the conjuncts of WHERE by the relations they read and builds the graph.
 
@@ -2890,6 +3251,7 @@ def _build_graph(
     :param having: The conjuncts of HAVING.
     :param order_by: The sort keys.
     :param limit: The number of rows of LIMIT, or None.
+    :param subqueries: The graphs of the scalar subqueries.
     :return: The query graph.
     :raises UnsupportedSQLError: For a conjunct that reads no column or three or more relations.
     :raises ValueError: If the query groups its rows and a column outside an aggregate is no group key.
@@ -2953,4 +3315,5 @@ def _build_graph(
         having=tuple(having),
         order_by=tuple(order_by),
         limit=limit,
+        subqueries=tuple(subqueries),
     )

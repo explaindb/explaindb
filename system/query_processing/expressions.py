@@ -278,6 +278,41 @@ class Constant(Value):
         return 1.0
 
 
+class Null(Value):
+    """SQL's NULL, e.g. the value of a scalar subquery that gives no row.
+
+    :class:`Constant` refuses ``None``, so that ``= NULL`` is not written by mistake; a NULL is always this class.
+    Arithmetic over it gives ``None`` and a comparison with it is false, see
+    :func:`~system.query_processing.arithmetic.compare`.
+    """
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`; always ``None``."""
+        return None
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; ``None``."""
+        return "None"
+
+    def __str__(self) -> str:
+        """``NULL``."""
+        return "NULL"
+
+    def __repr__(self) -> str:
+        """``Null()``."""
+        return "Null()"
+
+    def __eq__(self, other: object) -> bool:
+        """Every NULL is equal to every other, as an expression (not as a value of SQL)."""
+        if not isinstance(other, Null):
+            return NotImplemented
+        return True
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash(Null)
+
+
 def _as_value(operand: Value | int | float | str | Decimal | datetime.date) -> Value:
     """Wrap a plain value into a constant; a column or constant is returned as it is.
 

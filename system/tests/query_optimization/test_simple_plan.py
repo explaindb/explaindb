@@ -38,6 +38,7 @@ from system.query_optimization.simple_plan import (
     attribute_of,
     run_simple_plan,
     simple_plan,
+    with_subquery_values,
 )
 from system.query_optimization.sql_to_query_graph import sql_to_query_graph
 from system.query_processing.expressions import Mul, Neg, QualifiedColumn
@@ -77,11 +78,16 @@ def query_rows_compiled(
 ) -> list[tuple[Any, ...]]:
     """The rows of a query graph like :func:`run_simple_plan`, but with the simple plan run compiled.
 
+    The scalar subqueries run first, compiled, too.
+
     :param graph: The query graph.
     :param store: The store holding its tables.
     :param TA_id: The id of the open transaction that the plan reads in.
     :return: One tuple per row, with one value per output of the graph, in SELECT order.
     """
+    graph = with_subquery_values(
+        graph, lambda subquery: query_rows_compiled(subquery, store, TA_id)
+    )
     root: Collect = simple_plan(graph, store, TA_id)
     with tempfile.TemporaryDirectory() as folder:
         rows: list[tuple[Any, ...]] = run_compiled_plan(root, store, TA_id, folder)
@@ -1052,6 +1058,150 @@ class ShopDerivedTableSimplePlanTest(ShopDuckDBTestCase):
                 "            GroupBy `o.customer_id` computing `sum(o.total) AS sum(o.total)`",
                 "              TableScan(shop.orders AS o)",
                 "      TableScan(shop.customer AS c)",
+            ],
+        )
+
+
+class ShopScalarSubquerySimplePlanTest(ShopDuckDBTestCase):
+    """Scalar subqueries run before their query, and the query returns the rows of DuckDB, in both modes."""
+
+    #: the queries over nation n, customer c and orders o that are compared, each with the tolerance of its floats:
+    QUERIES: list[tuple[str, float]] = [
+        # a filter against the largest total, a DECIMAL:
+        (
+            "SELECT o.id FROM orders o WHERE o.total = (SELECT max(o2.total) FROM orders o2)",
+            0.0,
+        ),
+        # HAVING against a fraction of a sum over a join, as in TPC-H Q11, with an unnamed computed output:
+        (
+            "SELECT o.customer_id, sum(o.total) AS s FROM orders o GROUP BY o.customer_id "
+            "HAVING sum(o.total) > (SELECT sum(x.total) * 0.25 FROM orders x, customer c "
+            "WHERE x.customer_id = c.id AND c.nation_id = 1) ORDER BY s DESC",
+            0.0,
+        ),
+        # a subquery as an output and in arithmetic, a float average:
+        (
+            "SELECT o.id, (SELECT count(*) FROM nation n) AS nations, "
+            "o.total - (SELECT avg(o2.total) FROM orders o2) AS above FROM orders o",
+            REL_TOL,
+        ),
+        # strings and dates, the same table names as the outer query:
+        (
+            "SELECT c.name FROM customer c WHERE c.name > (SELECT min(c.name) FROM customer c)",
+            0.0,
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE o.order_date < (SELECT max(order_date) FROM orders) "
+            "AND o.order_date >= (SELECT min(x.order_date) FROM orders x WHERE x.total > 5)",
+            0.0,
+        ),
+        # one row without an aggregate, IN with a subquery among its values, a join predicate:
+        (
+            "SELECT c.id, o.id AS o_id FROM customer c, orders o WHERE c.id = o.customer_id "
+            "AND c.nation_id IN (2, (SELECT n.id FROM nation n WHERE n.name = 'ITALY')) "
+            "AND o.total + c.id > (SELECT o2.total FROM orders o2 WHERE o2.id = 1)",
+            0.0,
+        ),
+        # a subquery inside a subquery:
+        (
+            "SELECT o.id FROM orders o WHERE o.total > (SELECT avg(o2.total) FROM orders o2 "
+            "WHERE o2.total < (SELECT max(o3.total) FROM orders o3))",
+            0.0,
+        ),
+        # no row, or an aggregate over no row: NULL, which keeps no row, in arithmetic and as an output:
+        (
+            "SELECT o.id FROM orders o WHERE o.id > (SELECT n.id FROM nation n WHERE n.id > 100)",
+            0.0,
+        ),
+        (
+            "SELECT o.id, (SELECT max(n.id) FROM nation n WHERE n.id > 100) * 2 AS m FROM orders o "
+            "WHERE o.total > (SELECT sum(o2.total) FROM orders o2 WHERE o2.id > 100) OR o.id = 1",
+            0.0,
+        ),
+        # a subquery over a derived table, and a filter of a derived table against a subquery:
+        (
+            "SELECT o.id FROM orders o WHERE o.total > (SELECT avg(t.s) FROM (SELECT x.customer_id, "
+            "sum(x.total) AS s FROM orders x GROUP BY x.customer_id) t) ORDER BY o.id",
+            0.0,
+        ),
+        (
+            "SELECT t.cid, t.s FROM (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o "
+            "GROUP BY o.customer_id) t WHERE t.s > (SELECT avg(o2.total) FROM orders o2) ORDER BY t.cid",
+            0.0,
+        ),
+        # a subquery as a result of a CASE, whose ELSE 0 takes the DECIMAL type of the subquery:
+        (
+            "SELECT o.id, CASE WHEN o.id > 3 THEN (SELECT max(o2.total) FROM orders o2) ELSE 0 END AS m "
+            "FROM orders o ORDER BY o.id",
+            0.0,
+        ),
+        # sorted by a subquery that is NULL for every row, then by a column:
+        (
+            "SELECT o.id, (SELECT max(n.id) FROM nation n WHERE n.id > 100) AS m FROM orders o "
+            "ORDER BY m, o.id DESC",
+            0.0,
+        ),
+    ]
+
+    def test_queries_with_subqueries_return_the_rows_of_duckdb_in_both_modes(
+        self,
+    ) -> None:
+        """For every query, the simple plan returns DuckDB's rows in DuckDB's order, interpreted and compiled."""
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertTrue(graph.subqueries)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows, expected, sort_positions(graph), None, rel_tol
+                        )
+
+    def test_a_subquery_with_more_than_one_row_is_an_error_in_both_modes(
+        self,
+    ) -> None:
+        """A subquery that gives two rows is an error, as in DuckDB, also when the outer query has no row."""
+        sql: str = (
+            "SELECT o.id FROM orders o WHERE o.id > 100 AND o.id > (SELECT n.id FROM nation n)"
+        )
+        # DuckDB rejects it when it runs:
+        with self.assertRaisesRegex(duckdb.Error, "More than one row"):
+            self.connection.execute(sql)
+
+        # so do both modes here:
+        graph: QueryGraph = self.graph_of(sql)
+        with self.assertRaisesRegex(ValueError, "More than one row"):
+            run_simple_plan(graph, self.store, self.TA_id)
+        with self.assertRaisesRegex(ValueError, "More than one row"):
+            query_rows_compiled(graph, self.store, self.TA_id)
+
+    def test_the_value_of_a_subquery_is_a_constant_of_the_plan(self) -> None:
+        """The subquery runs before the plan of its query is built: the plan filters with the value as a constant,
+        and a graph with an unbound subquery has no plan."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT o.id FROM orders o WHERE o.total > (SELECT max(o2.total) / 2 FROM orders o2)"
+        )
+        # the graph cannot be planned before the subquery has run:
+        with self.assertRaisesRegex(ValueError, "bind their values first"):
+            simple_plan(graph, self.store, self.TA_id)
+
+        # bound to the value of the subquery, 99.99 / 2, a DOUBLE, the filter compares with that constant:
+        bound: QueryGraph = with_subquery_values(
+            graph, lambda subquery: run_simple_plan(subquery, self.store, self.TA_id)
+        )
+        self.assertEqual(
+            dump_of(simple_plan(bound, self.store, self.TA_id)).splitlines(),
+            [
+                "Collect",
+                "  Project on `o.id`",
+                "    Filter on `o.total > 49.995`",
+                "      TableScan(shop.orders AS o)",
             ],
         )
 

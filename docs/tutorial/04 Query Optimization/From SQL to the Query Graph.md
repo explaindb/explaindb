@@ -60,6 +60,16 @@ in the whole query, so in `FROM (SELECT t.id FROM nation t) t` the outer `t` kee
 before it in the outer `FROM` (a **correlated** derived table, as with `LATERAL`), which is refused. `extract(year
 FROM date)` gives the year of a date as an integer, DuckDB's `BIGINT`.
 
+A **scalar subquery** is a query in parentheses that gives one value, e.g.
+`o.total > (SELECT avg(x.total) FROM orders x)`. If it reads no column of the outer query (it is **uncorrelated**),
+its value is the same for every row, so it runs once, before the outer query. It gets a query graph of its own, and
+the outer graph holds its value as `(subquery 1)`, numbered in the order of the text; its graph is shown below the
+outer one. When the outer query runs, the subquery runs first and its value becomes a constant
+(see [From the Query Graph to a Plan](<From the Query Graph to a Plan.md>)). As in DuckDB, a subquery gives one
+column; one without a row gives NULL, and one with more than one row is an error when it runs. Subqueries stand in
+`WHERE`, `HAVING` and the `SELECT` list, not inside a derived table; a **correlated** subquery, which reads a
+column of the outer query, is refused.
+
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
 `c.id = o.customer_id`: inside the `OR` it is just part of a join predicate, outside it is a join edge, which the
@@ -79,7 +89,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md), for
   ORDER BY and LIMIT [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
   for CASE [`docs/changes/sql-case-when/DECISION.md`](../../changes/sql-case-when/DECISION.md), for derived tables
-  [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md).
+  [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
+  subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -88,14 +99,16 @@ tables written without one (`orders` means `shop.orders` with `namespace="shop"`
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
 `construct` names the reason: explicit `JOIN … ON`, `GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
 aggregate, window functions, `ORDER BY ALL`, `NULLS FIRST`, `ORDER BY +1` (a constant in DuckDB, which does not
-sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `EXISTS`, `LATERAL` and subqueries other than derived
-tables, a derived table without a name or with `ORDER BY` or `LIMIT`, `ILIKE`, `LIKE … ESCAPE`, functions other than
-`CASE`, the aggregates and `extract` of the year, and computed outputs without a name (also `count(*)` without `AS`,
-also inside a derived table). A correlated derived table, a join of a computed number of a derived table (which may be
-a `float`) with a DECIMAL, an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output
-(`SELECT o.id … ORDER BY o.total`), a `NULL` in a `CASE`, a string literal next to a number or date in a `CASE`
-(DuckDB casts it) and `NOT` over a `CASE` without `ELSE` (NULL is not modelled) are refused after the tables are
-looked up.
+sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `WITH`, `EXISTS`, `LATERAL`, subqueries other than derived
+tables and scalar subqueries (after `IN`, `ANY` or `ALL`), a derived table without a name or with `ORDER BY` or
+`LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`, inside an aggregate or a derived table, or with an
+`ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`, functions other than `CASE`, the aggregates and `extract`
+of the year, and computed outputs without a name (also `count(*)` without `AS`, also inside a derived table). A
+correlated derived table, a correlated subquery, `NOT` over a comparison with a subquery (which is NULL without a
+row), a join of a computed number of a derived table (which may be a `float`) with a DECIMAL, an expression as a group
+key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT o.id … ORDER BY o.total`), a `NULL` in a
+`CASE`, a string literal next to a number or date in a `CASE` (DuckDB casts it) and `NOT` over a `CASE` without
+`ELSE` (NULL is not modelled) are refused after the tables are looked up.
 The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
 string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
 refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
@@ -130,7 +143,8 @@ of the outer query; of the `SELECT` list they keep columns and arithmetic over c
 `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
 printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
 dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
-Q1, Q3, Q5, Q6, Q7, Q8, Q9, Q10, Q12, Q14 and Q19 translate as they are, with their grouping, `ORDER BY` and `LIMIT`.
+Q1, Q3, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q14 and Q19 translate as they are, with their grouping, `ORDER BY` and
+`LIMIT`.
 To see the constants, load TPC-H and run the tests' helpers yourself:
 
 ```python
@@ -338,7 +352,8 @@ outputs:
 `1000 / 8` is the `float` `125.0`; compared with the DECIMAL column `o.total` it stays a `float`, as in DuckDB.
 
 Then change the query: add `ILIKE`, a third relation to the `OR` or `o.total * 2` without a name, and read the message
-that refuses it. Or group it: `SELECT n.name, count(*) AS orders, sum(o.total) AS revenue … GROUP BY n.name` shows
+that refuses it. Add the condition `o.total > (SELECT avg(x.total) FROM orders x)` and find `subquery 1:` at the end
+of the text; write `x.customer_id = c.id` into the subquery, and it is refused as correlated. Or group it: `SELECT n.name, count(*) AS orders, sum(o.total) AS revenue … GROUP BY n.name` shows
 the sections `group by:` and the aggregates in the outputs; with `o.total` as a plain output it is refused, as
 `o.total` is no group key.
 In the tests, `EvaluationTest` checks that the filters, edges and join predicates of a graph select exactly the rows
