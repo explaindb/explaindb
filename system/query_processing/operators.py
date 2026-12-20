@@ -908,11 +908,11 @@ class Sort(Operator):
     """
     Sort operator to sort all tuples in memory by the given keys.
 
-    The sort is stable: tuples with equal keys keep the order in which the child pushed them. ``None`` counts as
-    larger than every value, as in PostgreSQL: it comes last when sorting ascending and first when sorting
-    descending. A ``float`` NaN counts as larger than every number and smaller than ``None``, as in DuckDB, and all
-    NaNs as equal. Values of different types in one key, e.g. an int and a str, raise a ``TypeError``. The sort
-    blocks: it pushes the first tuple only after the child has pushed its last one.
+    The sort is stable: tuples with equal keys keep the order in which the child pushed them. As in DuckDB, ``None``
+    (NULL) comes last, ascending and descending, and a ``float`` NaN counts as larger than every number, so it comes
+    after every number ascending and before every number descending; all NaNs count as equal. Values of different
+    types in one key, e.g. an int and a str, raise a ``TypeError``. The sort blocks: it pushes the first tuple only
+    after the child has pushed its last one.
     """
 
     # the list with the one child operator, never None as __init__ always sets it:
@@ -935,12 +935,17 @@ class Sort(Operator):
         """
         self.buffer: list[dict] = []
         self.children[0].interpret_open()
-        # sort by the least significant key first; as Python's sort is stable, the later sorts keep the order
-        # of tuples with equal keys; `None` counts as larger than every value, and NaN, the only value unequal to
-        # itself, as larger than every other one:
+        # sort by the least significant key first; as Python's sort is stable, also in reverse, the later sorts
+        # keep the order of tuples with equal keys; NaN, the only value unequal to itself, counts as larger than
+        # every number; the first element of the key puts `None` last: ascending it is the larger one (True),
+        # descending, where the sort is reversed, the smaller one (False); so `None` is only compared with `None`:
         for key in reversed(self.keys):
             self.buffer.sort(
-                key=lambda t, a=key.attribute: (t[a] is None, t[a] != t[a], t[a]),
+                key=lambda t, a=key.attribute, d=key.descending: (
+                    (t[a] is None) != d,
+                    t[a] != t[a],
+                    t[a],
+                ),
                 reverse=key.descending,
             )
         # the operator pushes to its parent, so it cannot be the root of the QEP:
@@ -973,9 +978,10 @@ class Sort(Operator):
         assert emit is not None
         # draw the number before compiling the child, so the operators are numbered from the root down:
         buffer: str = f"buffer_{_variable_numbers.next()}"
-        # the sort key reads only its own parameter, as the generated code runs with separate globals and locals:
+        # the sort key reads only its own parameter, as the generated code runs with separate globals and locals;
+        # its first element puts None last, see interpret_open:
         sorts: str = "".join(
-            f"{buffer}.sort(key=lambda t: (t[{key.attribute!r}] is None, "
+            f"{buffer}.sort(key=lambda t: (t[{key.attribute!r}] is {'not ' if key.descending else ''}None, "
             f"t[{key.attribute!r}] != t[{key.attribute!r}], t[{key.attribute!r}])"
             f"{', reverse=True' if key.descending else ''})\n"
             for key in reversed(self.keys)

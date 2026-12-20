@@ -39,8 +39,9 @@ them is `None`, and a comparison with them keeps no row; `NOT` over such a compa
 `ORDER BY` sorts by **outputs**, ascending (`ASC`) or descending (`DESC`): an output is named by its number
 (`ORDER BY 2`), its name (`ORDER BY revenue`) or an expression equal to its value (`ORDER BY sum(o.total)` for the
 output `sum(o.total) AS revenue`). As in DuckDB, a name of an output wins over a column of that name. `LIMIT n` keeps
-the first `n` rows; `n` is an integer of 0 or more. The graph keeps the sort keys, by output name, and the limit.
-Sorting by a value that is no output, `NULLS FIRST`, `OFFSET` and a limit that is no integer are refused.
+the first `n` rows; `n` is an integer of 0 or more. As in DuckDB, NULL (`None`) comes last, ascending and
+descending. The graph keeps the sort keys, by output name, and the limit. Sorting by a value that is no output,
+`NULLS FIRST`, `OFFSET` and a limit that is no integer are refused.
 
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as

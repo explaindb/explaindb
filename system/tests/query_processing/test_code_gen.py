@@ -25,6 +25,7 @@
 
 import contextlib
 import io
+import itertools
 import math
 import os
 import pickle
@@ -725,9 +726,9 @@ class OperatorTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertListEqual(result, expected)
 
-    def test_sort_puts_none_last_ascending_and_first_descending(self) -> None:
-        """Sort treats ``None`` as larger than every value, as PostgreSQL does: it comes last when
-        sorting ascending and first when sorting descending, in compiled code as in the interpreter.
+    def test_sort_puts_none_last_in_both_directions(self) -> None:
+        """Sort puts ``None`` last, when sorting ascending and when sorting descending, as DuckDB does,
+        in compiled code as in the interpreter.
         """
         relations: dict[str, list[dict[str, Any]]] = {
             "books": [
@@ -737,10 +738,10 @@ class OperatorTest(unittest.TestCase):
             ]
         }
 
-        # the book without a price is at the end ascending and at the front descending:
+        # the book without a price is at the end in both directions:
         expected: dict[bool, list[str]] = {
             False: ["Emma", "Dune", "Draft"],
-            True: ["Draft", "Dune", "Emma"],
+            True: ["Dune", "Emma", "Draft"],
         }
         for descending, titles in expected.items():
             interpreted, compiled = self._run_both(
@@ -752,8 +753,8 @@ class OperatorTest(unittest.TestCase):
                     self.assertListEqual([row[0] for row in result], titles)
 
     def test_sort_puts_nan_after_every_number_as_duckdb(self) -> None:
-        """Sort treats a NaN as larger than every number, ``inf`` included, and two NaNs as equal, as DuckDB does;
-        ``None`` stays larger than NaN. Both modes give DuckDB's order with NULLs placed as by Sort.
+        """Sort treats a NaN as larger than every number, ``inf`` included, and two NaNs as equal, as DuckDB does,
+        and puts ``None`` last in both directions. Both modes give DuckDB's order.
         """
         prices: list[float | None] = [
             math.nan,
@@ -772,8 +773,8 @@ class OperatorTest(unittest.TestCase):
             for i, price in enumerate(prices)
         )
         for descending in (False, True):
-            # DuckDB's order of the rows, ties in input order, NULL where Sort puts None:
-            direction: str = "DESC NULLS FIRST" if descending else "ASC NULLS LAST"
+            # DuckDB's order of the rows, ties in input order, NULL last by DuckDB's default:
+            direction: str = "DESC" if descending else "ASC"
             expected: list[int] = [
                 row[0]
                 for row in duckdb.sql(
@@ -995,9 +996,9 @@ class OperatorTest(unittest.TestCase):
                     exec(code, {}, {"result": None})  # pylint: disable=exec-used
 
     def test_sort_by_two_keys_with_none_and_ties(self) -> None:
-        """Sort with two keys puts ``None`` first in the descending first key and last in the
-        ascending second key, which breaks the ties of the first key, in compiled code as in the
-        interpreter."""
+        """Sort with two keys puts ``None`` last in the descending first key and in the ascending
+        second key, which breaks the ties of the first key, in compiled code as in the interpreter.
+        """
         # the first key has a None group and a tie on 1; the second key has a None in both:
         relations: dict[str, list[dict[str, Any]]] = {
             "rows": [
@@ -1012,13 +1013,81 @@ class OperatorTest(unittest.TestCase):
         }
         keys: list[SortKey] = [SortKey("k1", descending=True), SortKey("k2")]
 
-        # k1 descending: None (g, b, e), then 2 (c), then 1 (f, d, a); within each group
+        # k1 descending: 2 (c), then 1 (f, d, a), then None (g, b, e); within each group
         # k2 ascending with None last:
         interpreted, compiled = self._run_both(self._sort_plan("rows", keys), relations)
-        expected: list[str] = ["g", "b", "e", "c", "f", "d", "a"]
+        expected: list[str] = ["c", "f", "d", "a", "g", "b", "e"]
         for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
             with self.subTest(mode=mode):
                 self.assertListEqual([row[0] for row in result], expected)
+
+    def test_sort_by_three_keys_in_mixed_directions_gives_duckdbs_order(self) -> None:
+        """Sort by three keys over values with ``None``, NaN, infinities, strings and ties gives DuckDB's order for
+        every mix of directions, in compiled code as in the interpreter: ``None`` last and NaN after every number
+        ascending, before every number descending; rows with equal keys in input order.
+        """
+        # x is a DOUBLE with NaNs (separate objects), infinities, None and ties; s is a string with None and ties;
+        # n is an INTEGER with None:
+        values: list[tuple[float | None, str | None, int | None]] = [
+            (1.0, "b", 2),
+            (float("nan"), None, 1),
+            (None, "a", None),
+            (1.0, None, 1),
+            (math.inf, "a", 3),
+            (float("nan"), "b", None),
+            (None, None, 2),
+            (-math.inf, "b", 1),
+            (1.0, "a", None),
+            (float("nan"), "a", 2),
+            (None, "a", 1),
+            (1.0, "b", None),
+            (math.inf, None, 2),
+            # full duplicates of earlier rows, whose order only the input order decides:
+            (None, None, 2),
+            (float("nan"), "a", 2),
+            (1.0, "b", None),
+        ]
+        relations: dict[str, list[dict[str, Any]]] = {
+            "rows": [
+                {"seq": seq, "x": x, "s": s, "n": n}
+                for seq, (x, s, n) in enumerate(values)
+            ]
+        }
+
+        # the same rows in DuckDB:
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute(
+            "CREATE TABLE t (seq INTEGER, x DOUBLE, s VARCHAR, n INTEGER)"
+        )
+        connection.executemany(
+            "INSERT INTO t VALUES (?, ?, ?, ?)",
+            [(seq, x, s, n) for seq, (x, s, n) in enumerate(values)],
+        )
+
+        for directions in itertools.product((False, True), repeat=3):
+            keys: list[SortKey] = [
+                SortKey(attribute, descending=descending)
+                for attribute, descending in zip(("x", "s", "n"), directions)
+            ]
+            # DuckDB's order, with the input position as the last key for the ties:
+            order_by: str = ", ".join(
+                f"{key.attribute} {'DESC' if key.descending else 'ASC'}" for key in keys
+            )
+            expected: list[int] = [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT seq FROM t ORDER BY {order_by}, seq"
+                ).fetchall()
+            ]
+
+            # both modes sort the rows into this order:
+            interpreted, compiled = self._run_both(
+                self._sort_plan("rows", keys), relations
+            )
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(order_by=order_by, mode=mode):
+                    self.assertListEqual([row[0] for row in result], expected)
 
     def test_interpret_close_of_project_closes_the_leaf(self) -> None:
         """Closing an interpreted plan with a projection closes the leaf below it exactly once."""
