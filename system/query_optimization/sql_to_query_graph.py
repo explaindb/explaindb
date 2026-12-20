@@ -34,7 +34,9 @@ HAVING. ORDER BY sorts by outputs, named by their name, their number or their va
 ``extract(year FROM date)`` becomes :class:`~system.query_processing.expressions.ExtractYear`. A scalar subquery
 ``(SELECT one value FROM …)`` in the SELECT list, WHERE or HAVING that reads no column of the outer query gets a graph
 of its own and becomes a :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs
-it before the outer query. ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL.
+it before the outer query. ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of
+FROM may be followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which become semi and anti
+edges of the graph.
 """
 
 from __future__ import annotations
@@ -60,6 +62,7 @@ from system.catalog.types import DATE, INT, VARCHAR, ColumnType, TypeKind
 from system.query_optimization.query_graph import (
     DerivedTableNode,
     JoinEdge,
+    JoinKind,
     JoinPredicate,
     Node,
     OutputColumn,
@@ -337,6 +340,20 @@ class _Relations:
     #: the DuckDB type of the value of every scalar subquery that is a number (see :func:`_number_type`), else None,
     #: subquery ``n`` at position ``n - 1``:
     subquery_number_types: tuple[_NumberType | None, ...] = ()
+    #: the joined relations of SEMI and ANTI JOINs, whose columns only their ON sees:
+    joined: frozenset[RelationName] = frozenset()
+
+    def visible(self) -> _Relations:
+        """The relations whose columns the query sees outside the ON of a SEMI or ANTI JOIN.
+
+        :return: The relations without the joined relations of SEMI and ANTI JOINs.
+        """
+        return dataclasses.replace(
+            self,
+            names={a: n for a, n in self.names.items() if n not in self.joined},
+            schemas={n: s for n, s in self.schemas.items() if n not in self.joined},
+            joined=frozenset(),
+        )
 
     def position(self, name: RelationName) -> int:
         """The position of a relation in the FROM clause, which is its position in the nodes of the graph.
@@ -362,6 +379,25 @@ class _Prepared:
     unnamed_output: bool = False
 
 
+@dataclass(frozen=True)
+class _SemiJoin:
+    """A ``SEMI JOIN`` or ``ANTI JOIN`` of the FROM clause, taken out of the SELECT so the query does not see it."""
+
+    #: ``"semi"`` or ``"anti"``:
+    kind: JoinKind
+    #: the table on its left, whose rows it keeps, as written in FROM with its namespace:
+    outer: exp.Table
+    #: the joined table, as written in FROM with its namespace:
+    joined: exp.Table
+    #: the condition of its ON, as written:
+    on: exp.Expr
+
+    @property
+    def words(self) -> str:
+        """The SQL words of the join with an article, for a message: ``a SEMI JOIN`` or ``an ANTI JOIN``."""
+        return "a SEMI JOIN" if self.kind == "semi" else "an ANTI JOIN"
+
+
 def sql_to_query_graph(
     sql: str, store: SchemaCheckingStore, TA_id: int | None, namespace: str
 ) -> QueryGraph:
@@ -382,6 +418,11 @@ def sql_to_query_graph(
     HAVING that reads no column of the outer query is translated the same way into a graph of its own, see
     :attr:`QueryGraph.subqueries`.
 
+    A table of FROM may be followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, as in DuckDB:
+    only the ON sees the columns of the joined table ``t``. Its condition is translated as WHERE is; a conjunct that
+    reads only ``t`` becomes a filter of its node, an equality of a column of each side a column pair of the semi or
+    anti edge from the table on the left to ``t``.
+
     :param sql: The query, in DuckDB's dialect.
     :param store: The store whose catalog has the tables.
     :param TA_id: The transaction the tables are looked up in; None reads in a transaction of its own, which needs
@@ -390,7 +431,8 @@ def sql_to_query_graph(
     :return: The query graph.
     :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet, e.g. a correlated subquery;
         ``construct`` names it.
-    :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column,
+    :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column
+        (also a column of a table joined by SEMI or ANTI JOIN outside its ON), an invalid SEMI or ANTI JOIN,
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
         literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, an
         integer too large for a ``float`` in a computation with a ``float``, an aggregate in WHERE, ON or GROUP BY or
@@ -574,8 +616,10 @@ def _translate_select(
         subquery_number_types=tuple(number_types),
     )
 
-    _qualify_having_columns(tree, relations)
-    _refuse_output_names_in_aggregates(tree, relations)
+    # take the SEMI and ANTI JOINs out of the query, which does not see their tables:
+    semi_joins: list[_SemiJoin] = _detach_semi_joins(tree)
+    _qualify_having_columns(tree, relations.visible())
+    _refuse_output_names_in_aggregates(tree, relations.visible())
     # the schemas in sqlglot's form {namespace: {table: {column: type}}}; a computed number of a derived table, whose
     # type the catalog cannot name, is a DOUBLE for sqlglot, which uses the types only to resolve the columns:
     tables_of: dict[str, dict[str, dict[str, str]]] = {}
@@ -585,15 +629,20 @@ def _translate_select(
             for column in schema.columns
         }
     sqlglot_schema: dict[str, object] = dict(tables_of)
-    try:
-        tree = qualify(
-            tree,
-            schema=sqlglot_schema,
-            dialect="duckdb",
-            validate_qualify_columns=True,
+    # let sqlglot resolve every column to its table: in the query, then in each ON, which sees its two tables only:
+    tree = cast(exp.Select, _qualified(tree, sqlglot_schema))
+    ons: list[exp.Expr] = [
+        _qualified(
+            exp.select("1")
+            .from_(semi_join.outer.copy())
+            .join(semi_join.joined.copy())
+            .where(semi_join.on.copy()),
+            sqlglot_schema,
         )
-    except OptimizeError as error:
-        raise ValueError(str(error)) from error
+        .args["where"]
+        .this
+        for semi_join in semi_joins
+    ]
     # a GROUP BY number or an output name may have brought an aggregate into GROUP BY or WHERE:
     _check_aggregate_places(tree)
     # a scalar subquery gives one value; * may have stood for several columns; a derived table, also one inside a
@@ -615,6 +664,15 @@ def _translate_select(
     conjuncts: list[Predicate] = (
         [] if where is None else _conjuncts_of_where(where.this, relations)
     )
+    # translate each ON into the edge of its join and the filters of its joined table:
+    semi_edges: list[JoinEdge] = []
+    joined_filters: list[Predicate] = []
+    for semi_join, on in zip(semi_joins, ons, strict=True):
+        edge, filters = _semi_join_parts(
+            semi_join, _conjuncts_of_where(on, relations), relations
+        )
+        semi_edges.append(edge)
+        joined_filters.extend(filters)
 
     # the grouping: the group keys, the conjuncts of HAVING and the aggregates of the outputs and of HAVING:
     outputs: list[OutputColumn] = _outputs(tree, relations)
@@ -634,7 +692,7 @@ def _translate_select(
         tree, outputs, group_by, having_conjuncts, relations
     )
     graph: QueryGraph = _build_graph(
-        conjuncts,
+        conjuncts + joined_filters,
         outputs,
         relations,
         group_by,
@@ -644,6 +702,7 @@ def _translate_select(
         subquery_graphs,
         outer_edges,
         on_filters,
+        semi_edges,
     )
     # after the graph has checked that every column of HAVING outside an aggregate is a group key, as DuckDB does:
     _refuse_negated_null(
@@ -663,6 +722,25 @@ def _translate_select(
         _null_columns(relations),
     )
     return graph, relations, written_kinds
+
+
+def _qualified(select: exp.Select, schema: dict[str, object]) -> exp.Expr:
+    """Lets sqlglot resolve every column of a SELECT to its table, expand ``*`` and name every output.
+
+    :param select: The SELECT, with lower-case identifiers and every table with its namespace.
+    :param schema: The tables in sqlglot's form ``{namespace: {table: {column: type}}}``.
+    :return: The qualified SELECT.
+    :raises ValueError: For an unknown or ambiguous column.
+    """
+    try:
+        return qualify(
+            select,
+            schema=schema,
+            dialect="duckdb",
+            validate_qualify_columns=True,
+        )
+    except OptimizeError as error:
+        raise ValueError(str(error)) from error
 
 
 def _parse(sql: str) -> exp.Expr:
@@ -735,7 +813,8 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     """Refuses the first construct that cannot be translated yet, searching the whole tree, also inside subqueries.
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
-    operations, explicit JOIN; GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
+    operations, explicit JOIN other than ``LEFT [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see
+    :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
     ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT; EXISTS;
     LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM) and scalar subqueries
     (see :func:`_is_scalar_subquery`); ORDER BY and LIMIT in a derived table; parameters; ILIKE, LIKE … ESCAPE,
@@ -955,13 +1034,15 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
 
 
 def _check_join(join: exp.Join) -> None:
-    """Rejects a join that DuckDB rejects and refuses every join but a comma and ``LEFT [OUTER] JOIN … ON``.
+    """Rejects a join that DuckDB rejects and refuses every join but a comma, ``LEFT [OUTER] JOIN … ON``, ``SEMI JOIN
+    … ON`` and ``ANTI JOIN … ON``.
 
     :param join: A join of the FROM clause; a table after a comma is a join without any other argument.
     :raises ValueError: For a join that DuckDB's parser rejects: a side with a kind other than OUTER (``LEFT INNER``,
         ``RIGHT SEMI``), OUTER without a side, CROSS or POSITIONAL with a side, a kind or NATURAL, a join without the condition it needs (``a LEFT JOIN r``, ``a INNER
         JOIN r``, ``a SEMI JOIN r``, ``a ASOF JOIN r``), and ``CROSS``, ``NATURAL`` or ``POSITIONAL`` with ON or USING.
-    :raises UnsupportedSQLError: For ``RIGHT [OUTER] JOIN`` and ``FULL [OUTER] JOIN``, and as "explicit JOIN" for
+    :raises UnsupportedSQLError: For ``RIGHT [OUTER] JOIN`` and ``FULL [OUTER] JOIN``, a SEMI or ANTI JOIN with
+        USING, a NATURAL one, an ASOF one with ON or USING, and as "explicit JOIN" for
         every other join, e.g. ``JOIN … ON``, ``CROSS JOIN``, ``USING`` or ``NATURAL``.
     """
     arguments: set[str] = set(_set_arguments(join))
@@ -989,13 +1070,25 @@ def _check_join(join: exp.Join) -> None:
         raise ValueError(f"a join needs ON or USING: {written}")
     if has_condition and (kind == "CROSS" or method in ("NATURAL", "POSITIONAL")):
         raise ValueError(f"a {method or kind} join has no ON or USING: {written}")
-    # a table after a comma, and a LEFT [OUTER] JOIN with ON:
+    # a table after a comma, a LEFT [OUTER] JOIN with ON, and a SEMI or ANTI JOIN with ON:
     if arguments == {"this"} or (
         side == "LEFT"
         and "on" in arguments
         and arguments <= {"this", "side", "kind", "on"}
     ):
         return
+    if kind in ("SEMI", "ANTI") and arguments == {"this", "kind", "on"}:
+        return
+    if kind in ("SEMI", "ANTI") and "using" in arguments and not method:
+        raise UnsupportedSQLError(
+            f"{kind} JOIN … USING", "write ON with an equality per column"
+        )
+    if kind in ("SEMI", "ANTI") and method == "NATURAL":
+        raise UnsupportedSQLError(
+            f"NATURAL {kind} JOIN", "write ON with an equality per column"
+        )
+    if kind in ("SEMI", "ANTI") and method == "ASOF":
+        raise UnsupportedSQLError(f"ASOF {kind} JOIN")
     if side == "RIGHT" and not method:
         raise UnsupportedSQLError(
             "RIGHT JOIN", "write it as a LEFT JOIN with the tables swapped"
@@ -1004,7 +1097,7 @@ def _check_join(join: exp.Join) -> None:
         raise UnsupportedSQLError("FULL JOIN")
     raise UnsupportedSQLError(
         "explicit JOIN",
-        "list the tables in FROM and join them in WHERE, or write LEFT JOIN … ON",
+        "list the tables in FROM and join them in WHERE, or write LEFT JOIN, SEMI JOIN or ANTI JOIN … ON",
     )
 
 
@@ -1075,7 +1168,8 @@ def _check_aggregate_places(select: exp.Select) -> None:
     for join in select.args.get("joins") or []:
         on: exp.Expr | None = join.args.get("on")
         if on is not None and on.find(exp.AggFunc) is not None:
-            raise ValueError(f"ON cannot contain aggregates: {_sql(on)}")
+            # DuckDB's message names WHERE for an ON, too:
+            raise ValueError(f"WHERE cannot contain aggregates: {_sql(on)}")
     group: exp.Expr | None = select.args.get("group")
     for key in group.expressions if group is not None else []:
         if key.find(exp.AggFunc) is not None:
@@ -1440,17 +1534,25 @@ def _look_up_tables(
     :param outer: The relations of the enclosing SELECTs, see :data:`_Scopes`.
     :param around: The relations of the queries around the scalar subquery that holds the SELECT, see
         :func:`_translate_select`.
-    :return: The names and schemas of the relations, in the order of the FROM list.
-    :raises ValueError: If a name is malformed, an alias repeats, the namespace is ``catalog``, a table does not
-        exist, or the query of a derived table is invalid, see :func:`_derived_schema`.
-    :raises UnsupportedSQLError: If the query of a derived table cannot be translated, see :func:`_derived_schema`.
+    :return: The names and schemas of the relations, in the order of the FROM list, and the joined relations of the
+        SEMI and ANTI JOINs.
+    :raises ValueError: If a name is malformed, an alias repeats among the relations that the query sees or a joined
+        relation repeats the alias of the relation on its left (DuckDB: duplicate alias), the namespace is
+        ``catalog``, a table does not exist, or the query of a derived table is invalid, see :func:`_derived_schema`.
+    :raises UnsupportedSQLError: If any other alias repeats, which DuckDB accepts as the query does not see a joined
+        relation, e.g. ``a SEMI JOIN b ON … , b``, or the query of a derived table cannot be translated, see
+        :func:`_derived_schema`.
     """
-    sources: list[exp.Expr] = [select.args["from_"].this] + [
-        join.this for join in select.args.get("joins") or []
+    # every item with whether it is joined by a SEMI or ANTI JOIN:
+    sources: list[tuple[exp.Expr, bool]] = [(select.args["from_"].this, False)] + [
+        (join.this, _is_semi_or_anti(join)) for join in select.args.get("joins") or []
     ]
     # the names of the items first, in the order of FROM:
     names: dict[str, RelationName] = {}
-    for source in sources:
+    joined: set[RelationName] = set()
+    # the alias of the last item that the query sees, the left side of the SEMI and ANTI JOINs after it:
+    left: str = ""
+    for source, is_joined in sources:
         if isinstance(source, exp.Table):
             table_namespace: str = source.db or namespace
             check_name("namespace", table_namespace)
@@ -1462,14 +1564,25 @@ def _look_up_tables(
         alias: str = source.alias_or_name
         check_name("alias", alias)
         if alias in names:
-            raise ValueError(f"the alias {alias} occurs twice in FROM")
+            if (not is_joined and names[alias] not in joined) or (
+                is_joined and alias == left
+            ):
+                raise ValueError(f"the alias {alias} occurs twice in FROM")
+            raise UnsupportedSQLError(
+                f"the alias {alias} twice in FROM, once for a table of a SEMI or ANTI JOIN",
+                "give the tables different aliases",
+            )
         names[alias] = relation_names.fresh(alias)
+        if is_joined:
+            joined.add(names[alias])
+        else:
+            left = alias
 
     # then the schemas: of a table from the catalog, of a derived table from its query, which may read the items
     # before it (and is refused then):
     schemas: dict[RelationName, TableSchema | _DerivedSchema] = {}
     earlier: dict[str, frozenset[str]] = {}
-    for source in sources:
+    for source, _ in sources:
         alias = source.alias_or_name
         name: RelationName = names[alias]
         schema: TableSchema | _DerivedSchema | None
@@ -1498,7 +1611,47 @@ def _look_up_tables(
                 raise ValueError(f"table {table.db}.{table.name} does not exist")
         schemas[name] = schema
         earlier[alias] = frozenset(column.name for column in schema.columns)
-    return _Relations(names, schemas)
+    return _Relations(names, schemas, joined=frozenset(joined))
+
+
+def _detach_semi_joins(select: exp.Select) -> list[_SemiJoin]:
+    """Takes every SEMI and ANTI JOIN out of the FROM clause, so that the query no longer sees its table.
+
+    The left side of such a join is the relation before it in its FROM item, i.e. the last relation before it that
+    is no relation of a SEMI or ANTI JOIN: a comma binds less tightly than a join, and an inner JOIN is refused.
+
+    :param select: The SELECT statement, whose relations are looked up; changed in place.
+    :return: The joins, in the order of FROM.
+    :raises UnsupportedSQLError: For a SEMI or ANTI JOIN whose left side is a LEFT JOIN, which DuckDB accepts.
+    """
+    semi_joins: list[_SemiJoin] = []
+    outer: exp.Table = select.args["from_"].this
+    # whether the FROM item so far holds a LEFT JOIN:
+    after_left_join: bool = False
+    for join in list(select.args.get("joins") or []):
+        if not _is_semi_or_anti(join):
+            after_left_join = bool(join.args.get("side"))
+            outer = join.this
+            continue
+        kind: JoinKind = "semi" if join.args["kind"].upper() == "SEMI" else "anti"
+        semi_join: _SemiJoin = _SemiJoin(kind, outer.copy(), join.this, join.args["on"])
+        if after_left_join:
+            raise UnsupportedSQLError(
+                f"{semi_join.words} after a LEFT JOIN",
+                "write the SEMI or ANTI JOIN directly after the table whose rows it keeps",
+            )
+        semi_joins.append(semi_join)
+        join.pop()
+    return semi_joins
+
+
+def _is_semi_or_anti(join: exp.Join) -> bool:
+    """Whether a join of FROM is a SEMI JOIN or an ANTI JOIN.
+
+    :param join: The join, checked by :func:`_check_join`.
+    :return: True for ``SEMI JOIN … ON`` and ``ANTI JOIN … ON``.
+    """
+    return str(join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
 
 
 def _derived_schema(
@@ -3467,6 +3620,59 @@ def _factor(disjunction: Or, relations: _Relations) -> list[Predicate]:
     return common + [Or(*[rest[0] if len(rest) == 1 else And(*rest) for rest in rests])]
 
 
+def _semi_join_parts(
+    semi_join: _SemiJoin, conjuncts: list[Predicate], relations: _Relations
+) -> tuple[JoinEdge, list[Predicate]]:
+    """Sorts the conjuncts of the ON of a SEMI or ANTI JOIN into the column pairs of its edge and the filters of its
+    joined table.
+
+    :param semi_join: The join.
+    :param conjuncts: The conjuncts of its ON, without repetitions.
+    :param relations: The relations of the query.
+    :return: The semi or anti edge from the table on the left to the joined table, and the conjuncts that read only
+        the joined table.
+    :raises UnsupportedSQLError: For a conjunct that reads no column or only the table on the left, or reads both
+        tables without being an equality of a column of each; for such an equality that is no exact hash key (see
+        :func:`_refuse_inexact_join_key`) or reads a column of a derived table that may be NULL; or if no conjunct is
+        such an equality, which the join needs as its hash key.
+    """
+    outer: RelationName = relations.names[semi_join.outer.alias_or_name]
+    joined: RelationName = relations.names[semi_join.joined.alias_or_name]
+    pairs: list[tuple[QualifiedColumn, QualifiedColumn]] = []
+    filters: list[Predicate] = []
+    for conjunct in conjuncts:
+        read: frozenset[RelationName] = relations_of(conjunct)
+        pair: tuple[QualifiedColumn, QualifiedColumn] | None = _column_pair(
+            conjunct, relations
+        )
+        if read == {joined}:
+            filters.append(conjunct)
+        elif not read:
+            raise UnsupportedSQLError(f"the condition {conjunct} without a column")
+        elif read == {outer}:
+            # in an ANTI JOIN, such a conjunct keeps every row of outer for which it is false, so it is no filter:
+            raise UnsupportedSQLError(
+                f"the condition {conjunct} in the ON of {semi_join.words}, which reads only {outer}",
+                "write it in WHERE" if semi_join.kind == "semi" else "",
+            )
+        elif pair is not None:
+            # the ON sees only the two tables, so the pair is (column of outer, column of joined) in node order:
+            _refuse_inexact_join_key(pair, relations)
+            _refuse_null_join_key(pair, relations)
+            pairs.append(pair)
+        else:
+            raise UnsupportedSQLError(
+                f"the condition {conjunct} in the ON of {semi_join.words}",
+                "the ON holds equalities of a column of each table and conditions on the joined table only",
+            )
+    if not pairs:
+        raise UnsupportedSQLError(
+            f"{semi_join.words} without an equality of a column of each table",
+            "the join needs one as its hash key",
+        )
+    return JoinEdge(outer, joined, tuple(pairs), semi_join.kind), filters
+
+
 def _build_graph(
     conjuncts: list[Predicate],
     outputs: list[OutputColumn],
@@ -3478,6 +3684,7 @@ def _build_graph(
     subqueries: list[QueryGraph],
     outer_edges: list[JoinEdge],
     on_filters: dict[RelationName, list[Predicate]],
+    semi_edges: list[JoinEdge],
 ) -> QueryGraph:
     """Sorts the conjuncts of WHERE by the relations they read and builds the graph.
 
@@ -3485,7 +3692,8 @@ def _build_graph(
     the two; two relations otherwise: a join predicate. The outer edges of the LEFT JOINs come first, and the filters
     of ON are filters of the right table of their LEFT JOIN.
 
-    :param conjuncts: The conjuncts of the condition, without repetitions.
+    :param conjuncts: The conjuncts of the condition, without repetitions, and those of ON that read only the joined
+        table of a SEMI or ANTI JOIN.
     :param outputs: The output columns.
     :param relations: The relations of the query.
     :param group_by: The group keys.
@@ -3495,6 +3703,7 @@ def _build_graph(
     :param subqueries: The graphs of the scalar subqueries.
     :param outer_edges: The outer edges of the LEFT JOINs.
     :param on_filters: The filters of ON of every right table of a LEFT JOIN.
+    :param semi_edges: The edges of the SEMI and ANTI JOINs, in the order of FROM; they follow the inner edges.
     :return: The query graph.
     :raises UnsupportedSQLError: For a conjunct that reads no column, three or more relations or the right table of a
         LEFT JOIN.
@@ -3539,9 +3748,14 @@ def _build_graph(
             join_predicates.append(JoinPredicate(names[0], names[1], conjunct))
 
     # the outer edges in the order of FROM, then the edges in the order in which WHERE first joins their pair:
-    edge_list: list[JoinEdge] = outer_edges + [
-        JoinEdge(left, right, tuple(pairs)) for (left, right), pairs in edges.items()
-    ]
+    edge_list: list[JoinEdge] = (
+        outer_edges
+        + [
+            JoinEdge(left, right, tuple(pairs))
+            for (left, right), pairs in edges.items()
+        ]
+        + semi_edges
+    )
     nodes: list[Node] = []
     for alias, name in relations.names.items():
         schema: TableSchema | _DerivedSchema = relations.schemas[name]

@@ -41,6 +41,7 @@ from system.query_processing.expressions import Column, Eq, Gt, Gte, Lt, Lte, Ne
 from system.query_processing.numpy_operators import NumpyFilter, NumpyScan, ToPython
 from system.query_processing.operators import (
     SHJ,
+    AntiJ,
     Collect,
     Filter,
     GroupBy,
@@ -232,6 +233,8 @@ _COMPILABLE: tuple[type[Operator], ...] = (
     GroupBy,
     SHJ,
     LeftOuterJ,
+    SemiJ,
+    AntiJ,
 )
 """The operators that :func:`_rebuild` copies, by their exact class."""
 
@@ -242,15 +245,10 @@ def _refuse_uncompilable(operator: Operator) -> None:
     The operators are checked from the root down, so of two such operators the outer one is named.
 
     :param operator: The root of the plan to check, below the sink.
-    :raises NotImplementedError: For a :class:`SemiJ`, which does not compile.
     :raises TypeError: For any operator not in :data:`_COMPILABLE`, e.g. a sink inside the plan or a subclass of an
         operator.
     """
     # the exact class is checked, so a subclass, which may behave differently, is refused as unknown:
-    if type(operator) is SemiJ:  # pylint: disable=unidiomatic-typecheck
-        raise NotImplementedError(
-            "a semi-join does not compile, so a plan with one cannot run compiled"
-        )
     if type(operator) not in _COMPILABLE:
         raise TypeError(
             f"run_compiled_plan does not know the operator {type(operator).__name__}"
@@ -313,6 +311,14 @@ def _rebuild(
             operator.right_attrs,
             operator.right_attributes,
         )
+    if type(operator) is SemiJ:  # pylint: disable=unidiomatic-typecheck
+        return SemiJ(
+            children[0], children[1], operator.left_attrs, operator.right_attrs
+        )
+    if type(operator) is AntiJ:  # pylint: disable=unidiomatic-typecheck
+        return AntiJ(
+            children[0], children[1], operator.left_attrs, operator.right_attrs
+        )
     raise AssertionError("_refuse_uncompilable refuses every other operator")
 
 
@@ -329,12 +335,11 @@ def run_compiled_plan(
 
     :param plan: The plan to run, with a :class:`Collect` at its root; below it, it may hold :class:`TableScan`,
         :class:`Scan`, :class:`Filter`, :class:`Project`, :class:`Map`, :class:`Sort`, :class:`Limit`,
-        :class:`GroupBy`, :class:`SHJ` and :class:`LeftOuterJ`.
+        :class:`GroupBy`, :class:`SHJ`, :class:`SemiJ`, :class:`AntiJ` and :class:`LeftOuterJ`.
     :param store: The store holding the tables of the table scans.
     :param TA_id: The id of the open transaction that the rows are read in.
     :param folder: An existing folder for the pickles of the rows, e.g. a temporary directory.
     :return: The rows that the compiled plan returns, in the order it returns them.
-    :raises NotImplementedError: If the plan holds a :class:`SemiJ`, which does not compile.
     :raises TypeError: If the root is no :class:`Collect`, or the plan holds an operator not listed above.
     """
     if type(plan) is not Collect:  # pylint: disable=unidiomatic-typecheck

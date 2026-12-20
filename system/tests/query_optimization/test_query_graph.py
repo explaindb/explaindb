@@ -2173,5 +2173,167 @@ class TestPlansOfQueryGraph(unittest.TestCase):
         self.assertEqual(graph.adjacency_matrix, expected.adjacency_matrix)
 
 
+class TestSemiAndAntiEdges(unittest.TestCase):
+    """Semi and anti edges: the joined relation is read only by its edge and its own filters."""
+
+    #: the nodes c (customer), o (orders) and n (nation), in this order:
+    NODES: tuple[RelationNode, ...] = (
+        RelationNode("c", "c", CUSTOMER),
+        RelationNode("o", "o", ORDERS, (Gt(col("o", "total"), Decimal("1")),)),
+        RelationNode("n", "n", NATION),
+    )
+    #: c ⋉ o on c.id = o.customer_id:
+    SEMI: JoinEdge = JoinEdge(
+        "c", "o", ((col("c", "id"), col("o", "customer_id")),), "semi"
+    )
+    #: c - n on c.nation_id = n.id:
+    INNER: JoinEdge = JoinEdge("c", "n", ((col("c", "nation_id"), col("n", "id")),))
+
+    def test_semi_and_anti_edges_in_the_graph_and_as_text(self) -> None:
+        """A semi edge and an anti edge are edges of the graph and joins of the adjacency matrix; the text shows them
+        with ⋉ and ▷, and ``semi_joins_of`` lists them for their left relation only."""
+        anti: JoinEdge = JoinEdge(
+            "c", "n", ((col("c", "nation_id"), col("n", "id")),), "anti"
+        )
+        graph: QueryGraph = build_graph(self.NODES, (self.SEMI, anti))
+
+        # both edges are edges and joins; c reaches o and n:
+        self.assertEqual(graph.edges, (self.SEMI, anti))
+        self.assertEqual(neighbours(graph, 0), {1, 2})
+        self.assertTrue(graph.is_connected())
+
+        # the joined relations and the semi and anti edges of each relation:
+        self.assertEqual(graph.joined_relations, frozenset({"o", "n"}))
+        self.assertEqual(graph.semi_joins_of("c"), (self.SEMI, anti))
+        self.assertEqual(graph.semi_joins_of("o"), ())
+        with self.assertRaisesRegex(ValueError, "no relation 'x'"):
+            graph.semi_joins_of("x")
+
+        # the text shows the kinds:
+        self.assertIn(
+            "edges:\n  c ⋉ o: c.id = o.customer_id\n  c ▷ n: c.nation_id = n.id\n",
+            str(graph),
+        )
+
+    def test_inner_edges_have_kind_inner_and_no_joined_relations(self) -> None:
+        """An edge without a kind is an inner edge; a graph of inner edges has no joined relation and lists no semi
+        edges."""
+        graph: QueryGraph = build_graph(self.NODES[::2], (self.INNER,))
+        self.assertEqual(self.INNER.kind, "inner")
+        self.assertEqual(graph.joined_relations, frozenset())
+        self.assertEqual(graph.semi_joins_of("c"), ())
+        self.assertIn("  c - n: c.nation_id = n.id", str(graph))
+
+    def test_a_joined_relation_may_have_semi_edges_of_its_own(self) -> None:
+        """A joined relation may be the left end of a further semi or anti edge, e.g. for nested subqueries."""
+        anti: JoinEdge = JoinEdge("o", "n", ((col("o", "id"), col("n", "id")),), "anti")
+        graph: QueryGraph = build_graph(self.NODES, (self.SEMI, anti))
+        self.assertEqual(graph.semi_joins_of("o"), (anti,))
+        self.assertEqual(graph.joined_relations, frozenset({"o", "n"}))
+
+    def test_unknown_kind_is_refused(self) -> None:
+        """A kind other than inner, semi and anti is a ValueError."""
+        for kind in ("outer", "SEMI", None):
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(ValueError, "inner, semi or anti"):
+                    JoinEdge(
+                        "c",
+                        "o",
+                        ((col("c", "id"), col("o", "customer_id")),),
+                        kind,  # type: ignore[arg-type]
+                    )
+
+    def test_parts_that_read_a_joined_relation_are_refused(self) -> None:
+        """No inner edge, join predicate, output, group key or HAVING conjunct may read the joined relation of a
+        semi edge, and no relation may be joined by two semi or anti edges."""
+        o_id: QualifiedColumn = col("o", "id")
+        semi_n: JoinEdge = JoinEdge(
+            "c", "n", ((col("c", "nation_id"), col("n", "id")),), "semi"
+        )
+        # per case: the edges, the join predicates, the outputs, the group keys, HAVING and the message:
+        cases: list[
+            tuple[
+                str,
+                tuple[JoinEdge, ...],
+                tuple[JoinPredicate, ...],
+                tuple[OutputColumn, ...] | None,
+                tuple[QualifiedColumn, ...],
+                tuple[Predicate, ...],
+                str,
+            ]
+        ] = [
+            (
+                "inner edge",
+                (self.SEMI, JoinEdge("o", "n", ((o_id, col("n", "id")),))),
+                (),
+                None,
+                (),
+                (),
+                "the edge o - n reads o",
+            ),
+            (
+                "join predicate",
+                (self.SEMI, self.INNER),
+                (JoinPredicate("o", "n", Ne(o_id, col("n", "id"))),),
+                None,
+                (),
+                (),
+                "the join predicate o.id <> n.id reads o",
+            ),
+            (
+                "output",
+                (self.SEMI,),
+                (),
+                (OutputColumn("doubled", Mul(o_id, 2)),),
+                (),
+                (),
+                "the output doubled reads o",
+            ),
+            (
+                "group key",
+                (self.SEMI,),
+                (),
+                (OutputColumn("n", AggregateCall("count", None)),),
+                (o_id,),
+                (),
+                "the group key o.id reads o",
+            ),
+            (
+                "having",
+                (self.SEMI,),
+                (),
+                (OutputColumn("n", AggregateCall("count", None)),),
+                (),
+                (Gt(AggregateCall("sum", col("o", "total")), 1),),
+                "the HAVING conjunct sum(o.total) > 1 reads o",
+            ),
+            (
+                "two semi edges",
+                (
+                    self.SEMI,
+                    semi_n,
+                    JoinEdge("o", "n", ((o_id, col("n", "id")),), "anti"),
+                ),
+                (),
+                None,
+                (),
+                (),
+                "the relation n is the joined relation of two semi or anti edges",
+            ),
+        ]
+        for case, edges, predicates, outputs, group_by, having, message in cases:
+            with self.subTest(case=case):
+                with self.assertRaises(ValueError) as caught:
+                    QueryGraph.of_query(
+                        self.NODES,
+                        edges,
+                        predicates,
+                        outputs or (OutputColumn("id", col("c", "id")),),
+                        group_by=group_by,
+                        having=having,
+                    )
+                self.assertIn(message, str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

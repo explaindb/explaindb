@@ -1511,6 +1511,116 @@ def q13_inner_block(text: str) -> str:
     return select.sql("duckdb")
 
 
+class ShopSemiAntiJoinSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with SEMI JOIN and ANTI JOIN return the rows of DuckDB, interpreted and compiled."""
+
+    #: the queries over nation n, customer c and orders o that are compared:
+    QUERIES: list[str] = [
+        # the customers with an order, and those without:
+        "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id",
+        "SELECT * FROM customer c ANTI JOIN orders o ON o.customer_id = c.id",
+        # a filter of the joined table in ON:
+        "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND o.total > 5",
+        "SELECT c.id FROM customer c ANTI JOIN orders o ON c.id = o.customer_id AND o.total > 5",
+        # a key of two columns:
+        "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND c.nation_id = o.id",
+        "SELECT c.id FROM customer c ANTI JOIN orders o ON c.id = o.customer_id AND c.nation_id = o.id",
+        # an OR whose common equality is the key and whose rest filters the joined table:
+        "SELECT c.id FROM customer c SEMI JOIN orders o "
+        "ON (c.id = o.customer_id AND o.total < 1) OR (o.customer_id = c.id AND o.id > 6)",
+        # two joins on one table, a semi and an anti join:
+        "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id "
+        "ANTI JOIN nation n ON c.nation_id = n.id AND n.name = 'SPAIN'",
+        # a semi join on the first table of FROM, joined with another table in WHERE:
+        "SELECT c.name, n.name AS n_name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id, nation n "
+        "WHERE n.id = c.nation_id AND n.name <> 'ITALY'",
+        # a semi join on the second table, which is the build side of the hash join:
+        "SELECT o.id, c.name FROM orders o, customer c ANTI JOIN nation n ON c.nation_id = n.id AND n.id = 1 "
+        "WHERE c.id = o.customer_id",
+        # a self semi join: the customers whose id is the nation of a customer:
+        "SELECT c.name FROM customer c SEMI JOIN customer c2 ON c.id = c2.nation_id",
+        # an empty build side: the anti join keeps every row, the semi join none:
+        "SELECT c.id FROM customer c ANTI JOIN orders o ON c.id = o.customer_id AND o.total > 1000",
+        "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND o.total > 1000",
+        # grouping above the reduced rows, also over no row:
+        "SELECT c.nation_id, count(*) AS n FROM customer c SEMI JOIN orders o ON c.id = o.customer_id "
+        "GROUP BY c.nation_id",
+        "SELECT count(*) AS n, sum(c.id) AS s FROM customer c SEMI JOIN orders o "
+        "ON c.id = o.customer_id AND o.total > 1000",
+        # a derived table as the left table and as the joined table:
+        "SELECT t.cid, t.s FROM (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o "
+        "GROUP BY o.customer_id) t SEMI JOIN customer c ON t.cid = c.id AND c.nation_id = 1",
+        "SELECT c.name FROM customer c ANTI JOIN (SELECT o.customer_id AS cid FROM orders o WHERE o.total > 5) t "
+        "ON c.id = t.cid",
+        # a LEFT JOIN after a semi join, whose left side is the reduced table:
+        "SELECT c.name, o.id FROM customer c SEMI JOIN nation n ON c.nation_id = n.id AND n.name <> 'ITALY' "
+        "LEFT JOIN orders o ON c.id = o.customer_id",
+        # a CASE over the reduced rows, and a filter against a scalar subquery:
+        "SELECT c.id, CASE WHEN c.nation_id = 1 THEN 'one' ELSE 'other' END AS k FROM customer c "
+        "SEMI JOIN orders o ON c.id = o.customer_id AND o.total > 5 "
+        "WHERE c.id < (SELECT max(o2.customer_id) FROM orders o2)",
+    ]
+
+    def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(sql).fetchall())
+                )
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertEqual(Counter(typed_rows(rows)), expected)
+
+    def test_ordered_and_limited_rows_of_a_semi_join(self) -> None:
+        """ORDER BY and LIMIT above an anti join give DuckDB's rows in DuckDB's order, interpreted and compiled."""
+        sql: str = (
+            "SELECT c.id, c.name FROM customer c ANTI JOIN orders o ON c.id = o.customer_id "
+            "ORDER BY c.id DESC LIMIT 1"
+        )
+        expected: list[tuple[Any, ...]] = self.connection.execute(sql).fetchall()
+        graph: QueryGraph = self.graph_of(sql)
+        for mode, rows in (
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+        ):
+            with self.subTest(mode=mode):
+                self.assertEqual(typed_rows(rows), typed_rows(expected))
+
+    def test_semi_and_anti_joins_sit_above_the_scan_of_their_left_table(self) -> None:
+        """Each semi or anti join sits directly above the filtered scan of its left table, in the order of FROM, with
+        the filtered scan of its joined table as build side; the joined tables take no part in the hash joins.
+        """
+        root: Collect = simple_plan(
+            self.graph_of(
+                "SELECT o.id FROM orders o, customer c SEMI JOIN orders o2 ON c.id = o2.customer_id AND o2.total > 5 "
+                "ANTI JOIN nation n ON c.nation_id = n.id WHERE c.id = o.customer_id AND c.id > 1"
+            ),
+            self.store,
+            self.TA_id,
+        )
+        self.assertEqual(
+            dump_of(root).splitlines(),
+            [
+                "Collect",
+                "  Project on `o.id`",
+                "    SHJ on `c.id=o.customer_id`",
+                "      AntiJ on `c.nation_id=n.id`",
+                "        SemiJ on `c.id=o2.customer_id`",
+                "          Filter on `c.id > 1`",
+                "            TableScan(shop.customer AS c)",
+                "          Filter on `o2.total > 5`",
+                "            TableScan(shop.orders AS o2)",
+                "        TableScan(shop.nation AS n)",
+                "      TableScan(shop.orders AS o)",
+            ],
+        )
+
+
 def without_limit(sql: str) -> str:
     """The text of a query without the LIMIT at its end, so DuckDB returns all the rows that the LIMIT chooses from.
 

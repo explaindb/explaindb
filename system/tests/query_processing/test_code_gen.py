@@ -48,6 +48,8 @@ from system.query_processing.operators import (
     Collect,
     Relation,
     SemiJ,
+    AntiJ,
+    JoinKey,
     Project,
     Sort,
     SortKey,
@@ -811,6 +813,143 @@ class OperatorTest(unittest.TestCase):
             output.getvalue().splitlines(),
             ["Collect", "  LeftOuterJ on `x=y`", "    Scan(a.pkl)", "    Scan(b.pkl)"],
         )
+
+    def test_semi_and_anti_join_on_keys_of_one_and_of_two_columns(self) -> None:
+        """A semi-join pushes each left tuple with a match once and unchanged, however many right tuples match, and
+        an anti-join each left tuple without a match, on keys of one and of two columns, in both modes; either side
+        may be empty, and names with quotes and a backslash compile."""
+        # two key columns per side, the left ones with quotes and a backslash in their names:
+        left_keys: tuple[str, str] = ("it's", 'a "b\\n"')
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [
+                {left_keys[0]: 1, left_keys[1]: 1, "av": "a11"},
+                {left_keys[0]: 1, left_keys[1]: 2, "av": "a12"},
+                {left_keys[0]: 2, left_keys[1]: 2, "av": "a22"},
+            ],
+            # (1, 2) twice, (1, 3) once; no tuple of b matches a22 on the first column:
+            "b": [
+                {"u": 1, "v": 2},
+                {"u": 1, "v": 2},
+                {"u": 1, "v": 3},
+            ],
+            "empty": [],
+        }
+        # per case: the join, its keys, the left and the right relation and the values av of the left tuples it pushes:
+        cases: list[
+            tuple[type[SemiJ] | type[AntiJ], JoinKey, JoinKey, str, str, list[str]]
+        ] = [
+            (SemiJ, left_keys[0], "u", "a", "b", ["a11", "a12"]),
+            (AntiJ, left_keys[0], "u", "a", "b", ["a22"]),
+            (SemiJ, left_keys, ("u", "v"), "a", "b", ["a12"]),
+            (AntiJ, left_keys, ["u", "v"], "a", "b", ["a11", "a22"]),
+            (SemiJ, left_keys[0], "u", "a", "empty", []),
+            (AntiJ, left_keys[0], "u", "a", "empty", ["a11", "a12", "a22"]),
+            (SemiJ, "u", left_keys[0], "empty", "a", []),
+            (AntiJ, "u", left_keys[0], "empty", "a", []),
+        ]
+        for join, left_key, right_key, left, right, values in cases:
+
+            def make_plan(
+                directory: str,
+                join: type[SemiJ] | type[AntiJ] = join,
+                left_key: JoinKey = left_key,
+                right_key: JoinKey = right_key,
+                left: str = left,
+                right: str = right,
+            ) -> Collect:
+                """Build the plan join(left, right) over the relations in ``directory``."""
+                return Collect(
+                    join(
+                        Scan(os.path.join(directory, f"{left}.pkl")),
+                        Scan(os.path.join(directory, f"{right}.pkl")),
+                        left_key,
+                        right_key,
+                    )
+                )
+
+            # both modes push the left tuples, unchanged and in their order:
+            interpreted, compiled = self._run_both(make_plan, relations)
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(
+                    join.__name__, key=left_key, left=left, right=right, mode=mode
+                ):
+                    self.assertEqual([row[2] for row in result], values)
+                    self.assertTrue(all(len(row) == 3 for row in result))
+
+    def test_semi_and_anti_joins_nested_in_each_other(self) -> None:
+        """A semi-join whose left side is an anti-join and whose right side is a semi-join compiles with a set of keys
+        per join and gives the rows of the interpreter."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"x": x} for x in range(6)],
+            "b": [{"y": 0}, {"y": 1}],
+            "c": [{"z": 2}, {"z": 3}, {"z": 4}],
+            "d": [{"w": 3}, {"w": 4}, {"w": 5}],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build the plan semi(anti(A, B), semi(C, D)) over the relations in ``directory``."""
+
+            def scan(name: str) -> Scan:
+                """The scan of one relation in ``directory``."""
+                return Scan(os.path.join(directory, f"{name}.pkl"))
+
+            return Collect(
+                SemiJ(
+                    AntiJ(scan("a"), scan("b"), "x", "y"),
+                    SemiJ(scan("c"), scan("d"), "z", "w"),
+                    "x",
+                    "z",
+                )
+            )
+
+        # the code holds a set of keys per join, numbered from the root down:
+        code: str = make_plan("unused").compile()
+        for number in (1, 2, 3):
+            self.assertIn(f"keys_{number} = set()", code)
+
+        # A without 0 and 1 (anti-join with B), restricted to 3 and 4 (C semi-joined with D):
+        interpreted, compiled = self._run_both(make_plan, relations)
+        self.assertEqual(interpreted, [(3,), (4,)])
+        self.assertEqual(compiled, interpreted)
+
+    def test_dump_of_semi_and_anti_joins(self) -> None:
+        """``dump`` prints a semi-join and an anti-join with the pairs of their key columns, the left child first."""
+        plan: Collect = Collect(
+            AntiJ(
+                SemiJ(Scan("a.pkl"), Scan("b.pkl"), "x", "u"),
+                Scan("c.pkl"),
+                ("x", "y"),
+                ("v", "w"),
+            )
+        )
+
+        # capture what dump prints:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            plan.dump()
+        self.assertListEqual(
+            output.getvalue().splitlines(),
+            [
+                "Collect",
+                "  AntiJ on `x=v AND y=w`",
+                "    SemiJ on `x=u`",
+                "      Scan(a.pkl)",
+                "      Scan(b.pkl)",
+                "    Scan(c.pkl)",
+            ],
+        )
+
+    def test_semi_and_anti_joins_check_their_keys(self) -> None:
+        """A semi-join and an anti-join refuse keys as the hash join does: no column, or different numbers of
+        columns."""
+        for join in (SemiJ, AntiJ):
+            with self.subTest(join.__name__):
+                with self.assertRaisesRegex(ValueError, "has no column"):
+                    join(Scan("a.pkl"), Scan("b.pkl"), [], "u")
+                with self.assertRaisesRegex(ValueError, "same number"):
+                    join(Scan("a.pkl"), Scan("b.pkl"), ("x", "y"), "u")
+                with self.assertRaisesRegex(TypeError, "must be a str"):
+                    join(Scan("a.pkl"), Scan("b.pkl"), [1], "u")  # type: ignore[list-item]
 
     @staticmethod
     def _books() -> list[dict[str, Any]]:

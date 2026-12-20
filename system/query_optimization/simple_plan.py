@@ -41,6 +41,7 @@ from system.query_processing.expressions import (
 from system.query_processing.operators import (
     SHJ,
     Aggregate,
+    AntiJ,
     Collect,
     Filter,
     GroupBy,
@@ -48,6 +49,7 @@ from system.query_processing.operators import (
     Limit,
     Map,
     Project,
+    SemiJ,
     Sort,
     SortKey,
     TableScan,
@@ -128,6 +130,11 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     scan as its right (build) child: a row of the plan so far without a match is kept, with ``None`` for the columns of
     the relation. Its filters, the conjuncts of its ON condition that read only it, sit above its scan, below the join.
 
+    A semi or anti edge (``a SEMI JOIN b ON …``) is a :class:`SemiJ` or :class:`AntiJ` directly above the filtered scan
+    of its relation ``a``, with the filtered scan of the joined relation ``b`` as build side; ``a`` then enters the
+    hash joins with its reduced rows. Its ON reads only ``a`` and ``b``, so the filters and joins above it give the
+    same rows as if it were the last step. Joined relations take no part in the join order.
+
     A query that groups its rows (see :attr:`QueryGraph.is_aggregated`) gets, above the joins: a :class:`Map` that
     computes every aggregate argument that is no plain column, named by its text, e.g. ``o.total * 2`` (with a suffix
     such as ``#2`` if two different arguments are written alike, e.g. ``1.0`` and ``1e0``); a
@@ -180,9 +187,12 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
     """
     # the first relation is the probe side of all joins:
     first: Node = graph.nodes[0]
-    plan: Operator = _filtered_scan(first, store, TA_id)
+    plan: Operator = _filtered_scan(first, graph, store, TA_id)
     joined: set[str] = {first.name}
-    remaining: list[Node] = list(graph.nodes[1:])
+    # the joined relations of semi and anti edges are build sides of their edges only:
+    remaining: list[Node] = [
+        node for node in graph.nodes[1:] if node.name not in graph.joined_relations
+    ]
 
     # join the first remaining relation with an edge to those joined so far, until none remains; a relation of a
     # LEFT JOIN waits for all relations its ON condition reads:
@@ -211,13 +221,15 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
             ]
             plan = LeftOuterJ(
                 plan,
-                _filtered_scan(node, store, TA_id),
+                _filtered_scan(node, graph, store, TA_id),
                 probe_key,
                 build_key,
                 columns,
             )
         else:
-            plan = SHJ(_filtered_scan(node, store, TA_id), plan, build_key, probe_key)
+            plan = SHJ(
+                _filtered_scan(node, graph, store, TA_id), plan, build_key, probe_key
+            )
         # the join predicates whose second relation this join adds, each in its own filter:
         for join_predicate in graph.predicates_between(joined, {node.name}):
             plan = Filter(plan, join_predicate.predicate)
@@ -338,13 +350,21 @@ def _outer_partners(graph: QueryGraph, name: str) -> set[str]:
     return {edge.left for edge in graph.edges if edge.left_outer and edge.right == name}
 
 
-def _filtered_scan(node: Node, store: ReadableStore, TA_id: int) -> Operator:
-    """The scan of a relation, or the plan of a derived table, with one :class:`Filter` per filter of its node above it.
+def _filtered_scan(
+    node: Node, graph: QueryGraph, store: ReadableStore, TA_id: int
+) -> Operator:
+    """The scan of a relation, or the plan of a derived table, with one :class:`Filter` per filter of its node above it,
+    then its semi and anti joins.
+
+    Each semi or anti edge of the relation (see :meth:`QueryGraph.semi_joins_of`), in the order of the graph, becomes a
+    :class:`SemiJ` or :class:`AntiJ` whose probe side is the plan so far and whose build side is the filtered scan of
+    the joined relation, with its own semi and anti joins.
 
     :param node: The node of the relation.
+    :param graph: The query graph, for the semi and anti edges and the joined relations.
     :param store: The store holding its table.
     :param TA_id: The id of the open transaction that the scan reads in.
-    :return: The scan or the plan of the derived table, or the topmost filter above it.
+    :return: The scan or the plan of the derived table, or the topmost filter, semi-join or anti-join above it.
     :raises ValueError: If the query of a derived table needs a cross product, see :func:`simple_plan`.
     """
     plan: Operator = (
@@ -356,6 +376,15 @@ def _filtered_scan(node: Node, store: ReadableStore, TA_id: int) -> Operator:
     )
     for predicate in node.filters:
         plan = Filter(plan, predicate)
+    for edge in graph.semi_joins_of(node.name):
+        # the pairs are (column of the relation, column of the joined relation):
+        keep_key: list[str] = [left.name for left, _ in edge.column_pairs]
+        joined_key: list[str] = [right.name for _, right in edge.column_pairs]
+        joined: Operator = _filtered_scan(graph.node(edge.right), graph, store, TA_id)
+        semi_or_anti: type[SemiJ] | type[AntiJ] = (
+            SemiJ if edge.kind == "semi" else AntiJ
+        )
+        plan = semi_or_anti(plan, joined, keep_key, joined_key)
     return plan
 
 

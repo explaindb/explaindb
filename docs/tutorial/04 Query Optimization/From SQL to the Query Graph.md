@@ -83,6 +83,21 @@ no row, NULL forms a group of its own, and `ORDER BY` puts it last in both direc
 columns, a `WHERE` conjunct that reads `r` (DuckDB applies it after the join), and `NOT` in `HAVING` over a value that
 may be NULL.
 
+A table in `FROM` may be followed by `SEMI JOIN` and `ANTI JOIN`, as in DuckDB:
+
+```sql
+SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND o.total > 5
+```
+
+keeps every customer that has at least one order of more than 5, each once, and `ANTI JOIN` keeps those that have
+none. Only the columns of the table on the left are seen outside the `ON`: `SELECT *` gives the columns of `c`, and
+`o.total` in `SELECT` or `WHERE` is an error. The table on the left is the one directly before the join in its `FROM`
+item (a comma binds less tightly than a join), and the `ON` sees only these two tables. The `ON` is split and
+normalized like `WHERE`; a conjunct that reads only the joined table becomes a filter of its node (`o.total > 5`), an
+equality of a column of each table a column pair of a **semi edge** `c ⋉ o` or an **anti edge** `c ▷ o`. The joined
+table `o` is a node that nothing else in the graph may read. Steps 7e and 7f of the roadmap will turn `IN` and
+`EXISTS` into such edges.
+
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
 `c.id = o.customer_id`: inside the `OR` it is just part of a join predicate, outside it is a join edge, which the
@@ -104,15 +119,18 @@ enumeration algorithms can use.
   for CASE [`docs/changes/sql-case-when/DECISION.md`](../../changes/sql-case-when/DECISION.md), for derived tables
   [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
   subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
-  LEFT JOIN [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md).
+  LEFT JOIN [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for
+  SEMI JOIN and ANTI JOIN
+  [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
 tables written without one (`orders` means `shop.orders` with `namespace="shop"`).
 
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
-`construct` names the reason: explicit joins other than `LEFT JOIN … ON` (`JOIN … ON`, `RIGHT JOIN`, `USING`, …),
-`GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
+`construct` names the reason: explicit joins other than `LEFT JOIN … ON`, `SEMI JOIN … ON` and `ANTI JOIN … ON`
+(`JOIN … ON`, `RIGHT JOIN`, `USING`, …), a `SEMI JOIN` or `ANTI JOIN` after a `LEFT JOIN`, `GROUP BY ALL`, `ROLLUP`
+and the like, `DISTINCT` inside an
 aggregate, window functions, `ORDER BY ALL`, `NULLS FIRST`, `ORDER BY +1` (a constant in DuckDB, which does not
 sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `WITH`, `EXISTS`, `LATERAL`, subqueries other than derived
 tables and scalar subqueries (after `IN`, `ANY` or `ALL`), a derived table without a name or with `ORDER BY` or
@@ -124,7 +142,9 @@ row), a join of a computed number of a derived table (which may be a `float`) wi
 a derived table that may be NULL (e.g. a column of the right table of a LEFT JOIN inside it), an expression as a group
 key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT o.id … ORDER BY o.total`), a `NULL` in a
 `CASE`, a string literal next to a number or date in a `CASE` (DuckDB casts it) and `NOT` over a `CASE` without
-`ELSE` or over another value that may be NULL (NULL is not modelled) are refused after the tables are looked up.
+`ELSE` or over another value that may be NULL (NULL is not modelled) are refused after the tables are looked up,
+and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an equality of a column of each table, or with a conjunct
+that is neither such an equality nor a condition on the joined table alone.
 The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
 string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
 refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a

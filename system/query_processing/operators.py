@@ -18,8 +18,8 @@
 #
 #
 
-"""Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, left outer join,
-projection, map, sort, limit, grouping, print, collect, count."""
+"""Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, anti-join, left outer
+join, projection, map, sort, limit, grouping, print, collect, count."""
 
 import itertools
 import math
@@ -486,8 +486,9 @@ def join_key_code(tup: str, attrs: tuple[str, ...]) -> str:
 def join_key_text(left_attrs: tuple[str, ...], right_attrs: tuple[str, ...]) -> str:
     """Return the join condition of a hash join for its dump: the pairs of key columns in order.
 
-    :param left_attrs: The column names of the build key.
-    :param right_attrs: The column names of the probe key, as many as ``left_attrs``.
+    :param left_attrs: The column names of the key of the left child: the build key of :class:`SHJ`, the probe key of
+        :class:`SemiJ` and :class:`AntiJ`.
+    :param right_attrs: The column names of the key of the right child, as many as ``left_attrs``.
     :return: The condition, e.g. ``a=x`` for one column and ``a=x AND b=y`` for two.
     """
     return " AND ".join(
@@ -614,43 +615,62 @@ class SHJ(Operator):
         self.children[1].dump(indent + 2)
 
 
-class SemiJ(Operator):
+class _HashSemiJoin(Operator):
     """
-    (Left) Semi-join operator to reduce the first input relation based on the join results according to the given join attributes with the second input relation.
+    The hash join behind :class:`SemiJ` and :class:`AntiJ`: it keeps or drops each tuple of the left input, unchanged,
+    depending on whether the right input has a tuple with an equal key.
 
-    As in DuckDB, NaN matches NaN, see :func:`~system.query_processing.arithmetic.key_value`.
+    The right child is the build side: the join collects the keys of its tuples in a set. The left child is the probe
+    side: each of its tuples is pushed to the parent as it is, never merged with a right tuple, and at most once,
+    however many right tuples match. Each side has a key of one or more columns, as in :class:`SHJ`; as in DuckDB, NaN
+    matches NaN, see :func:`~system.query_processing.arithmetic.key_value`. ``None`` matches ``None``, as in
+    :class:`SHJ`, unlike SQL's NULL in DuckDB; no column of the catalog can hold NULL yet, and the translation from
+    SQL refuses a key over a column of a derived table that may be NULL, so SQL never gives such a key.
+
+    ``__init__`` stores both keys as tuples of column names of the same length, the probe key in ``left_attrs`` and the
+    build key in ``right_attrs``.
     """
 
     # the list with the left and the right child operator, never None as __init__ always sets it:
     children: list[Operator]
 
+    #: whether a left tuple is pushed if a right tuple matches it (semi-join) or if none does (anti-join):
+    _keeps_matches: bool
+
+    #: the name of the operator in its dump:
+    _name: str
+
     def __init__(
         self,
         left_child: Operator,
         right_child: Operator,
-        left_attr: str,
-        right_attr: str,
+        left_attr: JoinKey,
+        right_attr: JoinKey,
     ):
-        """Create a left semi-join over a left (probe) and right (build) child.
+        """Create the join over a left (probe) and a right (build) child.
 
-        :param left_child: Probe-side child operator, whose tuples are reduced.
+        :param left_child: Probe-side child operator, whose tuples are kept or dropped.
         :param right_child: Build-side child operator.
-        :param left_attr: Join attribute on the probe (left) side.
-        :param right_attr: Join attribute on the build (right) side.
+        :param left_attr: Join key on the probe (left) side: a column name, or a list or tuple of column names.
+        :param right_attr: Join key on the build (right) side, with as many columns as ``left_attr``.
+        :raises TypeError: If a key is no column name or list or tuple of them, or a name is not exactly a str.
+        :raises ValueError: If a key has no column, or the two keys have different numbers of columns.
         """
         super().__init__(None, [left_child, right_child])
-        self.left_attr = left_attr
-        self.right_attr = right_attr
+        # the column names of the probe key and of the build key, as tuples of the same length:
+        self.left_attrs: tuple[str, ...]
+        self.right_attrs: tuple[str, ...]
+        self.left_attrs, self.right_attrs = join_key_columns(left_attr, right_attr)
         left_child.set_parent(self)
         right_child.set_parent(self)
 
     def interpret_open(self):
         """See :meth:`Operator.interpret_open`.
 
-        Builds the hash table from the RIGHT child, then probes it with the LEFT child.
+        Collects the keys of the RIGHT child, then probes them with the LEFT child.
         """
-        # create fresh hash table
-        self.ht = {}
+        # create a fresh set of the build keys
+        self.keys: set[Any] = set()
         # set to build phase
         self.is_build_phase = True
         # open RIGHT child as build operator
@@ -663,21 +683,17 @@ class SemiJ(Operator):
     def interpret_next(self, tup):
         """See :meth:`Operator.interpret_next`.
 
-        In the build phase inserts the right tuple into the hash table; in the
-        probe phase pushes the left tuple unchanged if a match exists (no merge).
+        In the build phase adds the key of the right tuple to the set of keys; in the probe phase pushes the left tuple
+        unchanged if the set has its key (semi-join) or has not (anti-join).
         """
-        # check if build phase is active
         if self.is_build_phase:
-            # insert current tuple into hash table
-            key: Any = arithmetic.key_value(tup[self.right_attr])
-            self.ht.setdefault(key, []).append(tup)
-        else:
-            # probe hash table for current tuple
-            if self.ht.get(arithmetic.key_value(tup[self.left_attr]), []):
-                # the operator pushes to its parent, so it cannot be the root of the QEP:
-                assert self.parent is not None
-                # push matching tuple to parent operator
-                self.parent.interpret_next(tup)
+            # remember the key of the right tuple:
+            self.keys.add(join_key(tup, self.right_attrs))
+        elif (join_key(tup, self.left_attrs) in self.keys) == self._keeps_matches:
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            # push the left tuple as it is:
+            self.parent.interpret_next(tup)
 
     def interpret_close(self):
         """See :meth:`Operator.interpret_close`.
@@ -691,15 +707,60 @@ class SemiJ(Operator):
     def compile(self, emit: str | None = None) -> str:
         """See :meth:`Operator.compile`.
 
-        Not supported for the semi-join operator.
+        Emits the build loop over the right child, which adds every key to a set (``keys_1``, ``keys_2``, ..., so that
+        a join nested in this one does not overwrite it), followed by the probe loop over the left child, which emits
+        the parent's code under ``if <key> in keys_1:`` (semi-join) or ``if <key> not in keys_1:`` (anti-join).
         """
-        raise NotImplementedError
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # draw the number before compiling the children, so the joins are numbered from the root down:
+        keys: str = f"keys_{_variable_numbers.next()}"
+        test: str = "in" if self._keeps_matches else "not in"
+        return (
+            f"{keys} = set()\n"
+            + self.children[1].compile(
+                f"{keys}.add({join_key_code('tup', self.right_attrs)})"
+            )
+            + "\n"
+            + self.children[0].compile(
+                f"if {join_key_code('tup', self.left_attrs)} {test} {keys}:\n    {self.indent_emit_(emit)}"
+            )
+        )
 
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
-        print(self.indent_(indent) + f"SemiJ on `{self.left_attr}={self.right_attr}`")
+        print(
+            self.indent_(indent)
+            + f"{self._name} on `{join_key_text(self.left_attrs, self.right_attrs)}`"
+        )
         self.children[0].dump(indent + 2)
         self.children[1].dump(indent + 2)
+
+
+class SemiJ(_HashSemiJoin):
+    """
+    (Left) Semi-join operator to reduce the first input relation based on the join results according to the given
+    join attributes with the second input relation.
+
+    It pushes every tuple of the left child that has at least one tuple of the right child with an equal key, once and
+    unchanged; see :class:`_HashSemiJoin` for keys, NaN and ``None``.
+    """
+
+    _keeps_matches = True
+    _name = "SemiJ"
+
+
+class AntiJ(_HashSemiJoin):
+    """
+    (Left) Anti-join operator, the opposite of :class:`SemiJ`: it keeps the tuples of the first input relation that have
+    no join partner in the second input relation according to the given join attributes.
+
+    It pushes every tuple of the left child that has no tuple of the right child with an equal key, once and unchanged;
+    see :class:`_HashSemiJoin` for keys, NaN and ``None``.
+    """
+
+    _keeps_matches = False
+    _name = "AntiJ"
 
 
 def _key_without_none(tup: dict[str, Any], attrs: tuple[str, ...]) -> bool:
@@ -1516,15 +1577,15 @@ def _imports_of(operator: Operator) -> frozenset[str]:
 
     :param operator: The root of the plan.
     :return: The import lines of the predicates of all filters, the expressions of all maps and the module
-        ``arithmetic`` for every hash join, every left outer join and every grouping of the plan with grouping attributes or an aggregate
-        other than count.
+        ``arithmetic`` for every hash join, semi-join, anti-join and left outer join and every grouping of the plan
+        with grouping attributes or an aggregate other than count.
     """
     own: frozenset[str] = frozenset()
     if isinstance(operator, Filter):
         own = operator.predicate.imports()
     elif isinstance(operator, Map):
         own = own.union(*(e.imports() for e in operator.computations.values()))
-    elif isinstance(operator, (SHJ, LeftOuterJ)) or (
+    elif isinstance(operator, (SHJ, _HashSemiJoin, LeftOuterJ)) or (
         isinstance(operator, GroupBy)
         and (
             operator.group_attributes

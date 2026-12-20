@@ -38,6 +38,7 @@ from system.query_processing.expressions import Column, Constant, Gt, Mul
 from system.query_processing.operators import (
     SHJ,
     Aggregate,
+    AntiJ,
     Collect,
     Count,
     Filter,
@@ -336,38 +337,40 @@ class RunCompiledPlanTest(unittest.TestCase):
                 self.folder,
             )
 
-    def test_semi_join_is_refused(self) -> None:
-        """A semi-join, which does not compile, is a NotImplementedError."""
-        plan: Collect = Collect(
-            SemiJ(self.scan("customer"), self.scan("orders"), "c_id", "o_c_id")
-        )
-        with self.assertRaisesRegex(NotImplementedError, "semi-join does not compile"):
-            run_compiled_plan(plan, self.store, self.TA_id, self.folder)
+    def test_semi_and_anti_joins(self) -> None:
+        """A semi-join and an anti-join over table scans compile and give the rows of the interpreter."""
+        # the customers with an order of more than 5, and those without:
+        for join, names in (
+            (SemiJ, [("Ada",), ("Cy",)]),
+            (AntiJ, [("Bob",)]),
+        ):
+            with self.subTest(join=join.__name__):
+                plan: Collect = Collect(
+                    Project(
+                        join(
+                            self.scan("customer", "c"),
+                            Filter(
+                                self.scan("orders", "o"),
+                                Gt(Column("o.o_total"), Decimal("5")),
+                            ),
+                            "c.c_id",
+                            "o.o_c_id",
+                        ),
+                        ["c.c_name"],
+                    )
+                )
+                self.assertEqual(Counter(self.assertSameRows(plan)), Counter(names))
 
     def test_refused_plan_scans_no_table(self) -> None:
         """A plan that cannot run compiled is refused before any table is scanned, so no pickle is written."""
-        for error, message, plan in (
+        for case, plan in (
             (
-                NotImplementedError,
-                "semi-join does not compile",
-                Collect(
-                    Filter(
-                        SemiJ(
-                            self.scan("customer"), self.scan("orders"), "c_id", "o_c_id"
-                        ),
-                        Gt(Column("c_id"), 1),
-                    )
-                ),
-            ),
-            (
-                TypeError,
-                "does not know the operator Count",
+                "count below a projection",
                 Collect(Project(Count(self.scan("customer")), ["count"])),
             ),
             # a table scan left of the unknown operator is not scanned either:
             (
-                TypeError,
-                "does not know the operator Count",
+                "count right of a join",
                 Collect(
                     SHJ(
                         self.scan("customer"),
@@ -378,26 +381,24 @@ class RunCompiledPlanTest(unittest.TestCase):
                 ),
             ),
         ):
-            with self.subTest(message=message):
-                with self.assertRaisesRegex(error, message):
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(
+                    TypeError, "does not know the operator Count"
+                ):
                     run_compiled_plan(plan, self.store, self.TA_id, self.folder)
                 self.assertEqual(os.listdir(self.folder), [])
 
     def test_outer_refused_operator_is_named(self) -> None:
         """Of two operators that cannot run compiled, one inside the other, the error names the outer one."""
-        # a sink above a semi-join: the sink, not the semi-join, is reported:
-        outer_sink: Collect = Collect(
-            Count(SemiJ(self.scan("customer"), self.scan("orders"), "c_id", "o_c_id"))
-        )
+        # a Count above a Collect: the Count is reported:
+        outer_count: Collect = Collect(Count(Collect(self.scan("customer"))))
         with self.assertRaisesRegex(TypeError, "does not know the operator Count"):
-            run_compiled_plan(outer_sink, self.store, self.TA_id, self.folder)
+            run_compiled_plan(outer_count, self.store, self.TA_id, self.folder)
 
-        # a semi-join above a sink: the semi-join is reported:
-        outer_semi_join: Collect = Collect(
-            SemiJ(Count(self.scan("customer")), self.scan("orders"), "count", "o_c_id")
-        )
-        with self.assertRaisesRegex(NotImplementedError, "semi-join does not compile"):
-            run_compiled_plan(outer_semi_join, self.store, self.TA_id, self.folder)
+        # a Collect above a Count: the Collect is reported:
+        outer_collect: Collect = Collect(Collect(Count(self.scan("customer"))))
+        with self.assertRaisesRegex(TypeError, "does not know the operator Collect"):
+            run_compiled_plan(outer_collect, self.store, self.TA_id, self.folder)
         self.assertEqual(os.listdir(self.folder), [])
 
 

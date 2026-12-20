@@ -9,6 +9,11 @@ with a fixed order already runs every select-project-join query whose relations 
 
 1. **Scan and filter.** Every relation is scanned once, and each of its filters becomes a `Filter` directly above its
    scan, so rows that cannot qualify are dropped before any join sees them.
+   A **semi or anti edge** `c ⋉ o` (from `SEMI JOIN`, see
+   [From SQL to the Query Graph](<From SQL to the Query Graph.md>)) becomes a `SemiJ` or `AntiJ` directly above the
+   filtered scan of `c`: it collects the keys of the filtered scan of `o` in a set and passes on each row of `c` whose
+   key is in the set (`SemiJ`) or is not (`AntiJ`), once and unchanged. Its `ON` reads only `c` and `o`, so it may
+   reduce `c` before any join; `o` takes no part in the join order.
 2. **Join in a fixed order.** The first relation of `FROM` is the **probe side** of all joins. In each step, the first
    relation (in `FROM` order) with a join edge to the relations joined so far is joined next: its filtered scan
    **builds** a hash table, and the rows of the plan so far **probe** it.
@@ -73,7 +78,8 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
   [`docs/changes/tpch-parameter-variants/DECISION.md`](../../changes/tpch-parameter-variants/DECISION.md), for derived
   tables [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
   subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
-  `LEFT JOIN` [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md).
+  `LEFT JOIN` [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for
+  semi and anti joins [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which

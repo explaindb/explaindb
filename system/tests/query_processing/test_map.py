@@ -51,6 +51,7 @@ from system.query_processing.expressions import (
 from system.query_processing.operators import (
     SHJ,
     Aggregate,
+    AntiJ,
     Collect,
     Count,
     Filter,
@@ -731,23 +732,29 @@ class MapTest(DuckDBRowsTestCase):
                     self.assertSameRows(rows, expected)
 
     def test_a_map_below_either_side_of_a_semi_join(self) -> None:
-        """A map on the probe or the build side of a semi-join gives the matching rows; the semi-join does not
-        compile, so only the interpreter runs it, and the imports of the plan include the map's.
+        """A map on the probe or the build side of a semi-join gives the matching rows in both modes, and the imports
+        of the plan include the map's.
         """
         orders: list[dict[str, Any]] = [{"o_key": 3, "o_priority": "1-URGENT"}]
-        with tempfile.TemporaryDirectory() as folder:
-            store_relations({"lineitem": self.rows, "orders": orders}, folder)
-            for name, join, expected in self._join_cases(orders, semi=True):
-                with self.subTest(name):
-                    # the imports reach the map below the join:
-                    plan: Collect = self._join_plan(folder, join)
-                    self.assertIn(
-                        "from system.query_processing import arithmetic",
-                        _imports_of(plan),
-                    )
+        for name, join, expected in self._join_cases(orders, semi=True):
 
-                    # the interpreter gives the matching rows:
-                    self.assertSameRows(interpret(plan), expected)
+            def make_plan(
+                folder: str, join: Callable[[Operator, Operator], Operator] = join
+            ) -> Collect:
+                """The plan semi-join(map(revenue)(lineitem), orders) or its mirror image."""
+                return self._join_plan(folder, join)
+
+            # the imports reach the map below the join:
+            with self.subTest(name):
+                self.assertIn(
+                    "from system.query_processing import arithmetic",
+                    _imports_of(make_plan("unused")),
+                )
+
+            # each mode gives the matching rows:
+            for mode, rows in self._run_both(make_plan, self.rows, orders):
+                with self.subTest(name, mode=mode):
+                    self.assertSameRows(rows, expected)
 
     def test_print_over_a_map(self) -> None:
         """``Print`` over a map compiles to code that imports the module arithmetic, which the map needs, and that
@@ -936,25 +943,48 @@ class MapTest(DuckDBRowsTestCase):
                 with self.subTest(name, mode=mode):
                     self.assertSameRowsInAnyOrder(rows, expected)
 
-    def test_a_semi_join_matches_nan_with_nan_as_duckdb(self) -> None:
-        """A semi-join on ratios that maps on both sides computed keeps a left row with a NaN ratio, as DuckDB's
-        ``IN`` does; the semi-join does not compile, so only the interpreter runs it."""
+    def test_semi_and_anti_joins_match_nan_with_nan_as_duckdb(self) -> None:
+        """A semi-join on ratios that maps on both sides computed keeps a left row with a NaN ratio, and an anti-join
+        drops it, as DuckDB's SEMI JOIN and ANTI JOIN do, in both modes."""
         lefts, rights = self._ratio_tables()
-        expected: list[tuple[Any, ...]] = self.connection.execute(
-            "SELECT l.*, l.l_num / l.l_den AS l_ratio FROM lefts l "
-            "WHERE l.l_num / l.l_den IN (SELECT r_num / r_den FROM rights) ORDER BY l.rowid"
-        ).fetchall()
+        # per case: the join of the two maps, lefts on the probe side, DuckDB's query and the ids of its rows:
+        cases: list[
+            tuple[str, Callable[[Operator, Operator], Operator], str, list[int]]
+        ] = [
+            (
+                "semi-join",
+                lambda left, right: SemiJ(left, right, "l_ratio", "r_ratio"),
+                "SEMI",
+                # the rows 1 and 3 with NaN, 2 with inf and 4 with 1.5, but not 5 with 2.0:
+                [1, 2, 3, 4],
+            ),
+            (
+                "anti-join",
+                lambda left, right: AntiJ(left, right, "l_ratio", "r_ratio"),
+                "ANTI",
+                # only the row 5 with 2.0:
+                [5],
+            ),
+        ]
+        for name, join, kind, ids in cases:
+            expected: list[tuple[Any, ...]] = self.connection.execute(
+                "SELECT l.*, l.l_num / l.l_den AS l_ratio FROM lefts l "
+                f"{kind} JOIN rights r ON l.l_num / l.l_den = r.r_num / r.r_den ORDER BY l.rowid"
+            ).fetchall()
+            self.assertEqual([row[0] for row in expected], ids)
 
-        # DuckDB keeps the rows 1 and 3 with NaN, 2 with inf and 4 with 1.5, but not 5 with 2.0:
-        self.assertEqual([row[0] for row in expected], [1, 2, 3, 4])
+            def make_plan(
+                folder: str, join: Callable[[Operator, Operator], Operator] = join
+            ) -> Collect:
+                """The plan join(map(l_ratio)(lefts), map(r_ratio)(rights))."""
+                return self._ratio_join_plan(folder, join)
 
-        # the interpreter gives DuckDB's rows:
-        with tempfile.TemporaryDirectory() as folder:
-            store_relations({"lefts": lefts, "rights": rights}, folder)
-            plan: Collect = self._ratio_join_plan(
-                folder, lambda left, right: SemiJ(left, right, "l_ratio", "r_ratio")
-            )
-            self.assertSameRows(interpret(plan), expected)
+            # each mode gives DuckDB's rows, in the order of lefts:
+            for mode, rows in self.run_both(
+                make_plan, {"lefts": lefts, "rights": rights}
+            ):
+                with self.subTest(name, mode=mode):
+                    self.assertSameRows(rows, expected)
 
     def test_a_map_that_names_a_column_of_a_map_below_is_a_value_error(self) -> None:
         """An outer map that computes a column the inner map already computed raises a ValueError in both modes."""

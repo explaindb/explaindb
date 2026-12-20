@@ -2726,8 +2726,8 @@ class RefusalTest(ShopTestCase):
             "FULL JOIN",
         ),
         (
-            "SELECT n.id FROM nation n SEMI JOIN customer c ON n.id = c.id",
-            "explicit JOIN",
+            "SELECT n.id FROM nation n LEFT JOIN customer c ON n.id = c.nation_id SEMI JOIN orders o ON n.id = o.id",
+            "a SEMI JOIN after a LEFT JOIN",
         ),
         # forms of grouping and of aggregates:
         ("SELECT name FROM nation GROUP BY ALL", "GROUP BY ALL"),
@@ -3326,6 +3326,339 @@ class RefusalTest(ShopTestCase):
         )
 
 
+class SemiAntiJoinTest(ShopTestCase):
+    """``SEMI JOIN`` and ``ANTI JOIN`` become semi and anti edges; what DuckDB accepts or rejects is checked."""
+
+    def duckdb_accepts(self, sql: str) -> bool:
+        """Whether DuckDB runs a query over the empty shop tables.
+
+        :param sql: The query.
+        :return: True if DuckDB runs it, False if it raises.
+        """
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        try:
+            for statement in ArithmeticOverColumnsTest.DUCKDB_TABLES:
+                connection.execute(statement)
+            connection.execute(sql)
+        except duckdb.Error:
+            return False
+        finally:
+            connection.close()
+        return True
+
+    def test_semi_and_anti_joins_become_edges_with_filters_of_the_joined_table(
+        self,
+    ) -> None:
+        """The ON gives the column pairs of the edge from the table on the left to the joined table, and the filters
+        of the joined table; ``*`` expands to the columns of the table on the left only.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT * FROM customer c SEMI JOIN orders o ON o.customer_id = c.id AND o.total > 1 "
+            "ANTI JOIN nation n ON c.nation_id = n.id AND n.name = 'SPAIN'"
+        )
+
+        # one semi edge c ⋉ o and one anti edge c ▷ n, each pair (column of c, column of the joined table):
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "c", "o", ((col("c", "id"), col("o", "customer_id")),), "semi"
+                ),
+                JoinEdge("c", "n", ((col("c", "nation_id"), col("n", "id")),), "anti"),
+            ),
+        )
+        self.assertEqual(graph.joined_relations, frozenset({"o", "n"}))
+
+        # the conjuncts that read only the joined table are its filters:
+        self.assertEqual(graph.node("o").filters, (Gt(col("o", "total"), 1),))
+        self.assertEqual(graph.node("n").filters, (Eq(col("n", "name"), "SPAIN"),))
+
+        # the outputs are the columns of c only:
+        self.assertEqual(
+            [output.name for output in graph.outputs], ["id", "name", "nation_id"]
+        )
+
+    def test_on_is_translated_like_where(self) -> None:
+        """Repeated and mirrored equalities give one pair, two equalities a key of two columns, BETWEEN two filters,
+        and the conjunct common to both branches of an OR is pulled out as a pair."""
+        cases: list[tuple[str, tuple[tuple[str, str], ...], list[str]]] = [
+            (
+                "o.customer_id = c.id AND c.id = o.customer_id",
+                (("id", "customer_id"),),
+                [],
+            ),
+            (
+                "c.id = o.customer_id AND c.nation_id = o.id",
+                (("id", "customer_id"), ("nation_id", "id")),
+                [],
+            ),
+            (
+                "c.id = o.customer_id AND o.total BETWEEN 1 AND 5 AND TRUE",
+                (("id", "customer_id"),),
+                ["o.total >= 1", "o.total <= 5"],
+            ),
+            (
+                "(c.id = o.customer_id AND o.total > 5) OR (o.customer_id = c.id AND o.id = 1)",
+                (("id", "customer_id"),),
+                ["o.total > 5 OR o.id = 1"],
+            ),
+        ]
+        for on, pairs, filters in cases:
+            with self.subTest(on=on):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.name FROM customer c SEMI JOIN orders o ON {on}"
+                )
+                (edge,) = graph.edges
+                self.assertEqual(
+                    edge.column_pairs,
+                    tuple((col("c", a), col("o", b)) for a, b in pairs),
+                )
+                self.assertEqual([str(f) for f in graph.node("o").filters], filters)
+
+    def test_a_semi_join_after_a_comma_and_names_seen_by_the_query(self) -> None:
+        """The left side of a join is the table before it in its FROM item; outside the ON, a name that only that
+        table has next to the joined table is not ambiguous; a self semi join has two nodes of one table.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT n.name FROM nation n, customer c SEMI JOIN customer c2 ON c.id = c2.nation_id "
+            "WHERE n.id = c.nation_id AND nation_id > 1"
+        )
+
+        # the inner edge goes from n to c, the semi edge from c to its second occurrence c2:
+        self.assertEqual(
+            [(edge.left, edge.right, edge.kind) for edge in graph.edges],
+            [("n", "c", "inner"), ("c", "c2", "semi")],
+        )
+        self.assertEqual(
+            cast(RelationNode, graph.node("c2")).schema,
+            cast(RelationNode, graph.node("c")).schema,
+        )
+
+        # nation_id, a column of c and of c2, is c's, as the query does not see c2:
+        self.assertEqual(graph.node("c").filters, (Gt(col("c", "nation_id"), 1),))
+
+    def test_unqualified_names_in_on_and_in_having(self) -> None:
+        """In the ON, a name that only one of the two tables has is that table's column; in HAVING, a name that is a
+        column of the joined table only is an output name, as the query does not see that table.
+        """
+        # nation_id is c's, customer_id and total are o's:
+        graph: QueryGraph = self.translate(
+            "SELECT c.name FROM customer c SEMI JOIN orders o ON nation_id = customer_id AND total > 1"
+        )
+        self.assertEqual(
+            graph.edges[0].column_pairs,
+            ((col("c", "nation_id"), col("o", "customer_id")),),
+        )
+        self.assertEqual(graph.node("o").filters, (Gt(col("o", "total"), 1),))
+
+        # total in HAVING is the output total, not the column o.total:
+        graph = self.translate(
+            "SELECT c.id AS total FROM customer c SEMI JOIN orders o ON c.id = o.customer_id "
+            "GROUP BY c.id HAVING total > 1"
+        )
+        self.assertEqual(graph.having, (Gt(col("c", "id"), 1),))
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """Invalid SEMI and ANTI JOINs raise a ValueError, and DuckDB rejects them, too."""
+        cases: list[tuple[str, str]] = [
+            # the joined table is not seen outside its ON:
+            (
+                "SELECT o.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id",
+                "Column 'id' could not be resolved for table: 'o'",
+            ),
+            (
+                "SELECT o.* FROM customer c SEMI JOIN orders o ON c.id = o.customer_id",
+                "Unknown table: o",
+            ),
+            (
+                "SELECT sum(total) AS s FROM customer c SEMI JOIN orders o ON c.id = o.customer_id",
+                "Column 'total' could not be resolved",
+            ),
+            (
+                "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id GROUP BY o.id",
+                "could not be resolved",
+            ),
+            (
+                "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id GROUP BY c.id "
+                "HAVING sum(o.total) > 1",
+                "could not be resolved",
+            ),
+            (
+                "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id WHERE o.total > 1",
+                "could not be resolved",
+            ),
+            (
+                "SELECT c.id FROM customer c ANTI JOIN orders o ON c.id = o.customer_id WHERE total > 1",
+                "Column 'total' could not be resolved",
+            ),
+            (
+                "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id ORDER BY o.total",
+                "could not be resolved",
+            ),
+            # the ON sees both tables, so id is ambiguous, and only them:
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON id = customer_id",
+                "Column 'id' could not be resolved",
+            ),
+            (
+                "SELECT c.name FROM nation n, customer c SEMI JOIN orders o ON n.id = o.customer_id",
+                "could not be resolved",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id SEMI JOIN nation n ON o.id = n.id",
+                "could not be resolved",
+            ),
+            # an aggregate in ON:
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND count(*) > 1",
+                "WHERE cannot contain aggregates",
+            ),
+            # forms that DuckDB does not parse:
+            (
+                "SELECT c.name FROM customer c LEFT SEMI JOIN orders o ON c.id = o.customer_id",
+                "DuckDB has no such join",
+            ),
+            (
+                "SELECT c.name FROM customer c RIGHT ANTI JOIN orders o ON c.id = o.customer_id",
+                "DuckDB has no such join",
+            ),
+            ("SELECT c.name FROM customer c SEMI JOIN orders o", "a join needs ON"),
+            (
+                "SELECT c.name FROM customer c NATURAL SEMI JOIN orders o ON c.id = o.customer_id",
+                "a NATURAL join has no ON or USING",
+            ),
+            (
+                "SELECT c.name FROM customer c POSITIONAL SEMI JOIN orders o",
+                "DuckDB has no such join",
+            ),
+            # an alias twice among the tables the query sees, or a joined table with the alias of its left table:
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id, nation c",
+                "the alias c occurs twice",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders c ON c.id = c.customer_id",
+                "the alias c occurs twice",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id SEMI JOIN nation c ON c.id = c.id",
+                "the alias c occurs twice",
+            ),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
+                self.assertFalse(self.duckdb_accepts(sql))
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """SEMI and ANTI JOINs that DuckDB runs but that give no semi or anti edge here raise UnsupportedSQLError."""
+        cases: list[tuple[str, str]] = [
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o USING (id)",
+                "SEMI JOIN … USING",
+            ),
+            (
+                "SELECT c.name FROM customer c NATURAL ANTI JOIN orders o",
+                "NATURAL ANTI JOIN",
+            ),
+            # a key over a column of a derived table that may be NULL, or that may be a DOUBLE against a DECIMAL:
+            (
+                "SELECT c.name FROM customer c ANTI JOIN (SELECT o.customer_id AS ocid FROM nation n "
+                "LEFT JOIN orders o ON n.id = o.id) t ON c.id = t.ocid",
+                "the join key c.id = t.ocid over the column t.ocid of a derived table that may be NULL",
+            ),
+            (
+                "SELECT o.id FROM orders o SEMI JOIN (SELECT avg(o2.total) AS a FROM orders o2 "
+                "GROUP BY o2.customer_id) t ON o.total = t.a",
+                "the join of o.total and t.a, which may be a DOUBLE and a DECIMAL",
+            ),
+            # the left side of a SEMI or ANTI JOIN after a LEFT JOIN is the result of the LEFT JOIN:
+            (
+                "SELECT c.name FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "ANTI JOIN nation n ON c.nation_id = n.id",
+                "an ANTI JOIN after a LEFT JOIN",
+            ),
+            (
+                "SELECT c.name FROM customer c ASOF SEMI JOIN orders o ON c.id >= o.customer_id",
+                "ASOF SEMI JOIN",
+            ),
+            (
+                "SELECT c.name FROM customer c ASOF ANTI JOIN orders o USING (id)",
+                "ASOF ANTI JOIN",
+            ),
+            # an inner JOIN stays refused, also next to a SEMI JOIN:
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id JOIN nation n ON c.nation_id = n.id",
+                "explicit JOIN",
+            ),
+            # an ON without an equality of a column of each table gives no hash key:
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id < o.customer_id",
+                "the condition c.id < o.customer_id in the ON of a SEMI JOIN",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON o.total > 1",
+                "a SEMI JOIN without an equality of a column of each table",
+            ),
+            (
+                "SELECT c.name FROM customer c ANTI JOIN orders o ON TRUE",
+                "an ANTI JOIN without an equality of a column of each table",
+            ),
+            # conjuncts other than equalities and conditions on the joined table:
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND c.nation_id > 1",
+                "the condition c.nation_id > 1 in the ON of a SEMI JOIN, which reads only c is not supported: only "
+                "SELECT outputs FROM tables or derived tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs LIMIT n "
+                "is translated; write it in WHERE",
+            ),
+            # in an ANTI JOIN, such a conjunct is no filter, so the message gives no hint; also an equality of two
+            # columns of the left table:
+            (
+                "SELECT c.name FROM customer c ANTI JOIN orders o ON c.id = o.customer_id AND c.id = c.nation_id",
+                "the condition c.id = c.nation_id in the ON of an ANTI JOIN, which reads only c is not supported: "
+                "only SELECT outputs FROM tables or derived tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs "
+                "LIMIT n is translated",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id OR c.nation_id = o.id",
+                "in the ON of a SEMI JOIN",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id + 0",
+                "the condition c.id = o.customer_id + 0 in the ON of a SEMI JOIN",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND 1 = 1",
+                "the condition 1 = 1 without a column",
+            ),
+            # an alias that only a joined table repeats:
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id, orders o",
+                "the alias o twice in FROM",
+            ),
+            (
+                "SELECT c.name FROM orders o, customer c SEMI JOIN orders o ON c.id = o.customer_id",
+                "the alias o twice in FROM",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id ANTI JOIN orders o ON c.id = o.id",
+                "the alias o twice in FROM",
+            ),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertIn(message, str(raised.exception))
+                if "which reads only" in message:
+                    # the whole message, so the hint of a SEMI JOIN is there and an ANTI JOIN has none:
+                    self.assertEqual(str(raised.exception), message)
+                self.assertTrue(self.duckdb_accepts(sql))
+
+
 class InvalidSQLTest(ShopTestCase):
     """Invalid SQL and invalid names raise a ValueError that is no UnsupportedSQLError."""
 
@@ -3507,7 +3840,7 @@ class InvalidSQLTest(ShopTestCase):
         ),
         (
             "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND count(*) > 1",
-            "ON cannot contain aggregates",
+            "WHERE cannot contain aggregates",
         ),
     ]
 
