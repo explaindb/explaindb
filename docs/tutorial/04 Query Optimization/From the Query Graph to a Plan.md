@@ -16,7 +16,16 @@ with a fixed order already runs every select-project-join query whose relations 
    the new relation is equal to two of them (a cycle in the graph), the key has two columns and checks both at once.
 4. **Join predicates.** A join predicate such as `n1.name <> n2.name` becomes a `Filter` directly above the join that
    brings its second relation in.
-5. **Project.** The output columns are kept, in the order of the `SELECT` list.
+5. **Group.** A query with `GROUP BY` or aggregates gets a `GroupBy` above the joins. A `Map` below it
+   computes the aggregate arguments that are no plain column (`c.id * 10` for `sum(c.id * 10)`), each named by its
+   text (two different arguments written alike, `1.0` and `1e0`, get `1.0` and `1.0#2`); the `GroupBy` groups
+   by the group keys and computes every aggregate into a column named by its text, e.g. `sum(c.id * 10)`; each
+   conjunct of `HAVING` becomes a `Filter` above it. `HAVING` without `GROUP BY` and aggregates does not group, as in
+   DuckDB: each of its conjuncts becomes a `Filter` above the joins.
+6. **Compute.** Outputs that are neither a plain column nor an aggregate, such as `o.total * 2 AS doubled` or
+   `sum(o.total) / count(*) AS mean`, are computed by one `Map` above the joins and the grouping, each as a new column
+   named after its output. A query without such outputs has no `Map`.
+7. **Project.** The output columns are kept, in the order of the `SELECT` list.
 
 Because each hash table holds one filtered base relation and the first relation streams through all joins, the plan
 is a **right-deep tree** (in ExplainDB the left child of a hash join is its build side): no intermediate result is
@@ -30,8 +39,10 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
 - **Tests:**
   [`system/tests/query_optimization/test_simple_plan.py`](../../../system/tests/query_optimization/test_simple_plan.py)
   compare every result with DuckDB, on a small shop and on the select-project-join parts of the TPC-H queries at
-  scale factor 0.01, whose texts DuckDB provides at run time.
-- **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md).
+  scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q10 and Q19 also with their grouping
+  (Q1, Q3, Q5 and Q10 without `ORDER BY` and `LIMIT`).
+- **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md),
+  for the grouping [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which
@@ -87,8 +98,36 @@ Collect
 [('Ada', 'SPAIN'), ('Cy', 'SPAIN')]
 ```
 
-`customer` comes first in `FROM`, so it probes; `nation`, filtered to SPAIN, builds the hash table. Now write
+`customer` comes first in `FROM`, so it probes; `nation`, filtered to SPAIN, builds the hash table. Add an output such
+as `c.id * 10 AS points` and see the `Map` appear below the `Project`. Now write
 `FROM nation n, customer c` and compare the plans, or add a third table. A join predicate needs a join edge beside it:
 `customer c1, customer c2` with `c1.nation_id = c2.nation_id AND c1.name <> c2.name` (two customers of the same
 nation) shows where its `Filter` goes, while `nation n1, nation n2` with only `n1.name <> n2.name` is refused, as it
 would need a cross product.
+
+Group the same rows by nation:
+
+```python
+graph = sql_to_query_graph(
+    "SELECT n.name, count(*) AS customers, sum(c.id * 10) AS points FROM customer c, nation n "
+    "WHERE c.nation_id = n.id GROUP BY n.name HAVING count(*) > 1",
+    store, t, "shop",
+)
+simple_plan(graph, store, t).dump()
+print(run_simple_plan(graph, store, t))
+```
+
+```text
+Collect
+  Project on `n.name, count(*), sum(c.id * 10)`
+    Filter on `count(*) > 1`
+      GroupBy `n.name` computing `count(*) AS count(*), sum(c.id * 10) AS sum(c.id * 10)`
+        Map computing `c.id * 10 = c.id * 10`
+          SHJ on `n.id=c.nation_id`
+            TableScan(shop.nation AS n)
+            TableScan(shop.customer AS c)
+[('SPAIN', 2, 40)]
+```
+
+ITALY has one customer only, so `HAVING` drops its group. The sum of integers is an `int`, as DuckDB's HUGEINT; a sum
+of a DECIMAL(15,2) column would be a `Decimal` with two digits after the point, and `avg` gives a `float`.

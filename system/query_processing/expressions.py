@@ -18,7 +18,8 @@
 #
 #
 
-"""Expression trees for predicates: columns, constants, arithmetic, comparisons, LIKE and logical connectives."""
+"""Expression trees for predicates: columns, constants, arithmetic, aggregate calls, comparisons, LIKE and logical
+connectives."""
 
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ import math
 import re
 from abc import ABC, abstractmethod
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal, get_args
 
 from system.catalog.schema import check_name
 from system.query_processing import arithmetic
@@ -280,8 +281,9 @@ class _Arithmetic(Value, ABC):
 
     Interpreter and generated code call the same functions of that module, as the types of the values are known only
     at run time: ``+ - *`` of two ``int`` give an ``int``, with a ``Decimal`` a ``Decimal`` of at most 38 digits,
-    ``/`` and any ``float`` give a ``float``; an operand that is no number is a ``TypeError``, a division by zero or a
-    result that is not finite a ``ValueError``.
+    ``/`` and any ``float`` give a ``float``; an operand ``None`` (NULL, the value of an aggregate over no row) gives
+    ``None``, any other operand that is no number is a ``TypeError``, a division by zero or a result that is not
+    finite a ``ValueError``.
     """
 
     # the name of the function of the module arithmetic that computes it:
@@ -429,6 +431,107 @@ class Neg(_Arithmetic):
         return f"-({self.operand})"
 
 
+# the aggregate functions of SQL that a grouping computes:
+AggregateFunction = Literal["count", "sum", "min", "max", "avg"]
+
+
+class AggregateCall(Value):
+    """A call of an aggregate function in a query, e.g. ``sum(o.total * 2)`` or ``count(*)``.
+
+    A query graph names the aggregates of its outputs and of HAVING by these calls. The grouping of a plan computes
+    each call into a column named by the call's text, ``str(call)``; above the grouping the call is that column:
+    :meth:`evaluate` and :meth:`compile` read it from the row, so arithmetic and comparisons over aggregates work as
+    over any column. :meth:`children` gives the argument, so a walk over an expression finds the columns the
+    argument reads; :meth:`columns` gives the one column the call reads above the grouping.
+    """
+
+    def __init__(self, function: AggregateFunction, argument: Value | None):
+        """Create a call of an aggregate function.
+
+        :param function: One of ``count``, ``sum``, ``min``, ``max`` and ``avg``.
+        :param argument: The value aggregated, e.g. ``QualifiedColumn('o', 'total')``; None for ``count(*)``.
+        :raises ValueError: For another function, a missing argument of any function but ``count``, or an argument
+            that holds an aggregate, as DuckDB does not nest aggregates.
+        :raises TypeError: For an argument that is no :class:`Value`, e.g. a predicate.
+        """
+        # a Literal type is not checked at runtime, so check the function here:
+        if function not in get_args(AggregateFunction):
+            raise ValueError(f"unknown aggregate function: {function!r}")
+        if argument is None and function != "count":
+            raise ValueError(f"{function} needs an argument")
+        if argument is not None:
+            if not isinstance(argument, Value):
+                raise TypeError(f"an aggregate aggregates a Value, not {argument!r}")
+            if _holds_aggregate(argument):
+                raise ValueError(
+                    f"aggregate function calls cannot be nested: {function}({argument})"
+                )
+        self.function: AggregateFunction
+        self.argument: Value | None
+        object.__setattr__(self, "function", function)
+        object.__setattr__(self, "argument", argument)
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`; the argument, none for ``count(*)``."""
+        return () if self.argument is None else (self.argument,)
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`; the column of the aggregate, which the grouping computed."""
+        return _object[str(self)]
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; reads the column of the aggregate."""
+        return f"tup[{str(self)!r}]"
+
+    def columns(self) -> frozenset[str]:
+        """See :meth:`Expression.columns`; the column of the aggregate, not the columns of its argument."""
+        return frozenset({str(self)})
+
+    def imports(self) -> frozenset[str]:
+        """See :meth:`Expression.imports`; none, as the compiled code only reads a column."""
+        return frozenset()
+
+    def __str__(self) -> str:
+        """The call in SQL, e.g. ``sum(o.total * 2)`` or ``count(*)``."""
+        return f"{self.function}({'*' if self.argument is None else self.argument})"
+
+    def __repr__(self) -> str:
+        """E.g. ``AggregateCall('sum', QualifiedColumn('o', 'total'))``."""
+        return f"AggregateCall({self.function!r}, {self.argument!r})"
+
+    def __eq__(self, other: object) -> bool:
+        """Two calls are equal if they call the same function with equal arguments."""
+        if not isinstance(other, AggregateCall):
+            return NotImplemented
+        return other.function == self.function and other.argument == self.argument
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((AggregateCall, self.function, self.argument))
+
+
+def _holds_aggregate(expression: Expression) -> bool:
+    """Whether an expression is or contains an :class:`AggregateCall`.
+
+    :param expression: The expression.
+    :return: True if a node of its tree is an aggregate call.
+    """
+    return isinstance(expression, AggregateCall) or any(
+        _holds_aggregate(child) for child in expression.children()
+    )
+
+
+def aggregates_in(expression: Expression) -> list[AggregateCall]:
+    """The aggregate calls of an expression, outermost first, in the order they occur.
+
+    :param expression: The expression, e.g. ``Div(AggregateCall('sum', a), AggregateCall('count', None))``.
+    :return: The calls, with repetitions; the argument of a call is not searched, as calls do not nest.
+    """
+    if isinstance(expression, AggregateCall):
+        return [expression]
+    return [call for child in expression.children() for call in aggregates_in(child)]
+
+
 class Predicate(Expression, Clause, ABC):
     """An expression that is true or false for a row.
 
@@ -488,9 +591,11 @@ class _Comparison(Predicate, ABC):
         """Whether an operand is arithmetic; then the comparison follows DuckDB's rule, see
         :func:`~system.query_processing.arithmetic.compare`.
 
-        :return: True if the left or the right operand is an arithmetic expression.
+        :return: True if the left or the right operand is an arithmetic expression or an aggregate call, a value
+            computed as DuckDB computes it.
         """
-        return isinstance(self.left, _Arithmetic) or isinstance(self.right, _Arithmetic)
+        computed: tuple[type, ...] = (_Arithmetic, AggregateCall)
+        return isinstance(self.left, computed) or isinstance(self.right, computed)
 
     @staticmethod
     @abstractmethod
@@ -503,11 +608,12 @@ class _Comparison(Predicate, ABC):
         """
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; with an arithmetic operand a ``Decimal`` meets a ``float`` as a ``float``.
+        """See :meth:`Expression.evaluate`; with a computed operand a ``Decimal`` meets a ``float`` as a ``float``.
 
-        A comparison with an arithmetic operand compares as DuckDB, by
+        A comparison with a computed operand (arithmetic or an aggregate) compares as DuckDB, by
         :func:`~system.query_processing.arithmetic.compare`: DuckDB casts a DECIMAL to DOUBLE when it compares it
-        with a DOUBLE. Other comparisons use the operator of Python.
+        with a DOUBLE, and a computed value ``None`` (NULL) makes it false. Other comparisons use the operator of
+        Python.
         """
         left: Any = self.left.evaluate(_object)
         right: Any = self.right.evaluate(_object)
@@ -516,7 +622,7 @@ class _Comparison(Predicate, ABC):
         return self._compare(left, right)
 
     def compile(self) -> str:
-        """See :meth:`Expression.compile`; with an arithmetic operand a call of
+        """See :meth:`Expression.compile`; with a computed operand a call of
         :func:`~system.query_processing.arithmetic.compare`."""
         if self._has_arithmetic():
             return (
@@ -524,6 +630,16 @@ class _Comparison(Predicate, ABC):
                 f"{self.left.compile()}, {self.right.compile()})"
             )
         return f"{self.left.compile()} {self.python_symbol} {self.right.compile()}"
+
+    def imports(self) -> frozenset[str]:
+        """See :meth:`Expression.imports`; with a computed operand adds the import of the module ``arithmetic``, whose
+        ``compare`` the compiled code calls."""
+        own: frozenset[str] = (
+            frozenset({arithmetic.ARITHMETIC_IMPORT})
+            if self._has_arithmetic()
+            else frozenset()
+        )
+        return super().imports() | own
 
     def __str__(self) -> str:
         """The comparison in SQL, e.g. ``price < 10``."""
@@ -770,8 +886,10 @@ class Like(Predicate):
     character; every other character matches itself, case-sensitively. There is no escape character, so ``\\`` is an
     ordinary character, as in DuckDB without an ``ESCAPE`` clause. The pattern is translated once into a regular
     expression that must match the whole value (see :func:`_like_to_regex`), e.g. ``'%xyz'`` into ``.*xyz`` and
-    ``'%a%b%'`` into ``(?>.*?a)(?>.*?b).*``. A ``None`` value raises a ``TypeError`` (in SQL, and in DuckDB,
-    ``NULL LIKE …`` is ``NULL``), and so does any other value that is no string. ``NOT LIKE`` is ``Not(Like(...))``.
+    ``'%a%b%'`` into ``(?>.*?a)(?>.*?b).*``. A ``None`` value (NULL) makes it false, as DuckDB's ``NULL LIKE …`` is
+    NULL, which keeps no row, like a comparison with ``None`` (see :func:`~system.query_processing.arithmetic.compare`);
+    ``NOT`` of it is then true, where DuckDB's is NULL too. Any other value that is no string raises a ``TypeError``.
+    ``NOT LIKE`` is ``Not(Like(...))``.
     """
 
     def __init__(self, operand: Column, pattern: str):
@@ -802,12 +920,19 @@ class Like(Predicate):
         return (self.operand, self.pattern)
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; raises a ``TypeError`` if the value is no string."""
-        return self._compiled.fullmatch(self.operand.evaluate(_object)) is not None
+        """See :meth:`Expression.evaluate`; false for ``None``, raises a ``TypeError`` for another value that is no
+        string."""
+        value: Any = self.operand.evaluate(_object)
+        return value is not None and self._compiled.fullmatch(value) is not None
 
     def compile(self) -> str:
-        """See :meth:`Expression.compile`; only the ``repr`` of the translated regex becomes code."""
-        return f"re.fullmatch({self.regex!r}, {self.operand.compile()}, re.DOTALL) is not None"
+        """See :meth:`Expression.compile`; only the ``repr`` of the translated regex becomes code, and the column is
+        read twice, once for the test for ``None``."""
+        operand: str = self.operand.compile()
+        return (
+            f"({operand} is not None and "
+            f"re.fullmatch({self.regex!r}, {operand}, re.DOTALL) is not None)"
+        )
 
     def imports(self) -> frozenset[str]:
         """See :meth:`Expression.imports`; adds ``import re``."""

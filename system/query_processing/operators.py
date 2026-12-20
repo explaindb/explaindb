@@ -28,13 +28,13 @@ import pickle
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from operator import itemgetter
-from typing import Any, Literal, cast, get_args
+from typing import Any, cast, get_args
 
 from system.catalog.schema import CATALOG_NAMESPACE, check_name
 from system.interfaces.query_processing.operators import Operator
 from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_processing import arithmetic
-from system.query_processing.expressions import Predicate, Value
+from system.query_processing.expressions import AggregateFunction, Predicate, Value
 from system.stores.keys import table_prefix
 
 
@@ -1060,10 +1060,6 @@ class Limit(Operator):
         """See :meth:`Operator.dump`."""
         print(self.indent_(indent) + f"Limit to `{self.count}` rows")
         self.children[0].dump(indent + 2)
-
-
-# the aggregate functions that GroupBy computes:
-AggregateFunction = Literal["count", "sum", "min", "max", "avg"]
 
 
 @dataclass(frozen=True)

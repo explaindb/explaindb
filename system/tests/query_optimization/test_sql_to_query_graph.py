@@ -49,18 +49,24 @@ from system.query_optimization.sql_to_query_graph import (
     sql_to_query_graph,
 )
 from system.query_processing.expressions import (
+    Add,
+    AggregateCall,
     And,
     Constant,
+    Div,
     Eq,
     Gt,
     Gte,
     Like,
     Lt,
     Lte,
+    Mul,
+    Neg,
     Not,
     Or,
     Predicate,
     QualifiedColumn,
+    Sub,
 )
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.tests.datasets.test_tpch import (
@@ -322,12 +328,15 @@ class SqlToQueryGraphTest(ShopTestCase):
         self.assertEqual(graph.node("n").filters, (Eq(col("n", "id"), 1),))
 
     def test_star_expands_to_all_columns_in_table_order(self) -> None:
-        """``SELECT *`` and ``SELECT o.*`` give every column of the table, named by the column."""
-        for select in ("*", "o.*"):
+        """``SELECT *`` and ``SELECT o.*``, also in parentheses, give every column of the table, named by the column.
+
+        DuckDB expands ``(*)`` and ``(o.*)`` as ``*`` and ``o.*``.
+        """
+        for select in ("*", "o.*", "(*)", "(o.*)", "((*))"):
             with self.subTest(select=select):
                 graph: QueryGraph = self.translate(f"SELECT {select} FROM orders o")
                 self.assertEqual(
-                    [(output.name, output.column) for output in graph.outputs],
+                    [(output.name, output.value) for output in graph.outputs],
                     [
                         ("id", col("o", "id")),
                         ("customer_id", col("o", "customer_id")),
@@ -342,7 +351,7 @@ class SqlToQueryGraphTest(ShopTestCase):
             "SELECT n1.*, n2.name AS other FROM nation n1, nation n2 WHERE n1.id < n2.id"
         )
         self.assertEqual(
-            [str(output.column) + " AS " + output.name for output in graph.outputs],
+            [str(output.value) + " AS " + output.name for output in graph.outputs],
             ["n1.id AS id", "n1.name AS name", "n2.name AS other"],
         )
 
@@ -730,6 +739,9 @@ class ConstantFoldingTest(ShopTestCase):
             "DATE '2024-01-02' - INTERVAL 1 DAY",
             "DATE '2024-01-02' - DATE '2024-01-01'",
             "INTERVAL 1 DAY + INTERVAL 1 DAY",
+            # a string literal that DuckDB casts to a DATE or an INTERVAL:
+            "'2024-01-02' - DATE '2024-01-01'",
+            "INTERVAL 1 DAY - '1 day'",
             # an operand whose type is known only after folding:
             "DATE '2024-01-01' + (1 + 1)",
         ]
@@ -758,6 +770,9 @@ class ConstantFoldingTest(ShopTestCase):
             "1 + INTERVAL 1 DAY",
             "DATE '2024-01-01' + 1.5",
             "INTERVAL 1 DAY - DATE '2024-01-01'",
+            # a string literal that DuckDB does not cast:
+            "DATE '2024-01-01' - '2024-01-02'",
+            "'1 day' - INTERVAL 1 DAY",
         ]
         connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
         try:
@@ -797,6 +812,559 @@ class ConstantFoldingTest(ShopTestCase):
                     self.assertIn("arithmetic needs numbers", str(raised.exception))
         finally:
             connection.close()
+
+
+class ArithmeticOverColumnsTest(ShopTestCase):
+    """Arithmetic over columns, in the SELECT list and in WHERE, becomes expression trees, typed as by DuckDB."""
+
+    #: the shop tables in DuckDB, empty, to check which expressions DuckDB accepts:
+    DUCKDB_TABLES: tuple[str, ...] = (
+        "CREATE TABLE nation (id INTEGER, name VARCHAR)",
+        "CREATE TABLE customer (id INTEGER, name VARCHAR, nation_id INTEGER)",
+        "CREATE TABLE orders (id INTEGER, customer_id INTEGER, order_date DATE, total DECIMAL(15, 2))",
+    )
+
+    def duckdb_with_tables(self) -> duckdb.DuckDBPyConnection:
+        """A DuckDB connection with the empty shop tables, closed after the test.
+
+        :return: The connection.
+        """
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        for statement in self.DUCKDB_TABLES:
+            connection.execute(statement)
+        return connection
+
+    def test_computed_outputs_become_expression_trees(self) -> None:
+        """Arithmetic, a constant and a column in parentheses are outputs; a part without a column is folded.
+
+        A column in parentheses without a name is named after the column, at any depth of parentheses.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT o.total * 2 AS doubled, -o.total AS minus, (o.id), ((o.customer_id)), "
+            "o.total * (1 - 0.05) AS net, o.id / o.customer_id AS ratio, "
+            "o.id - (o.customer_id + 1) AS diff, 'x' AS label FROM orders o"
+        )
+        self.assertEqual(
+            [(output.name, output.value) for output in graph.outputs],
+            [
+                ("doubled", Mul(col("o", "total"), 2)),
+                ("minus", Neg(col("o", "total"))),
+                ("id", col("o", "id")),
+                ("customer_id", col("o", "customer_id")),
+                # 1 - 0.05 is folded into one constant:
+                ("net", Mul(col("o", "total"), Decimal("0.95"))),
+                ("ratio", Div(col("o", "id"), col("o", "customer_id"))),
+                ("diff", Sub(col("o", "id"), Add(col("o", "customer_id"), 1))),
+                ("label", Constant("x")),
+            ],
+        )
+
+    def test_arithmetic_in_where_is_a_filter_or_a_join_predicate(self) -> None:
+        """Arithmetic over one relation is a filter, over two a join predicate, even as an equality of columns."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id AS c_id FROM customer c, orders o "
+            "WHERE c.id = o.customer_id AND o.total * 2 > 3 AND c.id + 0 = o.id "
+            "AND (o.total - c.id > 1 OR -c.nation_id < o.id)"
+        )
+
+        # one relation: a filter of its node:
+        self.assertEqual(graph.node("o").filters, (Gt(Mul(col("o", "total"), 2), 3),))
+
+        # two relations: the bare equality is the edge, the arithmetic equality a join predicate:
+        (edge,) = graph.edges
+        self.assertEqual(
+            edge.column_pairs, ((col("c", "id"), col("o", "customer_id")),)
+        )
+        self.assertEqual(
+            [join.predicate for join in graph.join_predicates],
+            [
+                Eq(Add(col("c", "id"), 0), col("o", "id")),
+                Or(
+                    Gt(Sub(col("o", "total"), col("c", "id")), 1),
+                    Lt(Neg(col("c", "nation_id")), col("o", "id")),
+                ),
+            ],
+        )
+
+    def test_arithmetic_over_three_relations_is_refused(self) -> None:
+        """A conjunct with arithmetic over three relations is refused, as any conjunct over three relations."""
+        with self.assertRaises(UnsupportedSQLError) as raised:
+            self.translate(
+                "SELECT n.id FROM nation n, customer c, orders o WHERE n.id + c.id = o.id"
+            )
+        self.assertEqual(
+            raised.exception.construct,
+            "the condition n.id + c.id = o.id over 3 relations",
+        )
+
+    def test_float_compared_with_arithmetic_stays_a_float(self) -> None:
+        """A float compared with arithmetic over a DECIMAL column stays a float; the comparison converts the Decimal
+        to float, as DuckDB compares a DECIMAL with a DOUBLE."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id FROM orders o WHERE o.total * 2 > 1 / 10"
+        )
+        (predicate,) = graph.node("o").filters
+        self.assertEqual(predicate, Gt(Mul(col("o", "total"), 2), 0.1))
+        constant: Any = predicate.children()[1]
+        self.assertIs(type(constant.value), float)
+
+    def test_arithmetic_compared_with_a_string_or_a_date_is_refused(self) -> None:
+        """Arithmetic is a number: compared with a string or a date, it is a ValueError that says so, as a number
+        column is in :meth:`TypeCheckTest.test_comparisons_of_different_kinds_are_refused`.
+        """
+        cases: list[tuple[str, str]] = [
+            (
+                "o.total * 2 = 'x'",
+                "o.total * 2 is a number, the literal 'x' is a string: they cannot be compared",
+            ),
+            (
+                "o.order_date < -o.id",
+                "o.order_date is a DATE, -(o.id) is a number: they cannot be compared",
+            ),
+        ]
+        for condition, message in cases:
+            with self.subTest(condition=condition):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(f"SELECT o.id FROM orders o WHERE {condition}")
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
+
+    def test_arithmetic_that_duckdb_rejects_is_a_value_error(self) -> None:
+        """A string or a date in arithmetic over a column, in SELECT or in WHERE, is a ValueError, as in DuckDB."""
+        # (expression, a part of the message):
+        cases: list[tuple[str, str]] = [
+            ("o.order_date * 2", "arithmetic needs numbers, not o.order_date, a DATE"),
+            (
+                "o.order_date / o.id",
+                "arithmetic needs numbers, not o.order_date, a DATE",
+            ),
+            ("-o.order_date", "arithmetic needs numbers, not o.order_date, a DATE"),
+            ("n.name + 1", "arithmetic needs numbers, not n.name, a VARCHAR"),
+            ("1 - n.name", "arithmetic needs numbers, not n.name, a VARCHAR"),
+            ("-n.name", "arithmetic needs numbers, not n.name, a VARCHAR"),
+            ("o.total + n.name", "arithmetic needs numbers, not n.name, a VARCHAR"),
+            # a string literal next to a VARCHAR column or a date:
+            ("n.name + '1'", "arithmetic needs numbers, not n.name, a VARCHAR"),
+            (
+                "'2' * o.order_date",
+                "arithmetic needs numbers, not o.order_date, a DATE",
+            ),
+            (
+                "DATE '2024-01-01' * o.id",
+                "arithmetic needs numbers, not DATE '2024-01-01', a date",
+            ),
+            # date arithmetic with operands DuckDB does not accept:
+            ("o.order_date + o.total", "DuckDB has no + of a date and a number"),
+            ("o.order_date + 1.5", "DuckDB has no + of a date and a number"),
+            ("o.order_date + n.name", "DuckDB has no + of a date and a string"),
+            ("n.name - o.order_date", "DuckDB has no - of a string and a date"),
+            ("o.id - o.order_date", "DuckDB has no - of an integer and a date"),
+            # a string literal next to a date column, which DuckDB casts to a DATE only left of -:
+            (
+                "'2024-01-02' + o.order_date",
+                "DuckDB has no + of a string literal and a date",
+            ),
+            (
+                "o.order_date + '2024-01-02'",
+                "DuckDB has no + of a date and a string literal",
+            ),
+            (
+                "o.order_date - '2024-01-02'",
+                "DuckDB has no - of a date and a string literal",
+            ),
+            # a string literal left of - that is no date:
+            ("'abc' - o.order_date", "'abc' is no date of the form yyyy-mm-dd"),
+            ("'2024-02-30' - o.order_date", "'2024-02-30' is no date of the form"),
+        ]
+        # a row in each table, as DuckDB rejects a string that is no date only when it converts it for a row:
+        connection: duckdb.DuckDBPyConnection = self.duckdb_with_tables()
+        connection.execute("INSERT INTO nation VALUES (1, 'a')")
+        connection.execute("INSERT INTO orders VALUES (1, 1, DATE '2024-01-01', 2.50)")
+        for expression, message in cases:
+            # the expression in SELECT and in a comparison of WHERE:
+            for sql in (
+                f"SELECT {expression} AS x FROM nation n, orders o WHERE n.id = o.id",
+                f"SELECT o.id FROM nation n, orders o WHERE n.id = o.id AND {expression} = {expression}",
+            ):
+                with self.subTest(sql=sql):
+                    # DuckDB rejects it:
+                    with self.assertRaises(duckdb.Error):
+                        connection.execute(sql)
+
+                    # so does the translation, with a ValueError that says why:
+                    with self.assertRaises(ValueError) as raised:
+                        self.translate(sql)
+                    self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                    self.assertIn(message, str(raised.exception))
+
+    def test_string_literal_in_arithmetic_over_a_column_is_refused(self) -> None:
+        """A string literal in arithmetic over a number column is an UnsupportedSQLError, in SELECT and in WHERE.
+
+        DuckDB casts the string to the type of the other operand: it computes ``o.total + '1'`` as a DOUBLE and
+        ``o.id * '2'`` as an INTEGER. It rejects ``o.id + '1'`` for an INTEGER column but computes it for a BIGINT
+        column, and it rejects ``'x'`` only when it converts a row; the translation does not tell these apart.
+        """
+        # expressions that DuckDB computes over a row of orders:
+        computed: list[str] = [
+            "o.total + '1'",
+            "'1.5' - o.total",
+            "o.id * '2'",
+            "o.id / '2'",
+            "(o.id + o.total) * '2'",
+            "o.id::BIGINT + '1'",
+        ]
+        connection: duckdb.DuckDBPyConnection = self.duckdb_with_tables()
+        connection.execute("INSERT INTO orders VALUES (1, 1, DATE '2024-01-01', 2.50)")
+        for expression in computed:
+            with self.subTest(expression=expression):
+                connection.execute(f"SELECT {expression} AS x FROM orders o")
+
+        # expressions that DuckDB rejects for an INTEGER column, or for 'x', when it converts a row:
+        rejected: list[str] = ["o.id + '1'", "'a' + o.id", "o.total + 'x'"]
+        for expression in rejected:
+            with self.subTest(expression=expression):
+                with self.assertRaises(duckdb.Error):
+                    connection.execute(f"SELECT {expression} AS x FROM orders o")
+
+        # the translation refuses all of them alike, in SELECT and in WHERE (without the cast, which it refuses):
+        for expression in computed[:-1] + rejected:
+            for sql in (
+                f"SELECT {expression} AS x FROM orders o",
+                f"SELECT o.id FROM orders o WHERE {expression} > 1",
+            ):
+                with self.subTest(sql=sql):
+                    with self.assertRaises(UnsupportedSQLError) as raised:
+                        self.translate(sql)
+                    self.assertEqual(
+                        raised.exception.construct,
+                        "a string literal in arithmetic over a column",
+                    )
+
+    def test_date_arithmetic_over_a_column_is_refused(self) -> None:
+        """Date arithmetic over a column is valid in DuckDB but has no expression tree yet: an UnsupportedSQLError."""
+        expressions: list[str] = [
+            "o.order_date + 1",
+            "1 + o.order_date",
+            "o.order_date - 1",
+            "o.order_date + o.id",
+            "o.order_date - o.order_date",
+            "o.order_date + INTERVAL 1 DAY",
+            "DATE '2024-01-01' - o.order_date",
+            # DuckDB casts the string literal to a DATE, as in DATE '2024-01-02' - o.order_date:
+            "'2024-01-02' - o.order_date",
+            "('2024-01-02') - o.order_date",
+            # an operand whose type is known only when it is computed:
+            "o.order_date + (o.id + 1)",
+            # inside arithmetic over numbers:
+            "(o.order_date - o.order_date) * 2",
+        ]
+        connection: duckdb.DuckDBPyConnection = self.duckdb_with_tables()
+        for expression in expressions:
+            with self.subTest(expression=expression):
+                sql: str = f"SELECT {expression} AS x FROM orders o"
+
+                # DuckDB computes it:
+                connection.execute(sql)
+
+                # the translation refuses it, in SELECT and in WHERE:
+                for query in (
+                    sql,
+                    f"SELECT o.id FROM orders o WHERE {expression} = {expression}",
+                ):
+                    with self.assertRaises(UnsupportedSQLError) as raised:
+                        self.translate(query)
+                    self.assertEqual(raised.exception.construct, "date arithmetic")
+
+
+class GroupByTest(ShopTestCase):
+    """GROUP BY, HAVING and the aggregates count, sum, avg, min and max become the grouping of the query graph."""
+
+    def test_grouping_becomes_group_keys_having_and_aggregates(self) -> None:
+        """Group keys, the conjuncts of HAVING and the aggregates of outputs and HAVING become parts of the graph."""
+        graph: QueryGraph = self.translate(
+            "SELECT n.name, count(*) AS c, sum(c.id * 2) AS s FROM nation n, customer c "
+            "WHERE n.id = c.nation_id GROUP BY n.name HAVING count(*) > 1 AND max(c.id) < 10"
+        )
+
+        # the group key, the outputs and HAVING:
+        self.assertEqual(graph.group_by, (col("n", "name"),))
+        self.assertEqual(
+            [(output.name, output.value) for output in graph.outputs],
+            [
+                ("name", col("n", "name")),
+                ("c", AggregateCall("count", None)),
+                ("s", AggregateCall("sum", Mul(col("c", "id"), 2))),
+            ],
+        )
+        self.assertEqual(
+            graph.having,
+            (
+                Gt(AggregateCall("count", None), 1),
+                Lt(AggregateCall("max", col("c", "id")), 10),
+            ),
+        )
+
+        # the aggregates of the outputs, then those of HAVING, each once:
+        self.assertEqual(
+            [str(call) for call in graph.aggregates],
+            ["count(*)", "sum(c.id * 2)", "max(c.id)"],
+        )
+        self.assertTrue(graph.is_aggregated)
+
+    def test_query_without_grouping_is_not_aggregated(self) -> None:
+        """A query without GROUP BY, aggregates and HAVING has no grouping."""
+        graph: QueryGraph = self.translate("SELECT n.name FROM nation n")
+        self.assertEqual((graph.group_by, graph.having, graph.aggregates), ((), (), ()))
+        self.assertFalse(graph.is_aggregated)
+
+    def test_group_keys_by_number_output_name_and_repetition(self) -> None:
+        """A key may be written as the number or name of an output; a key written twice is kept once, as in DuckDB.
+
+        A name that is both a column and an output name is the column, in DuckDB and in sqlglot.
+        """
+        cases: list[tuple[str, tuple[QualifiedColumn, ...]]] = [
+            ("SELECT n.name AS k FROM nation n GROUP BY 1", (col("n", "name"),)),
+            ("SELECT n.name AS k FROM nation n GROUP BY k", (col("n", "name"),)),
+            (
+                "SELECT n.name, n.id FROM nation n GROUP BY n.name, n.id, n.name",
+                (col("n", "name"), col("n", "id")),
+            ),
+            # name is a column of nation, so it is the key, not the output name of n.id:
+            (
+                "SELECT count(*) AS name FROM nation n GROUP BY name",
+                (col("n", "name"),),
+            ),
+        ]
+        for sql, keys in cases:
+            with self.subTest(sql=sql):
+                self.assertEqual(self.translate(sql).group_by, keys)
+
+    def test_name_in_having_is_a_column_before_an_output_name(self) -> None:
+        """In HAVING, a name that is both a column and an output name is the column, also inside an aggregate, as in
+        DuckDB."""
+        # total is the group key o.total, not the output sum(o.id):
+        graph: QueryGraph = self.translate(
+            "SELECT sum(o.id) AS total FROM orders o GROUP BY o.total HAVING total > 5"
+        )
+        self.assertEqual(graph.having, (Gt(col("o", "total"), 5),))
+
+        # inside an aggregate, total is the column too:
+        graph = self.translate(
+            "SELECT o.customer_id, sum(o.id) AS total FROM orders o GROUP BY o.customer_id "
+            "HAVING sum(total) > 5"
+        )
+        self.assertEqual(
+            graph.having, (Gt(AggregateCall("sum", col("o", "total")), 5),)
+        )
+
+    def test_aggregates_inside_arithmetic_and_having_with_an_output_name(self) -> None:
+        """An aggregate can be an operand of arithmetic; HAVING can name an output, which stands for its value."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.customer_id, sum(o.total) / count(*) AS mean, -min(o.id) AS m "
+            "FROM orders o GROUP BY o.customer_id HAVING mean > 1.5"
+        )
+        mean: Div = Div(
+            AggregateCall("sum", col("o", "total")), AggregateCall("count", None)
+        )
+        self.assertEqual(graph.outputs[1].value, mean)
+        self.assertEqual(
+            graph.outputs[2].value, Neg(AggregateCall("min", col("o", "id")))
+        )
+        # 1.5 stays a Decimal, as it is compared with a DOUBLE quotient:
+        self.assertEqual(graph.having, (Gt(mean, Decimal("1.5")),))
+
+    def test_count_counts_rows_or_values(self) -> None:
+        """``count(*)`` and ``count()`` count rows; ``count(x)`` counts the values of a column or a constant."""
+        graph: QueryGraph = self.translate(
+            "SELECT count(*) AS a, count() AS b, count(o.id) AS c, count(1) AS d FROM orders o"
+        )
+        self.assertEqual(
+            [output.value for output in graph.outputs],
+            [
+                AggregateCall("count", None),
+                AggregateCall("count", None),
+                AggregateCall("count", col("o", "id")),
+                AggregateCall("count", Constant(1)),
+            ],
+        )
+        # count(*) and count() are one aggregate:
+        self.assertEqual(len(graph.aggregates), 3)
+
+    def test_min_and_max_have_the_kind_of_their_argument(self) -> None:
+        """``min`` and ``max`` of a DATE or a VARCHAR compare with a date or a string, sum with numbers only."""
+        graph: QueryGraph = self.translate(
+            "SELECT min(o.order_date) AS first, max(c.name) AS last FROM orders o, customer c "
+            "WHERE c.id = o.customer_id HAVING min(o.order_date) > DATE '2024-01-01' AND max(c.name) <> 'Bob'"
+        )
+        self.assertEqual(len(graph.having), 2)
+
+        # a date and a number cannot be compared:
+        with self.assertRaisesRegex(
+            ValueError, "min\\(o.order_date\\) is a date, the literal 1 is a number"
+        ):
+            self.translate(
+                "SELECT count(*) AS c FROM orders o HAVING min(o.order_date) > 1"
+            )
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """DuckDB rejects each query with a Binder Error, and the translation with a ValueError that names the
+        problem."""
+        # (query, a part of the message):
+        cases: list[tuple[str, str]] = [
+            (
+                "SELECT n.id AS i FROM nation n WHERE count(*) > 1",
+                "WHERE cannot contain aggregates",
+            ),
+            (
+                "SELECT count(*) AS c FROM nation n GROUP BY count(*)",
+                "GROUP BY cannot contain aggregates",
+            ),
+            (
+                "SELECT sum(sum(n.id)) AS s FROM nation n",
+                "aggregate function calls cannot be nested",
+            ),
+            (
+                "SELECT n.name, n.id FROM nation n GROUP BY n.name",
+                "column n.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT n.name, count(*) AS c FROM nation n",
+                "column n.name must appear in the GROUP BY",
+            ),
+            (
+                "SELECT n.id + 1 AS x FROM nation n GROUP BY n.name",
+                "column n.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT count(*) AS c FROM nation n GROUP BY n.id HAVING n.name = 'X'",
+                "column n.name must appear in the GROUP BY",
+            ),
+            (
+                "SELECT n.id FROM nation n HAVING n.id > 1",
+                "column n.id must appear in the GROUP BY",
+            ),
+            ("SELECT sum(n.name) AS s FROM nation n", "DuckDB has no sum of a VARCHAR"),
+            (
+                "SELECT avg(o.order_date) AS a FROM orders o",
+                "DuckDB has no avg of a DATE",
+            ),
+            ("SELECT avg('x') AS a FROM orders o", "DuckDB has no avg of a string"),
+            (
+                "SELECT count(o.id, o.total) AS c FROM orders o",
+                "DuckDB has no count of two values",
+            ),
+            ("SELECT sum(*) AS s FROM nation n", "only count counts rows: SUM(*)"),
+            ("SELECT min() AS m FROM nation n", "only count counts rows: MIN()"),
+            (
+                "SELECT o.id FROM orders o GROUP BY 0",
+                "the GROUP BY number 0 is out of range",
+            ),
+            ("SELECT o.id FROM orders o GROUP BY 2", "Unknown output column: 2"),
+            (
+                "SELECT count(*) AS c FROM orders o GROUP BY -1",
+                "the GROUP BY number -1 is out of range",
+            ),
+            # an aggregate brought into GROUP BY or WHERE by a number or an output name:
+            (
+                "SELECT count(*) AS c FROM nation n GROUP BY 1",
+                "GROUP BY cannot contain aggregates: COUNT(*)",
+            ),
+            (
+                "SELECT sum(n.id) + 1 AS s FROM nation n GROUP BY 1",
+                "GROUP BY cannot contain aggregates",
+            ),
+            ("SELECT count(*) AS c FROM nation n GROUP BY c", "could not be resolved"),
+            (
+                "SELECT count(*) AS c FROM nation n WHERE c > 1",
+                "WHERE cannot contain aggregates: COUNT(*) > 1",
+            ),
+            (
+                "SELECT count(*) AS c FROM nation n, orders o WHERE c > 1",
+                "WHERE cannot contain aggregates",
+            ),
+            # a table's columns as the argument of an aggregate other than count:
+            (
+                "SELECT sum(n.*) AS s FROM nation n",
+                "DuckDB has no sum of all columns of a table: SUM(n.*)",
+            ),
+            (
+                "SELECT max(n.*) AS m FROM nation n",
+                "DuckDB has no max of all columns of a table",
+            ),
+            # count is a BIGINT, sum of an INTEGER a HUGEINT: DuckDB adds neither to a date:
+            (
+                "SELECT o.order_date + count(*) AS d FROM orders o GROUP BY o.order_date",
+                "DuckDB has no + of a date and a number",
+            ),
+            (
+                "SELECT count(*) - o.order_date AS d FROM orders o GROUP BY o.order_date",
+                "DuckDB has no - of a number and a date",
+            ),
+            (
+                "SELECT o.order_date + sum(o.id) AS d FROM orders o GROUP BY o.order_date",
+                "DuckDB has no + of a date and a number",
+            ),
+            # in HAVING a name that is a column and an output name is the column, here no group key:
+            (
+                "SELECT o.customer_id AS x, sum(o.id) AS total FROM orders o "
+                "GROUP BY o.customer_id HAVING total > 1",
+                "column o.total must appear in the GROUP BY",
+            ),
+            (
+                "SELECT o.customer_id, sum(o.id) AS id FROM orders o, nation n "
+                "GROUP BY o.customer_id HAVING id > 3",
+                "the column id of HAVING is ambiguous: o.id or n.id",
+            ),
+            # HAVING alone does not group, but a column outside an aggregate must still be a group key:
+            (
+                "SELECT n.id FROM nation n HAVING 1 = 1",
+                "column n.id must appear in the GROUP BY",
+            ),
+            # min and max of a string literal are a VARCHAR, which DuckDB does not cast in date arithmetic:
+            (
+                "SELECT DATE '2024-01-01' - min('2024-01-01') AS d FROM orders o",
+                "DuckDB has no - of a date and a string",
+            ),
+            (
+                "SELECT min('2024-01-02') - o.order_date AS d FROM orders o GROUP BY o.order_date",
+                "DuckDB has no - of a string and a date",
+            ),
+            (
+                "SELECT INTERVAL '1 day' - max('1 day') AS d FROM orders o",
+                "DuckDB has no - of an interval and a string",
+            ),
+            # inside an aggregate, an output name is no column, in the outputs and in HAVING:
+            (
+                "SELECT o.id * 2 AS t, sum(t) AS s FROM orders o GROUP BY o.id",
+                'Referenced column "t" not found in FROM clause',
+            ),
+            (
+                "SELECT o.id * 2 AS t FROM orders o GROUP BY o.id HAVING sum(t) > 1",
+                'Referenced column "t" not found in FROM clause',
+            ),
+            (
+                "SELECT count(*) AS c, sum(c) AS s FROM orders o",
+                'Referenced column "c" not found in FROM clause',
+            ),
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE nation (id INTEGER, name VARCHAR)")
+        connection.execute(
+            "CREATE TABLE orders (id INTEGER, customer_id INTEGER, order_date DATE, total DECIMAL(15, 2))"
+        )
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                # DuckDB rejects it:
+                with self.assertRaises(duckdb.BinderException):
+                    connection.execute(sql)
+
+                # so does the translation:
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
 
 
 class DeepConditionTest(ShopTestCase):
@@ -862,9 +1430,20 @@ class RefusalTest(ShopTestCase):
         ("SELECT n.id FROM nation n JOIN customer c USING (id)", "explicit JOIN"),
         ("SELECT n.id FROM nation n CROSS JOIN customer c", "explicit JOIN"),
         ("SELECT n.id FROM nation n NATURAL JOIN customer c", "explicit JOIN"),
-        ("SELECT id FROM nation GROUP BY id", "GROUP BY"),
-        ("SELECT id FROM nation HAVING id > 1", "HAVING"),
-        ("SELECT count(*) FROM nation", "aggregate function"),
+        # forms of grouping and of aggregates:
+        ("SELECT name FROM nation GROUP BY ALL", "GROUP BY ALL"),
+        ("SELECT name FROM nation GROUP BY ROLLUP (name)", "ROLLUP"),
+        ("SELECT name FROM nation GROUP BY CUBE (name)", "CUBE"),
+        ("SELECT name FROM nation GROUP BY GROUPING SETS ((name))", "GROUPING SETS"),
+        ("SELECT count(*) AS c FROM nation GROUP BY ()", "GROUP BY ()"),
+        ("SELECT sum(id) OVER () AS s FROM nation", "a window function (OVER)"),
+        ("SELECT count(DISTINCT id) AS c FROM nation", "DISTINCT inside an aggregate"),
+        ("SELECT sum(DISTINCT id) AS s FROM nation", "DISTINCT inside an aggregate"),
+        ("SELECT sum(id ORDER BY id) AS s FROM nation", "ORDER BY inside an aggregate"),
+        (
+            "SELECT count(*) FILTER (WHERE id > 1) AS c FROM nation",
+            "FILTER of an aggregate",
+        ),
         ("SELECT id FROM nation ORDER BY id", "ORDER BY"),
         ("SELECT id FROM nation LIMIT 1", "LIMIT"),
         ("SELECT DISTINCT id FROM nation", "DISTINCT"),
@@ -891,6 +1470,7 @@ class RefusalTest(ShopTestCase):
             "CASE",
         ),
         ("SELECT id FROM nation WHERE upper(name) = 'X'", "the function UPPER"),
+        ("SELECT stddev(id) AS s FROM nation", "the function STDDEV"),
         ("SELECT id FROM nation WHERE id = divide(1, 2)", "the function DIVIDE"),
         (
             "SELECT o.id FROM orders o WHERE o.order_date = CAST(o.id AS DATE)",
@@ -904,13 +1484,19 @@ class RefusalTest(ShopTestCase):
             "SELECT o.id FROM orders o WHERE o.order_date = TRY_CAST('2024-01-01' AS DATE)",
             "the function TRY_CAST",
         ),
-        ("SELECT id + 1 FROM nation", "an expression other than a column in SELECT"),
-        ("SELECT 'x' FROM nation", "an expression other than a column in SELECT"),
-        ("SELECT * AS x FROM nation", "an expression other than a column in SELECT"),
+        # a computed output needs a name, as DuckDB's name, e.g. (id + 1), is no valid name here:
+        ("SELECT id + 1 FROM nation", "a computed output without a name"),
+        ("SELECT 'x' FROM nation", "a computed output without a name"),
+        ("SELECT -(n.id) FROM nation n", "a computed output without a name"),
+        ("SELECT count(*) FROM nation", "a computed output without a name"),
         (
-            "SELECT n.* AS x FROM nation n",
-            "an expression other than a column in SELECT",
+            "SELECT n.name, sum(n.id) FROM nation n GROUP BY n.name",
+            "a computed output without a name",
         ),
+        ("SELECT * AS x FROM nation", "* with a name"),
+        ("SELECT n.* AS x FROM nation n", "* with a name"),
+        ("SELECT (*) AS x FROM nation", "* with a name"),
+        ("SELECT (n.*) AS x FROM nation n", "* with a name"),
         # the structure of SELECT, FROM, tables and the SELECT list:
         ("SELECT id FROM nation OFFSET 5", "OFFSET"),
         ("SELECT id FROM nation QUALIFY id > 1", "QUALIFY"),
@@ -963,13 +1549,11 @@ class RefusalTest(ShopTestCase):
             "the expression n.id % 2 over a column",
         ),
         (
-            "SELECT n.id FROM nation n WHERE n.id + 1 = 2",
-            "arithmetic over the column n.id",
+            "SELECT n.id FROM nation n WHERE n.id // 2 = 0",
+            "the integer division n.id // 2",
         ),
-        (
-            "SELECT o.id FROM orders o WHERE o.id = o.customer_id + 1",
-            "arithmetic over the column o.customer_id",
-        ),
+        ("SELECT n.id % 2 AS m FROM nation n", "the expression n.id % 2 over a column"),
+        ("SELECT n.id = 1 AS b FROM nation n", "the expression n.id = 1 over a column"),
         # conjuncts that fit no place of the graph:
         (
             "SELECT n.id FROM nation n WHERE 1 = 1",
@@ -980,12 +1564,62 @@ class RefusalTest(ShopTestCase):
             "WHERE n.id = 1 OR c.id = 2 OR o.id = 3",
             "the condition n.id = 1 OR c.id = 2 OR o.id = 3 over 3 relations",
         ),
-        # output names that ExplainDB cannot show:
+        # output names that ExplainDB cannot show; DuckDB accepts them:
         ("SELECT * FROM nation n1, nation n2", "the output name id for two columns"),
         (
             "SELECT n.id AS x, n.name AS x FROM nation n",
             "the output name x for two columns",
         ),
+        (
+            "SELECT n.id * 2 AS id, n.id FROM nation n",
+            "the output name id for two columns",
+        ),
+        ('SELECT n.id AS "Weird Name" FROM nation n', "the output name 'weird name'"),
+        ('SELECT n.id + 1 AS "N+1" FROM nation n', "the output name 'n+1'"),
+        # aggregates and group keys the translation cannot express; DuckDB accepts them:
+        ("SELECT count(n.*) AS c FROM nation n", "COUNT(n.*)"),
+        ("SELECT min(n.id, 2) AS m FROM nation n", "min with a second argument"),
+        (
+            "SELECT n.id + 1 AS k, count(*) AS c FROM nation n GROUP BY n.id + 1",
+            "the GROUP BY key n.id + 1",
+        ),
+        (
+            "SELECT n.id + 1 AS k, count(*) AS c FROM nation n GROUP BY 1",
+            "the GROUP BY key n.id + 1",
+        ),
+        (
+            "SELECT n.id + 1 AS k, count(*) AS c FROM nation n GROUP BY k",
+            "the GROUP BY key n.id + 1",
+        ),
+        (
+            "SELECT sum(1.0) AS a, sum(1e0) AS b FROM nation n",
+            "two different aggregates written as sum(1.0)",
+        ),
+        (
+            "SELECT min(o.order_date) + 1 AS d FROM orders o",
+            "date arithmetic",
+        ),
+        ("SELECT min(DATE '2024-01-01') + 1 AS d FROM orders o", "date arithmetic"),
+        (
+            "SELECT o.order_date + min(o.id) AS d FROM orders o GROUP BY o.order_date",
+            "date arithmetic",
+        ),
+        # an aggregate over no row is NULL, and NOT of a comparison with NULL is not modelled:
+        (
+            "SELECT count(*) AS c FROM orders o HAVING NOT (sum(o.total) > 1)",
+            "NOT over sum, avg, min or max without GROUP BY",
+        ),
+        (
+            "SELECT count(*) AS c FROM orders o HAVING count(*) > 5 OR min(o.id) NOT BETWEEN 1 AND 2",
+            "NOT over sum, avg, min or max without GROUP BY",
+        ),
+        # date arithmetic over a column, which DuckDB accepts:
+        (
+            "SELECT o.id FROM orders o WHERE o.order_date + 1 > DATE '2024-01-01'",
+            "date arithmetic",
+        ),
+        ("SELECT o.order_date - o.order_date AS days FROM orders o", "date arithmetic"),
+        ("SELECT o.order_date + o.id AS later FROM orders o", "date arithmetic"),
     ]
 
     def test_every_refusal_names_its_construct(self) -> None:
@@ -1002,7 +1636,7 @@ class RefusalTest(ShopTestCase):
     def test_refusal_comes_before_the_catalog_lookup(self) -> None:
         """An unsupported query over tables that do not exist is refused for its construct, not for the tables."""
         for sql in (
-            "SELECT x FROM missing GROUP BY x",
+            "SELECT x FROM missing GROUP BY ALL",
             "SELECT x FROM missing OFFSET 1",
             "SELECT x FROM missing WHERE x ILIKE 'a%'",
         ):
@@ -1013,18 +1647,31 @@ class RefusalTest(ShopTestCase):
     def test_first_construct_in_the_fixed_order_is_named(self) -> None:
         """A query with several unsupported constructs is refused for the first one in the order of the checks."""
         cases: list[tuple[str, str]] = [
-            # GROUP BY comes before ILIKE, although ILIKE comes first in the text:
-            ("SELECT id FROM nation WHERE name ILIKE 'F%' GROUP BY id", "GROUP BY"),
+            # GROUP BY ALL comes before ILIKE, although ILIKE comes first in the text:
+            (
+                "SELECT id FROM nation WHERE name ILIKE 'F%' GROUP BY ALL",
+                "GROUP BY ALL",
+            ),
+            # a DISTINCT aggregate comes before ORDER BY, although ORDER BY is outside of it:
+            (
+                "SELECT count(DISTINCT id) AS c FROM nation ORDER BY c",
+                "DISTINCT inside an aggregate",
+            ),
             # EXISTS comes before other subqueries:
             (
                 "SELECT id FROM nation WHERE id IN (SELECT id FROM customer) "
                 "AND EXISTS (SELECT id FROM orders)",
                 "EXISTS",
             ),
-            # an aggregate inside a subquery is found, too:
+            # GROUP BY ALL inside a subquery comes before the subquery:
             (
-                "SELECT id FROM nation WHERE id = (SELECT max(id) FROM customer)",
-                "aggregate function",
+                "SELECT id FROM nation WHERE id IN (SELECT id FROM customer GROUP BY ALL)",
+                "GROUP BY ALL",
+            ),
+            # a DISTINCT aggregate inside a subquery is found, too:
+            (
+                "SELECT id FROM nation WHERE id = (SELECT count(DISTINCT id) FROM customer)",
+                "DISTINCT inside an aggregate",
             ),
         ]
         for sql, construct in cases:
@@ -1123,10 +1770,6 @@ class InvalidSQLTest(ShopTestCase):
             "alias name 'weird alias' does not match",
         ),
         (
-            'SELECT n.id AS "Weird Name" FROM nation n',
-            "output column name 'weird name'",
-        ),
-        (
             "SELECT t.name FROM catalog.tables t",
             "the namespace catalog is reserved for the catalog",
         ),
@@ -1152,6 +1795,34 @@ class InvalidSQLTest(ShopTestCase):
                     self.translate(sql)
                 self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
                 self.assertIn(message, str(raised.exception))
+
+    def test_star_inside_an_expression_is_a_value_error(self) -> None:
+        """``*`` or ``o.*`` inside an expression, in SELECT or in WHERE, is a ValueError, as in DuckDB."""
+        # (query, the expression the message names):
+        cases: list[tuple[str, str]] = [
+            ("SELECT (o.*) + 1 AS x FROM orders o", "(o.*) + 1"),
+            ("SELECT (*) + 1 AS x FROM orders o", "(*) + 1"),
+            ("SELECT -(o.*) AS x FROM orders o", "-(o.*)"),
+            ("SELECT o.id FROM orders o WHERE (o.*) = 1", "(o.*) = 1"),
+            ("SELECT o.id FROM orders o WHERE * = 1 AND o.id = 1", "* = 1"),
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE orders (id INTEGER)")
+        for sql, expression in cases:
+            with self.subTest(sql=sql):
+                # DuckDB rejects it:
+                with self.assertRaises(duckdb.BinderException):
+                    connection.execute(sql)
+
+                # so does the translation, with a ValueError that names the expression:
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(
+                    f"DuckDB allows * only as an entry of the SELECT list, not inside {expression}",
+                    str(raised.exception),
+                )
 
     def test_namespace_parameter_is_checked(self) -> None:
         """The namespace parameter must be a valid name and must not be ``catalog``."""
@@ -1370,6 +2041,8 @@ class EvaluationTest(ShopTestCase):
     DuckDB evaluates the original condition over the cross product of sample rows; the graph's predicates evaluate
     every row of the same cross product in Python. A wrong rewrite (factoring, BETWEEN, IN, NOT IN, folding, LIKE)
     shows as a row that only one of the two selects. The sample rows hold no NULLs, so NULL semantics are not covered.
+    Arithmetic over columns is evaluated by the expression trees, so the conditions with arithmetic also check that it
+    computes and compares as DuckDB does.
     """
 
     #: the sample rows of the shop tables, as SQL values:
@@ -1432,6 +2105,16 @@ class EvaluationTest(ShopTestCase):
         # without ESCAPE, a backslash is an ordinary character: the SQL pattern 'A\%' matches A\B but not Ada:
         "c.name LIKE 'A\\%'",
         "c.name NOT LIKE '%\\%'",
+        # arithmetic over columns, with the boundaries 1.50 * 2 = 3, 1.50 * 0.9 = 1.35 and 1.50 / 3 = 0.5:
+        "o.total * 2 > 3",
+        "o.total * (1 - 0.1) >= 1.35",
+        "o.total / 3 < 0.5",
+        "-o.total < -5 AND o.id - 1 > 1",
+        # arithmetic over two relations, a join predicate:
+        "c.id + 1 = o.customer_id",
+        "c.id = o.customer_id AND o.total - c.id > 0",
+        # Q19-like: an OR with arithmetic over n and o, a join predicate:
+        "(n.name = 'SPAIN' AND o.total * 2 > 3) OR (n.name = 'ITALY' AND o.total + 1 < 2)",
     ]
 
     def test_graph_selects_the_rows_of_the_original_condition(self) -> None:
@@ -1529,8 +2212,9 @@ def spj_part(text: str) -> str:
 
     The part is the SELECT block that reads the tables: the derived table in FROM if there is one (Q7, Q8, Q9), else
     the query itself. GROUP BY, HAVING, ORDER BY and LIMIT are dropped, so are the conjuncts of WHERE with an
-    EXISTS. The SELECT list keeps a column and a column with AS; any other expression is replaced by the columns
-    it reads.
+    EXISTS. The SELECT list keeps a column, a column with AS and arithmetic over columns with AS; an aggregate with
+    AS whose argument is such arithmetic is replaced by the argument under the aggregate's name, e.g.
+    ``sum(a * b) AS total`` by ``a * b AS total``. Any other expression is replaced by the columns it reads.
 
     :param text: The query text.
     :return: The select-project-join part as SQL.
@@ -1556,22 +2240,75 @@ def spj_part(text: str) -> str:
         ]
         select.set("where", exp.Where(this=exp.and_(*kept)))
 
-    # reduce the SELECT list to columns, each once:
+    # reduce the SELECT list to columns and arithmetic, each once:
     outputs: list[exp.Expr] = []
     seen: set[str] = set()
     for expression in select.expressions:
-        named_column: bool = isinstance(expression, exp.Column) or (
-            isinstance(expression, exp.Alias)
-            and isinstance(expression.this, exp.Column)
-        )
+        entry: exp.Expr | None = _kept_output(expression)
         for output in (
-            [expression] if named_column else list(expression.find_all(exp.Column))
+            [entry] if entry is not None else list(expression.find_all(exp.Column))
         ):
             if output.sql() not in seen:
                 seen.add(output.sql())
                 outputs.append(output.copy())
     select.set("expressions", outputs)
     return select.sql("duckdb")
+
+
+def without_order_and_limit(text: str) -> str:
+    """A TPC-H query text without its ORDER BY and LIMIT, which are not translated yet.
+
+    :param text: The query text.
+    :return: The query as SQL, otherwise unchanged; its rows are those of the query, in any order and all of them.
+    """
+    tree: exp.Expr = sqlglot.parse_one(text, read="duckdb")
+    tree.set("order", None)
+    tree.set("limit", None)
+    return tree.sql("duckdb")
+
+
+def _kept_output(expression: exp.Expr) -> exp.Expr | None:
+    """The entry of the SELECT list of :func:`spj_part` that an entry of a TPC-H query becomes, if not its columns.
+
+    :param expression: The entry, e.g. ``l_returnflag``, ``n_name AS nation`` or ``sum(a * (1 - b)) AS revenue``.
+    :return: A column with or without AS and arithmetic over columns with AS as they are; for an aggregate with AS
+        whose argument is arithmetic over columns, the argument with that name, e.g. ``a * (1 - b) AS revenue``;
+        None for any other entry.
+    """
+    if isinstance(expression, exp.Column):
+        return expression
+    if not isinstance(expression, exp.Alias):
+        return None
+    value: exp.Expr = expression.this
+    if isinstance(value, exp.Column) or _is_arithmetic_over_columns(value):
+        return expression
+    if isinstance(value, exp.AggFunc) and _is_arithmetic_over_columns(value.this):
+        return exp.alias_(value.this.copy(), expression.alias)
+    return None
+
+
+def _is_arithmetic_over_columns(expression: exp.Expr) -> bool:
+    """Whether an expression is ``+ - * /`` or unary minus over columns and number literals, with a column.
+
+    :param expression: The expression.
+    :return: True for e.g. ``l_extendedprice * (1 - l_discount)``; False for a single column, a function or CASE.
+    """
+    parts: tuple[type[exp.Expr], ...] = (
+        exp.Add,
+        exp.Sub,
+        exp.Mul,
+        exp.Div,
+        exp.Neg,
+        exp.Paren,
+        exp.Column,
+        exp.Identifier,
+        exp.Literal,
+    )
+    return (
+        isinstance(expression, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Neg, exp.Paren))
+        and expression.find(exp.Column) is not None
+        and all(isinstance(node, parts) for node in expression.walk())
+    )
 
 
 class TpchTest(unittest.TestCase):
@@ -1589,12 +2326,20 @@ class TpchTest(unittest.TestCase):
 
     #: the construct each query is refused for: the first one in the fixed order of the checks:
     EXPECTED: dict[int, str] = {
-        **{number: "GROUP BY" for number in (1, 3, 4, 5, 7, 8, 9, 10, 11, 12)},
-        **{number: "GROUP BY" for number in (16, 18, 21, 22)},
-        **{number: "aggregate function" for number in (2, 6, 14, 17, 19, 20)},
+        **{number: "ORDER BY" for number in (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)},
+        **{number: "ORDER BY" for number in (18, 20, 21, 22)},
         13: "explicit JOIN",
+        14: "CASE",
         15: "WITH",
+        16: "DISTINCT inside an aggregate",
+        17: "subquery",
     }
+
+    #: the queries whose full text is translated:
+    FULL_QUERIES: tuple[int, ...] = (6, 19)
+
+    #: the queries that are translated without their ORDER BY and LIMIT, see :func:`without_order_and_limit`:
+    GROUPED_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 10, 19)
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 14, 19, 21)
@@ -1636,19 +2381,60 @@ class TpchTest(unittest.TestCase):
         )
 
     def test_every_text_is_refused_for_its_first_unsupported_construct(self) -> None:
-        """Every text is refused before any catalog lookup, so an empty store suffices."""
+        """Every text but those of FULL_QUERIES is refused before any catalog lookup, so an empty store suffices."""
         skip_unless_tpch_loads()
         self.assertEqual(sorted(self.texts), list(range(1, 23)))
+        self.assertEqual(
+            sorted([*self.EXPECTED, *self.FULL_QUERIES]), list(range(1, 23))
+        )
 
         # translate each in a store without any table:
         store: SchemaCheckingStore = SchemaCheckingStore(
             IndexedTransactionalKeyValueStore()
         )
-        for number, text in sorted(self.texts.items()):
+        for number, construct in sorted(self.EXPECTED.items()):
             with self.subTest(query=number):
                 with self.assertRaises(UnsupportedSQLError) as raised:
-                    sql_to_query_graph(text, store, None, "tpch")
-                self.assertEqual(raised.exception.construct, self.EXPECTED[number])
+                    sql_to_query_graph(self.texts[number], store, None, "tpch")
+                self.assertEqual(raised.exception.construct, construct)
+
+    def test_full_texts_are_translated(self) -> None:
+        """The texts of FULL_QUERIES translate as they are: one output, the sum named ``revenue``, over all rows."""
+        for number in self.FULL_QUERIES:
+            with self.subTest(query=number):
+                graph: QueryGraph = sql_to_query_graph(
+                    self.texts[number], self.store, None, "tpch"
+                )
+                self.assertTrue(graph.is_connected())
+                self.assertEqual([output.name for output in graph.outputs], ["revenue"])
+                self.assertEqual(graph.group_by, ())
+                self.assertEqual([call.function for call in graph.aggregates], ["sum"])
+
+    def test_grouped_texts_are_translated_without_order_and_limit(self) -> None:
+        """Without ORDER BY and LIMIT, the texts of GROUPED_QUERIES give graphs with the outputs and group keys of
+        DuckDB."""
+        for number in self.GROUPED_QUERIES:
+            with self.subTest(query=number):
+                sql: str = without_order_and_limit(self.texts[number])
+                graph: QueryGraph = sql_to_query_graph(sql, self.store, None, "tpch")
+
+                # the outputs have DuckDB's names, in its order:
+                description: Any = self.duckdb_connection.execute(
+                    f"SELECT * FROM ({sql}) LIMIT 0"
+                ).description
+                self.assertEqual(
+                    [output.name for output in graph.outputs],
+                    [column[0] for column in description],
+                )
+
+                # the group keys are the columns of GROUP BY:
+                group: exp.Expr | None = sqlglot.parse_one(sql, read="duckdb").args.get(
+                    "group"
+                )
+                keys: list[str] = (
+                    [] if group is None else [key.name for key in group.expressions]
+                )
+                self.assertEqual([key.column for key in graph.group_by], keys)
 
     def test_select_project_join_parts_are_translated(self) -> None:
         """The select-project-join part of each of SPJ_QUERIES gives a connected graph that selects what DuckDB does.
@@ -1697,8 +2483,17 @@ class TpchTest(unittest.TestCase):
         self.assertEqual(structure_of(self.graph_of(7)), Q7_STRUCTURE)
 
     def test_q9_graph(self) -> None:
-        """Q9, derived from TPC-H: a LIKE filter on part; lineitem and partsupp are joined over a key of two columns."""
+        """Q9, derived from TPC-H: a LIKE filter on part; lineitem and partsupp are joined over a key of two columns;
+        the output amount is computed from columns of both."""
         self.assertEqual(structure_of(self.graph_of(9)), Q9_STRUCTURE)
+
+    def test_q1_graph(self) -> None:
+        """Q1, derived from TPC-H, without ORDER BY: a filter on lineitem, two group keys and aggregates over computed
+        values."""
+        graph: QueryGraph = sql_to_query_graph(
+            without_order_and_limit(self.texts[1]), self.store, None, "tpch"
+        )
+        self.assertEqual(structure_of(graph), Q1_STRUCTURE)
 
     def test_q19_graph(self) -> None:
         """Q19, derived from TPC-H: OR factoring pulls out the join edge and three filters; the rest stays an OR."""
@@ -1706,7 +2501,8 @@ class TpchTest(unittest.TestCase):
 
 
 def structure_of(graph: QueryGraph) -> str:
-    """The text form of a query graph with every constant of a filter or join predicate replaced by ``<constant>``.
+    """The text form of a query graph with every constant of a filter, join predicate or output replaced by
+    ``<constant>``.
 
     The tests compare the graphs of TPC-H queries in this form, so that no constant of a TPC-H query is written in
     this repository.
@@ -1719,15 +2515,19 @@ def structure_of(graph: QueryGraph) -> str:
         r"DATE '(?:[^']|'')*'|'(?:[^']|'')*'|(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])"
     )
     lines: list[str] = []
-    in_join_predicates: bool = False
+    section: str = ""
     for line in str(graph).splitlines():
         if not line.startswith(" "):
-            in_join_predicates = line == "join predicates:"
+            section = line
         if line.lstrip().startswith("filter:") or (
-            in_join_predicates and line.startswith(" ")
+            section == "join predicates:" and line.startswith(" ")
         ):
             head, separator, predicate = line.partition(": ")
             line = f"{head}{separator}{constant.sub('<constant>', predicate)}"
+        elif section in ("outputs:", "having:") and line.startswith(" "):
+            # a computed output, e.g. lineitem.l_extendedprice * (<constant> - lineitem.l_discount) AS revenue, or a
+            # conjunct of HAVING:
+            line = constant.sub("<constant>", line)
         lines.append(line)
     return "\n".join(lines)
 
@@ -1770,6 +2570,30 @@ def string_and_date_literals(sql: str) -> set[str | datetime.date]:
     }
 
 
+#: the structure of the graph of Q1 without ORDER BY, derived from TPC-H, without its constants:
+Q1_STRUCTURE: str = textwrap.dedent("""\
+    nodes:
+      0 lineitem: tpch.lineitem AS lineitem
+        filter: lineitem.l_shipdate <= <constant>
+    edges:
+      (none)
+    join predicates:
+      (none)
+    group by:
+      lineitem.l_returnflag
+      lineitem.l_linestatus
+    outputs:
+      lineitem.l_returnflag AS l_returnflag
+      lineitem.l_linestatus AS l_linestatus
+      sum(lineitem.l_quantity) AS sum_qty
+      sum(lineitem.l_extendedprice) AS sum_base_price
+      sum(lineitem.l_extendedprice * (<constant> - lineitem.l_discount)) AS sum_disc_price
+      sum((lineitem.l_extendedprice * (<constant> - lineitem.l_discount)) * (<constant> + lineitem.l_tax)) AS sum_charge
+      avg(lineitem.l_quantity) AS avg_qty
+      avg(lineitem.l_extendedprice) AS avg_price
+      avg(lineitem.l_discount) AS avg_disc
+      count(*) AS count_order""")
+
 #: the structure of the graph of Q5, derived from TPC-H, without its constants:
 Q5_STRUCTURE: str = textwrap.dedent("""\
     nodes:
@@ -1793,8 +2617,7 @@ Q5_STRUCTURE: str = textwrap.dedent("""\
       (none)
     outputs:
       nation.n_name AS n_name
-      lineitem.l_extendedprice AS l_extendedprice
-      lineitem.l_discount AS l_discount""")
+      lineitem.l_extendedprice * (<constant> - lineitem.l_discount) AS revenue""")
 
 #: the structure of the graph of Q7, derived from TPC-H, without its constants:
 Q7_STRUCTURE: str = textwrap.dedent("""\
@@ -1819,11 +2642,11 @@ Q7_STRUCTURE: str = textwrap.dedent("""\
       n1.n_name AS supp_nation
       n2.n_name AS cust_nation
       lineitem.l_shipdate AS l_shipdate
-      lineitem.l_extendedprice AS l_extendedprice
-      lineitem.l_discount AS l_discount""")
+      lineitem.l_extendedprice * (<constant> - lineitem.l_discount) AS volume""")
 
 #: the structure of the graph of Q9, derived from TPC-H:
-Q9_STRUCTURE: str = textwrap.dedent("""\
+Q9_STRUCTURE: str = textwrap.dedent(
+    """\
     nodes:
       0 part: tpch.part AS part
         filter: part.p_name LIKE <constant>
@@ -1843,10 +2666,8 @@ Q9_STRUCTURE: str = textwrap.dedent("""\
     outputs:
       nation.n_name AS nation
       orders.o_orderdate AS o_orderdate
-      lineitem.l_extendedprice AS l_extendedprice
-      partsupp.ps_supplycost AS ps_supplycost
-      lineitem.l_quantity AS l_quantity
-      lineitem.l_discount AS l_discount""")
+      (lineitem.l_extendedprice * (<constant> - lineitem.l_discount)) - (partsupp.ps_supplycost * lineitem.l_quantity) AS amount"""
+)
 
 #: one branch of the residual OR of Q19, derived from TPC-H, without its constants; the three branches have the same
 #: structure:
@@ -1857,7 +2678,8 @@ Q19_BRANCH: str = (
 )
 
 #: the structure of the graph of Q19, derived from TPC-H, without its constants:
-Q19_STRUCTURE: str = textwrap.dedent("""\
+Q19_STRUCTURE: str = textwrap.dedent(
+    """\
     nodes:
       0 lineitem: tpch.lineitem AS lineitem
         filter: lineitem.l_shipmode = <constant> OR lineitem.l_shipmode = <constant>
@@ -1869,10 +2691,8 @@ Q19_STRUCTURE: str = textwrap.dedent("""\
     join predicates:
       lineitem - part: @JOIN@
     outputs:
-      lineitem.l_extendedprice AS l_extendedprice
-      lineitem.l_discount AS l_discount""").replace(
-    "@JOIN@", " OR ".join([Q19_BRANCH] * 3)
-)
+      lineitem.l_extendedprice * (<constant> - lineitem.l_discount) AS revenue"""
+).replace("@JOIN@", " OR ".join([Q19_BRANCH] * 3))
 
 
 def graph_as_count_query(graph: QueryGraph) -> str:

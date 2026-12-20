@@ -6,7 +6,7 @@ pair of relations joined by equalities, and join predicates for any other condit
 to become such a graph. For a **select-project-join query**
 
 ```sql
-SELECT columns FROM t1 a, t2 b, … WHERE condition
+SELECT outputs FROM t1 a, t2 b, … WHERE condition
 ```
 
 this takes four steps:
@@ -17,8 +17,24 @@ this takes four steps:
 3. **Normalize** each conjunct into the few predicates the expression trees know: `x BETWEEN 1 AND 5` becomes two
    conjuncts `x >= 1` and `x <= 5`, `x IN (1, 2)` becomes `x = 1 OR x = 2`, `x LIKE 'A%'` becomes the predicate
    `Like` and `x NOT LIKE 'A%'` its negation, and arithmetic on constants is computed once (`2 + 3` becomes `5`).
+   Arithmetic over columns (`o.total * 2`) becomes an expression tree that the plan computes for every row.
 4. **Sort** each conjunct by the relations it reads: one relation — a filter of that node; two relations and an
-   equality of two columns — a column pair of the edge between them; two relations otherwise — a join predicate.
+   equality of two columns — a column pair of the edge between them; two relations otherwise (also an equality with
+   arithmetic, such as `c.id + 1 = o.customer_id`) — a join predicate.
+
+The **outputs** of the `SELECT` list are columns, constants or arithmetic over them, e.g. `o.total * 2 AS doubled`.
+An output that is no column needs a name with `AS`: DuckDB would call it `(o.total * 2)`, which is no valid name here.
+
+A query may **group** its rows: `GROUP BY` lists the **group keys**, columns whose equal values form a group, and the
+outputs may hold the **aggregates** `count(*)`, `count`, `sum`, `avg`, `min` and `max` over a column, a constant or
+arithmetic, also inside arithmetic, e.g. `sum(o.total) / count(*) AS mean`. `HAVING` is a condition per group; it is
+split into conjuncts as `WHERE` is. The graph keeps the group keys and the conjuncts of `HAVING` and lists the
+aggregates of the query, each once. As in DuckDB, every column of an output or of `HAVING` that is not inside an
+aggregate must be a group key, and an aggregate may stand neither in `WHERE` nor inside another aggregate. In
+`HAVING`, a name that is both a column and an output name is the column; inside an aggregate, an output name is no
+column at all. `HAVING` without `GROUP BY` and aggregates does not group: it filters the rows, whose outputs then can
+only be constants. Without `GROUP BY`, `sum`, `avg`, `min` and `max` over no row are NULL (`None`): arithmetic over
+them is `None`, and a comparison with them keeps no row; `NOT` over such a comparison is refused.
 
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
@@ -34,20 +50,26 @@ enumeration algorithms can use.
   written out in the module.
 - **Tests:**
   [`system/tests/query_optimization/test_sql_to_query_graph.py`](../../../system/tests/query_optimization/test_sql_to_query_graph.py).
-- **Design decisions:** [`docs/changes/sql-query-graph/DECISION.md`](../../changes/sql-query-graph/DECISION.md).
+- **Design decisions:** [`docs/changes/sql-query-graph/DECISION.md`](../../changes/sql-query-graph/DECISION.md),
+  for GROUP BY and aggregates
+  [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
 tables written without one (`orders` means `shop.orders` with `namespace="shop"`).
 
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
-`construct` names the reason: explicit `JOIN … ON`, `GROUP BY`, aggregates, `ORDER BY`, `LIMIT`, `DISTINCT`,
-subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`, `CASE`, other functions, and expressions other than columns in
-the `SELECT` list. The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose
-left side is a string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression,
-`NULL`), is refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
-`ValueError`: an unknown table or column, an ambiguous column, a repeated alias, or a comparison of values that cannot
-be compared. A date has to be written as a date (with `store` and `t` of "Try it" below):
+`construct` names the reason: explicit `JOIN … ON`, `GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
+aggregate, window functions, `ORDER BY`, `LIMIT`, `DISTINCT`, subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`,
+`CASE`, other functions, and computed outputs without a name (also `count(*)` without `AS`). An expression as a
+group key (`GROUP BY n.id + 1`) is refused after the tables are looked up.
+The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
+string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
+refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
+`ValueError`: an unknown table or column, an ambiguous column, a repeated alias, arithmetic on a string or a date
+(`n.name + 1`, `sum(n.name)`), a column that is neither a group key nor inside an aggregate, or a comparison of values
+that cannot be compared. A date has to be written as a date (with `store`
+and `t` of "Try it" below):
 
 ```python
 sql_to_query_graph("SELECT o.id FROM orders o WHERE o.order_date < '2024-03-15'", store, t, "shop")
@@ -61,15 +83,19 @@ A `Decimal` result that needs more than 38 digits, also after the point, is refu
 than rounding. A `float` compared with a DECIMAL column or constant becomes the `Decimal` of its shortest form (`1 / 10`
 becomes `0.1`): DuckDB compares the two as `DOUBLE`, so `0.10 = 1 / 10` holds, which an exact comparison of `0.10` with
 the `float` `0.1` would miss.
-Arithmetic over a column (`o.total * 2 > 10`) and date arithmetic (`DATE '2024-01-01' + 1`) are refused.
+Arithmetic over columns computes with the same types when the plan runs: `o.total * 2` of a DECIMAL(15,2) column is a
+`Decimal` with two digits after the point, `o.total * o.total` one with four. Date arithmetic
+(`DATE '2024-01-01' + 1`, `o.order_date + 1`) is refused.
 
 ## The idea in one picture
 
-Two queries derived from TPC-H show the graphs the translation builds. TPC-H's query texts are not part of this
+Three queries derived from TPC-H show the graphs the translation builds. TPC-H's query texts are not part of this
 repository; the tests fetch them from DuckDB at run time and keep their select-project-join part: they drop
-`GROUP BY`, `ORDER BY`, `LIMIT` and conditions with `EXISTS`, and keep only the columns of the `SELECT`
-list. The output below is printed by `print(graph)` on these parts, with one change made afterwards: every constant
-of the queries (names, dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
+`GROUP BY`, `ORDER BY`, `LIMIT` and conditions with `EXISTS`; of the `SELECT` list they keep columns and arithmetic
+over columns, and an aggregate such as `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
+printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
+dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
+Q6 and Q19 have neither `ORDER BY` nor `LIMIT` and translate as they are.
 To see the constants, load TPC-H and run the tests' helpers yourself:
 
 ```python
@@ -90,7 +116,8 @@ implementation does not comply with all requirements of the TPC-H Benchmark.
 
 **Q5, derived from TPC-H**, asks for the revenue of the suppliers of one region in one year. It joins six relations;
 the conditions on the order date and the region's name become filters, the six equalities become six edges, which form
-a cycle (customer – orders – lineitem – supplier – customer):
+a cycle (customer – orders – lineitem – supplier – customer). The output `revenue` is computed from two columns of
+lineitem:
 
 ```text
 nodes:
@@ -114,8 +141,7 @@ join predicates:
   (none)
 outputs:
   nation.n_name AS n_name
-  lineitem.l_extendedprice AS l_extendedprice
-  lineitem.l_discount AS l_discount
+  lineitem.l_extendedprice * (<constant> - lineitem.l_discount) AS revenue
 ```
 
 **Q7, derived from TPC-H**, asks for the goods shipped between two nations, in both directions, over two years. It
@@ -145,12 +171,39 @@ outputs:
   n1.n_name AS supp_nation
   n2.n_name AS cust_nation
   lineitem.l_shipdate AS l_shipdate
-  lineitem.l_extendedprice AS l_extendedprice
-  lineitem.l_discount AS l_discount
+  lineitem.l_extendedprice * (<constant> - lineitem.l_discount) AS volume
 ```
 
 Without the join predicate, `n1` and `n2` would only be connected through the long path over supplier, lineitem,
 orders and customer; with it, the graph also joins them directly.
+
+**Q1, derived from TPC-H**, reports the prices of the shipped line items per return flag and line status. Its text
+without `ORDER BY` (the tests' helper `without_order_and_limit`) reads one relation with one filter; the two group keys
+and the eight aggregates make up the outputs, some of them sums of arithmetic over columns:
+
+```text
+nodes:
+  0 lineitem: tpch.lineitem AS lineitem
+    filter: lineitem.l_shipdate <= <constant>
+edges:
+  (none)
+join predicates:
+  (none)
+group by:
+  lineitem.l_returnflag
+  lineitem.l_linestatus
+outputs:
+  lineitem.l_returnflag AS l_returnflag
+  lineitem.l_linestatus AS l_linestatus
+  sum(lineitem.l_quantity) AS sum_qty
+  sum(lineitem.l_extendedprice) AS sum_base_price
+  sum(lineitem.l_extendedprice * (<constant> - lineitem.l_discount)) AS sum_disc_price
+  sum((lineitem.l_extendedprice * (<constant> - lineitem.l_discount)) * (<constant> + lineitem.l_tax)) AS sum_charge
+  avg(lineitem.l_quantity) AS avg_qty
+  avg(lineitem.l_extendedprice) AS avg_price
+  avg(lineitem.l_discount) AS avg_disc
+  count(*) AS count_order
+```
 
 ## Try it
 
@@ -182,7 +235,7 @@ for schema in (
     catalog.create_table(store, schema, t)
 
 graph = sql_to_query_graph(
-    """SELECT c.name, o.total
+    """SELECT c.name, o.total, o.total * 2 AS doubled
        FROM customer c, orders o, nation n
        WHERE c.id = o.customer_id AND c.nation_id = n.id
          AND n.name IN ('SPAIN', 'ITALY') AND o.total > 1000 / 8""",
@@ -206,12 +259,15 @@ join predicates:
 outputs:
   c.name AS name
   o.total AS total
+  o.total * 2 AS doubled
 ```
 
 `1000 / 8` is the `float` `125.0`; compared with the DECIMAL column `o.total` it has become the `Decimal` `125.0`.
 
-Then change the query: add `ILIKE`, `GROUP BY` or a third relation to the `OR`, and read the message that refuses
-it.
+Then change the query: add `ILIKE`, a third relation to the `OR` or `o.total * 2` without a name, and read the message
+that refuses it. Or group it: `SELECT n.name, count(*) AS orders, sum(o.total) AS revenue … GROUP BY n.name` shows
+the sections `group by:` and the aggregates in the outputs; with `o.total` as a plain output it is refused, as
+`o.total` is no group key.
 In the tests, `EvaluationTest` checks that the filters, edges and join predicates of a graph select exactly the rows
 that DuckDB selects with the original condition — a good place to try a rewrite of your own.
 

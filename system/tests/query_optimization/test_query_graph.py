@@ -47,17 +47,23 @@ from system.query_optimization.query_graph import (
 from system.query_optimization.utils import randomize_cardinalities
 from system.query_processing.expressions import Column as PlainColumn
 from system.query_processing.expressions import (
+    Add,
+    AggregateCall,
     And,
+    Div,
     Constant,
     Eq,
     Gt,
     IsNull,
     Like,
     Lt,
+    Mul,
     Ne,
+    Neg,
     Not,
     Predicate,
     QualifiedColumn,
+    Sub,
 )
 
 #: the schema of shop.nation:
@@ -382,6 +388,28 @@ class TestQueryGraph(unittest.TestCase):
             "  n_1.name AS other",
         )
 
+    def test_computed_outputs_as_text(self) -> None:
+        """A computed output is shown as its expression in SQL with its name; a plain column as before.
+
+        Would fail if the text showed a computed output by its name only, or changed the form of a plain column.
+        """
+        graph: QueryGraph = build_graph(
+            (RelationNode("o", "o", ORDERS),),
+            outputs=(
+                OutputColumn("id", col("o", "id")),
+                OutputColumn("net", Mul(col("o", "total"), Sub(1, Decimal("0.05")))),
+                OutputColumn("minus", Neg(col("o", "total"))),
+                OutputColumn("one", Constant(1)),
+            ),
+        )
+        self.assertEqual(
+            str(graph).split("outputs:\n")[1],
+            "  o.id AS id\n"
+            "  o.total * (1 - 0.05) AS net\n"
+            "  -(o.total) AS minus\n"
+            "  1 AS one",
+        )
+
 
 def build_graph(
     nodes: tuple[RelationNode, ...],
@@ -408,6 +436,245 @@ N1_N2_C: tuple[RelationNode, ...] = (
     RelationNode("n2", "n2", NATION),
     RelationNode("c", "c", CUSTOMER),
 )
+
+
+class TestGroupingOfQueryGraph(unittest.TestCase):
+    """The group keys, HAVING and aggregates of a query graph, checked as DuckDB checks a query that groups its rows."""
+
+    #: the nodes c (customer) and o (orders), joined by EDGE:
+    NODES: tuple[RelationNode, ...] = (
+        RelationNode("c", "c", CUSTOMER),
+        RelationNode("o", "o", ORDERS),
+    )
+    #: the edge c.id = o.customer_id:
+    EDGE: JoinEdge = JoinEdge("c", "o", ((col("c", "id"), col("o", "customer_id")),))
+
+    def grouped(
+        self,
+        outputs: tuple[OutputColumn, ...],
+        group_by: tuple[Any, ...] = (),
+        having: tuple[Any, ...] = (),
+        nodes: tuple[RelationNode, ...] | None = None,
+        join_predicates: tuple[JoinPredicate, ...] = (),
+    ) -> QueryGraph:
+        """Builds the graph of a query over c and o with the given grouping.
+
+        :param outputs: The outputs.
+        :param group_by: The group keys.
+        :param having: The conjuncts of HAVING.
+        :param nodes: The nodes, NODES if None.
+        :param join_predicates: The join predicates.
+        :return: The graph.
+        """
+        return QueryGraph.of_query(
+            self.NODES if nodes is None else nodes,
+            (self.EDGE,),
+            join_predicates,
+            outputs,
+            group_by=group_by,
+            having=having,
+        )
+
+    def test_grouping_parts_and_derived_aggregates(self) -> None:
+        """The aggregates are those of the outputs, then of HAVING, each once by its text."""
+        total: AggregateCall = AggregateCall("sum", col("o", "total"))
+        count: AggregateCall = AggregateCall("count", None)
+        graph: QueryGraph = self.grouped(
+            outputs=(
+                OutputColumn("name", col("c", "name")),
+                OutputColumn("mean", Div(total, count)),
+                OutputColumn("total", total),
+            ),
+            group_by=(col("c", "name"),),
+            having=(Gt(count, 1), Gt(AggregateCall("max", col("o", "id")), 2)),
+        )
+        self.assertEqual(graph.group_by, (col("c", "name"),))
+        self.assertEqual(len(graph.having), 2)
+        self.assertEqual(
+            graph.aggregates,
+            (total, count, AggregateCall("max", col("o", "id"))),
+        )
+        self.assertTrue(graph.is_aggregated)
+
+    def test_is_aggregated_by_group_by_or_an_aggregate(self) -> None:
+        """GROUP BY alone or an aggregate alone, also one only in HAVING, make a query aggregated; HAVING without an
+        aggregate does not, as in DuckDB."""
+        count: AggregateCall = AggregateCall("count", None)
+        cases: list[tuple[QueryGraph, bool]] = [
+            (self.grouped((OutputColumn("name", col("c", "name")),)), False),
+            (
+                self.grouped(
+                    (OutputColumn("name", col("c", "name")),),
+                    group_by=(col("c", "name"),),
+                ),
+                True,
+            ),
+            (self.grouped((OutputColumn("n", count),)), True),
+            (
+                self.grouped(
+                    (OutputColumn("one", Constant(1)),), having=(Gt(count, 1),)
+                ),
+                True,
+            ),
+            (
+                self.grouped(
+                    (OutputColumn("one", Constant(1)),),
+                    having=(Eq(Constant(1), Constant(1)),),
+                ),
+                False,
+            ),
+        ]
+        for graph, aggregated in cases:
+            with self.subTest(graph=str(graph)):
+                self.assertEqual(graph.is_aggregated, aggregated)
+
+    def test_grouping_as_text(self) -> None:
+        """The sections of GROUP BY and HAVING are shown only when set, before the outputs."""
+        graph: QueryGraph = self.grouped(
+            outputs=(
+                OutputColumn("name", col("c", "name")),
+                OutputColumn("n", AggregateCall("count", None)),
+            ),
+            group_by=(col("c", "name"),),
+            having=(Gt(AggregateCall("sum", col("o", "total")), Decimal("1.50")),),
+        )
+        self.assertEqual(
+            str(graph).split("join predicates:\n  (none)\n")[1],
+            "group by:\n"
+            "  c.name\n"
+            "having:\n"
+            "  sum(o.total) > 1.50\n"
+            "outputs:\n"
+            "  c.name AS name\n"
+            "  count(*) AS n",
+        )
+
+        # without grouping, neither section is shown:
+        self.assertNotIn(
+            "group by:",
+            str(self.grouped((OutputColumn("n", AggregateCall("count", None)),))),
+        )
+
+    def test_column_outside_aggregates_must_be_a_group_key(self) -> None:
+        """In an aggregated query or one with HAVING, a column of an output or of HAVING outside an aggregate is a
+        group key."""
+        count: AggregateCall = AggregateCall("count", None)
+        cases: list[
+            tuple[tuple[OutputColumn, ...], tuple[Any, ...], tuple[Any, ...]]
+        ] = [
+            # a plain output column that is no key:
+            ((OutputColumn("id", col("o", "id")), OutputColumn("n", count)), (), ()),
+            # a column inside arithmetic next to an aggregate:
+            ((OutputColumn("x", Add(col("o", "id"), count)),), (col("c", "name"),), ()),
+            # a column in HAVING:
+            (
+                (OutputColumn("n", count),),
+                (col("c", "name"),),
+                (Gt(col("o", "id"), 1),),
+            ),
+            # a column of an output or of HAVING with HAVING alone, which does not group:
+            (
+                (OutputColumn("id", col("o", "id")),),
+                (),
+                (Eq(Constant(1), Constant(1)),),
+            ),
+            ((OutputColumn("one", Constant(1)),), (), (Gt(col("o", "id"), 1),)),
+        ]
+        for outputs, group_by, having in cases:
+            with self.subTest(outputs=outputs, having=having):
+                with self.assertRaisesRegex(
+                    ValueError, "column o.id must appear in the GROUP BY clause"
+                ):
+                    self.grouped(outputs, group_by, having)
+
+        # a column inside an aggregate needs no key:
+        self.grouped(
+            (OutputColumn("n", AggregateCall("sum", col("o", "id"))),),
+            (col("c", "name"),),
+        )
+
+    def test_aggregate_in_a_filter_or_join_predicate_is_refused(self) -> None:
+        """A filter and a join predicate are checked per row, before the grouping, so neither holds an aggregate."""
+        count: AggregateCall = AggregateCall("count", None)
+        output: tuple[OutputColumn, ...] = (OutputColumn("n", count),)
+        with self.assertRaisesRegex(ValueError, "WHERE cannot contain aggregates"):
+            self.grouped(
+                output,
+                nodes=(
+                    RelationNode("c", "c", CUSTOMER),
+                    RelationNode(
+                        "o", "o", ORDERS, (Gt(AggregateCall("max", col("o", "id")), 1),)
+                    ),
+                ),
+            )
+        with self.assertRaisesRegex(ValueError, "WHERE cannot contain aggregates"):
+            self.grouped(
+                output,
+                join_predicates=(
+                    JoinPredicate(
+                        "c",
+                        "o",
+                        Gt(AggregateCall("max", col("o", "id")), col("c", "id")),
+                    ),
+                ),
+            )
+
+    def test_grouping_refusals(self) -> None:
+        """A repeated group key, two different aggregates written alike, unknown columns and wrong types are refused."""
+        output: tuple[OutputColumn, ...] = (
+            OutputColumn("n", AggregateCall("count", None)),
+        )
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            (
+                {"outputs": output, "group_by": (col("c", "name"), col("c", "name"))},
+                ValueError,
+                "a group key occurs twice",
+            ),
+            (
+                {
+                    "outputs": (
+                        OutputColumn(
+                            "a", AggregateCall("sum", Constant(Decimal("1.0")))
+                        ),
+                        OutputColumn("b", AggregateCall("sum", Constant(1.0))),
+                    )
+                },
+                ValueError,
+                "two different aggregates are written alike",
+            ),
+            (
+                {"outputs": output, "group_by": (col("c", "missing"),)},
+                ValueError,
+                "missing",
+            ),
+            (
+                {
+                    "outputs": output,
+                    "having": (Gt(AggregateCall("max", col("o", "missing")), 1),),
+                },
+                ValueError,
+                "missing",
+            ),
+            (
+                {"outputs": output, "group_by": (PlainColumn("c.name"),)},
+                TypeError,
+                "expected QualifiedColumn",
+            ),
+            (
+                {"outputs": output, "having": (col("c", "name"),)},
+                TypeError,
+                "expected Predicate",
+            ),
+            (
+                {"outputs": output, "group_by": "c.name"},
+                TypeError,
+                "the group keys are a collection",
+            ),
+        ]
+        for arguments, error, message in cases:
+            with self.subTest(arguments=arguments):
+                with self.assertRaisesRegex(error, message):
+                    self.grouped(**arguments)
 
 
 class TestRefusals(unittest.TestCase):
@@ -570,9 +837,35 @@ class TestRefusals(unittest.TestCase):
         plain: Any = PlainColumn("name")
         self.assert_refused(
             TypeError,
-            "an output reads only a qualified column, not Column('name')",
+            "a query graph reads only qualified columns, not Column('name')",
             lambda: OutputColumn("name", plain),
         )
+
+    def test_output_value_that_is_no_value_or_reads_a_plain_column(self) -> None:
+        """An output of a predicate, of a plain number or of arithmetic over a plain column is refused."""
+        plain: Any = PlainColumn("total")
+        predicate: Any = Eq(col("o", "id"), 1)
+        number: Any = 1
+        cases: list[tuple[str, str, Callable[[], object]]] = [
+            (
+                "predicate",
+                "an output shows a Value, not Eq(QualifiedColumn('o', 'id'), Constant(1))",
+                lambda: OutputColumn("b", predicate),
+            ),
+            (
+                "number",
+                "an output shows a Value, not 1",
+                lambda: OutputColumn("b", number),
+            ),
+            (
+                "plain column inside arithmetic",
+                "a query graph reads only qualified columns, not Column('total')",
+                lambda: OutputColumn("b", Add(plain, 1)),
+            ),
+        ]
+        for case, message, build in cases:
+            with self.subTest(case=case):
+                self.assert_refused(TypeError, message, build)
 
     def test_query_graph_part_of_wrong_type(self) -> None:
         """A string among the nodes, edges, join predicates or outputs of a graph is refused.
@@ -844,6 +1137,19 @@ class TestRefusals(unittest.TestCase):
             ),
         )
 
+        # a computed output named like a plain column output:
+        self.assert_refused(
+            ValueError,
+            "an output name occurs twice: ['id', 'id']",
+            lambda: build_graph(
+                N1_N2_C,
+                outputs=(
+                    OutputColumn("id", Mul(col("c", "id"), 2)),
+                    OutputColumn("id", col("c", "id")),
+                ),
+            ),
+        )
+
     def test_query_graph_edge_with_unknown_end(self) -> None:
         """An edge or a join predicate to a relation that is not a node is refused."""
         self.assert_refused(
@@ -935,6 +1241,14 @@ class TestRefusals(unittest.TestCase):
                 "output of an unknown column",
                 lambda: build_graph(
                     N1_N2_C, outputs=(OutputColumn("total", col("c", "total")),)
+                ),
+                "table shop.customer has no column 'total'",
+            ),
+            (
+                "computed output of an unknown column",
+                lambda: build_graph(
+                    N1_N2_C,
+                    outputs=(OutputColumn("double", Mul(col("c", "total"), 2)),),
                 ),
                 "table shop.customer has no column 'total'",
             ),

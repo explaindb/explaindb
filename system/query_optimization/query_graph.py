@@ -17,7 +17,8 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 #
-"""The query graph: relations, filters, joins and output columns; factories for chain, star, cycle and clique queries."""
+"""The query graph: relations, filters, joins, grouping and output columns; factories for chain, star, cycle and clique
+queries."""
 
 from __future__ import annotations
 
@@ -31,10 +32,13 @@ from dataclasses import dataclass
 from system.catalog.schema import TableSchema, check_name
 from system.query_optimization.problems import Problem
 from system.query_processing.expressions import (
+    AggregateCall,
     Column,
     Expression,
     Predicate,
     QualifiedColumn,
+    Value,
+    aggregates_in,
 )
 
 # the name of a relation in a query, unique in the whole query, e.g. "n1" or "lineitem_2":
@@ -42,7 +46,7 @@ type RelationName = str
 
 
 def _qualified_columns(expression: Expression) -> list[QualifiedColumn]:
-    """Collects the columns an expression reads, walking its sub-expressions.
+    """Collects the columns an expression reads, walking its sub-expressions, also the argument of an aggregate.
 
     :param expression: The expression.
     :return: The columns, in the order they occur, with repetitions.
@@ -58,6 +62,23 @@ def _qualified_columns(expression: Expression) -> list[QualifiedColumn]:
         column
         for child in expression.children()
         for column in _qualified_columns(child)
+    ]
+
+
+def _columns_outside_aggregates(expression: Expression) -> list[QualifiedColumn]:
+    """Collects the columns an expression reads outside of its aggregate calls.
+
+    :param expression: The expression, e.g. ``Div(n.id, AggregateCall('count', None))``.
+    :return: The columns, e.g. ``[n.id]``, in the order they occur, with repetitions.
+    """
+    if isinstance(expression, AggregateCall):
+        return []
+    if isinstance(expression, QualifiedColumn):
+        return [expression]
+    return [
+        column
+        for child in expression.children()
+        for column in _columns_outside_aggregates(child)
     ]
 
 
@@ -249,24 +270,25 @@ class JoinPredicate:
 
 @dataclass(frozen=True)
 class OutputColumn:
-    """A column of the result of a query."""
+    """A column of the result of a query: a column of a relation, or a value computed from columns, constants and
+    aggregates."""
 
     #: the name of the column in the result: the name after AS, else the column name:
     name: str
-    #: the column it shows:
-    column: QualifiedColumn
+    #: the value it shows, e.g. ``QualifiedColumn('o', 'total')``, ``Mul(QualifiedColumn('o', 'total'), 2)`` or
+    #: ``AggregateCall('sum', QualifiedColumn('o', 'total'))``:
+    value: Value
 
     def __post_init__(self) -> None:
-        """Checks the name and the column.
+        """Checks the name and the value.
 
         :raises ValueError: If the name does not match ``[a-z_][a-z0-9_]*``.
-        :raises TypeError: If the column is no :class:`QualifiedColumn`.
+        :raises TypeError: If the value is no :class:`Value` (e.g. a predicate), or reads a plain :class:`Column`.
         """
         check_name("output column", self.name)
-        if not isinstance(self.column, QualifiedColumn):
-            raise TypeError(
-                f"an output reads only a qualified column, not {self.column!r}"
-            )
+        if not isinstance(self.value, Value):
+            raise TypeError(f"an output shows a Value, not {self.value!r}")
+        _qualified_columns(self.value)
 
 
 class QueryGraph:
@@ -291,6 +313,11 @@ class QueryGraph:
 
           graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs)
 
+      a query that groups its rows also has group keys and conjuncts of HAVING, and its outputs may hold
+      aggregates::
+
+          graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, group_by=keys, having=conjuncts)
+
     The methods that take or give names (:meth:`node`, :meth:`relation_id`, :meth:`name_of`,
     :meth:`edges_between`, :meth:`predicates_between`) need the graph of a query.
 
@@ -313,6 +340,9 @@ class QueryGraph:
         self._edges: tuple[JoinEdge, ...] = ()
         self._join_predicates: tuple[JoinPredicate, ...] = ()
         self._outputs: tuple[OutputColumn, ...] = ()
+        self._group_by: tuple[QualifiedColumn, ...] = ()
+        self._having: tuple[Predicate, ...] = ()
+        self._aggregates: tuple[AggregateCall, ...] = ()
         # the relation id of every node name:
         self._ids: dict[RelationName, int] = {}
 
@@ -351,6 +381,31 @@ class QueryGraph:
         """The columns of the result, in order."""
         return self._outputs
 
+    @property
+    def group_by(self) -> tuple[QualifiedColumn, ...]:
+        """The group keys of GROUP BY, in order; empty without GROUP BY."""
+        return self._group_by
+
+    @property
+    def having(self) -> tuple[Predicate, ...]:
+        """The conjuncts of HAVING, checked per group; empty without HAVING."""
+        return self._having
+
+    @property
+    def aggregates(self) -> tuple[AggregateCall, ...]:
+        """The aggregate calls of the outputs, then of HAVING, each once (by its text), in the order they occur."""
+        return self._aggregates
+
+    @property
+    def is_aggregated(self) -> bool:
+        """Whether the query groups its rows: it has GROUP BY or an aggregate, so it gives one row per group.
+
+        HAVING alone does not group, as in DuckDB: ``SELECT 1 AS one FROM orders o HAVING 1 = 1`` gives one row per
+        row of ``orders``, and HAVING filters these rows. It still makes every column outside an aggregate a column
+        that must be a group key, so such a query has only constant outputs and a constant HAVING.
+        """
+        return bool(self._group_by or self._aggregates)
+
     @classmethod
     def of_query(
         cls,
@@ -358,18 +413,25 @@ class QueryGraph:
         edges: Iterable[JoinEdge],
         join_predicates: Iterable[JoinPredicate],
         outputs: Iterable[OutputColumn],
+        *,
+        group_by: Iterable[QualifiedColumn] = (),
+        having: Iterable[Predicate] = (),
     ) -> QueryGraph:
         """Builds the graph of a query and checks that its parts fit together.
 
         :param nodes: The relations; the position of a node is its relation id.
         :param edges: The equalities between two relations, at most one edge per pair.
         :param join_predicates: The other predicates between two relations.
-        :param outputs: The columns of the result, in order.
+        :param outputs: The columns of the result, in order; they may hold aggregate calls.
+        :param group_by: The group keys of GROUP BY.
+        :param having: The conjuncts of HAVING; they may hold aggregate calls.
         :return: The graph; a pair that an edge and a join predicate (or several join predicates) connect is joined
             once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
             predicate names an unknown relation or has ``right`` before ``left`` in node order, two edges join the
-            same pair, or a column is not in the schema of its relation.
+            same pair, a column is not in the schema of its relation, a filter or join predicate holds an aggregate, a
+            group key repeats, two different aggregates have the same text, or in an aggregated query or one with
+            HAVING a column outside an aggregate is no group key.
         :raises TypeError: If a part has the wrong type.
         """
         node_tuple: tuple[Any, ...] = _tuple_of("the nodes", nodes)
@@ -378,11 +440,15 @@ class QueryGraph:
             "the join_predicates", join_predicates
         )
         output_tuple: tuple[Any, ...] = _tuple_of("the outputs", outputs)
+        group_tuple: tuple[Any, ...] = _tuple_of("the group keys", group_by)
+        having_tuple: tuple[Any, ...] = _tuple_of("the having conjuncts", having)
         for parts, kind in (
             (node_tuple, RelationNode),
             (edge_tuple, JoinEdge),
             (predicate_tuple, JoinPredicate),
             (output_tuple, OutputColumn),
+            (group_tuple, QualifiedColumn),
+            (having_tuple, Predicate),
         ):
             for part in parts:
                 if not isinstance(part, kind):
@@ -421,13 +487,14 @@ class QueryGraph:
         for predicate in graph.join_predicates:
             graph._check_columns(_qualified_columns(predicate.predicate))
 
-        # the outputs: at least one, no name twice, columns in the schemas:
+        # the outputs: at least one, no name twice, the columns they read in the schemas:
         if len(graph.outputs) == 0:
             raise ValueError("a query graph has at least one output column")
         names: list[str] = [output.name for output in graph.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"an output name occurs twice: {names}")
-        graph._check_columns([output.column for output in graph.outputs])
+        for output in graph.outputs:
+            graph._check_columns(_qualified_columns(output.value))
 
         # the joins: one per pair connected by an edge or a join predicate:
         joined: set[tuple[int, int]] = {
@@ -436,7 +503,63 @@ class QueryGraph:
         }
         for left, right in sorted(joined):
             graph._join(left, right)
+
+        graph._set_grouping(group_tuple, having_tuple)
         return graph
+
+    def _set_grouping(
+        self, group_by: tuple[QualifiedColumn, ...], having: tuple[Predicate, ...]
+    ) -> None:
+        """Sets the group keys, HAVING and the aggregates of a query graph and checks them as DuckDB does.
+
+        :param group_by: The group keys.
+        :param having: The conjuncts of HAVING.
+        :raises ValueError: If a filter or join predicate holds an aggregate, a group key repeats, a column is not in
+            the schema of its relation, two different aggregates have the same text, or in an aggregated query or
+            one with HAVING a column outside an aggregate is no group key.
+        """
+        # aggregates only above the grouping, not in the conditions of the rows:
+        conditions: list[Predicate] = [
+            predicate for node in self.nodes for predicate in node.filters
+        ] + [join.predicate for join in self.join_predicates]
+        for condition in conditions:
+            if aggregates_in(condition):
+                raise ValueError(f"WHERE cannot contain aggregates: {condition}")
+
+        # the group keys, each once, and the columns of HAVING in the schemas:
+        if len(set(group_by)) != len(group_by):
+            raise ValueError(
+                f"a group key occurs twice: {[str(key) for key in group_by]}"
+            )
+        self._check_columns(list(group_by))
+        for conjunct in having:
+            self._check_columns(_qualified_columns(conjunct))
+        self._group_by = group_by
+        self._having = having
+
+        # the aggregates, each once by its text, which is the name of its column after the grouping:
+        values: list[Expression] = [output.value for output in self.outputs]
+        values.extend(having)
+        by_text: dict[str, AggregateCall] = {}
+        for value in values:
+            for call in aggregates_in(value):
+                known: AggregateCall = by_text.setdefault(str(call), call)
+                if known != call:
+                    raise ValueError(
+                        f"two different aggregates are written alike: {known!r} and {call!r}"
+                    )
+        self._aggregates = tuple(by_text.values())
+
+        # in an aggregated query or one with HAVING, every column outside an aggregate is a group key:
+        if self.is_aggregated or having:
+            keys: set[QualifiedColumn] = set(group_by)
+            for value in values:
+                for column in _columns_outside_aggregates(value):
+                    if column not in keys:
+                        raise ValueError(
+                            f"column {column} must appear in the GROUP BY clause or be used in an "
+                            "aggregate function"
+                        )
 
     def __len__(self) -> int:
         """Returns the number of relations (nodes) in the graph."""
@@ -661,7 +784,8 @@ class QueryGraph:
               0 - 1
               1 - 2
 
-        The graph of a query shows one line per node, filter, edge, join predicate and output, e.g.::
+        The graph of a query shows one line per node, filter, edge, join predicate and output, and, only if set, per
+        group key and conjunct of HAVING, e.g.::
 
             nodes:
               0 n1: shop.nation AS n1
@@ -693,8 +817,14 @@ class QueryGraph:
         )
         if not self.join_predicates:
             lines.append("  (none)")
+        if self.group_by:
+            lines.append("group by:")
+            lines.extend(f"  {key}" for key in self.group_by)
+        if self.having:
+            lines.append("having:")
+            lines.extend(f"  {conjunct}" for conjunct in self.having)
         lines.append("outputs:")
-        lines.extend(f"  {output.column} AS {output.name}" for output in self.outputs)
+        lines.extend(f"  {output.value} AS {output.name}" for output in self.outputs)
         return "\n".join(lines)
 
     def _numbered_as_text(self) -> str:

@@ -39,22 +39,30 @@ from unittest import mock
 
 import duckdb
 
+from system.query_processing import arithmetic
 from system.query_processing.expressions import (
+    Add,
+    AggregateCall,
     And,
     Column,
     Constant,
+    Div,
     Eq,
+    Expression,
     Gt,
     Gte,
     IsNull,
     Like,
     Lt,
     Lte,
+    Mul,
     Ne,
+    Neg,
     Not,
     Or,
     Predicate,
     QualifiedColumn,
+    aggregates_in,
 )
 from system.query_processing.operators import (
     SHJ,
@@ -463,6 +471,132 @@ class TestQualifiedColumn(unittest.TestCase):
                     QualifiedColumn("n1", part)
                 self.assertIn(
                     f"column name {part!r} does not match", str(caught.exception)
+                )
+
+
+class TestAggregateCall(unittest.TestCase):
+    """An aggregate call names the column of an aggregate: above the grouping it reads that column."""
+
+    def test_text_evaluate_and_compile(self) -> None:
+        """The text is SQL, and evaluating or compiling reads the column named by the text."""
+        total: AggregateCall = AggregateCall(
+            "sum", Add(QualifiedColumn("o", "total"), 1)
+        )
+        count: AggregateCall = AggregateCall("count", None)
+        self.assertEqual(str(total), "sum(o.total + 1)")
+        self.assertEqual(str(count), "count(*)")
+
+        # the row above the grouping holds the aggregates under their texts:
+        row: dict[str, Any] = {"sum(o.total + 1)": Decimal("3.50"), "count(*)": 2}
+        self.assertEqual(total.evaluate(row), Decimal("3.50"))
+        self.assertEqual(count.evaluate(row), 2)
+        self.assertEqual(count.compile(), "tup['count(*)']")
+        self.assertEqual(total.compile(), "tup['sum(o.total + 1)']")
+
+    def test_columns_children_and_imports(self) -> None:
+        """The call reads its own column; its child is the argument; the compiled code needs no import."""
+        argument: Add = Add(QualifiedColumn("o", "total"), Decimal("1.5"))
+        call: AggregateCall = AggregateCall("avg", argument)
+        self.assertEqual(call.columns(), {"avg(o.total + 1.5)"})
+        self.assertEqual(call.children(), (argument,))
+        self.assertEqual(AggregateCall("count", None).children(), ())
+        self.assertEqual(call.imports(), frozenset())
+
+        # arithmetic over a call reads the call's column:
+        self.assertEqual(Add(call, 1).columns(), {"avg(o.total + 1.5)"})
+
+    def test_repr_equality_and_hash(self) -> None:
+        """Calls are equal if function and argument are equal."""
+        column: QualifiedColumn = QualifiedColumn("o", "id")
+        self.assertEqual(
+            repr(AggregateCall("max", column)),
+            "AggregateCall('max', QualifiedColumn('o', 'id'))",
+        )
+        self.assertEqual(AggregateCall("max", column), AggregateCall("max", column))
+        self.assertEqual(
+            hash(AggregateCall("max", column)), hash(AggregateCall("max", column))
+        )
+        self.assertNotEqual(AggregateCall("max", column), AggregateCall("min", column))
+        self.assertNotEqual(
+            AggregateCall("count", column), AggregateCall("count", None)
+        )
+        self.assertNotEqual(AggregateCall("max", column), column)
+
+    def test_refused_calls(self) -> None:
+        """An unknown function, a missing argument, a nested aggregate and a predicate as the argument are refused."""
+        column: QualifiedColumn = QualifiedColumn("o", "id")
+        cases: list[tuple[Callable[[], Any], type[Exception], str]] = [
+            (lambda: AggregateCall("median", column), ValueError, "unknown aggregate"),  # type: ignore[arg-type]
+            (lambda: AggregateCall("sum", None), ValueError, "sum needs an argument"),
+            (
+                lambda: AggregateCall("sum", Add(AggregateCall("count", None), 1)),
+                ValueError,
+                "cannot be nested",
+            ),
+            (lambda: AggregateCall("min", Gt(column, 1)), TypeError, "aggregates a Value"),  # type: ignore[arg-type]
+        ]
+        for build, error, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(error, message):
+                    build()
+
+    def test_aggregates_in(self) -> None:
+        """The calls of an expression are found in order, with repetitions, also inside comparisons."""
+        count: AggregateCall = AggregateCall("count", None)
+        total: AggregateCall = AggregateCall("sum", QualifiedColumn("o", "total"))
+        self.assertEqual(
+            aggregates_in(Gt(Add(total, count), count)), [total, count, count]
+        )
+        self.assertEqual(aggregates_in(QualifiedColumn("o", "id")), [])
+
+    def test_comparison_with_a_call_compares_as_duckdb(self) -> None:
+        """A DECIMAL aggregate compared with a float is compared as DOUBLE, as DuckDB compares 0.10 = 1 / 10."""
+        total: AggregateCall = AggregateCall("sum", QualifiedColumn("o", "total"))
+        row: dict[str, Any] = {"sum(o.total)": Decimal("0.10")}
+        self.assertTrue(Eq(total, 1 / 10).evaluate(row))
+        self.assertEqual(
+            Eq(total, 1 / 10).compile(),
+            "arithmetic.compare('==', tup['sum(o.total)'], 0.1)",
+        )
+        # the compiled comparison calls the module arithmetic, so it needs its import:
+        self.assertEqual(
+            Eq(total, 1 / 10).imports(),
+            {"from system.query_processing import arithmetic"},
+        )
+
+    def test_null_aggregate_gives_null_arithmetic_and_false_comparisons(self) -> None:
+        """An aggregate over no row is ``None`` (NULL): arithmetic over it is ``None`` and a comparison with it false,
+        interpreted and compiled."""
+        total: AggregateCall = AggregateCall("sum", QualifiedColumn("o", "total"))
+        count: AggregateCall = AggregateCall("count", None)
+        row: dict[str, Any] = {"sum(o.total)": None, "count(*)": 0}
+        arithmetic_cases: list[Expression] = [
+            Mul(total, 2),
+            Div(total, count),
+            Neg(total),
+        ]
+        comparisons: list[Predicate] = [Gt(total, 1), Ne(total, 1), Lte(Neg(total), 1)]
+
+        # the arithmetic is None, also None / 0, in both modes:
+        for value in arithmetic_cases:
+            with self.subTest(value=str(value)):
+                self.assertIsNone(value.evaluate(row))
+                # the text comes from the expression built just above:
+                self.assertIsNone(
+                    eval(  # pylint: disable=eval-used
+                        value.compile(), {"arithmetic": arithmetic}, {"tup": row}
+                    )
+                )
+
+        # every comparison is false, in both modes:
+        for predicate in comparisons:
+            with self.subTest(predicate=str(predicate)):
+                self.assertIs(predicate.evaluate(row), False)
+                self.assertIs(
+                    eval(  # pylint: disable=eval-used
+                        predicate.compile(), {"arithmetic": arithmetic}, {"tup": row}
+                    ),
+                    False,
                 )
 
 
@@ -1096,10 +1230,40 @@ class TestLike(unittest.TestCase):
         like: Like = Like(Column("label"), "%xyz")
         self.assertEqual(
             like.compile(),
-            "re.fullmatch('.*xyz', tup['label'], re.DOTALL) is not None",
+            "(tup['label'] is not None and re.fullmatch('.*xyz', tup['label'], re.DOTALL) is not None)",
         )
         self.assertEqual(like.imports(), frozenset({"import re"}))
         self.assertEqual(like.columns(), frozenset({"label"}))
+
+    def test_none_matches_no_pattern_as_null_in_duckdb(self) -> None:
+        """A ``None`` value (NULL) makes Like false, interpreted and compiled, as DuckDB's NULL LIKE is NULL and keeps
+        no row."""
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        for pattern in ("%", "A%", ""):
+            with self.subTest(pattern=pattern):
+                # DuckDB keeps no row of NULL LIKE pattern:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT s FROM (SELECT NULL::VARCHAR AS s) WHERE s LIKE ?",
+                        [pattern],
+                    ).fetchall(),
+                    [],
+                )
+
+                # the interpreted and the compiled predicate are false:
+                like: Like = Like(Column("s"), pattern)
+                self.assertIs(like.evaluate({"s": None}), False)
+                # the text comes from the predicate built just above:
+                compiled: bool = eval(  # pylint: disable=eval-used
+                    like.compile(), {"re": re}, {"tup": {"s": None}}
+                )
+                self.assertIs(compiled, False)
+
+        # a value that is no string is still refused:
+        with self.assertRaises(TypeError):
+            Like(Column("s"), "%").evaluate({"s": 1})
 
     def test_str_repr_equality_and_hash(self) -> None:
         """Like prints as SQL and as its constructor call; equal patterns give equal predicates."""
@@ -1305,13 +1469,9 @@ class TestLike(unittest.TestCase):
                     Like(Column("s"), pattern)
 
     def test_value_that_is_no_string(self) -> None:
-        """Evaluating Like or its compiled code on None or on a value that is no string raises a TypeError.
-
-        In SQL (and DuckDB), ``NULL LIKE 'a%'`` is NULL; three-valued logic is not modelled yet, so a None fails loudly
-        instead of silently counting as "does not match".
-        """
+        """Evaluating Like or its compiled code on a value that is no string and not None raises a TypeError."""
         like: Like = Like(Column("s"), "a%")
-        for value in [None, 1, Decimal("1"), b"abc"]:
+        for value in [1, Decimal("1"), b"abc"]:
             with self.subTest(value=repr(value)):
                 # interpreted:
                 with self.assertRaises(TypeError):
@@ -1403,25 +1563,42 @@ class TestLikeInFilter(_TempFolderTest):
             [ast.Import, ast.Import, ast.Assign, ast.With],
         )
 
-    def test_missing_column_and_none(self) -> None:
-        """A filter with Like raises a KeyError for a missing column and a TypeError for None, in both modes."""
-        cases: list[tuple[list[dict[str, Any]], type[Exception]]] = [
-            ([{"name": "big xyz"}], KeyError),
-            ([{"label": None}], TypeError),
-        ]
+    def test_missing_column(self) -> None:
+        """A filter with Like raises a KeyError for a missing column, in both modes."""
+        rows: list[dict[str, Any]] = [{"name": "big xyz"}]
         predicate: Predicate = Not(Like(Column("label"), "%xyz"))
-        for rows, error in cases:
-            with self.subTest(rows=rows):
-                # interpreted:
-                with self.assertRaises(error):
-                    interpret_rows(rows, predicate)
 
-                # compiled:
-                code: str = Collect(
-                    Filter(Scan(self.store("r", rows)), predicate)
-                ).compile()
-                with self.assertRaises(error):
-                    run_code(code)
+        # interpreted:
+        with self.assertRaises(KeyError):
+            interpret_rows(rows, predicate)
+
+        # compiled:
+        code: str = Collect(Filter(Scan(self.store("r", rows)), predicate)).compile()
+        with self.assertRaises(KeyError):
+            run_code(code)
+
+    def test_none_is_filtered_out_as_by_duckdb(self) -> None:
+        """A filter with Like keeps no row whose value is None, in both modes, as DuckDB keeps no row of NULL LIKE."""
+        rows: list[dict[str, Any]] = [
+            {"n": 1, "label": None},
+            {"n": 2, "label": "big xyz"},
+        ]
+        predicate: Predicate = Like(Column("label"), "%")
+
+        # DuckDB keeps only the row with a string:
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        expected: list[tuple[Any, ...]] = connection.execute(
+            "SELECT n, label FROM (VALUES (1, NULL), (2, 'big xyz')) r(n, label) WHERE label LIKE '%'"
+        ).fetchall()
+        self.assertEqual(expected, [(2, "big xyz")])
+
+        # so do the interpreted and the compiled plan:
+        interpreted: list[tuple] = interpret_rows(rows, predicate)
+        self.assertEqual(interpreted, expected)
+        code: str = Collect(Filter(Scan(self.store("r", rows)), predicate)).compile()
+        self.assertEqual(run_code(code), expected)
 
 
 if __name__ == "__main__":

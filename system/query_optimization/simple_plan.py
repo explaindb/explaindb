@@ -24,8 +24,23 @@ from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
 from system.interfaces.query_processing.readable_store import ReadableStore
-from system.query_optimization.query_graph import JoinEdge, QueryGraph, RelationNode
-from system.query_processing.operators import SHJ, Collect, Filter, Project, TableScan
+from system.query_optimization.query_graph import (
+    JoinEdge,
+    OutputColumn,
+    QueryGraph,
+    RelationNode,
+)
+from system.query_processing.expressions import AggregateCall, QualifiedColumn, Value
+from system.query_processing.operators import (
+    SHJ,
+    Aggregate,
+    Collect,
+    Filter,
+    GroupBy,
+    Map,
+    Project,
+    TableScan,
+)
 
 
 def run_simple_plan(
@@ -50,7 +65,7 @@ def run_simple_plan(
     # the position of every output in the rows of the plan, which hold each column once:
     columns: list[str] = _projected_columns(graph)
     positions: list[int] = [
-        columns.index(output.column.name) for output in graph.outputs
+        columns.index(attribute_of(output)) for output in graph.outputs
     ]
     return [tuple(row[position] for position in positions) for row in root.result]
 
@@ -65,9 +80,20 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     equality between the new relation and those joined so far, so a cycle in the graph becomes a key of several
     columns. A join predicate is a :class:`Filter` directly above the join that adds the second of its relations.
 
-    The plan ends in a :class:`Project` on the output columns, each column once in the order it first occurs in the
-    SELECT list, and a :class:`Collect`. If an output shows a column twice, the collected rows therefore have fewer
-    values than the query has outputs: :func:`run_simple_plan` gives the rows of the query.
+    A query that groups its rows (see :attr:`QueryGraph.is_aggregated`) gets, above the joins: a :class:`Map` that
+    computes every aggregate argument that is no plain column, named by its text, e.g. ``o.total * 2`` (with a suffix
+    such as ``#2`` if two different arguments are written alike, e.g. ``1.0`` and ``1e0``); a
+    :class:`GroupBy` on the group keys with one :class:`Aggregate` per aggregate of the graph, each named by the text
+    of its call, e.g. ``sum(o.total * 2)``; and one :class:`Filter` per conjunct of HAVING. A query with HAVING that
+    does not group its rows gets one :class:`Filter` per conjunct of HAVING above the joins.
+
+    An output that is neither a plain column nor an aggregate, e.g. ``o.total * 2 AS doubled`` or
+    ``sum(o.total) / count(*) AS mean``, is computed by a :class:`Map` above the joins and the grouping, as a new
+    column named after the output; a query without such outputs has no map. Names cannot clash: qualified columns
+    have a dot, aggregates parentheses, output names neither. The plan ends in a
+    :class:`Project` on the attributes of the outputs (see :func:`attribute_of`), each once in the order it first
+    occurs in the SELECT list, and a :class:`Collect`. If two outputs show the same column, the collected rows therefore
+    have fewer values than the query has outputs: :func:`run_simple_plan` gives the rows of the query.
 
     :param graph: A query graph of :meth:`QueryGraph.of_query`.
     :param store: The store holding the tables of the graph.
@@ -108,7 +134,93 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
         joined.add(node.name)
         remaining.remove(node)
 
+    if graph.is_aggregated:
+        plan = _grouped(plan, graph)
+    else:
+        # HAVING without grouping filters the rows one by one, as in DuckDB:
+        for conjunct in graph.having:
+            plan = Filter(plan, conjunct)
+
+    # the outputs that are neither a plain column nor an aggregate, computed under their names; a qualified name has a
+    # dot, an aggregate parentheses, an output name neither, so the new columns cannot clash with the others:
+    computations: dict[str, Value] = {
+        output.name: output.value
+        for output in graph.outputs
+        if not isinstance(output.value, (QualifiedColumn, AggregateCall))
+    }
+    if computations:
+        plan = Map(plan, computations)
     return Collect(Project(plan, _projected_columns(graph)))
+
+
+def _grouped(plan: Operator, graph: QueryGraph) -> Operator:
+    """The grouping of a query above its joins: the map of the aggregate arguments, the grouping and HAVING.
+
+    :param plan: The plan of the joins.
+    :param graph: The query graph, which groups its rows.
+    :return: The grouping, or the topmost filter of HAVING above it.
+    """
+    # the columns of the arguments: a plain column is read as it is, any other argument computed once. An argument is
+    # known by its text and its value: 1.0 and 1.00 are equal Decimals of different scales, 1.0 and 1e0 (a float) are
+    # written alike:
+    columns: dict[tuple[str, Value], str] = {}
+    for call in graph.aggregates:
+        if call.argument is None or _key(call.argument) in columns:
+            continue
+        if isinstance(call.argument, QualifiedColumn):
+            columns[_key(call.argument)] = call.argument.name
+        else:
+            columns[_key(call.argument)] = _argument_name(
+                call.argument, set(columns.values())
+            )
+    arguments: dict[str, Value] = {
+        name: argument
+        for (_, argument), name in columns.items()
+        if not isinstance(argument, QualifiedColumn)
+    }
+    if arguments:
+        plan = Map(plan, arguments)
+
+    # one aggregate per call, reading its argument's column and named by the call's text:
+    aggregates: list[Aggregate] = [
+        Aggregate(
+            call.function,
+            None if call.argument is None else columns[_key(call.argument)],
+            str(call),
+        )
+        for call in graph.aggregates
+    ]
+    plan = GroupBy(plan, [key.name for key in graph.group_by], aggregates)
+    for conjunct in graph.having:
+        plan = Filter(plan, conjunct)
+    return plan
+
+
+def _key(argument: Value) -> tuple[str, Value]:
+    """The key of an aggregate's argument: its text and itself, so arguments that differ in either get two columns.
+
+    :param argument: The argument, e.g. ``Constant(Decimal('1.0'))``.
+    :return: The key, e.g. ``('1.0', Constant(Decimal('1.0')))``.
+    """
+    return (str(argument), argument)
+
+
+def _argument_name(argument: Value, taken: set[str]) -> str:
+    """The name of the column under which the map below the grouping computes an argument that is no plain column.
+
+    :param argument: The argument, e.g. ``o.total * 2``.
+    :param taken: The names given so far.
+    :return: The text of the argument, e.g. ``o.total * 2``; if a different argument already has that name, e.g.
+        ``1.0`` (a ``Decimal``) and ``1e0`` (a ``float``, written ``1.0`` too), the text with the first free suffix
+        ``#2``, ``#3``, …, e.g. ``1.0#2``.
+    """
+    text: str = str(argument)
+    name: str = text
+    suffix: int = 2
+    while name in taken:
+        name = f"{text}#{suffix}"
+        suffix += 1
+    return name
 
 
 def _filtered_scan(node: RelationNode, store: ReadableStore, TA_id: int) -> Operator:
@@ -146,10 +258,24 @@ def _join_key(edges: tuple[JoinEdge, ...], new: str) -> tuple[list[str], list[st
     return build_key, probe_key
 
 
+def attribute_of(output: OutputColumn) -> str:
+    """The attribute of the plan that holds the values of an output.
+
+    :param output: An output of a query graph.
+    :return: The qualified name of a plain column, e.g. ``n.name``; for an aggregate the text of its call, e.g.
+        ``sum(o.total)``; for another computed output its name, e.g. ``doubled``.
+    """
+    if isinstance(output.value, QualifiedColumn):
+        return output.value.name
+    if isinstance(output.value, AggregateCall):
+        return str(output.value)
+    return output.name
+
+
 def _projected_columns(graph: QueryGraph) -> list[str]:
-    """The names of the output columns of a graph, each once, in the order they first occur in the SELECT list.
+    """The attributes of the outputs of a graph, each once, in the order they first occur in the SELECT list.
 
     :param graph: The query graph.
-    :return: The names, e.g. ``["n.name", "o.id"]``.
+    :return: The attributes, e.g. ``["n.name", "o.id", "doubled"]``.
     """
-    return list(dict.fromkeys(output.column.name for output in graph.outputs))
+    return list(dict.fromkeys(attribute_of(output) for output in graph.outputs))

@@ -22,6 +22,10 @@
 ``+ - *`` of integers give an ``int``, with a ``Decimal`` a ``Decimal`` of at most 38 digits, ``/`` and any ``float``
 give a ``float``, as DuckDB's DOUBLE. The generated code of a plan calls these functions too, so the interpreter and
 the generated code compute alike.
+
+``None`` is SQL's NULL, which only an aggregate over no row gives (e.g. ``sum`` without GROUP BY over an empty input):
+arithmetic with a ``None`` operand gives ``None``, and a comparison with it is false, as DuckDB's NULL never makes a
+condition true.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ import decimal
 import math
 from decimal import Decimal
 from operator import eq, ge, gt, le, lt, ne
-from typing import Any, Callable
+from typing import Any, Callable, overload
 
 #: a number of SQL: INTEGER, DECIMAL or DOUBLE:
 type Number = int | Decimal | float
@@ -83,59 +87,89 @@ _COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
 }
 
 
-def add(left: Number, right: Number) -> Number:
+# the first overload of each function tells the type checker that numbers give a number, so constant folding, which
+# never sees None, needs no check for it:
+@overload
+def add(left: Number, right: Number) -> Number: ...
+@overload
+def add(left: Number | None, right: Number | None) -> Number | None: ...
+def add(left: Number | None, right: Number | None) -> Number | None:
     """Computes ``left + right`` with DuckDB's types, see :func:`_compute`.
 
     :param left: The left operand.
     :param right: The right operand.
-    :return: The sum.
+    :return: The sum; ``None`` if an operand is ``None``.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
     :raises ValueError: For an operand or result that is not finite or a ``Decimal`` result of more than 38 digits.
     """
+    if left is None or right is None:
+        return None
     return _compute("+", left, right)
 
 
-def sub(left: Number, right: Number) -> Number:
+@overload
+def sub(left: Number, right: Number) -> Number: ...
+@overload
+def sub(left: Number | None, right: Number | None) -> Number | None: ...
+def sub(left: Number | None, right: Number | None) -> Number | None:
     """Computes ``left - right`` with DuckDB's types, see :func:`_compute`.
 
     :param left: The left operand.
     :param right: The right operand.
-    :return: The difference.
+    :return: The difference; ``None`` if an operand is ``None``.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
     :raises ValueError: For an operand or result that is not finite or a ``Decimal`` result of more than 38 digits.
     """
+    if left is None or right is None:
+        return None
     return _compute("-", left, right)
 
 
-def mul(left: Number, right: Number) -> Number:
+@overload
+def mul(left: Number, right: Number) -> Number: ...
+@overload
+def mul(left: Number | None, right: Number | None) -> Number | None: ...
+def mul(left: Number | None, right: Number | None) -> Number | None:
     """Computes ``left * right`` with DuckDB's types, see :func:`_compute`.
 
     :param left: The left operand.
     :param right: The right operand.
-    :return: The product.
+    :return: The product; ``None`` if an operand is ``None``.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
     :raises ValueError: For an operand or result that is not finite or a ``Decimal`` result of more than 38 digits.
     """
+    if left is None or right is None:
+        return None
     return _compute("*", left, right)
 
 
-def div(left: Number, right: Number) -> float:
+@overload
+def div(left: Number, right: Number) -> float: ...
+@overload
+def div(left: Number | None, right: Number | None) -> float | None: ...
+def div(left: Number | None, right: Number | None) -> float | None:
     """Computes ``left / right`` as a ``float``, as DuckDB computes ``/`` in DOUBLE: ``10 / 4`` is ``2.5``.
 
     :param left: The dividend.
     :param right: The divisor.
-    :return: The quotient.
+    :return: The quotient; ``None`` if an operand is ``None``, also for a divisor of zero.
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
     :raises ValueError: For an operand that is not finite, a division by zero or a result that is not finite;
         DuckDB would give an infinity or NaN for the last two.
     """
+    if left is None or right is None:
+        return None
     check_number(left)
     check_number(right)
     return _compute_floats("/", left, right)
 
 
-def neg(number: Number) -> Number:
-    """Computes ``-number`` exactly.
+@overload
+def neg(number: Number) -> Number: ...
+@overload
+def neg(number: Number | None) -> Number | None: ...
+def neg(number: Number | None) -> Number | None:
+    """Computes ``-number`` exactly; ``None`` for ``None``.
 
     A ``Decimal`` is negated with ``copy_negate``, which never rounds; ``-number`` would round to the precision of the
     caller's decimal context. A ``Decimal`` zero stays positive, as in DuckDB (``-0.0`` is ``0.0``), and a ``Decimal``
@@ -146,6 +180,8 @@ def neg(number: Number) -> Number:
     :raises TypeError: For an operand that is not exactly an ``int``, a ``Decimal`` or a ``float``.
     :raises ValueError: For an operand that is not finite or a ``Decimal`` of more than 38 digits.
     """
+    if number is None:
+        return None
     check_number(number)
     if isinstance(number, Decimal):
         return _normalized(number.copy_negate(), f"-{number}")
@@ -254,13 +290,17 @@ def compare(symbol: str, left: Any, right: Any) -> bool:
     A ``Decimal`` or an ``int`` compared with a ``float`` is converted to ``float`` first, as DuckDB casts a DECIMAL or
     an integer to DOUBLE then: ``1 / 10 = 0.1`` is true, although the ``float`` ``0.1`` is not exactly the ``Decimal``
     ``0.1``, and ``2**53 + 1`` equals the ``float`` ``2**53``. An ``int`` too large for a ``float``, which no integer
-    type of DuckDB holds, is compared exactly. Other values are compared by Python's operator.
+    type of DuckDB holds, is compared exactly. Other values are compared by Python's operator. A comparison with
+    ``None`` (NULL) is false, as DuckDB's is NULL, which keeps no row; ``NOT`` of it would be true here, where
+    DuckDB's is NULL too, so the SQL translator refuses ``NOT`` over such a comparison.
 
     :param symbol: The operator of Python, one of ``== != < <= > >=``.
     :param left: The left value.
     :param right: The right value.
-    :return: Whether ``left <symbol> right`` holds.
+    :return: Whether ``left <symbol> right`` holds; false if a value is ``None``.
     """
+    if left is None or right is None:
+        return False
     # exact types: a bool is no integer of DuckDB, and a subclass could change how it converts:
     if type(right) is float and type(left) in (
         Decimal,

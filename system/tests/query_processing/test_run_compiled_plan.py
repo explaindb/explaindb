@@ -401,5 +401,26 @@ class RunCompiledPlanTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.folder), [])
 
 
+class TypedRowsTest(unittest.TestCase):
+    """``typed_rows`` pairs every value with its type, so that rows compare by value, type and a Decimal's scale."""
+
+    def test_values_of_other_types_or_scales_differ(self) -> None:
+        """1, 1.0 and True differ, and so do the Decimals 1.5 and 1.50, which Python finds equal."""
+        # equal in Python, different once typed:
+        self.assertEqual(Decimal("1.5"), Decimal("1.50"))
+        self.assertNotEqual(
+            typed_rows([(Decimal("1.5"),)]), typed_rows([(Decimal("1.50"),)])
+        )
+        self.assertNotEqual(typed_rows([(1,)]), typed_rows([(1.0,)]))
+        self.assertNotEqual(typed_rows([(1,)]), typed_rows([(True,)]))
+
+        # the same value and scale stays equal, also in a multiset:
+        self.assertEqual(
+            Counter(typed_rows([(Decimal("1.50"), "a"), (2, None)])),
+            Counter(typed_rows([(2, None), (Decimal("1.50"), "a")])),
+        )
+        self.assertEqual(typed_rows([(Decimal("1.50"),)]), [(("Decimal", "1.50"),)])
+
+
 if __name__ == "__main__":
     unittest.main()

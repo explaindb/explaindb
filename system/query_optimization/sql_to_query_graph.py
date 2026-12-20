@@ -17,7 +17,8 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 #
-"""From SQL text to a query graph, for select-project-join queries: ``SELECT columns FROM tables WHERE condition``.
+"""From SQL text to a query graph, for select-project-join queries with grouping: ``SELECT outputs FROM tables WHERE
+condition GROUP BY columns HAVING condition``.
 
 sqlglot parses the text, lower-cases the identifiers (as DuckDB does) and resolves every column to its table; the
 translation into a :class:`QueryGraph` is done here. Every sqlglot node type that is not listed here is refused, so
@@ -25,7 +26,10 @@ SQL that cannot be translated yet never slips through silently.
 
 Arithmetic on constants is folded with DuckDB's types, so a folded constant equals what DuckDB computes: ``+ - *`` of
 integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` and any number written with an exponent
-(``1e2``) give a ``float``, as DuckDB's DOUBLE.
+(``1e2``) give a ``float``, as DuckDB's DOUBLE. Arithmetic over columns becomes an expression tree (``Add``, ``Sub``,
+``Mul``, ``Div``, ``Neg``), which computes with the same types when the plan runs. The aggregates ``count``, ``sum``,
+``avg``, ``min`` and ``max`` become :class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in
+HAVING.
 """
 
 from __future__ import annotations
@@ -60,20 +64,29 @@ from system.query_optimization.query_graph import (
 from system.query_processing import arithmetic
 from system.query_processing.arithmetic import DECIMAL_DIGITS, Number
 from system.query_processing.expressions import (
+    Add,
+    AggregateCall,
+    AggregateFunction,
     And,
     Constant,
+    Div,
     Eq,
+    Expression,
     Gt,
     Gte,
     Like,
     Lt,
     Lte,
+    Mul,
     Ne,
+    Neg,
     Not,
     Or,
     Predicate,
     QualifiedColumn,
+    Sub,
     Value,
+    aggregates_in,
 )
 
 # the comparisons of sqlglot and the predicates they become:
@@ -89,7 +102,11 @@ _COMPARISONS: dict[type[exp.Expr], Callable[[Value, Value], Predicate]] = {
 # the arguments that a node of the query's structure may have; any other argument (OFFSET, QUALIFY, TABLESAMPLE,
 # a third name part, * EXCLUDE, …) is refused:
 _ALLOWED_ARGUMENTS: dict[type[exp.Expr], frozenset[str]] = {
-    exp.Select: frozenset({"expressions", "from_", "joins", "where"}),
+    exp.Select: frozenset(
+        {"expressions", "from_", "joins", "where", "group", "having"}
+    ),
+    exp.Group: frozenset({"expressions"}),
+    exp.Having: frozenset({"this"}),
     exp.From: frozenset({"this"}),
     exp.Join: frozenset({"this"}),
     exp.Table: frozenset({"this", "db", "alias"}),
@@ -124,6 +141,9 @@ _DATE_ARITHMETIC: frozenset[tuple[str, str, str]] = frozenset(
         ("-", "date", "date"),
         ("-", "date", "interval"),
         ("-", "interval", "interval"),
+        # DuckDB casts the string literal to a DATE or an INTERVAL, e.g. '2024-01-02' - o.order_date is 1:
+        ("-", "string literal", "date"),
+        ("-", "interval", "string literal"),
     }
 )
 
@@ -141,21 +161,58 @@ _FOLDINGS: dict[str, Callable[[Number, Number], Number]] = {
     "/": arithmetic.div,
 }
 
+# the operator of each arithmetic node of sqlglot:
+_OPERATORS: dict[type[exp.Expr], str] = {
+    exp.Add: "+",
+    exp.Sub: "-",
+    exp.Mul: "*",
+    exp.Div: "/",
+}
+
+# the expression tree of each arithmetic operator of SQL, for arithmetic over columns:
+_ARITHMETIC: dict[str, Callable[[Value, Value], Value]] = {
+    "+": Add,
+    "-": Sub,
+    "*": Mul,
+    "/": Div,
+}
+
+# the aggregate functions of sqlglot and the functions they become:
+_AGGREGATES: dict[type[exp.Expr], AggregateFunction] = {
+    exp.Count: "count",
+    exp.Sum: "sum",
+    exp.Avg: "avg",
+    exp.Min: "min",
+    exp.Max: "max",
+}
+
+# the forms of GROUP BY that are not translated, by the node of sqlglot that a key of GROUP BY is:
+_GROUPING_FORMS: dict[type[exp.Expr], str] = {
+    exp.Rollup: "ROLLUP",
+    exp.Cube: "CUBE",
+    exp.GroupingSets: "GROUPING SETS",
+    exp.Tuple: "GROUP BY ()",
+}
+
+#: the pattern of an output name, for the message of a refusal:
+_NAME_PATTERN: str = "[a-z_][a-z0-9_]*"
+
 
 class UnsupportedSQLError(ValueError):
-    """Valid SQL that cannot be translated into a query graph yet, e.g. a query with GROUP BY."""
+    """Valid SQL that cannot be translated into a query graph yet, e.g. a query with ORDER BY."""
 
     def __init__(self, construct: str, detail: str = ""):
         """Create the error for an SQL construct.
 
-        :param construct: The construct, e.g. ``"GROUP BY"``.
+        :param construct: The construct, e.g. ``"ORDER BY"``.
         :param detail: Further explanation, appended to the message.
         """
         message: str = (
-            f"{construct} is not supported: only SELECT columns FROM tables WHERE condition is translated"
+            f"{construct} is not supported: only SELECT outputs FROM tables WHERE condition GROUP BY columns "
+            "HAVING condition is translated"
         )
         super().__init__(f"{message}; {detail}" if detail else message)
-        #: the construct that is not supported, e.g. ``"GROUP BY"``:
+        #: the construct that is not supported, e.g. ``"ORDER BY"``:
         self.construct: str = construct
 
 
@@ -180,12 +237,17 @@ class _Relations:
 def sql_to_query_graph(
     sql: str, store: SchemaCheckingStore, TA_id: int | None, namespace: str
 ) -> QueryGraph:
-    """Translates a select-project-join query into its query graph.
+    """Translates a select-project-join query, maybe with grouping, into its query graph.
 
-    The query is ``SELECT columns FROM t1 a, t2 b, … WHERE condition``. Every conjunct of the condition that reads one
-    relation becomes a filter of its node, an equality of columns of two relations a join edge, any other conjunct
-    over two relations a join predicate. ``BETWEEN`` becomes two comparisons, ``IN (list)`` an OR of equalities, and
-    arithmetic on numbers is folded into a constant with DuckDB's types. Conjuncts common to all branches of an OR are pulled out of it.
+    The query is ``SELECT outputs FROM t1 a, t2 b, … WHERE condition GROUP BY columns HAVING condition``, GROUP BY and
+    HAVING optional. An output is a column, a constant, an aggregate (``count(*)``, ``count``, ``sum``, ``avg``,
+    ``min``, ``max`` over such a value) or arithmetic (``+ - * /``, unary minus) over them; an output that is no
+    column needs a name with AS. GROUP BY lists columns, also by their number or output name; HAVING is a condition
+    over group keys and aggregates, translated into conjuncts as WHERE is. Every conjunct
+    of the condition that reads one relation becomes a filter of its node, an equality of two columns of two
+    relations a join edge, any other conjunct over two relations (also one with arithmetic) a join predicate.
+    ``BETWEEN`` becomes two comparisons, ``IN (list)`` an OR of equalities, and arithmetic on numbers is folded into a
+    constant with DuckDB's types. Conjuncts common to all branches of an OR are pulled out of it.
 
     :param sql: The query, in DuckDB's dialect.
     :param store: The store whose catalog has the tables.
@@ -195,8 +257,11 @@ def sql_to_query_graph(
     :return: The query graph.
     :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet; ``construct`` names it.
     :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column,
-        an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, a literal of the wrong type,
-        an invalid date, a division by zero, or a number that is not finite.
+        an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
+        literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, a
+        division by zero, a number that is not finite, an aggregate in WHERE or GROUP BY or inside another aggregate,
+        ``count`` with two arguments, a GROUP BY number out of range, or in a query that groups its rows a column that
+        is neither a group key nor inside an aggregate.
     """
     check_name("namespace", namespace)
     if namespace == CATALOG_NAMESPACE:
@@ -229,10 +294,15 @@ def _translate(
     # refuse what cannot be translated, before any lookup in the catalog:
     tree: exp.Select = _refuse_unsupported(_parse(sql))
     _check_structure(tree)
+    _check_aggregate_places(tree)
+    _check_group_numbers(tree)
+    _drop_parentheses_around_columns(tree)
 
     # look up the tables, then let sqlglot resolve every column to its table:
     tree = normalize_identifiers(tree, dialect="duckdb")
     relations: _Relations = _look_up_tables(tree, store, TA_id, namespace)
+    _qualify_having_columns(tree, relations)
+    _refuse_output_names_in_aggregates(tree, relations)
     # the schemas in sqlglot's form {namespace: {table: {column: type}}}:
     tables_of: dict[str, dict[str, dict[str, str]]] = {}
     for schema in relations.schemas.values():
@@ -249,13 +319,28 @@ def _translate(
         )
     except OptimizeError as error:
         raise ValueError(str(error)) from error
+    # a GROUP BY number or an output name may have brought an aggregate into GROUP BY or WHERE:
+    _check_aggregate_places(tree)
 
     # translate the condition and sort its conjuncts into filters, edges and join predicates:
     where: exp.Expr | None = tree.args.get("where")
     conjuncts: list[Predicate] = (
         [] if where is None else _conjuncts_of_where(where.this, relations)
     )
-    return _build_graph(conjuncts, _outputs(tree, relations), relations)
+
+    # the grouping: the group keys, the conjuncts of HAVING and the aggregates of the outputs and of HAVING:
+    outputs: list[OutputColumn] = _outputs(tree, relations)
+    group_by: list[QualifiedColumn] = _group_keys(tree, relations)
+    having: exp.Expr | None = tree.args.get("having")
+    having_conjuncts: list[Predicate] = (
+        [] if having is None else _conjuncts_of_where(having.this, relations)
+    )
+    _refuse_aggregates_written_alike(
+        [output.value for output in outputs] + having_conjuncts
+    )
+    if not group_by:
+        _refuse_negated_null(having_conjuncts)
+    return _build_graph(conjuncts, outputs, relations, group_by, having_conjuncts)
 
 
 def _parse(sql: str) -> exp.Expr:
@@ -263,8 +348,8 @@ def _parse(sql: str) -> exp.Expr:
 
     :param sql: The SQL text.
     :return: The tree of the statement.
-    :raises ValueError: If the text does not parse, holds no or several statements, is no query (e.g. INSERT), or a
-        SELECT has no columns.
+    :raises ValueError: If the text does not parse, holds no or several statements, is no query (e.g. INSERT), a
+        SELECT has no columns, or ``*`` stands inside an expression.
     """
     try:
         statements: list[exp.Expr] = [
@@ -284,15 +369,43 @@ def _parse(sql: str) -> exp.Expr:
     for select in statements[0].find_all(exp.Select):
         if not select.expressions:
             raise ValueError("a SELECT has no columns")
+    # DuckDB refuses * inside an expression, e.g. (o.*) + 1, but accepts (o.*) as an entry of the SELECT list:
+    for star in statements[0].find_all(exp.Star):
+        around: exp.Expr | None = _expression_around_star(star)
+        if around is not None:
+            raise ValueError(
+                f"DuckDB allows * only as an entry of the SELECT list, not inside {_sql(around)}"
+            )
     return statements[0]
+
+
+def _expression_around_star(star: exp.Star) -> exp.Expr | None:
+    """The expression that ``*`` or ``a.*`` stands in, e.g. ``(o.*) + 1``, which DuckDB refuses.
+
+    :param star: The star.
+    :return: None for a star that is an entry of a SELECT list, maybe in parentheses or with a name, and for an
+        argument of a function, e.g. ``count(*)``, which a later check refuses; else the innermost expression around
+        the star and its parentheses.
+    """
+    node: exp.Expr | None = star.parent
+    while isinstance(node, (exp.Column, exp.Paren)):
+        node = node.parent
+    entry: exp.Expr | None = node.parent if isinstance(node, exp.Alias) else node
+    if isinstance(entry, exp.Select) or (
+        isinstance(node, exp.Func) and not isinstance(node, exp.Connector)
+    ):
+        return None
+    return node
 
 
 def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
     """Refuses the first construct that cannot be translated yet, searching the whole tree, also inside subqueries.
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
-    operations, explicit JOIN; GROUP BY, HAVING, aggregate functions, ORDER BY, LIMIT, DISTINCT; EXISTS; other
-    subqueries; ILIKE, LIKE … ESCAPE, CASE, other functions; expressions other than columns in the SELECT list.
+    operations, explicit JOIN; GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
+    ORDER BY and FILTER inside an aggregate; ORDER BY, LIMIT, DISTINCT; EXISTS; other subqueries; ILIKE, LIKE …
+    ESCAPE, CASE, functions other than the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max``; in the SELECT
+    list, ``*`` with a name and a computed output (no column) without a name.
 
     :param tree: The tree of the statement.
     :return: The tree, which is a SELECT: a set operation is refused.
@@ -312,12 +425,10 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
                 "explicit JOIN", "list the tables in FROM and join them in WHERE"
             )
 
+    # forms of grouping and of aggregates that are not translated:
+    _refuse_unsupported_grouping(tree)
+
     # clauses of the later steps:
-    for key, construct in (("group", "GROUP BY"), ("having", "HAVING")):
-        if any(select.args.get(key) for select in selects):
-            raise UnsupportedSQLError(construct)
-    if tree.find(exp.AggFunc) is not None:
-        raise UnsupportedSQLError("aggregate function")
     for key, construct in (
         ("order", "ORDER BY"),
         ("limit", "LIMIT"),
@@ -340,7 +451,11 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
     if tree.find(exp.Case) is not None:
         raise UnsupportedSQLError("CASE")
     for function in tree.find_all(exp.Func):
-        if isinstance(function, exp.Connector) or _is_date_literal(function):
+        if (
+            isinstance(function, exp.Connector)
+            or _is_date_literal(function)
+            or type(function) in _AGGREGATES
+        ):
             continue
         # sqlglot calls every function it does not know ANONYMOUS; its name is the one in the query:
         name: str = (
@@ -350,24 +465,107 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
         )
         raise UnsupportedSQLError(
             f"the function {name}",
-            "only CAST('yyyy-mm-dd' AS DATE) and DATE 'yyyy-mm-dd' are translated",
+            "only CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd' and the aggregates count, sum, avg, min and max are "
+            "translated",
         )
 
-    # the SELECT list: columns, * and a.*; a name given with AS only to a column, not to * or a.*, which stand for
-    # several columns:
+    # the SELECT list: * and a.* without a name, as they stand for several columns; an output that is no column with
+    # a name, as DuckDB's name for it, e.g. (o.total * 2), is no valid name here:
     for expression in tree.expressions:
-        column: exp.Expr = (
-            expression.this if isinstance(expression, exp.Alias) else expression
+        named: bool = isinstance(expression, exp.Alias)
+        value: exp.Expr = _unwrap(expression.this if named else expression)
+        is_star: bool = isinstance(value, exp.Star) or (
+            isinstance(value, exp.Column) and isinstance(value.this, exp.Star)
         )
-        is_star: bool = isinstance(column, exp.Star) or (
-            isinstance(column, exp.Column) and isinstance(column.this, exp.Star)
-        )
-        named_star: bool = isinstance(expression, exp.Alias) and is_star
-        if not isinstance(column, (exp.Column, exp.Star)) or named_star:
+        if named and is_star:
+            raise UnsupportedSQLError("* with a name", _sql(expression))
+        if not named and not isinstance(value, (exp.Column, exp.Star)):
             raise UnsupportedSQLError(
-                "an expression other than a column in SELECT", _sql(expression)
+                "a computed output without a name",
+                f"{_sql(expression)}: name it with AS",
             )
     return tree
+
+
+def _refuse_unsupported_grouping(tree: exp.Select) -> None:
+    """Refuses the forms of GROUP BY and of aggregates that are not translated, see :func:`_refuse_unsupported`.
+
+    :param tree: The tree of the statement, a SELECT.
+    :raises UnsupportedSQLError: For GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, a window function,
+        or DISTINCT, ORDER BY or FILTER inside an aggregate.
+    """
+    for group in tree.find_all(exp.Group):
+        if group.args.get("all"):
+            raise UnsupportedSQLError("GROUP BY ALL", "list the group keys")
+        for key in group.expressions:
+            if type(key) in _GROUPING_FORMS:
+                raise UnsupportedSQLError(_GROUPING_FORMS[type(key)])
+    if tree.find(exp.Window) is not None:
+        raise UnsupportedSQLError("a window function (OVER)")
+    for aggregate in tree.find_all(exp.AggFunc):
+        if isinstance(aggregate.this, exp.Distinct):
+            raise UnsupportedSQLError("DISTINCT inside an aggregate", _sql(aggregate))
+        if isinstance(aggregate.this, exp.Order):
+            raise UnsupportedSQLError("ORDER BY inside an aggregate", _sql(aggregate))
+    if tree.find(exp.Filter) is not None:
+        raise UnsupportedSQLError("FILTER of an aggregate")
+
+
+def _check_aggregate_places(select: exp.Select) -> None:
+    """Rejects an aggregate in WHERE or GROUP BY, as DuckDB does.
+
+    It runs before and after sqlglot's ``qualify``: only after it, a GROUP BY number or an output name in GROUP BY or
+    WHERE stands for the output it names, e.g. ``count(*)`` in ``SELECT count(*) AS c … GROUP BY 1``.
+
+    :param select: The SELECT statement, already checked by :func:`_refuse_unsupported`.
+    :raises ValueError: For an aggregate in WHERE or GROUP BY.
+    """
+    where: exp.Expr | None = select.args.get("where")
+    if where is not None and where.find(exp.AggFunc) is not None:
+        raise ValueError(f"WHERE cannot contain aggregates: {_sql(where.this)}")
+    group: exp.Expr | None = select.args.get("group")
+    for key in group.expressions if group is not None else []:
+        if key.find(exp.AggFunc) is not None:
+            raise ValueError(f"GROUP BY cannot contain aggregates: {_sql(key)}")
+
+
+def _check_group_numbers(select: exp.Select) -> None:
+    """Rejects a GROUP BY number below 1, e.g. ``GROUP BY 0`` or ``GROUP BY -1``, as DuckDB does.
+
+    sqlglot rejects a GROUP BY number above the number of outputs itself, but takes ``GROUP BY 0`` as the last output;
+    so this check runs before ``qualify``.
+
+    :param select: The SELECT statement, already checked by :func:`_refuse_unsupported`.
+    :raises ValueError: For a GROUP BY number below 1.
+    """
+    group: exp.Expr | None = select.args.get("group")
+    for key in group.expressions if group is not None else []:
+        # sqlglot reads -1 as the negation of the literal 1:
+        negated: bool = isinstance(key, exp.Neg)
+        number: exp.Expr = _unwrap(key.this) if negated else key
+        if (
+            isinstance(number, exp.Literal)
+            and number.is_int
+            and (negated or int(number.this) < 1)
+        ):
+            raise ValueError(
+                f"the GROUP BY number {_sql(key)} is out of range: outputs are numbered from 1"
+            )
+
+
+def _drop_parentheses_around_columns(select: exp.Select) -> None:
+    """Removes the parentheses around an unnamed column or ``*`` of the SELECT list, so it keeps its name, as in DuckDB.
+
+    sqlglot names ``(o.id)`` after the column but ``((o.id))`` ``_col_0``; DuckDB names both ``id``. DuckDB expands
+    ``(*)`` and ``(o.*)`` as ``*`` and ``o.*``.
+
+    :param select: The SELECT statement, changed in place.
+    """
+    for expression in list(select.expressions):
+        if isinstance(expression, exp.Paren) and isinstance(
+            _unwrap(expression), (exp.Column, exp.Star)
+        ):
+            expression.replace(_unwrap(expression))
 
 
 def _is_date_literal(expression: exp.Expr) -> bool:
@@ -410,6 +608,9 @@ def _check_structure(select: exp.Select) -> None:
     """
     nodes: list[exp.Expr] = [select, select.args["from_"]]
     nodes.extend(select.args.get("joins") or [])
+    clauses: list[exp.Expr] = [
+        select.args[key] for key in ("group", "having") if select.args.get(key)
+    ]
     for source in list(nodes[1:]):
         if not isinstance(source.this, exp.Table) or not isinstance(
             source.this.this, exp.Identifier
@@ -420,12 +621,19 @@ def _check_structure(select: exp.Select) -> None:
         nodes.append(source.this)
         if source.this.args.get("alias") is not None:
             nodes.append(source.this.args["alias"])
+    # an entry of the SELECT list and the column or * it names; arithmetic is checked by its translation:
     for expression in select.expressions:
-        nodes.append(expression)
-        if isinstance(expression, exp.Alias):
-            nodes.append(expression.this)
-        if isinstance(expression, exp.Column) and isinstance(expression.this, exp.Star):
-            nodes.append(expression.this)
+        value: exp.Expr = _unwrap(
+            expression.this if isinstance(expression, exp.Alias) else expression
+        )
+        nodes.extend(
+            node
+            for node in dict.fromkeys((expression, value))
+            if type(node) in _ALLOWED_ARGUMENTS
+        )
+        if isinstance(value, exp.Column) and isinstance(value.this, exp.Star):
+            nodes.append(value.this)
+    nodes.extend(clauses)
     # a column name has at most two parts (n.name), anywhere in the query; sqlglot reads x.y.z.w as a Dot:
     for column in select.find_all(exp.Column, exp.Dot):
         if (
@@ -489,20 +697,93 @@ def _look_up_tables(
     return _Relations(names, schemas)
 
 
+def _qualify_having_columns(select: exp.Select, relations: _Relations) -> None:
+    """Writes the table before every column of HAVING that has none, so a name that is both a column and an output name
+    is the column, as in DuckDB; sqlglot's ``qualify`` would take the output.
+
+    E.g. in ``SELECT sum(o.id) AS total FROM orders o GROUP BY o.customer_id HAVING total > 1``, ``total`` is the
+    column ``o.total``, which is no group key, so the query is rejected.
+
+    :param select: The SELECT statement, whose tables are looked up.
+    :param relations: The relations of the query.
+    :raises ValueError: For a name that is a column of several tables, e.g. ``id`` in ``FROM orders o, nation n``.
+    """
+    having: exp.Expr | None = select.args.get("having")
+    for column in having.find_all(exp.Column) if having is not None else []:
+        if column.table:
+            continue
+        aliases: list[str] = [
+            alias
+            for alias, name in relations.names.items()
+            if any(c.name == column.name for c in relations.schemas[name].columns)
+        ]
+        if len(aliases) > 1:
+            raise ValueError(
+                f"the column {column.name} of HAVING is ambiguous: "
+                + " or ".join(f"{alias}.{column.name}" for alias in aliases)
+            )
+        if aliases:
+            column.set("table", exp.to_identifier(aliases[0]))
+
+
+def _refuse_output_names_in_aggregates(
+    select: exp.Select, relations: _Relations
+) -> None:
+    """Rejects an output name inside an aggregate, as DuckDB does; sqlglot's ``qualify`` would put in the output.
+
+    E.g. in ``SELECT o.id * 2 AS t, sum(t) AS s FROM orders o GROUP BY o.id``, ``t`` inside ``sum`` is no column of
+    ``orders``. A name that is a column of a relation is that column, see :func:`_qualify_having_columns`.
+
+    :param select: The SELECT statement, whose tables are looked up.
+    :param relations: The relations of the query.
+    :raises ValueError: For a column without a table inside an aggregate that is an output name and no column of any
+        relation.
+    """
+    output_names: set[str] = {
+        expression.alias
+        for expression in select.expressions
+        if isinstance(expression, exp.Alias)
+    }
+    columns: set[str] = {
+        column.name
+        for schema in relations.schemas.values()
+        for column in schema.columns
+    }
+    for aggregate in select.find_all(exp.AggFunc):
+        for column in aggregate.find_all(exp.Column):
+            if (
+                not column.table
+                and column.name in output_names
+                and column.name not in columns
+            ):
+                raise ValueError(
+                    f'Referenced column "{column.name}" not found in FROM clause: an output name cannot be used '
+                    f"inside an aggregate: {_sql(aggregate)}"
+                )
+
+
 def _outputs(select: exp.Expr, relations: _Relations) -> list[OutputColumn]:
     """The output columns of a qualified SELECT, in which sqlglot has expanded ``*`` and named every column.
 
     :param select: The qualified SELECT statement.
     :param relations: The relations of the query.
     :return: The output columns.
-    :raises UnsupportedSQLError: If two output columns have the same name, e.g. ``SELECT *`` over a self-join.
+    :raises UnsupportedSQLError: If a name does not match ``[a-z_][a-z0-9_]*`` (e.g. a quoted name with a space), two
+        output columns have the same name (e.g. ``SELECT *`` over a self-join), or an output cannot be translated.
+    :raises ValueError: If an output is arithmetic that DuckDB rejects, see :func:`_expression`.
     """
     outputs: list[OutputColumn] = []
     for expression in select.expressions:
-        # qualify has turned every entry of the SELECT list into a column with a name, e.g. n.name AS name:
+        # qualify has given every entry of the SELECT list a name, e.g. n.name AS name:
         named: exp.Alias = cast(exp.Alias, expression)
-        column: QualifiedColumn = _column(cast(exp.Column, named.this), relations)
-        outputs.append(OutputColumn(named.alias, column))
+        try:
+            check_name("output column", named.alias)
+        except ValueError as error:
+            raise UnsupportedSQLError(
+                f"the output name {named.alias!r}",
+                f"an output name matches {_NAME_PATTERN}",
+            ) from error
+        outputs.append(OutputColumn(named.alias, _expression(named.this, relations)))
     names: list[str] = [output.name for output in outputs]
     for name in names:
         if names.count(name) > 1:
@@ -511,6 +792,70 @@ def _outputs(select: exp.Expr, relations: _Relations) -> list[OutputColumn]:
                 "give them different names with AS",
             )
     return outputs
+
+
+def _group_keys(select: exp.Select, relations: _Relations) -> list[QualifiedColumn]:
+    """The group keys of a qualified SELECT, each once, in the order of GROUP BY.
+
+    sqlglot has resolved a number (``GROUP BY 1``) and an output name to the expression of that output, so a key that
+    names a computed output is an expression here.
+
+    :param select: The qualified SELECT statement.
+    :param relations: The relations of the query.
+    :return: The group keys; empty without GROUP BY.
+    :raises UnsupportedSQLError: For a key that is no column, e.g. ``n.id + 1``.
+    """
+    group: exp.Expr | None = select.args.get("group")
+    keys: list[QualifiedColumn] = []
+    for key in group.expressions if group is not None else []:
+        if not isinstance(key, exp.Column):
+            raise UnsupportedSQLError(
+                f"the GROUP BY key {_sql(key)}", "GROUP BY lists columns"
+            )
+        keys.append(_column(key, relations))
+    # DuckDB accepts a key twice and groups by it once:
+    return list(dict.fromkeys(keys))
+
+
+def _refuse_aggregates_written_alike(expressions: list[Value | Predicate]) -> None:
+    """Refuses two different aggregates with the same text, e.g. ``sum(1.0)`` (DECIMAL) and ``sum(1e0)`` (DOUBLE).
+
+    The text of an aggregate names its column in the plan, so two different aggregates need different texts.
+
+    :param expressions: The outputs and the conjuncts of HAVING.
+    :raises UnsupportedSQLError: For two different aggregates written alike, which DuckDB accepts.
+    """
+    by_text: dict[str, AggregateCall] = {}
+    for expression in expressions:
+        for call in aggregates_in(expression):
+            if by_text.setdefault(str(call), call) != call:
+                raise UnsupportedSQLError(
+                    f"two different aggregates written as {call}",
+                    "write the constants alike, e.g. both with or without an exponent",
+                )
+
+
+def _refuse_negated_null(having: list[Predicate]) -> None:
+    """Refuses NOT over ``sum``, ``avg``, ``min`` or ``max`` in HAVING of a query without GROUP BY.
+
+    Without GROUP BY, these aggregates over no row are ``None`` (NULL). A comparison with ``None`` is false (see
+    :func:`~system.query_processing.arithmetic.compare`), so NOT of it would be true and keep the row, while in DuckDB
+    it is NULL and keeps no row. ``count`` is never NULL.
+
+    :param having: The conjuncts of HAVING.
+    :raises UnsupportedSQLError: For such a NOT, e.g. in ``HAVING NOT (sum(o.total) > 1)``.
+    """
+    pending: list[Expression] = list(having)
+    while pending:
+        expression: Expression = pending.pop()
+        if isinstance(expression, Not) and any(
+            call.function != "count" for call in aggregates_in(expression)
+        ):
+            raise UnsupportedSQLError(
+                "NOT over sum, avg, min or max without GROUP BY",
+                f"{expression}: NULL, the value of an aggregate over no row, is not modelled",
+            )
+        pending.extend(expression.children())
 
 
 def _column(column: exp.Column, relations: _Relations) -> QualifiedColumn:
@@ -604,28 +949,28 @@ def _predicate(expression: exp.Expr, relations: _Relations) -> Predicate:
     if type(expression) in _COMPARISONS:
         return _comparison(
             _COMPARISONS[type(expression)],
-            _value(expression.this, relations),
-            _value(expression.expression, relations),
+            _expression(expression.this, relations),
+            _expression(expression.expression, relations),
             relations,
         )
     if isinstance(expression, exp.Between):
         if expression.args.get("symmetric"):
             raise UnsupportedSQLError("BETWEEN SYMMETRIC")
-        value: Value = _value(expression.this, relations)
+        value: Value = _expression(expression.this, relations)
         return And(
             _comparison(
-                Gte, value, _value(expression.args["low"], relations), relations
+                Gte, value, _expression(expression.args["low"], relations), relations
             ),
             _comparison(
-                Lte, value, _value(expression.args["high"], relations), relations
+                Lte, value, _expression(expression.args["high"], relations), relations
             ),
         )
     if isinstance(expression, exp.In):
         if set(_set_arguments(expression)) != {"this", "expressions"}:
             raise UnsupportedSQLError("IN without a list of values")
-        value = _value(expression.this, relations)
+        value = _expression(expression.this, relations)
         equalities: list[Predicate] = [
-            _comparison(Eq, value, _value(element, relations), relations)
+            _comparison(Eq, value, _expression(element, relations), relations)
             for element in expression.expressions
         ]
         return equalities[0] if len(equalities) == 1 else Or(*equalities)
@@ -767,19 +1112,153 @@ def _like_constant(
     return value
 
 
-def _value(expression: exp.Expr, relations: _Relations) -> QualifiedColumn | Constant:
-    """Translates an operand of a comparison into a column or a constant, folding arithmetic on numbers.
+def _expression(expression: exp.Expr, relations: _Relations) -> Value:
+    """Translates a value, an operand of a comparison or an output, into a column, a constant or arithmetic.
 
-    :param expression: The operand, e.g. ``n1.name``, ``'SPAIN'``, ``DATE '2024-01-01'`` or ``1 + 10``.
+    A part without a column is folded into one constant with DuckDB's types, e.g. ``o.total * (1 + 1)`` becomes
+    ``o.total * 2``; ``+ - * /`` and unary minus over a column become :class:`Add`, :class:`Sub`, :class:`Mul`,
+    :class:`Div` and :class:`Neg`.
+
+    :param expression: The value, e.g. ``n1.name``, ``'SPAIN'``, ``DATE '2024-01-01'``, ``1 + 10``,
+        ``o.total * (1 - 0.05)`` or ``sum(o.total) / count(*)``.
     :param relations: The relations of the query.
-    :return: The column or constant.
-    :raises UnsupportedSQLError: For arithmetic over a column or any other construct the translation does not know.
-    :raises ValueError: For an invalid date, arithmetic on a non-number, or arithmetic without a finite result.
+    :return: The column, constant, aggregate or arithmetic.
+    :raises UnsupportedSQLError: For date arithmetic or a string literal in arithmetic over a column (e.g.
+        ``o.total + '1'``), which DuckDB may accept, or any other construct the translation does not know, e.g. ``%``.
+    :raises ValueError: For an invalid date, arithmetic that DuckDB rejects (on a VARCHAR column, a date in ``* /`` or
+        under unary minus, date arithmetic with other operands), arithmetic on constants with a string or a date
+        or without a finite result, or an aggregate that DuckDB rejects, see :func:`_aggregate`.
     """
     expression = _unwrap(expression)
     if isinstance(expression, exp.Column):
         return _column(expression, relations)
-    return Constant(_constant(expression))
+    if type(expression) in _AGGREGATES:
+        return _aggregate(expression, relations)
+    if expression.find(exp.Column, exp.AggFunc) is None:
+        return Constant(_constant(expression))
+    if isinstance(expression, exp.Neg):
+        operand: Value = _expression(expression.this, relations)
+        _check_number(operand, expression, relations)
+        return Neg(operand)
+    operator: str | None = _operator(expression)
+    if operator is None:
+        raise _unsupported_expression(expression)
+    # date arithmetic first: DuckDB accepts e.g. o.order_date + 1, which the expression trees cannot compute yet:
+    if operator in ("+", "-"):
+        _check_date_arithmetic(operator, expression, relations)
+    left: Value = _expression(expression.this, relations)
+    right: Value = _expression(expression.expression, relations)
+    is_string: list[bool] = [
+        isinstance(side, Constant) and isinstance(side.value, str)
+        for side in (left, right)
+    ]
+    for side, string in zip((left, right), is_string):
+        if not string:
+            _check_number(side, expression, relations)
+    # DuckDB casts a string literal to the type of the other operand, and whether it accepts e.g. o.id + '1' depends
+    # on the width of the integer column (INTEGER no, BIGINT yes), which INT does not tell:
+    if any(is_string):
+        raise UnsupportedSQLError(
+            "a string literal in arithmetic over a column",
+            f"{_sql(expression)}: write the number without quotes",
+        )
+    return _ARITHMETIC[operator](left, right)
+
+
+def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
+    """Translates a call of ``count``, ``sum``, ``avg``, ``min`` or ``max`` into an :class:`AggregateCall`.
+
+    ``count(*)`` and ``count()`` count rows; any other argument is translated as a value, see :func:`_expression`.
+
+    :param expression: The call, e.g. ``sum(l.l_extendedprice * (1 - l.l_discount))``.
+    :param relations: The relations of the query.
+    :return: The aggregate call.
+    :raises UnsupportedSQLError: For ``count(n.*)`` or ``min`` and ``max`` with a second argument.
+    :raises ValueError: For an argument that holds an aggregate, ``sum`` or ``avg`` of a string or a date, ``count``
+        with two arguments, or ``*`` or ``n.*`` as the argument of any other function, all of which DuckDB rejects.
+    """
+    function: AggregateFunction = _AGGREGATES[type(expression)]
+    if set(_set_arguments(expression)) - {"this", "big_int"}:
+        if function == "count":
+            raise ValueError(f"DuckDB has no count of two values: {_sql(expression)}")
+        raise UnsupportedSQLError(
+            f"{function} with a second argument", _sql(expression)
+        )
+    argument: exp.Expr | None = expression.this
+    if argument is None or isinstance(argument, exp.Star):
+        if function != "count":
+            raise ValueError(f"only count counts rows: {_sql(expression)}")
+        return AggregateCall("count", None)
+    if isinstance(argument, exp.Column) and isinstance(argument.this, exp.Star):
+        if function != "count":
+            raise ValueError(
+                f"DuckDB has no {function} of all columns of a table: {_sql(expression)}"
+            )
+        raise UnsupportedSQLError(_sql(expression), "write count(*)")
+    value: Value = _expression(argument, relations)
+    if function in ("sum", "avg") and _kind(value, relations) != "number":
+        what: str = (
+            str(_column_type(value, relations))
+            if isinstance(value, QualifiedColumn)
+            else _kind(value, relations)
+        )
+        raise ValueError(
+            f"DuckDB has no {function} of {_with_article(what)}: {_sql(expression)}"
+        )
+    return AggregateCall(function, value)
+
+
+def _check_number(operand: Value, expression: exp.Expr, relations: _Relations) -> None:
+    """Refuses an operand of arithmetic over columns that is no number, as DuckDB does.
+
+    :param operand: The translated operand.
+    :param expression: The arithmetic, for the message.
+    :param relations: The relations of the query, for the types of columns.
+    :raises ValueError: If the operand, a column or a constant, is a string or a date.
+    """
+    kind: str = _kind(operand, relations)
+    if kind != "number":
+        what: str = (
+            f"{operand}, {_with_article(str(_column_type(operand, relations)))}"
+            if isinstance(operand, QualifiedColumn)
+            else f"{operand}, {_with_article(kind)}"
+        )
+        raise ValueError(f"arithmetic needs numbers, not {what}: {_sql(expression)}")
+
+
+def _operator(expression: exp.Expr) -> str | None:
+    """The operator of an arithmetic node of sqlglot as DuckDB's ``+ - * /`` write it.
+
+    :param expression: The node.
+    :return: ``+``, ``-``, ``*`` or ``/``; None for any other node, also for a division with flags of other dialects
+        (typed, safe), which DuckDB's ``/`` never sets.
+    """
+    if type(expression) in _OPERATORS and set(_set_arguments(expression)) == {
+        "this",
+        "expression",
+    }:
+        return _OPERATORS[type(expression)]
+    return None
+
+
+def _unsupported_expression(expression: exp.Expr) -> UnsupportedSQLError:
+    """The refusal of a value that is neither a column, a literal nor arithmetic of ``+ - * /``.
+
+    :param expression: The value, e.g. ``7 // 2`` or ``n.id % 2``.
+    :return: The error, to be raised.
+    """
+    if isinstance(expression, exp.IntDiv):
+        return UnsupportedSQLError(
+            f"the integer division {_sql(expression)}", "write / for a division"
+        )
+    if expression.find(exp.Column) is not None:
+        return UnsupportedSQLError(
+            f"the expression {_sql(expression)} over a column",
+            "arithmetic over columns knows + - * / and unary minus",
+        )
+    return UnsupportedSQLError(
+        f"the expression {_sql(expression)} ({type(expression).__name__})"
+    )
 
 
 def _constant(expression: exp.Expr) -> _ConstantValue:
@@ -798,76 +1277,81 @@ def _constant(expression: exp.Expr) -> _ConstantValue:
     if isinstance(expression, exp.Literal):
         return _literal(expression)
     if _is_date_literal(expression):
-        text: str = expression.this.this
-        try:
-            # fromisoformat alone would also accept e.g. 20240101 and 2024-W01-1:
-            if _DATE_PATTERN.fullmatch(text) is None:
-                raise ValueError(text)
-            return datetime.date.fromisoformat(text)
-        except ValueError as error:
-            raise ValueError(f"{text!r} is no date of the form yyyy-mm-dd") from error
+        return _date(expression.this.this)
     if isinstance(expression, exp.Neg):
         return arithmetic.neg(_number(expression.this))
-    # a division of sqlglot may carry flags of other dialects (typed, safe); DuckDB's / sets none of them, and a
-    # division with a flag is refused below:
-    if isinstance(expression, (exp.Add, exp.Sub, exp.Mul, exp.Div)) and set(
-        _set_arguments(expression)
-    ) == {"this", "expression"}:
-        operator: str = {exp.Add: "+", exp.Sub: "-", exp.Mul: "*", exp.Div: "/"}[
-            type(expression)
-        ]
-        # DuckDB adds days or intervals to dates and subtracts dates; the expression trees have no such arithmetic:
-        if operator in ("+", "-"):
-            _check_date_arithmetic(operator, expression)
-        return _FOLDINGS[operator](
-            _number(expression.this), _number(expression.expression)
-        )
-    if isinstance(expression, exp.IntDiv):
-        raise UnsupportedSQLError(
-            f"the integer division {_sql(expression)}", "write / for a division"
-        )
-    if expression.find(exp.Column) is not None:
-        raise UnsupportedSQLError(
-            f"the expression {_sql(expression)} over a column",
-            "a comparison compares columns and constants",
-        )
-    raise UnsupportedSQLError(
-        f"the expression {_sql(expression)} ({type(expression).__name__})"
-    )
+    operator: str | None = _operator(expression)
+    if operator is None:
+        raise _unsupported_expression(expression)
+    # DuckDB adds days or intervals to dates and subtracts dates; the expression trees have no such arithmetic:
+    if operator in ("+", "-"):
+        _check_date_arithmetic(operator, expression, None)
+    return _FOLDINGS[operator](_number(expression.this), _number(expression.expression))
 
 
-def _check_date_arithmetic(operator: str, expression: exp.Expr) -> None:
+def _date(text: str) -> datetime.date:
+    """The date that a string of the form yyyy-mm-dd names.
+
+    :param text: The string, e.g. ``2024-01-02``.
+    :return: The date.
+    :raises ValueError: For a string of another form or an invalid date, e.g. ``2024-02-30``.
+    """
+    try:
+        # fromisoformat alone would also accept e.g. 20240101 and 2024-W01-1:
+        if _DATE_PATTERN.fullmatch(text) is None:
+            raise ValueError(text)
+        return datetime.date.fromisoformat(text)
+    except ValueError as error:
+        raise ValueError(f"{text!r} is no date of the form yyyy-mm-dd") from error
+
+
+def _check_date_arithmetic(
+    operator: str, expression: exp.Expr, relations: _Relations | None
+) -> None:
     """Refuses ``+`` or ``-`` with a date or an interval operand; returns for arithmetic on numbers.
 
     :param operator: ``+`` or ``-``.
     :param expression: The addition or subtraction.
+    :param relations: The relations of the query, for the types of columns; None for arithmetic on constants.
     :raises UnsupportedSQLError: For date arithmetic that DuckDB accepts, or whose operand has a type known only
-        after folding, e.g. ``(1 + 2)``.
-    :raises ValueError: For date arithmetic with operands that DuckDB rejects, e.g. ``DATE + DATE``.
+        after folding or computing, e.g. ``(1 + 2)``.
+    :raises ValueError: For date arithmetic with operands that DuckDB rejects, e.g. ``DATE + DATE``, ``'2024-01-02' +
+        o.order_date`` or ``'abc' - o.order_date``.
     """
     kinds: tuple[str, str] = (
-        _date_operand_kind(expression.this),
-        _date_operand_kind(expression.expression),
+        _date_operand_kind(expression.this, relations),
+        _date_operand_kind(expression.expression, relations),
     )
     if "date" not in kinds and "interval" not in kinds:
         return
+    # DuckDB casts the string literal of '…' - o.order_date to a DATE and fails if it is none:
+    if (operator, *kinds) == ("-", "string literal", "date"):
+        _date(_unwrap(expression.this).this)
     # an operand of unknown type, e.g. (1 + 2), may make it valid, so only known operands are invalid:
     if (operator, *kinds) in _DATE_ARITHMETIC or "other" in kinds:
-        raise UnsupportedSQLError(
-            "date arithmetic", f"{_sql(expression)}: write the resulting date"
+        hint: str = (
+            "dates are not computed yet"
+            if expression.find(exp.Column) is not None
+            else "write the resulting date"
         )
+        raise UnsupportedSQLError("date arithmetic", f"{_sql(expression)}: {hint}")
     raise ValueError(
         f"DuckDB has no {operator} of {_with_article(kinds[0])} and {_with_article(kinds[1])}: "
         f"{_sql(expression)}"
     )
 
 
-def _date_operand_kind(operand: exp.Expr) -> str:
+def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
     """The kind of an operand of ``+`` or ``-`` that decides whether DuckDB accepts it in date arithmetic.
 
     :param operand: The operand.
-    :return: ``date`` for a date literal, ``interval`` for an interval, ``integer``, ``number`` or ``string`` for a
-        literal of that kind, else ``other``.
+    :param relations: The relations of the query, for the types of columns; None for arithmetic on constants.
+    :return: ``date`` for a date literal or DATE column, ``interval`` for an interval, ``string literal`` for a
+        string literal, which DuckDB may cast to a DATE or an INTERVAL, ``string`` for a VARCHAR column, which it does
+        not cast, ``integer`` or ``number`` for a literal or column of that kind (an INT column is an integer, a
+        DECIMAL column a number), the kind of the argument for ``min`` and ``max`` (but ``string`` for a string
+        literal: ``min('2024-01-01')`` is a VARCHAR, which DuckDB does not cast), ``number`` for ``count``, ``sum``
+        and ``avg``, else ``other``.
     """
     operand = _unwrap(operand)
     if _is_date_literal(operand):
@@ -877,8 +1361,22 @@ def _date_operand_kind(operand: exp.Expr) -> str:
     if isinstance(operand, exp.Literal):
         value: _ConstantValue = _literal(operand)
         if isinstance(value, str):
-            return "string"
+            return "string literal"
         return "integer" if isinstance(value, int) else "number"
+    # min and max have the type of their argument; count is a BIGINT, sum a HUGEINT, DECIMAL or DOUBLE and avg a
+    # DOUBLE, none of which DuckDB adds to or subtracts from a date:
+    if type(operand) in (exp.Min, exp.Max) and isinstance(operand.this, exp.Expr):
+        kind: str = _date_operand_kind(operand.this, relations)
+        return "string" if kind == "string literal" else kind
+    if type(operand) in _AGGREGATES:
+        return "number"
+    if isinstance(operand, exp.Column) and relations is not None:
+        return {
+            TypeKind.INT: "integer",
+            TypeKind.DECIMAL: "number",
+            TypeKind.DATE: "date",
+            TypeKind.VARCHAR: "string",
+        }[_column_type(_column(operand, relations), relations).kind]
     return "other"
 
 
@@ -935,8 +1433,8 @@ def _number(expression: exp.Expr) -> Number:
 
 def _comparison(
     comparison: Callable[[Value, Value], Predicate],
-    left: QualifiedColumn | Constant,
-    right: QualifiedColumn | Constant,
+    left: Value,
+    right: Value,
     relations: _Relations,
 ) -> Predicate:
     """Builds a comparison after checking that its two sides can be compared.
@@ -957,10 +1455,10 @@ def _comparison(
 
 
 def _as_decimal_if_compared_with_decimal(
-    side: QualifiedColumn | Constant,
-    other: QualifiedColumn | Constant,
+    side: Value,
+    other: Value,
     relations: _Relations,
-) -> QualifiedColumn | Constant:
+) -> Value:
     """A ``float`` constant compared with a DECIMAL as the ``Decimal`` of its shortest form, else the side.
 
     DuckDB compares a DECIMAL with a DOUBLE as DOUBLE: ``0.10 = 1 / 10`` holds. Python compares a ``Decimal`` with a
@@ -972,7 +1470,8 @@ def _as_decimal_if_compared_with_decimal(
     :param other: The other side of the comparison.
     :param relations: The relations of the query, for the types of columns.
     :return: The side, a ``float`` constant converted if the other side is a DECIMAL column or a ``Decimal``
-        constant.
+        constant. Compared with arithmetic, the ``float`` stays: such a comparison converts a ``Decimal`` to ``float``
+        as DuckDB does, see :func:`~system.query_processing.arithmetic.compare`.
     """
     if not (isinstance(side, Constant) and isinstance(side.value, float)):
         return side
@@ -986,25 +1485,41 @@ def _as_decimal_if_compared_with_decimal(
     return Constant(Decimal(repr(side.value))) if other_is_decimal else side
 
 
-def _kind(value: QualifiedColumn | Constant, relations: _Relations) -> str:
-    """The kind of a column or constant for comparisons: ``number`` (INT, DECIMAL), ``string`` or ``date``.
+def _column_type(column: QualifiedColumn, relations: _Relations) -> Any:
+    """The type of a column in the schema of its relation.
+
+    :param column: The column.
+    :param relations: The relations of the query.
+    :return: The type, e.g. ``DECIMAL(15,2)``.
+    """
+    return relations.schemas[column.relation].column(column.column).type
+
+
+def _kind(value: Value, relations: _Relations) -> str:
+    """The kind of a value for comparisons and arithmetic: ``number`` (INT, DECIMAL), ``string`` or ``date``.
 
     Numbers of all types can be compared with each other, so a ``float`` constant fits an INT and a DECIMAL column.
+    Arithmetic, which the translation builds only over numbers, is a number; so are ``count``, ``sum`` and ``avg``,
+    while ``min`` and ``max`` have the kind of their argument.
 
-    :param value: The column or constant.
+    :param value: The column, constant, aggregate or arithmetic.
     :param relations: The relations of the query, for the types of columns.
     :return: The kind.
     """
+    if isinstance(value, AggregateCall):
+        if value.function in ("min", "max") and value.argument is not None:
+            return _kind(value.argument, relations)
+        return "number"
     if isinstance(value, QualifiedColumn):
-        kind: TypeKind = (
-            relations.schemas[value.relation].column(value.column).type.kind
-        )
+        kind: TypeKind = _column_type(value, relations).kind
         return {
             TypeKind.INT: "number",
             TypeKind.DECIMAL: "number",
             TypeKind.DATE: "date",
             TypeKind.VARCHAR: "string",
         }[kind]
+    if not isinstance(value, Constant):
+        return "number"
     if isinstance(value.value, (int, Decimal, float)):
         return "number"
     return "date" if isinstance(value.value, datetime.date) else "string"
@@ -1020,8 +1535,8 @@ def _with_article(word: str) -> str:
 
 
 def _type_mismatch(
-    left: QualifiedColumn | Constant,
-    right: QualifiedColumn | Constant,
+    left: Value,
+    right: Value,
     relations: _Relations,
 ) -> str:
     """The message for two sides of a comparison that cannot be compared.
@@ -1036,6 +1551,8 @@ def _type_mismatch(
         if isinstance(side, QualifiedColumn):
             column_type: Any = relations.schemas[side.relation].column(side.column).type
             descriptions.append(f"{side} is {_with_article(str(column_type))}")
+        elif not isinstance(side, Constant):
+            descriptions.append(f"{side} is {_with_article(_kind(side, relations))}")
         else:
             descriptions.append(
                 f"the literal {side} is {_with_article(_kind(side, relations))}"
@@ -1157,9 +1674,13 @@ def _factor(disjunction: Or, relations: _Relations) -> list[Predicate]:
 
 
 def _build_graph(
-    conjuncts: list[Predicate], outputs: list[OutputColumn], relations: _Relations
+    conjuncts: list[Predicate],
+    outputs: list[OutputColumn],
+    relations: _Relations,
+    group_by: list[QualifiedColumn],
+    having: list[Predicate],
 ) -> QueryGraph:
-    """Sorts the conjuncts by the relations they read and builds the graph.
+    """Sorts the conjuncts of WHERE by the relations they read and builds the graph.
 
     One relation: a filter of its node; two relations and an equality of two columns: a column pair of the edge of
     the two; two relations otherwise: a join predicate.
@@ -1167,8 +1688,11 @@ def _build_graph(
     :param conjuncts: The conjuncts of the condition, without repetitions.
     :param outputs: The output columns.
     :param relations: The relations of the query.
+    :param group_by: The group keys.
+    :param having: The conjuncts of HAVING.
     :return: The query graph.
     :raises UnsupportedSQLError: For a conjunct that reads no column or three or more relations.
+    :raises ValueError: If the query groups its rows and a column outside an aggregate is no group key.
     """
     filters: dict[RelationName, list[Predicate]] = {
         name: [] for name in relations.schemas
@@ -1209,5 +1733,10 @@ def _build_graph(
         for alias, name in relations.names.items()
     ]
     return QueryGraph.of_query(
-        tuple(nodes), tuple(edge_list), tuple(join_predicates), tuple(outputs)
+        tuple(nodes),
+        tuple(edge_list),
+        tuple(join_predicates),
+        tuple(outputs),
+        group_by=tuple(group_by),
+        having=tuple(having),
     )

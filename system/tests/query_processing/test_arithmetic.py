@@ -143,8 +143,8 @@ class FunctionsTest(ArithmeticTestCase):
         self.assertEqual(str(arithmetic.sub(Decimal("-0.0"), 0)), "0.0")
 
     def test_operands_that_are_no_numbers_are_a_type_error(self) -> None:
-        """A ``bool``, a ``str``, a date and ``None`` are no operands of arithmetic."""
-        for operand in (True, "1", datetime.date(2024, 1, 1), None):
+        """A ``bool``, a ``str`` and a date are no operands of arithmetic."""
+        for operand in (True, "1", datetime.date(2024, 1, 1)):
             for function, symbol in _BINARY:
                 with self.subTest(operand=operand, symbol=symbol):
                     # on the right and on the left:
@@ -156,9 +156,32 @@ class FunctionsTest(ArithmeticTestCase):
                 with self.assertRaises(TypeError):
                     arithmetic.neg(operand)  # type: ignore[arg-type]
 
+    def test_null_operand_gives_null_and_a_false_comparison_as_in_duckdb(self) -> None:
+        """``None`` (NULL) in arithmetic gives ``None``, also for a divisor of zero; a comparison with it is false."""
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(connection.close)
+        for function, symbol in _BINARY:
+            with self.subTest(symbol=symbol):
+                # on the left and on the right, as DuckDB's NULL:
+                self.assertIsNone(function(None, 1))  # type: ignore[arg-type]
+                self.assertIsNone(function(Decimal("1.5"), None))  # type: ignore[arg-type]
+                row: tuple[Any, ...] | None = connection.execute(
+                    f"SELECT NULL {symbol} 1, 1.5 {symbol} NULL"
+                ).fetchone()
+                self.assertEqual(row, (None, None))
+        self.assertIsNone(arithmetic.neg(None))
+        self.assertIsNone(arithmetic.div(None, 0))
+
+        # a comparison with None is false for each operator, as DuckDB's NULL keeps no row:
+        for symbol in ("==", "!=", "<", "<=", ">", ">="):
+            with self.subTest(symbol=symbol):
+                self.assertFalse(arithmetic.compare(symbol, None, 1))
+                self.assertFalse(arithmetic.compare(symbol, 1.5, None))
+                self.assertFalse(arithmetic.compare(symbol, None, None))
+
     def test_results_without_a_value_of_duckdb_are_a_value_error(self) -> None:
         """Non-finite operands and results, a division by zero and a Decimal beyond 38 digits are a ValueError."""
-        computations: list[tuple[str, Callable[[], Number]]] = [
+        computations: list[tuple[str, Callable[[], Number | None]]] = [
             ("nan operand", lambda: arithmetic.add(float("nan"), 1)),
             ("infinite Decimal", lambda: arithmetic.mul(Decimal("Infinity"), 1)),
             ("NaN Decimal to neg", lambda: arithmetic.neg(Decimal("NaN"))),

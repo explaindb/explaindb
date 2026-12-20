@@ -84,13 +84,14 @@ into a regular expression that must match the whole value, and the generated cod
 
 ```
 Like(Column("label"), "%xyz")   evaluate({"label": "big xyz"})  →  True
-                                compile()           →  re.fullmatch('.*xyz', tup['label'], re.DOTALL) is not None
+                                compile()           →  (tup['label'] is not None and
+                                                        re.fullmatch('.*xyz', tup['label'], re.DOTALL) is not None)
 ```
 
 Every other character of the pattern matches only itself: the match is case-sensitive, a `.` or `[` is no regex
 syntax, and there is no escape character, so `\` is an ordinary character, as in DuckDB without an `ESCAPE` clause.
-In SQL, `NULL LIKE '%xyz'` is `NULL`; here a `None` value raises a `TypeError`, as SQL's three-valued logic is not
-modelled yet.
+In SQL, `NULL LIKE '%xyz'` is `NULL`, which keeps no row; here a `None` value makes it false, as a comparison with
+`None` is. `NOT` of it is then true, where SQL's is `NULL` too, as SQL's three-valued logic is not modelled yet.
 
 A blocking operator ends one loop nest and starts the next. A sort emits a loop that appends every tuple to a
 buffer, then sorts the buffer, then a new loop over the buffer that holds the code of the operators above it.

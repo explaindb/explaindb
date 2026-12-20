@@ -33,12 +33,25 @@ import duckdb
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.datasets.tpch import load_tpch
 from system.query_optimization.query_graph import QueryGraph
-from system.query_optimization.simple_plan import run_simple_plan, simple_plan
+from system.query_optimization.simple_plan import (
+    attribute_of,
+    run_simple_plan,
+    simple_plan,
+)
 from system.query_optimization.sql_to_query_graph import sql_to_query_graph
-from system.query_processing.operators import SHJ, Collect, Filter, Project, TableScan
+from system.query_processing.expressions import Mul, Neg, QualifiedColumn
+from system.query_processing.operators import (
+    SHJ,
+    Collect,
+    Filter,
+    Map,
+    Project,
+    TableScan,
+)
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.stores.keys import object_id
 from system.tests.datasets.test_tpch import generate_tpch_or_skip
+from system.tests.duckdb_rows import REL_TOL, DuckDBRowsTestCase
 
 # the test classes of this module are used through the module, so that unittest does not run them here, too:
 from system.tests.query_optimization import test_sql_to_query_graph
@@ -49,11 +62,13 @@ from system.tests.query_optimization.test_sql_to_query_graph import (
     shop_store,
     spj_part,
     tpch_texts,
+    without_order_and_limit,
 )
 from system.tests.query_processing.plan_descriptions import (
     run_compiled_plan,
     typed_rows,
 )
+from system.tests.query_processing.test_run_compiled_plan import dump_of
 
 
 def query_rows_compiled(
@@ -72,38 +87,16 @@ def query_rows_compiled(
     # the plan holds each output column once, in the order of its projection:
     columns: list[str] = cast(Project, root.children[0]).attributes
     positions: list[int] = [
-        columns.index(output.column.name) for output in graph.outputs
+        columns.index(attribute_of(output)) for output in graph.outputs
     ]
     return [tuple(row[position] for position in positions) for row in rows]
 
 
-class ShopSimplePlanTest(unittest.TestCase):
-    """Simple plans over the sample rows of the shop tables select the same rows as DuckDB.
+class ShopDuckDBTestCase(DuckDBRowsTestCase):
+    """The shop tables with the sample rows of :attr:`EvaluationTest.ROWS` in DuckDB and in a store.
 
-    Both DuckDB and the store hold the rows of :attr:`EvaluationTest.ROWS`; the store gets them as DuckDB reads them
-    back, so both sides hold values of the same types.
+    The store gets the rows as DuckDB reads them back, so both sides hold values of the same types.
     """
-
-    #: the queries over nation n, customer c and orders o that are compared, each with distinct output names:
-    QUERIES: list[str] = [
-        # a single table with a filter:
-        "SELECT o.id AS o_id, o.total FROM orders o WHERE o.total > 1",
-        # a join of two tables:
-        "SELECT o.id AS o_id, c.nation_id, c.id AS c_id FROM customer c, orders o WHERE c.id = o.customer_id",
-        # a chain of three, SELECT in an order unlike the order of the tables and of the joins:
-        "SELECT o.total, c.name AS c_name, n.name AS n_name FROM orders o, nation n, customer c "
-        "WHERE c.id = o.customer_id AND n.id = c.nation_id AND o.total > 1",
-        # a self-join of nation over customer:
-        "SELECT n1.name AS a, n2.name AS b FROM nation n1, customer c, nation n2 "
-        "WHERE n1.id = c.nation_id AND c.nation_id = n2.id",
-        # the same column twice in the output:
-        "SELECT n.name AS a, c.name AS c_name, n.name AS b FROM nation n, customer c WHERE n.id = c.nation_id",
-        # a join over a key of two columns:
-        "SELECT c.id AS c_id, o.id AS o_id FROM customer c, orders o WHERE c.id = o.customer_id AND c.nation_id = o.id",
-        # a triangle of joins n-c, c-o, o-n:
-        "SELECT n.id AS n_id, c.id AS c_id, o.id AS o_id FROM nation n, customer c, orders o "
-        "WHERE n.id = c.nation_id AND c.id = o.customer_id AND o.id = n.id",
-    ]
 
     connection: duckdb.DuckDBPyConnection
     store: SchemaCheckingStore
@@ -148,6 +141,42 @@ class ShopSimplePlanTest(unittest.TestCase):
         :return: The query graph.
         """
         return sql_to_query_graph(sql, self.store, self.TA_id, "shop")
+
+
+class ShopSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans over the sample rows of the shop tables select the same rows as DuckDB."""
+
+    #: the queries over nation n, customer c and orders o that are compared, each with distinct output names:
+    QUERIES: list[str] = [
+        # a single table with a filter:
+        "SELECT o.id AS o_id, o.total FROM orders o WHERE o.total > 1",
+        # a join of two tables:
+        "SELECT o.id AS o_id, c.nation_id, c.id AS c_id FROM customer c, orders o WHERE c.id = o.customer_id",
+        # a chain of three, SELECT in an order unlike the order of the tables and of the joins:
+        "SELECT o.total, c.name AS c_name, n.name AS n_name FROM orders o, nation n, customer c "
+        "WHERE c.id = o.customer_id AND n.id = c.nation_id AND o.total > 1",
+        # a self-join of nation over customer:
+        "SELECT n1.name AS a, n2.name AS b FROM nation n1, customer c, nation n2 "
+        "WHERE n1.id = c.nation_id AND c.nation_id = n2.id",
+        # the same column twice in the output:
+        "SELECT n.name AS a, c.name AS c_name, n.name AS b FROM nation n, customer c WHERE n.id = c.nation_id",
+        # a join over a key of two columns:
+        "SELECT c.id AS c_id, o.id AS o_id FROM customer c, orders o WHERE c.id = o.customer_id AND c.nation_id = o.id",
+        # a triangle of joins n-c, c-o, o-n:
+        "SELECT n.id AS n_id, c.id AS c_id, o.id AS o_id FROM nation n, customer c, orders o "
+        "WHERE n.id = c.nation_id AND c.id = o.customer_id AND o.id = n.id",
+        # computed outputs of every operator, with the types and scales of DuckDB (DECIMAL(15,2) * DECIMAL(15,2) has
+        # scale 4, / gives a DOUBLE), and arithmetic in WHERE:
+        "SELECT o.id AS o_id, o.total * 2 AS doubled, o.total * (1 - 0.05) AS net, -o.total AS minus, "
+        "o.total / 4 AS quarter, o.id + o.customer_id AS sum_ids, o.total * o.total AS square, "
+        "o.id - 1.5 AS shifted, o.total * 1e0 AS as_double FROM orders o WHERE o.total * 2 > 3",
+        # computed outputs over two relations, next to a plain column that is also used in one:
+        "SELECT c.name AS c_name, o.total * c.id AS weighted, o.total, o.total + c.nation_id AS plus "
+        "FROM customer c, orders o WHERE c.id = o.customer_id AND o.id > c.id + 1",
+        # constant outputs and a column in parentheses:
+        "SELECT (o.id), 'x' AS label, 1.50 AS price, 1e2 AS hundred, 7 AS seven, DATE '2024-01-01' AS day "
+        "FROM orders o WHERE o.total < 2",
+    ]
 
     def rows_of_both(self, sql: str) -> tuple[Counter[Any], Counter[Any]]:
         """The rows of a query from DuckDB and from the simple plan, values paired with their types.
@@ -223,6 +252,28 @@ class ShopSimplePlanTest(unittest.TestCase):
                 )
                 self.assertEqual(actual, expected)
 
+    def test_columns_in_parentheses_have_the_names_and_rows_of_duckdb(self) -> None:
+        """An unnamed column in one or two pairs of parentheses has DuckDB's name and rows."""
+        for sql in (
+            "SELECT (o.id), ((o.total)) FROM orders o WHERE o.total < 2",
+            "SELECT ((o.id)), (((c.name))) FROM customer c, orders o WHERE c.id = o.customer_id",
+        ):
+            with self.subTest(sql=sql):
+                # the names of the outputs are DuckDB's, the column names without parentheses:
+                names: list[str] = [
+                    column[0]
+                    for column in self.connection.execute(sql).description or []
+                ]
+                self.assertEqual(
+                    [output.name for output in self.graph_of(sql).outputs], names
+                )
+                self.assertNotIn("_col_0", names)
+
+                # so are the rows:
+                expected, actual = self.rows_of_both(sql)
+                self.assertEqual(actual, expected)
+                self.assertGreater(len(expected), 0)
+
     def test_join_predicates_and_keys_select_the_rows_of_duckdb(self) -> None:
         """Join predicates, a negation and keys that repeat a column select the rows DuckDB selects.
 
@@ -257,6 +308,12 @@ class ShopSimplePlanTest(unittest.TestCase):
             (
                 "SELECT c.id AS c_id, o.total FROM customer c, orders o "
                 "WHERE c.id = o.customer_id AND c.id = o.id",
+                ("customer", "orders"),
+            ),
+            # Q19-like: an OR with arithmetic over both relations of a join:
+            (
+                "SELECT c.id AS c_id, o.id AS o_id FROM customer c, orders o WHERE c.id = o.customer_id "
+                "AND ((c.nation_id = 1 AND o.total * 2 > 3) OR (c.nation_id = 2 AND o.total + c.id > 10))",
                 ("customer", "orders"),
             ),
         ]
@@ -320,6 +377,46 @@ class ShopSimplePlanTest(unittest.TestCase):
         self.assertEqual(
             [(type(child), child.relation) for child in bottom.children],
             [(TableScan, "c"), (TableScan, "o")],
+        )
+
+    def test_computed_outputs_are_a_map_below_the_projection(self) -> None:
+        """The outputs that are no plain column are computed by one map above the joins, named after the outputs.
+
+        The projection keeps plain columns by their qualified names and computed outputs by their names, in SELECT
+        order; a query without computed outputs has no map, see
+        :meth:`test_plan_is_right_deep_with_filters_above_their_scans`.
+        """
+        graph: QueryGraph = self.graph_of(
+            "SELECT o.total * 2 AS doubled, c.name AS c_name, -o.total AS minus FROM customer c, orders o "
+            "WHERE c.id = o.customer_id AND o.id <> c.id"
+        )
+        root: Collect = simple_plan(graph, self.store, self.TA_id)
+
+        # the projection on the attributes of the outputs:
+        project: Any = root.children[0]
+        self.assertEqual(project.attributes, ["doubled", "c.name", "minus"])
+
+        # the map below it computes the two computed outputs, above the filter of the join predicate:
+        computed: Any = project.children[0]
+        self.assertIsInstance(computed, Map)
+        self.assertEqual(
+            computed.computations,
+            {
+                "doubled": Mul(QualifiedColumn("o", "total"), 2),
+                "minus": Neg(QualifiedColumn("o", "total")),
+            },
+        )
+        self.assertIsInstance(computed.children[0], Filter)
+        self.assertIsInstance(computed.children[0].children[0], SHJ)
+
+        # the plan as text:
+        self.assertEqual(
+            dump_of(root).splitlines()[:3],
+            [
+                "Collect",
+                "  Project on `doubled, c.name, minus`",
+                "    Map computing `doubled = o.total * 2, minus = -(o.total)`",
+            ],
         )
 
     def test_edges_are_split_by_relation_in_both_orientations(self) -> None:
@@ -483,7 +580,191 @@ class ShopSimplePlanTest(unittest.TestCase):
             simple_plan(graph, self.store, self.TA_id)
 
 
-class TpchSimplePlanTest(unittest.TestCase):
+class ShopGroupBySimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with GROUP BY, HAVING and aggregates return the rows of DuckDB in both modes.
+
+    Every value has DuckDB's type: a count is an ``int``, a sum of INTEGERs an ``int`` (HUGEINT), a sum of
+    DECIMAL(15,2) a ``Decimal`` of scale 2 (DECIMAL(38,2)), min and max the type of their argument, an average a
+    ``float`` (DOUBLE), compared up to :data:`REL_TOL`.
+    """
+
+    #: the queries over nation n, customer c and orders o that are compared, each with the tolerance of its floats:
+    QUERIES: list[tuple[str, float]] = [
+        # every function per group of a join:
+        (
+            "SELECT c.nation_id, count(*) AS n, sum(o.total) AS total, avg(o.total) AS mean, "
+            "min(o.order_date) AS first, max(o.id) AS last FROM customer c, orders o "
+            "WHERE c.id = o.customer_id GROUP BY c.nation_id",
+            REL_TOL,
+        ),
+        # aggregates over all rows, of computed values and of integers:
+        (
+            "SELECT sum(o.total * (1 - 0.05)) AS net, count(o.id) AS c, sum(o.id) AS ids, avg(o.id) AS mean "
+            "FROM orders o",
+            REL_TOL,
+        ),
+        # HAVING over an aggregate and a group key:
+        (
+            "SELECT n.name, count(*) AS c FROM nation n, customer c WHERE n.id = c.nation_id "
+            "GROUP BY n.name HAVING count(*) > 1 AND n.name <> 'ITALY'",
+            0.0,
+        ),
+        # arithmetic over aggregates and over a group key, a constant output, HAVING with a Decimal:
+        (
+            "SELECT o.customer_id, sum(o.total) / count(*) AS mean, max(o.total) - min(o.total) AS spread, "
+            "o.customer_id * 2 AS twice, 1 AS one FROM orders o GROUP BY o.customer_id HAVING sum(o.total) > 1.5",
+            0.0,
+        ),
+        # a group key by its number, strings in min and max:
+        (
+            "SELECT c.nation_id AS nation, min(c.name) AS a, max(c.name) AS b, count(c.name) AS k "
+            "FROM customer c GROUP BY 1",
+            0.0,
+        ),
+        # aggregates of constants: HUGEINT, DECIMAL(38,1) and BIGINT:
+        ("SELECT sum(2) AS two, sum(1.5) AS dec, count(1) AS c FROM orders o", 0.0),
+        # no row without GROUP BY: one row with count 0 and NULL (None) for the others:
+        (
+            "SELECT count(*) AS c, sum(o.total) AS s, min(o.id) AS m, avg(o.total) AS a FROM orders o "
+            "WHERE o.id > 100",
+            0.0,
+        ),
+        # no row with GROUP BY: no group:
+        (
+            "SELECT o.customer_id, count(*) AS c FROM orders o WHERE o.id > 100 GROUP BY o.customer_id",
+            0.0,
+        ),
+        # no row without GROUP BY: arithmetic over NULL is NULL, a comparison with NULL keeps no row, count is 0:
+        (
+            "SELECT sum(o.total) * 2 AS s, -min(o.id) AS m, sum(o.total) / count(*) AS q FROM orders o "
+            "WHERE o.id > 100",
+            0.0,
+        ),
+        (
+            "SELECT sum(o.total) AS s FROM orders o WHERE o.id > 100 HAVING sum(o.total) > 1",
+            0.0,
+        ),
+        (
+            "SELECT count(*) AS c FROM orders o WHERE o.id > 100 HAVING NOT (count(*) > 1)",
+            0.0,
+        ),
+        # NOT over an aggregate with GROUP BY, where no aggregate is NULL:
+        (
+            "SELECT o.customer_id, count(*) AS c FROM orders o GROUP BY o.customer_id "
+            "HAVING NOT (sum(o.total) > 8)",
+            0.0,
+        ),
+        # arguments written alike that differ in type, DECIMAL and DOUBLE, are computed apart:
+        (
+            "SELECT sum(1.0) AS a, avg(1e0) AS b, min(1.0) AS c, max(1e0) AS d FROM orders o",
+            0.0,
+        ),
+        # equal Decimals of different scales are computed apart, too:
+        (
+            "SELECT sum(1.0) AS a, sum(1.00) AS b, sum(o.total * 1.000) AS c FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT sum(o.total * 100.0) AS a, max(o.total * 1e2) AS b, avg(o.total * 1e2) AS c FROM orders o",
+            REL_TOL,
+        ),
+        # in HAVING, total is the group key o.total, not the output of that name:
+        (
+            "SELECT sum(o.id) AS total FROM orders o GROUP BY o.total HAVING total > 5",
+            0.0,
+        ),
+    ]
+
+    def test_grouped_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, interpreted and compiled."""
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertTrue(graph.is_aggregated)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInAnyOrder(rows, expected, rel_tol)
+
+    def test_having_without_grouping_filters_the_rows_as_duckdb(self) -> None:
+        """HAVING without GROUP BY and aggregates does not group: it keeps every row or none, as in DuckDB, interpreted
+        and compiled."""
+        queries: list[str] = [
+            "SELECT 1 AS one FROM orders o HAVING 1 = 1",
+            "SELECT 1 AS one FROM orders o HAVING 1 = 2",
+            # no row:
+            "SELECT 1 AS one FROM orders o WHERE o.id > 100 HAVING 1 = 1",
+            # one row per row of a join:
+            "SELECT 'x' AS s FROM customer c, orders o WHERE c.id = o.customer_id HAVING 1 < 2",
+        ]
+        for sql in queries:
+            with self.subTest(sql=sql):
+                # the graph keeps HAVING but does not group:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertFalse(graph.is_aggregated)
+                self.assertEqual(len(graph.having), 1)
+
+                # both modes return DuckDB's rows:
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInAnyOrder(rows, expected, 0.0)
+
+    def test_arguments_written_alike_get_their_own_columns(self) -> None:
+        """Two different arguments with the same text, ``1.0`` (DECIMAL) and ``1e0`` (DOUBLE), are two columns of the
+        map below the grouping; the second gets the suffix ``#2``."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT sum(1.0) AS a, avg(1e0) AS b, min(1.0) AS c FROM orders o"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `sum(1.0), avg(1.0), min(1.0)`",
+                "    GroupBy computing `sum(1.0) AS sum(1.0), avg(1.0#2) AS avg(1.0), min(1.0) AS min(1.0)`",
+                "      Map computing `1.0 = 1.0, 1.0#2 = 1.0`",
+                "        TableScan(shop.orders AS o)",
+            ],
+        )
+
+    def test_plan_of_a_grouped_query(self) -> None:
+        """Above the join: the map of the aggregate arguments, the grouping, HAVING, the map of computed outputs."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT c.nation_id, sum(o.total * 2) / count(*) AS m, max(o.id) AS top "
+            "FROM customer c, orders o WHERE c.id = o.customer_id GROUP BY c.nation_id HAVING count(*) > 1"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump[:7],
+            [
+                "Collect",
+                "  Project on `c.nation_id, m, max(o.id)`",
+                "    Map computing `m = sum(o.total * 2) / count(*)`",
+                "      Filter on `count(*) > 1`",
+                "        GroupBy `c.nation_id` computing `sum(o.total * 2) AS sum(o.total * 2), "
+                "count(*) AS count(*), max(o.id) AS max(o.id)`",
+                "          Map computing `o.total * 2 = o.total * 2`",
+                "            SHJ on `o.customer_id=c.id`",
+            ],
+        )
+
+
+class TpchSimplePlanTest(DuckDBRowsTestCase):
     """Simple plans of the select-project-join parts of TPC-H queries select the same rows as DuckDB.
 
     The query texts are not part of this repository: DuckDB provides them at run time, see ``TpchTest``
@@ -564,6 +845,31 @@ class TpchSimplePlanTest(unittest.TestCase):
                 # compared without printing the rows, which would show TPC-H data:
                 self.assertTrue(actual == expected, "the rows differ")
                 self.assertGreater(len(expected), 0)
+
+    def test_grouped_queries_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For each of TpchTest.GROUPED_QUERIES without ORDER BY and LIMIT, the simple plan returns DuckDB's rows,
+        interpreted and compiled, with DuckDB's types; an average is compared up to :data:`REL_TOL`.
+        """
+        for number in test_sql_to_query_graph.TpchTest.GROUPED_QUERIES:
+            with self.subTest(query=number):
+                sql: str = without_order_and_limit(self.texts[number])
+                expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = sql_to_query_graph(
+                    sql, self.store, self.TA_id, "tpch"
+                )
+                self.assertGreater(len(expected), 0)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        # compared without printing the rows, which would show TPC-H data:
+                        try:
+                            self.assertSameRowsInAnyOrder(rows, expected, REL_TOL)
+                        except AssertionError:
+                            self.fail("the rows differ")
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ import os
 import pickle
 from collections.abc import Iterator
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
@@ -481,9 +482,23 @@ def run_numpy(desc: PlanDesc, folder: str, batch_size: int) -> list[Row]:
 def typed_rows(rows: list[Row]) -> list[tuple[tuple[str, Any], ...]]:
     """Pair every value of ``rows`` with the name of its type, so that a comparison also compares the types.
 
-    ``1 == 1.0 == True`` holds in Python; ``("int", 1)``, ``("float", 1.0)`` and ``("bool", True)`` differ.
+    ``1 == 1.0 == True`` holds in Python; ``("int", 1)``, ``("float", 1.0)`` and ``("bool", True)`` differ. A
+    ``Decimal`` is paired as its text, which shows its scale: ``Decimal("1.5") == Decimal("1.50")`` holds, but
+    ``("Decimal", "1.5")`` and ``("Decimal", "1.50")`` differ, as DuckDB's DECIMAL(2,1) and DECIMAL(3,2) do.
 
     :param rows: The rows to convert.
-    :return: The rows, with every value replaced by the pair (type name, value).
+    :return: The rows, with every value replaced by the pair (type name, value), a ``Decimal`` by
+        (``"Decimal"``, its text).
     """
-    return [tuple((type(value).__name__, value) for value in row) for row in rows]
+    return [tuple(_typed(value) for value in row) for row in rows]
+
+
+def _typed(value: Any) -> tuple[str, Any]:
+    """Pair a value with the name of its type, a ``Decimal`` with its text, see :func:`typed_rows`.
+
+    :param value: The value.
+    :return: The pair.
+    """
+    if type(value) is Decimal:  # pylint: disable=unidiomatic-typecheck
+        return ("Decimal", str(value))
+    return (type(value).__name__, value)
