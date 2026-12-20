@@ -108,3 +108,12 @@ the three Python files marks the Rust files out of date with nothing to port.
   of its parent's descriptor, `show_text` writes a descriptor line only where one exists, and `get_radix` returns
   `NoChildForKey` ("Key … names no child: child r of n") for a child number past the last child. Decision, Errors:
   Python's `IndexError` is gone with that, so no such panic is left.
+- Consequences, Negative: besides values, the keys of a Christmas tree with buffered nodes must be `Clone`, as the
+  flush of a buffer pushes a copy of a pair down; the inner node factory of the Christmas tree asks for `Clone`,
+  `Hash` and `Display` keys and `Clone` and `Display` values for every configuration.
+- Decision, Nodes: the part that `as_inner` returns skips the buffer and the filter in `get`, `put`, `size` and
+  `show_text`; the part that `as_buffered` returns for a crystal-ball node skips the filter in `get`, `put` and
+  `show_text`, and its `size` is the node's. `CrystalBallBufferedInnerNode` passes `flush_all_buffers` on to its
+  buffered part, as Python inherits it.
+- Decision, Errors: the check of the child number is in `get_radix`, for every inner node; `put` of a buffered node
+  calls `get_radix` before it buffers or flushes, as Python does.

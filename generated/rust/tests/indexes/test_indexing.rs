@@ -19,7 +19,7 @@
 //
 //
 
-//! Tests for the indexes, the indexed transactional store, the B+-tree and the radix trie (Python:
+//! Tests for the indexes, the indexed transactional store, the B+-tree, the radix trie and the Christmas tree (Python:
 //! `system/tests/indexes/test_indexing.py`).
 
 use std::cell::{Cell, RefCell};
@@ -28,9 +28,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use explaindb::indexes::btree::{CountingLeaf, Node};
+use explaindb::indexes::christmas_tree::{
+    ChristmasTree, ChristmasTreeInnerNodeFactory, ChristmasTreeLeafFactory, NodeConfig,
+};
 use explaindb::indexes::radix_trie::{
     DefaultInnerNodeFactory, DefaultLeafFactory, KeyMapping, PrefixDigitMapping,
 };
+use explaindb::indexes::utils::{Descriptor, Triangle, Vector};
 use explaindb::{
     Attributes, BPlusTree, Clause, DictionaryIndex, IndexCatalogueEntry, IndexProperties,
     IndexedStore, IndexedTransactionalKeyValueStore, IsolationLevel, Log, LogError, LogRecord,
@@ -140,6 +144,26 @@ fn test_delete_without_value_of_a_missing_key_raises_key_error() {
     );
     assert_eq!(index.size(), 1);
     assert_eq!(index.get(&"key1"), Ok(&["value1"][..]));
+}
+
+/// Flushing a [`DictionaryIndex`] works for a present key; a missing key fails with [`StoreError::IndexKeyNotFound`]
+/// (Python: `KeyError`). Python also flushes without a key, which `DictionaryIndex::flush` has no counterpart for.
+#[test]
+fn test_flushing() {
+    // fill the index with three key->value mappings:
+    let mut index: DictionaryIndex<&str, &str> = DictionaryIndex::new();
+    index.put("key1", "value1");
+    index.put("key2", "value2");
+    index.put("key3", "value3");
+
+    // flushing a key that is not in the index is an error:
+    assert_eq!(
+        index.flush(&"non-existent-key"),
+        Err(StoreError::IndexKeyNotFound("non-existent-key".to_string()))
+    );
+
+    // flushing a present key succeeds:
+    assert_eq!(index.flush(&"key1"), Ok(()));
 }
 
 /// `get` and `flush` of a key that is not in the dictionary index fail with [`StoreError::IndexKeyNotFound`];
@@ -2589,6 +2613,55 @@ fn test_radix_trie() {
                 "{number_of_inner_node_levels} inner node levels of {children_per_inner_node} children"
             );
         }
+    }
+}
+
+/// A Christmas tree with plain, buffered and crystal-ball inner nodes finds the value of every key right after its
+/// put: 1000 random points inside the triangle, drawn with a `SplitMix64` with a fixed seed of its own, so every run
+/// puts the same points, but other ones than Python (Python: `random.randint`, from the module `random`, seeded once
+/// with 42 for the whole file).
+#[test]
+fn test_christmas_tree() {
+    let triangle: Rc<dyn Descriptor<Vector>> = Rc::new(Triangle::new(
+        Vector::new(0.0, 0.0),
+        Vector::new(300.0, 0.0),
+        Vector::new(150.0, 300.0),
+    ));
+    let mut rng: SplitMix64 = SplitMix64::new(3);
+
+    // check different variants of the ChristmasTree by varying the inner_node_factory:
+    for config in [
+        NodeConfig::Inner,
+        NodeConfig::Buffered,
+        NodeConfig::CrystalBall,
+    ] {
+        let mut christmas_trie: ChristmasTree<Vector, String> = ChristmasTree::new(
+            4,
+            Rc::clone(&triangle),
+            None,
+            2,
+            Box::new(ChristmasTreeInnerNodeFactory::new(config)),
+            Box::new(ChristmasTreeLeafFactory),
+        );
+        // christmas_trie.show()
+
+        for i in 0..1000 {
+            // draw points with whole-number coordinates until one lies inside the triangle:
+            let v: Vector = loop {
+                let v: Vector = Vector::new(rng.randint(0, 300) as f64, rng.randint(0, 300) as f64);
+                if triangle.contains(&v) {
+                    break v;
+                }
+            };
+            christmas_trie.put(v, i.to_string()).unwrap();
+
+            // test get:
+            assert!(
+                christmas_trie.get(&v).unwrap().contains(&i.to_string()),
+                "{config:?}: value {i}"
+            );
+        }
+        // christmas_trie.show()
     }
 }
 

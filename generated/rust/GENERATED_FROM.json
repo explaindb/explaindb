@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:e35b8bc2644d5b92",
+      "sha256": "sha256:cc2b938d57344f5c",
       "sources": [],
       "path": "README.md"
     },
@@ -35,7 +35,7 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:bd634a5531772f80",
+      "sha256": "sha256:dbf32bfe308bcaa4",
       "sources": [
         {
           "sha256": "sha256:2badddba761e1ebf",
@@ -68,12 +68,16 @@
         {
           "sha256": "sha256:7fd777e55fd755d2",
           "path": "system/indexes/radix_trie.py"
+        },
+        {
+          "sha256": "sha256:257c944eec96230c",
+          "path": "system/indexes/christmas_tree.py"
         }
       ],
       "path": "src/error.rs"
     },
     {
-      "sha256": "sha256:ad95735e8a0daa7e",
+      "sha256": "sha256:8ff4b7161474eae9",
       "sources": [],
       "path": "src/indexes.rs"
     },
@@ -104,6 +108,16 @@
         }
       ],
       "path": "src/indexes/btree.rs"
+    },
+    {
+      "sha256": "sha256:219cdd608804c615",
+      "sources": [
+        {
+          "sha256": "sha256:257c944eec96230c",
+          "path": "system/indexes/christmas_tree.py"
+        }
+      ],
+      "path": "src/indexes/christmas_tree.rs"
     },
     {
       "sha256": "sha256:f150f1121e9bd8a1",
@@ -144,7 +158,7 @@
       "path": "src/indexes/utils.rs"
     },
     {
-      "sha256": "sha256:80042209c6faa268",
+      "sha256": "sha256:cf0612a999cf2590",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -253,7 +267,17 @@
       "path": "tests/indexes/btree.rs"
     },
     {
-      "sha256": "sha256:26825cf07c0496ad",
+      "sha256": "sha256:203e4e987b8db67c",
+      "sources": [
+        {
+          "sha256": "sha256:257c944eec96230c",
+          "path": "system/indexes/christmas_tree.py"
+        }
+      ],
+      "path": "tests/indexes/christmas_tree.rs"
+    },
+    {
+      "sha256": "sha256:7c0ff7af74c39d4c",
       "sources": [],
       "path": "tests/indexes/main.rs"
     },
@@ -312,7 +336,17 @@
       "path": "tests/indexes/test_btree_invariants.rs"
     },
     {
-      "sha256": "sha256:797325265a840eec",
+      "sha256": "sha256:8904d84c3772ede0",
+      "sources": [
+        {
+          "sha256": "sha256:7c7a34db419336af",
+          "path": "system/tests/indexes/test_christmas_tree.py"
+        }
+      ],
+      "path": "tests/indexes/test_christmas_tree.rs"
+    },
+    {
+      "sha256": "sha256:4be7588f46ade3a2",
       "sources": [
         {
           "sha256": "sha256:31a81e3510fde83f",

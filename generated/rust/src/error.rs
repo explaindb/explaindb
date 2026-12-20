@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py, system/indexes/radix_trie.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py, system/indexes/radix_trie.py, system/indexes/christmas_tree.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -70,9 +70,10 @@ pub enum StoreError {
     /// was loaded and the store goes on (Python: the `ValueError` of the log, which `put` and `bulkload` pass on). The
     /// message is the one of the log.
     LogRefused(String),
-    /// The settings of a new store do not fit together, or the key length of a new adaptive radix tree is 0; the
-    /// message says why (Python: `ValueError` in `TransactionalKeyValueStore.__init__` and in
-    /// `AdaptiveRadixTree.__init__`).
+    /// The settings of a new store do not fit together, the key length of a new adaptive radix tree is 0, or the
+    /// buffer of a new buffered inner node of a Christmas tree has no room; the message says why (Python: `ValueError`
+    /// in `TransactionalKeyValueStore.__init__`, in `AdaptiveRadixTree.__init__` and in
+    /// `ChristmasTree.BufferedInnerNode.__init__`).
     InvalidConfiguration(String),
     /// The committed versions of the object are not ordered by the start of their validity (Python:
     /// `RuntimeError` in `_get_visible_object_version`).
