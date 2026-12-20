@@ -37,8 +37,11 @@ from system.query_processing.operators import (
     Collect,
     Filter,
     GroupBy,
+    Limit,
     Map,
     Project,
+    Sort,
+    SortKey,
     TableScan,
 )
 
@@ -49,8 +52,8 @@ def run_simple_plan(
     """Runs the simple plan of a query graph and returns the rows of the query.
 
     This is the entry point to run a query graph. Read the graph and run the plan in the same open transaction, so
-    the catalog and the rows come from one snapshot. The rows come in no particular order, as the query has no
-    ORDER BY.
+    the catalog and the rows come from one snapshot. The rows come in the order of ORDER BY, rows with equal sort keys
+    in no particular order; without ORDER BY in no particular order at all.
 
     :param graph: A query graph of :meth:`QueryGraph.of_query`, e.g. of :func:`sql_to_query_graph`.
     :param store: The store holding the tables of the graph.
@@ -90,7 +93,9 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     An output that is neither a plain column nor an aggregate, e.g. ``o.total * 2 AS doubled`` or
     ``sum(o.total) / count(*) AS mean``, is computed by a :class:`Map` above the joins and the grouping, as a new
     column named after the output; a query without such outputs has no map. Names cannot clash: qualified columns
-    have a dot, aggregates parentheses, output names neither. The plan ends in a
+    have a dot, aggregates parentheses, output names neither. A query with ORDER BY gets a :class:`Sort` above that
+    map, each key reading the attribute of its output (see :func:`attribute_of`), and a query with LIMIT a
+    :class:`Limit` above the sort. The plan ends in a
     :class:`Project` on the attributes of the outputs (see :func:`attribute_of`), each once in the order it first
     occurs in the SELECT list, and a :class:`Collect`. If two outputs show the same column, the collected rows therefore
     have fewer values than the query has outputs: :func:`run_simple_plan` gives the rows of the query.
@@ -150,6 +155,21 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     }
     if computations:
         plan = Map(plan, computations)
+
+    # ORDER BY and LIMIT below the projection, where every output is an attribute:
+    if graph.order_by:
+        attributes: dict[str, str] = {
+            output.name: attribute_of(output) for output in graph.outputs
+        }
+        plan = Sort(
+            plan,
+            [
+                SortKey(attributes[key.attribute], key.descending)
+                for key in graph.order_by
+            ],
+        )
+    if graph.limit is not None:
+        plan = Limit(plan, graph.limit)
     return Collect(Project(plan, _projected_columns(graph)))
 
 

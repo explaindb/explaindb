@@ -22,6 +22,7 @@
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
 """Tests for the query graph: names of relations, nodes, edges, join predicates and the joins for the plan enumerators."""
 
+import re
 import unittest
 from collections.abc import Callable
 from decimal import Decimal
@@ -65,6 +66,7 @@ from system.query_processing.expressions import (
     QualifiedColumn,
     Sub,
 )
+from system.query_processing.operators import SortKey
 
 #: the schema of shop.nation:
 NATION: TableSchema = TableSchema(
@@ -389,10 +391,8 @@ class TestQueryGraph(unittest.TestCase):
         )
 
     def test_computed_outputs_as_text(self) -> None:
-        """A computed output is shown as its expression in SQL with its name; a plain column as before.
-
-        Would fail if the text showed a computed output by its name only, or changed the form of a plain column.
-        """
+        """A computed output is shown as its expression in SQL, a constant as its literal, a plain column as its
+        qualified name, each followed by ``AS`` and the output name."""
         graph: QueryGraph = build_graph(
             (RelationNode("o", "o", ORDERS),),
             outputs=(
@@ -489,7 +489,9 @@ class TestGroupingOfQueryGraph(unittest.TestCase):
             having=(Gt(count, 1), Gt(AggregateCall("max", col("o", "id")), 2)),
         )
         self.assertEqual(graph.group_by, (col("c", "name"),))
-        self.assertEqual(len(graph.having), 2)
+        self.assertEqual(
+            graph.having, (Gt(count, 1), Gt(AggregateCall("max", col("o", "id")), 2))
+        )
         self.assertEqual(
             graph.aggregates,
             (total, count, AggregateCall("max", col("o", "id"))),
@@ -583,7 +585,7 @@ class TestGroupingOfQueryGraph(unittest.TestCase):
         for outputs, group_by, having in cases:
             with self.subTest(outputs=outputs, having=having):
                 with self.assertRaisesRegex(
-                    ValueError, "column o.id must appear in the GROUP BY clause"
+                    ValueError, r"column o\.id must appear in the GROUP BY clause"
                 ):
                     self.grouped(outputs, group_by, having)
 
@@ -645,7 +647,7 @@ class TestGroupingOfQueryGraph(unittest.TestCase):
             (
                 {"outputs": output, "group_by": (col("c", "missing"),)},
                 ValueError,
-                "missing",
+                "table shop.customer has no column 'missing'",
             ),
             (
                 {
@@ -653,7 +655,7 @@ class TestGroupingOfQueryGraph(unittest.TestCase):
                     "having": (Gt(AggregateCall("max", col("o", "missing")), 1),),
                 },
                 ValueError,
-                "missing",
+                "table shop.orders has no column 'missing'",
             ),
             (
                 {"outputs": output, "group_by": (PlainColumn("c.name"),)},
@@ -673,8 +675,83 @@ class TestGroupingOfQueryGraph(unittest.TestCase):
         ]
         for arguments, error, message in cases:
             with self.subTest(arguments=arguments):
-                with self.assertRaisesRegex(error, message):
+                with self.assertRaisesRegex(error, re.escape(message)):
                     self.grouped(**arguments)
+
+
+class TestOrderAndLimitOfQueryGraph(unittest.TestCase):
+    """The sort keys of ORDER BY name outputs; the limit of LIMIT is an int of 0 or more."""
+
+    #: the outputs of the graphs, over the node o (orders):
+    OUTPUTS: tuple[OutputColumn, ...] = (
+        OutputColumn("id", col("o", "id")),
+        OutputColumn("doubled", Mul(col("o", "total"), Constant(2))),
+    )
+
+    def ordered(self, order_by: Any = (), limit: Any = None) -> QueryGraph:
+        """Builds the graph of a query over o with OUTPUTS and the given order and limit.
+
+        :param order_by: The sort keys.
+        :param limit: The limit.
+        :return: The graph.
+        """
+        return QueryGraph.of_query(
+            (RelationNode("o", "o", ORDERS),),
+            (),
+            (),
+            self.OUTPUTS,
+            order_by=order_by,
+            limit=limit,
+        )
+
+    def test_order_and_limit_as_parts_and_text(self) -> None:
+        """The sort keys and the limit are parts of the graph; the text shows them after the outputs, only when
+        set."""
+        graph: QueryGraph = self.ordered(
+            (SortKey("doubled", descending=True), SortKey("id")), 10
+        )
+        self.assertEqual(
+            graph.order_by, (SortKey("doubled", descending=True), SortKey("id"))
+        )
+        self.assertEqual(graph.limit, 10)
+        self.assertTrue(
+            str(graph).endswith(
+                "outputs:\n"
+                "  o.id AS id\n"
+                "  o.total * 2 AS doubled\n"
+                "order by:\n"
+                "  doubled DESC\n"
+                "  id ASC\n"
+                "limit: 10"
+            ),
+            str(graph),
+        )
+
+        # a limit of 0 is shown, too; without both, neither section is shown:
+        self.assertTrue(str(self.ordered(limit=0)).endswith("doubled\nlimit: 0"))
+        graph = self.ordered()
+        self.assertEqual((graph.order_by, graph.limit), ((), None))
+        self.assertNotIn("order by:", str(graph))
+        self.assertNotIn("limit:", str(graph))
+
+    def test_order_and_limit_refusals(self) -> None:
+        """A sort key that names no output, e.g. a qualified column, a negative limit and wrong types are refused."""
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            (
+                {"order_by": (SortKey("o.total"),)},
+                ValueError,
+                "the sort key o.total names no output",
+            ),
+            ({"limit": -1}, ValueError, "a limit is 0 or larger, not -1"),
+            ({"limit": True}, TypeError, "a limit is an int, not True"),
+            ({"limit": 2.0}, TypeError, "a limit is an int, not 2.0"),
+            ({"order_by": "id"}, TypeError, "the sort keys are a collection"),
+            ({"order_by": (("id", True),)}, TypeError, "expected SortKey"),
+        ]
+        for arguments, error, message in cases:
+            with self.subTest(arguments=arguments):
+                with self.assertRaisesRegex(error, re.escape(message)):
+                    self.ordered(**arguments)
 
 
 class TestRefusals(unittest.TestCase):

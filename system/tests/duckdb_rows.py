@@ -210,3 +210,115 @@ class DuckDBRowsTestCase(ArithmeticTestCase):
         self.assertSameRows(
             sorted(actual, key=row_key), sorted(expected, key=row_key), rel_tol
         )
+
+    def assertSameRowsInSortOrder(
+        self,
+        actual: list[Row],
+        expected: list[Row],
+        keys: list[int],
+        limit: int | None = None,
+        rel_tol: float = 0.0,
+        unlimited: list[Row] | None = None,
+    ) -> None:
+        """Asserts the rows of a query with ORDER BY, compared only as far as their order is determined.
+
+        The values of the sort keys must form the same sequence, each value compared by :meth:`assertSameValue`. Rows
+        whose sort keys are the same by :meth:`assertSameValue`, with the same tolerance, may come in any order, in
+        DuckDB as in a plan, so the other values of each run of such rows are compared as a multiset by
+        :meth:`assertSameRowsInAnyOrder`. If a LIMIT has cut the rows, i.e. DuckDB gives exactly ``limit`` rows, the
+        last run may have been cut: which of its tied rows are kept is not determined, so each kept row of the last
+        run must be one of DuckDB's rows with that sort key in ``unlimited``, every row of ``unlimited`` used at most
+        once.
+
+        :param actual: The rows of a plan.
+        :param expected: DuckDB's rows.
+        :param keys: The positions of the sort keys in a row, the most significant first; with none, all rows form
+            one run.
+        :param limit: The LIMIT of the query, or None.
+        :param rel_tol: The relative tolerance of a finite ``float``; 0 compares it exactly.
+        :param unlimited: DuckDB's rows of the query without its LIMIT; needed only if the LIMIT cuts the rows.
+        :raises ValueError: If the LIMIT cuts the rows and ``unlimited`` is None.
+        """
+
+        def key_of(row: Row) -> Row:
+            """The values of the sort keys of a row.
+
+            :param row: The row.
+            :return: Its values at ``keys``.
+            """
+            return tuple(row[position] for position in keys)
+
+        def other_values_of(row: Row) -> Row:
+            """The values of a row that are no sort keys.
+
+            :param row: The row.
+            :return: Its values at the positions not in ``keys``.
+            """
+            return tuple(
+                value for position, value in enumerate(row) if position not in keys
+            )
+
+        def same(row: Row, other: Row) -> bool:
+            """Whether two rows, or parts of rows, are the same by :meth:`assertSameRows`.
+
+            :param row: A row.
+            :param other: Another row.
+            :return: True if :meth:`assertSameRows` finds them the same.
+            """
+            try:
+                self.assertSameRows([row], [other], rel_tol)
+            except AssertionError:
+                return False
+            return True
+
+        def tied(row: Row, other: Row) -> bool:
+            """Whether two rows have the same sort keys, compared as the sequence of the sort keys is.
+
+            :param row: A row.
+            :param other: Another row.
+            :return: True if :meth:`assertSameRows` finds their sort keys the same.
+            """
+            return same(key_of(row), key_of(other))
+
+        # the sequence of the sort keys:
+        self.assertSameRows(
+            [key_of(row) for row in actual], [key_of(row) for row in expected], rel_tol
+        )
+
+        # the other values of each run of tied rows as a multiset, but for the last one if the LIMIT has cut it:
+        cut: bool = limit is not None and len(expected) == limit
+        start: int = 0
+        while start < len(expected):
+            end: int = start + 1
+            while end < len(expected) and tied(expected[end], expected[start]):
+                end += 1
+            if not (cut and end == len(expected)):
+                self.assertSameRowsInAnyOrder(
+                    [other_values_of(row) for row in actual[start:end]],
+                    [other_values_of(row) for row in expected[start:end]],
+                    rel_tol,
+                )
+                start = end
+                continue
+
+            # a cut last run: each kept row is another of DuckDB's rows with that sort key:
+            if unlimited is None:
+                raise ValueError(
+                    "a LIMIT that cuts the rows needs DuckDB's rows without the LIMIT"
+                )
+            candidates: list[Row] = [
+                other_values_of(row) for row in unlimited if tied(row, expected[start])
+            ]
+            for row in actual[start:end]:
+                match: int | None = next(
+                    (
+                        position
+                        for position, candidate in enumerate(candidates)
+                        if same(other_values_of(row), candidate)
+                    ),
+                    None,
+                )
+                if match is None:
+                    self.fail(f"{row!r} is none of DuckDB's rows with its sort key")
+                del candidates[match]
+            start = end

@@ -36,6 +36,12 @@ column at all. `HAVING` without `GROUP BY` and aggregates does not group: it fil
 only be constants. Without `GROUP BY`, `sum`, `avg`, `min` and `max` over no row are NULL (`None`): arithmetic over
 them is `None`, and a comparison with them keeps no row; `NOT` over such a comparison is refused.
 
+`ORDER BY` sorts by **outputs**, ascending (`ASC`) or descending (`DESC`): an output is named by its number
+(`ORDER BY 2`), its name (`ORDER BY revenue`) or an expression equal to its value (`ORDER BY sum(o.total)` for the
+output `sum(o.total) AS revenue`). As in DuckDB, a name of an output wins over a column of that name. `LIMIT n` keeps
+the first `n` rows; `n` is an integer of 0 or more. The graph keeps the sort keys, by output name, and the limit.
+Sorting by a value that is no output, `NULLS FIRST`, `OFFSET` and a limit that is no integer are refused.
+
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
 `c.id = o.customer_id`: inside the `OR` it is just part of a join predicate, outside it is a join edge, which the
@@ -52,7 +58,8 @@ enumeration algorithms can use.
   [`system/tests/query_optimization/test_sql_to_query_graph.py`](../../../system/tests/query_optimization/test_sql_to_query_graph.py).
 - **Design decisions:** [`docs/changes/sql-query-graph/DECISION.md`](../../changes/sql-query-graph/DECISION.md),
   for GROUP BY and aggregates
-  [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md).
+  [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md), for
+  ORDER BY and LIMIT [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -60,16 +67,18 @@ tables written without one (`orders` means `shop.orders` with `namespace="shop"`
 
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
 `construct` names the reason: explicit `JOIN … ON`, `GROUP BY ALL`, `ROLLUP` and the like, `DISTINCT` inside an
-aggregate, window functions, `ORDER BY`, `LIMIT`, `DISTINCT`, subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`,
-`CASE`, other functions, and computed outputs without a name (also `count(*)` without `AS`). An expression as a
-group key (`GROUP BY n.id + 1`) is refused after the tables are looked up.
+aggregate, window functions, `ORDER BY ALL`, `NULLS FIRST`, `ORDER BY +1` (a constant in DuckDB, which does not
+sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, subqueries and `EXISTS`, `ILIKE`, `LIKE … ESCAPE`, `CASE`,
+other functions, and computed outputs without a name (also `count(*)` without `AS`). An expression as a group key
+(`GROUP BY n.id + 1`) and an `ORDER BY` value that is no output (`SELECT o.id … ORDER BY o.total`) are refused after
+the tables are looked up.
 The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
 string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
 refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
 `ValueError`: an unknown table or column, an ambiguous column, a repeated alias, arithmetic on a string or a date
-(`n.name + 1`, `sum(n.name)`), a column that is neither a group key nor inside an aggregate, or a comparison of values
-that cannot be compared. A date has to be written as a date (with `store`
-and `t` of "Try it" below):
+(`n.name + 1`, `sum(n.name)`), a column that is neither a group key nor inside an aggregate, an `ORDER BY` number out
+of range, a `LIMIT` that DuckDB rejects (`-1`, `'abc'`, `o.id`), or a comparison of values that cannot be compared.
+A date has to be written as a date (with `store` and `t` of "Try it" below):
 
 ```python
 sql_to_query_graph("SELECT o.id FROM orders o WHERE o.order_date < '2024-03-15'", store, t, "shop")
@@ -95,7 +104,7 @@ repository; the tests fetch them from DuckDB at run time and keep their select-p
 over columns, and an aggregate such as `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
 printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
 dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
-Q6 and Q19 have neither `ORDER BY` nor `LIMIT` and translate as they are.
+Q1, Q3, Q5, Q6, Q10 and Q19 translate as they are, with their grouping, `ORDER BY` and `LIMIT`.
 To see the constants, load TPC-H and run the tests' helpers yourself:
 
 ```python
@@ -177,9 +186,9 @@ outputs:
 Without the join predicate, `n1` and `n2` would only be connected through the long path over supplier, lineitem,
 orders and customer; with it, the graph also joins them directly.
 
-**Q1, derived from TPC-H**, reports the prices of the shipped line items per return flag and line status. Its text
-without `ORDER BY` (the tests' helper `without_order_and_limit`) reads one relation with one filter; the two group keys
-and the eight aggregates make up the outputs, some of them sums of arithmetic over columns:
+**Q1, derived from TPC-H**, reports the prices of the shipped line items per return flag and line status. Its full
+text reads one relation with one filter; the two group keys and the eight aggregates make up the outputs, some of them
+sums of arithmetic over columns, and the rows are sorted by the two group keys:
 
 ```text
 nodes:
@@ -203,6 +212,9 @@ outputs:
   avg(lineitem.l_extendedprice) AS avg_price
   avg(lineitem.l_discount) AS avg_disc
   count(*) AS count_order
+order by:
+  l_returnflag ASC
+  l_linestatus ASC
 ```
 
 ## Try it

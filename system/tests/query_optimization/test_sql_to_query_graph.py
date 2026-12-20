@@ -68,6 +68,7 @@ from system.query_processing.expressions import (
     QualifiedColumn,
     Sub,
 )
+from system.query_processing.operators import SortKey
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.tests.datasets.test_tpch import (
     generate_tpch_or_skip,
@@ -1080,6 +1081,38 @@ class ArithmeticOverColumnsTest(ShopTestCase):
 class GroupByTest(ShopTestCase):
     """GROUP BY, HAVING and the aggregates count, sum, avg, min and max become the grouping of the query graph."""
 
+    #: queries whose group keys are written by number, by output name, twice, or by a name that is both a column and
+    #: an output name, with their group keys; ``ShopGroupBySimplePlanTest`` runs them in DuckDB and as plans:
+    KEY_CASES: list[tuple[str, tuple[QualifiedColumn, ...]]] = [
+        ("SELECT n.name AS k FROM nation n GROUP BY 1", (col("n", "name"),)),
+        ("SELECT n.name AS k FROM nation n GROUP BY k", (col("n", "name"),)),
+        (
+            "SELECT n.name, n.id FROM nation n GROUP BY n.name, n.id, n.name",
+            (col("n", "name"), col("n", "id")),
+        ),
+        # name is a column of nation, so it is the key, not the output name of count(*):
+        (
+            "SELECT count(*) AS name FROM nation n GROUP BY name",
+            (col("n", "name"),),
+        ),
+    ]
+
+    #: queries whose HAVING names total, both the column o.total and an output, with their conjuncts of HAVING;
+    #: ``ShopGroupBySimplePlanTest`` runs them in DuckDB and as plans:
+    HAVING_CASES: list[tuple[str, tuple[Predicate, ...]]] = [
+        # total is the group key o.total, not the output sum(o.id):
+        (
+            "SELECT sum(o.id) AS total FROM orders o GROUP BY o.total HAVING total > 5",
+            (Gt(col("o", "total"), 5),),
+        ),
+        # inside an aggregate, total is the column too:
+        (
+            "SELECT o.customer_id, sum(o.id) AS total FROM orders o GROUP BY o.customer_id "
+            "HAVING sum(total) > 5",
+            (Gt(AggregateCall("sum", col("o", "total")), 5),),
+        ),
+    ]
+
     def test_grouping_becomes_group_keys_having_and_aggregates(self) -> None:
         """Group keys, the conjuncts of HAVING and the aggregates of outputs and HAVING become parts of the graph."""
         graph: QueryGraph = self.translate(
@@ -1121,42 +1154,22 @@ class GroupByTest(ShopTestCase):
     def test_group_keys_by_number_output_name_and_repetition(self) -> None:
         """A key may be written as the number or name of an output; a key written twice is kept once, as in DuckDB.
 
-        A name that is both a column and an output name is the column, in DuckDB and in sqlglot.
+        A name that is both a column and an output name is the column, in DuckDB and in sqlglot. The plans of these
+        queries return DuckDB's rows, see ``ShopGroupBySimplePlanTest``.
         """
-        cases: list[tuple[str, tuple[QualifiedColumn, ...]]] = [
-            ("SELECT n.name AS k FROM nation n GROUP BY 1", (col("n", "name"),)),
-            ("SELECT n.name AS k FROM nation n GROUP BY k", (col("n", "name"),)),
-            (
-                "SELECT n.name, n.id FROM nation n GROUP BY n.name, n.id, n.name",
-                (col("n", "name"), col("n", "id")),
-            ),
-            # name is a column of nation, so it is the key, not the output name of n.id:
-            (
-                "SELECT count(*) AS name FROM nation n GROUP BY name",
-                (col("n", "name"),),
-            ),
-        ]
-        for sql, keys in cases:
+        for sql, keys in self.KEY_CASES:
             with self.subTest(sql=sql):
                 self.assertEqual(self.translate(sql).group_by, keys)
 
     def test_name_in_having_is_a_column_before_an_output_name(self) -> None:
         """In HAVING, a name that is both a column and an output name is the column, also inside an aggregate, as in
-        DuckDB."""
-        # total is the group key o.total, not the output sum(o.id):
-        graph: QueryGraph = self.translate(
-            "SELECT sum(o.id) AS total FROM orders o GROUP BY o.total HAVING total > 5"
-        )
-        self.assertEqual(graph.having, (Gt(col("o", "total"), 5),))
+        DuckDB.
 
-        # inside an aggregate, total is the column too:
-        graph = self.translate(
-            "SELECT o.customer_id, sum(o.id) AS total FROM orders o GROUP BY o.customer_id "
-            "HAVING sum(total) > 5"
-        )
-        self.assertEqual(
-            graph.having, (Gt(AggregateCall("sum", col("o", "total")), 5),)
-        )
+        The plans of these queries return DuckDB's rows, see ``ShopGroupBySimplePlanTest``.
+        """
+        for sql, having in self.HAVING_CASES:
+            with self.subTest(sql=sql):
+                self.assertEqual(self.translate(sql).having, having)
 
     def test_aggregates_inside_arithmetic_and_having_with_an_output_name(self) -> None:
         """An aggregate can be an operand of arithmetic; HAVING can name an output, which stands for its value."""
@@ -1201,7 +1214,8 @@ class GroupByTest(ShopTestCase):
 
         # a date and a number cannot be compared:
         with self.assertRaisesRegex(
-            ValueError, "min\\(o.order_date\\) is a date, the literal 1 is a number"
+            ValueError,
+            re.escape("min(o.order_date) is a date, the literal 1 is a number"),
         ):
             self.translate(
                 "SELECT count(*) AS c FROM orders o HAVING min(o.order_date) > 1"
@@ -1367,6 +1381,506 @@ class GroupByTest(ShopTestCase):
                 self.assertIn(message, str(raised.exception))
 
 
+class OrderByLimitTest(ShopTestCase):
+    """ORDER BY and LIMIT become the sort keys and the limit of the query graph; every case is checked in DuckDB."""
+
+    def setUp(self) -> None:
+        """Opens a transaction on the shop tables and creates them, empty, in DuckDB."""
+        super().setUp()
+        self.connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(self.connection.close)
+        self.connection.execute("CREATE TABLE nation (id INTEGER, name VARCHAR)")
+        self.connection.execute(
+            "CREATE TABLE customer (id INTEGER, name VARCHAR, nation_id INTEGER)"
+        )
+        self.connection.execute(
+            "CREATE TABLE orders (id INTEGER, customer_id INTEGER, order_date DATE, total DECIMAL(15, 2))"
+        )
+
+    def keys_of(self, sql: str) -> list[tuple[str, bool]]:
+        """Translates a query that DuckDB accepts and returns its sort keys.
+
+        :param sql: The query.
+        :return: The output name and the direction (True for DESC) of every sort key.
+        """
+        self.connection.execute(sql)
+        return [(key.attribute, key.descending) for key in self.translate(sql).order_by]
+
+    def test_order_and_limit_become_sort_keys_and_limit(self) -> None:
+        """The sort keys name outputs, the most significant first; the limit is a number; both are shown as text."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.customer_id AS c, sum(o.total) AS s FROM orders o GROUP BY o.customer_id "
+            "ORDER BY s DESC, c LIMIT 2"
+        )
+        self.assertEqual(graph.order_by, (SortKey("s", True), SortKey("c", False)))
+        self.assertEqual(graph.limit, 2)
+        self.assertTrue(
+            str(graph).endswith("order by:\n  s DESC\n  c ASC\nlimit: 2"), str(graph)
+        )
+
+        # without ORDER BY and LIMIT, neither is set:
+        graph = self.translate("SELECT o.id FROM orders o")
+        self.assertEqual((graph.order_by, graph.limit), ((), None))
+
+    def test_items_name_outputs_as_in_duckdb(self) -> None:
+        """An item of ORDER BY is an output by its number, by its name, or by an expression equal to its value.
+
+        Over the sample rows of :attr:`EvaluationTest.ROWS`, DuckDB orders the rows of each query as it orders them by
+        the numbers of the outputs that the translation names: the ids, totals and sums of the orders are all
+        different and in different orders, so another output would give another order.
+        """
+        # the sample rows in DuckDB:
+        for table, rows in EvaluationTest.ROWS.items():
+            self.connection.execute(f"INSERT INTO {table} VALUES {', '.join(rows)}")
+
+        cases: list[tuple[str, list[tuple[str, bool]]]] = [
+            # numbers, also in parentheses and after * is expanded:
+            (
+                "SELECT o.id, o.total FROM orders o ORDER BY 2 DESC, (1)",
+                [("total", True), ("id", False)],
+            ),
+            ("SELECT * FROM orders o ORDER BY 4 DESC", [("total", True)]),
+            # a name of an output, also when it is a column, too: total is the output o.id here:
+            (
+                "SELECT o.id AS total FROM orders o ORDER BY total",
+                [("total", False)],
+            ),
+            (
+                "SELECT o.id AS total, o.total AS t FROM orders o ORDER BY total DESC",
+                [("total", True)],
+            ),
+            # a name in parentheses is the same name:
+            (
+                "SELECT o.id AS total, o.total AS id FROM orders o ORDER BY (total)",
+                [("total", False)],
+            ),
+            (
+                "SELECT o.id AS total FROM orders o ORDER BY ((total)) DESC",
+                [("total", True)],
+            ),
+            # a column that an output shows, also unqualified:
+            (
+                "SELECT o.total AS t, o.id AS x FROM orders o ORDER BY o.total DESC, id",
+                [("t", True), ("x", False)],
+            ),
+            # arithmetic and an aggregate equal to the value of an output:
+            ("SELECT -o.id AS m FROM orders o ORDER BY -o.id", [("m", False)]),
+            (
+                "SELECT o.id * 2 AS t FROM orders o ORDER BY o.id * 2 DESC",
+                [("t", True)],
+            ),
+            (
+                "SELECT o.customer_id, sum(o.total) AS s FROM orders o GROUP BY o.customer_id "
+                "ORDER BY sum(o.total) DESC, o.customer_id",
+                [("s", True), ("customer_id", False)],
+            ),
+            # a group key by its number in GROUP BY and in ORDER BY:
+            (
+                "SELECT o.customer_id, count(*) AS c FROM orders o GROUP BY 1 ORDER BY c DESC, 1",
+                [("c", True), ("customer_id", False)],
+            ),
+            # NULLS LAST is DuckDB's default, ASC and DESC:
+            (
+                "SELECT o.id FROM orders o ORDER BY o.id DESC NULLS LAST, 1 ASC NULLS LAST",
+                [("id", True), ("id", False)],
+            ),
+        ]
+        for sql, keys in cases:
+            with self.subTest(sql=sql):
+                # the sort keys of the translation:
+                self.assertEqual(self.keys_of(sql), keys)
+
+                # DuckDB orders the rows as by the numbers of these outputs:
+                names: list[str] = [
+                    output.name for output in self.translate(sql).outputs
+                ]
+                by_number: str = ", ".join(
+                    f"{names.index(name) + 1} {'DESC' if descending else 'ASC'}"
+                    for name, descending in keys
+                )
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                self.assertGreater(len(expected), 1)
+                self.assertEqual(
+                    self.connection.execute(
+                        f"{sql[: sql.index(' ORDER BY ')]} ORDER BY {by_number}"
+                    ).fetchall(),
+                    expected,
+                )
+
+    def test_limit_is_a_non_negative_integer(self) -> None:
+        """LIMIT takes an integer literal, also in parentheses; ``-0`` is 0, as in DuckDB."""
+        cases: list[tuple[str, int]] = [
+            ("0", 0),
+            ("(3)", 3),
+            ("-0", 0),
+            ("00002", 2),
+            ("9223372036854775807", 2**63 - 1),
+        ]
+        for limit, count in cases:
+            with self.subTest(limit=limit):
+                sql: str = f"SELECT o.id FROM orders o LIMIT {limit}"
+                self.connection.execute(sql)
+                self.assertEqual(self.translate(sql).limit, count)
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """DuckDB rejects each query, and the translation with a ValueError that names the problem."""
+        # (query, a part of the message):
+        cases: list[tuple[str, str]] = [
+            (
+                "SELECT o.id FROM orders o ORDER BY 0",
+                "the ORDER BY number 0 is out of range",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY -1",
+                "the ORDER BY number -1 is out of range",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY (-1)",
+                "the ORDER BY number (-1) is out of range",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY -0",
+                "the ORDER BY number -0 is out of range",
+            ),
+            ("SELECT o.id FROM orders o ORDER BY 2", "Unknown output column: 2"),
+            ("SELECT o.id FROM orders o ORDER BY 1.5", "no integer has no effect: 1.5"),
+            (
+                "SELECT o.id FROM orders o ORDER BY -1.5",
+                "no integer has no effect: -1.5",
+            ),
+            ("SELECT o.id FROM orders o ORDER BY 1e0", "no integer has no effect: 1e0"),
+            # a number that starts with a decimal point:
+            ("SELECT o.id FROM orders o ORDER BY .5", "no integer has no effect: 0.5"),
+            ("SELECT o.id FROM orders o ORDER BY -.5", "no integer has no effect"),
+            ("SELECT o.id FROM orders o ORDER BY (.25)", "no integer has no effect"),
+            ("SELECT o.id FROM orders o ORDER BY .5e1", "no integer has no effect"),
+            # the items after one with a unary plus are checked, too:
+            (
+                "SELECT o.id FROM orders o ORDER BY +1, 0",
+                "the ORDER BY number 0 is out of range",
+            ),
+            ("SELECT o.id FROM orders o ORDER BY 'x'", "no integer has no effect: 'x'"),
+            (
+                "SELECT o.id FROM orders o ORDER BY NULL",
+                "no integer has no effect: NULL",
+            ),
+            ("SELECT o.id AS x FROM orders o ORDER BY o.x", "Unknown column: x"),
+            # in a query that groups its rows, ORDER BY reads only group keys outside aggregates:
+            (
+                "SELECT o.customer_id, count(*) AS c FROM orders o GROUP BY o.customer_id ORDER BY o.id",
+                "column o.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT count(*) AS c FROM orders o ORDER BY o.id + 1",
+                "column o.id must appear in the GROUP BY",
+            ),
+            # an aggregate in ORDER BY makes the query group its rows:
+            (
+                "SELECT o.id FROM orders o ORDER BY count(*)",
+                "column o.id must appear in the GROUP BY",
+            ),
+            # an item that is not translated as a whole still obeys the rules of grouping:
+            (
+                "SELECT o.id FROM orders o ORDER BY count(*) = 1",
+                "column o.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT o.id FROM orders o GROUP BY o.customer_id ORDER BY o.id = 1",
+                "column o.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT o.customer_id FROM orders o GROUP BY o.customer_id ORDER BY sum(o.total) = o.id",
+                "column o.id must appear in the GROUP BY",
+            ),
+            # a constant that DuckDB rejects, also as the only ORDER BY item:
+            (
+                "SELECT o.id FROM orders o ORDER BY 'a' + 1",
+                "arithmetic needs numbers, not 'a'",
+            ),
+            ("SELECT o.id FROM orders o ORDER BY -'x'", "arithmetic needs numbers"),
+            # every item is checked, also after one that is not translated:
+            (
+                "SELECT n.id FROM nation n ORDER BY n.name, n.name + 1",
+                "arithmetic needs numbers, not n.name",
+            ),
+            (
+                "SELECT o.customer_id, count(*) AS c FROM orders o GROUP BY o.customer_id "
+                "ORDER BY sum(o.total), o.id",
+                "column o.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY o.total, count(*)",
+                "column o.id must appear in the GROUP BY",
+            ),
+            # the outputs are checked, too, also when ORDER BY sorts by a constant:
+            (
+                "SELECT o.id, o.customer_id FROM orders o GROUP BY o.customer_id ORDER BY 1 + 0",
+                "column o.id must appear in the GROUP BY",
+            ),
+            # an output name inside an expression stands for the value of its output:
+            (
+                "SELECT o.customer_id AS c, count(*) AS n FROM orders o GROUP BY o.customer_id "
+                "ORDER BY c + o.id",
+                "column o.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT o.id AS x FROM orders o ORDER BY x + count(*)",
+                "column o.id must appear in the GROUP BY",
+            ),
+            (
+                "SELECT n.id AS x FROM nation n ORDER BY x + n.name",
+                "arithmetic needs numbers, not n.name",
+            ),
+            ("SELECT o.id FROM orders o LIMIT -1", "LIMIT cannot be negative: -1"),
+            ("SELECT o.id FROM orders o LIMIT -(1)", "LIMIT cannot be negative: -(1)"),
+            (
+                "SELECT o.id FROM orders o LIMIT 9223372036854775808",
+                "the LIMIT 9223372036854775808 is out of range",
+            ),
+            # a limit that is no integer literal, but which DuckDB rejects; it rounds -0.5 to -1:
+            ("SELECT o.id FROM orders o LIMIT -1.5", "LIMIT cannot be negative: -1.5"),
+            ("SELECT o.id FROM orders o LIMIT -0.5", "LIMIT cannot be negative: -0.5"),
+            (
+                "SELECT o.id FROM orders o LIMIT 2 - 3",
+                "LIMIT cannot be negative: 2 - 3",
+            ),
+            ("SELECT o.id FROM orders o LIMIT '-1'", "LIMIT cannot be negative: '-1'"),
+            ("SELECT o.id FROM orders o LIMIT 'abc'", "the LIMIT 'abc' is no number"),
+            # DuckDB casts a string limit to a BIGINT and rounds it half away from zero:
+            ("SELECT o.id FROM orders o LIMIT '-1.5'", "LIMIT cannot be negative"),
+            ("SELECT o.id FROM orders o LIMIT '-0.5'", "LIMIT cannot be negative"),
+            ("SELECT o.id FROM orders o LIMIT '-1e0'", "LIMIT cannot be negative"),
+            ("SELECT o.id FROM orders o LIMIT '1e30'", "is out of range"),
+            ("SELECT o.id FROM orders o LIMIT '1e999999999'", "is out of range"),
+            (
+                "SELECT o.id FROM orders o LIMIT '9223372036854775807.5'",
+                "is out of range",
+            ),
+            # a string that DuckDB cannot cast, e.g. with letters, a digit that is not ASCII or two numbers:
+            ("SELECT o.id FROM orders o LIMIT '1.5abc'", "is no number"),
+            ("SELECT o.id FROM orders o LIMIT '1abc'", "is no number"),
+            ("SELECT o.id FROM orders o LIMIT '٣'", "is no number"),
+            ("SELECT o.id FROM orders o LIMIT '2024-01-01'", "is no number"),
+            ("SELECT o.id FROM orders o LIMIT '1 2'", "is no number"),
+            ("SELECT o.id FROM orders o LIMIT '1__0'", "is no number"),
+            ("SELECT o.id FROM orders o LIMIT '-0x5'", "is no number"),
+            ("SELECT o.id FROM orders o LIMIT ''", "the LIMIT '' is no number"),
+            (
+                "SELECT o.id FROM orders o LIMIT o.id",
+                "LIMIT cannot read a column: o.id",
+            ),
+            ("SELECT o.id FROM orders o LIMIT id", "LIMIT cannot read a column: id"),
+            (
+                "SELECT o.id FROM orders o LIMIT count(*)",
+                "LIMIT cannot hold an aggregate",
+            ),
+            ("SELECT o.id FROM orders o LIMIT 1e30", "the LIMIT 1e30 is out of range"),
+            (
+                "SELECT o.id FROM orders o LIMIT 9223372036854775807.5",
+                "the LIMIT 9223372036854775807.5 is out of range",
+            ),
+            (
+                "SELECT o.id FROM orders o LIMIT 9223372036854775807e0",
+                "the LIMIT 9223372036854775807e0 is out of range",
+            ),
+            (
+                "SELECT o.id FROM orders o LIMIT DATE '2024-01-01'",
+                "DuckDB cannot take a date as a limit",
+            ),
+            ("SELECT o.id FROM orders o LIMIT 'a' * 2", "arithmetic needs numbers"),
+            ("SELECT o.id FROM orders o LIMIT 1 / 0", "divides by zero"),
+            # sqlglot reads WITH TIES and FETCH … PERCENT, DuckDB does not:
+            (
+                "SELECT o.id FROM orders o ORDER BY o.id LIMIT 1 WITH TIES",
+                "DuckDB has no WITH TIES",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY o.id FETCH FIRST 1 ROWS WITH TIES",
+                "DuckDB has no WITH TIES",
+            ),
+            (
+                "SELECT o.id FROM orders o FETCH FIRST 50 PERCENT ROWS ONLY",
+                "DuckDB has no FETCH … PERCENT",
+            ),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                # DuckDB rejects it:
+                with self.assertRaises(duckdb.Error):
+                    self.connection.execute(sql)
+
+                # so does the translation:
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """DuckDB accepts each query; the translation raises UnsupportedSQLError naming the construct."""
+        # (query, the construct):
+        cases: list[tuple[str, str]] = [
+            # values that are no output:
+            (
+                "SELECT o.id FROM orders o ORDER BY o.total",
+                "ORDER BY o.total, which is no output",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY total",
+                "ORDER BY o.total, which is no output",
+            ),
+            (
+                "SELECT o.customer_id, count(*) AS c FROM orders o GROUP BY o.customer_id ORDER BY sum(o.total)",
+                "ORDER BY sum(o.total), which is no output",
+            ),
+            (
+                "SELECT 1 AS one FROM orders o ORDER BY count(*)",
+                "ORDER BY count(*), which is no output",
+            ),
+            # in an expression, total is the column o.total, as in DuckDB, not the output o.id:
+            (
+                "SELECT o.id AS total FROM orders o ORDER BY total + 0",
+                "ORDER BY o.total + 0, which is no output",
+            ),
+            (
+                "SELECT o.id * 2 AS t FROM orders o ORDER BY t * 2",
+                "an output name inside an ORDER BY expression",
+            ),
+            # a comparison, whose aggregate reads o.total, which need not be a group key:
+            (
+                "SELECT o.customer_id FROM orders o GROUP BY o.customer_id ORDER BY sum(o.total) = 1",
+                "the expression SUM(o.total) = 1 over a column",
+            ),
+            ("SELECT o.id FROM orders o ORDER BY 1 + 0", "ORDER BY the constant 1 + 0"),
+            ("SELECT o.id FROM orders o ORDER BY TRUE", "ORDER BY the constant TRUE"),
+            # DuckDB reads an item after a unary plus as an expression, which sqlglot reads without the plus: a number
+            # is a constant, and a name a column, here o.total and not the output total:
+            (
+                "SELECT o.id AS total, o.total AS id FROM orders o ORDER BY +total",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY +o.id DESC",
+                "a unary plus in ORDER BY",
+            ),
+            ("SELECT o.id FROM orders o ORDER BY (+o.id)", "a unary plus in ORDER BY"),
+            ("SELECT o.id FROM orders o ORDER BY +.5", "a unary plus in ORDER BY"),
+            ("SELECT o.id FROM orders o ORDER BY +NULL", "a unary plus in ORDER BY"),
+            (
+                "SELECT o.id FROM orders o ORDER BY o.id, +1 LIMIT 1",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY +0",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY +5",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY +1 DESC",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY (+ 1) DESC",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY +(2) DESC",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY - +3",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY +-1",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY +1.5",
+                "a unary plus in ORDER BY",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY + /* a comment */ 1 DESC",
+                "a unary plus in ORDER BY",
+            ),
+            # the first item that is not translated is named, after every item has been checked:
+            (
+                "SELECT o.id FROM orders o ORDER BY o.total, 1 + 0, o.id",
+                "ORDER BY o.total, which is no output",
+            ),
+            # forms of ORDER BY and LIMIT:
+            ("SELECT o.id FROM orders o ORDER BY ALL", "ORDER BY ALL"),
+            ("SELECT o.id FROM orders o ORDER BY o.id NULLS FIRST", "NULLS FIRST"),
+            ("SELECT o.id FROM orders o ORDER BY o.id DESC NULLS FIRST", "NULLS FIRST"),
+            (
+                "SELECT n.id FROM nation n ORDER BY n.name COLLATE NOCASE",
+                "the function COLLATE",
+            ),
+            ("SELECT o.id FROM orders o FETCH FIRST 2 ROWS ONLY", "FETCH"),
+            ("SELECT o.id FROM orders o LIMIT 2 %", "LIMIT … PERCENT"),
+            ("SELECT o.id FROM orders o LIMIT 50 PERCENT", "LIMIT … PERCENT"),
+            ("SELECT o.id FROM orders o LIMIT 2 OFFSET 1", "OFFSET"),
+            # a limit that is no integer literal:
+            ("SELECT o.id FROM orders o LIMIT 1.5", "LIMIT 1.5"),
+            ("SELECT o.id FROM orders o LIMIT '2'", "LIMIT '2'"),
+            ("SELECT o.id FROM orders o LIMIT NULL", "LIMIT NULL"),
+            ("SELECT o.id FROM orders o LIMIT 1 + 1", "LIMIT 1 + 1"),
+            ("SELECT o.id FROM orders o LIMIT - -1", "LIMIT - -1"),
+            # DuckDB rounds -0.4 to 0 and a DOUBLE half to even, -0.5e0 to 0, and casts a string with digits:
+            ("SELECT o.id FROM orders o LIMIT -0.4", "LIMIT -0.4"),
+            ("SELECT o.id FROM orders o LIMIT -0.5e0", "LIMIT -0.5e0"),
+            (
+                "SELECT o.id FROM orders o LIMIT 9223372036854775807.4",
+                "LIMIT 9223372036854775807.4",
+            ),
+            ("SELECT o.id FROM orders o LIMIT ' 2 '", "LIMIT ' 2 '"),
+            ("SELECT o.id FROM orders o LIMIT '1.5'", "LIMIT '1.5'"),
+            ("SELECT o.id FROM orders o LIMIT '-0.4'", "LIMIT '-0.4'"),
+            ("SELECT o.id FROM orders o LIMIT '1_000'", "LIMIT '1_000'"),
+            ("SELECT o.id FROM orders o LIMIT '0x10'", "LIMIT '0x10'"),
+            ("SELECT o.id FROM orders o LIMIT ALL", "LIMIT ALL"),
+            ("SELECT o.id FROM orders o LIMIT TRUE", "LIMIT TRUE"),
+        ]
+        for sql, construct in cases:
+            with self.subTest(sql=sql):
+                # DuckDB accepts it:
+                self.connection.execute(sql)
+
+                # the translation refuses it and names the construct:
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, construct)
+
+    def test_an_item_after_a_unary_plus_is_refused_also_when_duckdb_rejects_it(
+        self,
+    ) -> None:
+        """An item of ORDER BY after a unary plus is refused even where DuckDB rejects the expression it reads."""
+        # (query, why DuckDB rejects it):
+        cases: list[tuple[str, str]] = [
+            # +id is the column o.id, which is no group key:
+            (
+                "SELECT o.customer_id AS id FROM orders o GROUP BY o.customer_id ORDER BY +id",
+                "must appear in the GROUP BY clause",
+            ),
+            # DuckDB has no unary plus of a VARCHAR:
+            ("SELECT n.name FROM nation n ORDER BY +n.name", "+(VARCHAR)"),
+        ]
+        for sql, reason in cases:
+            with self.subTest(sql=sql):
+                # DuckDB rejects it:
+                with self.assertRaisesRegex(duckdb.Error, re.escape(reason)):
+                    self.connection.execute(sql)
+
+                # the translation refuses it, as it does not read the plus:
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, "a unary plus in ORDER BY")
+
+
 class DeepConditionTest(ShopTestCase):
     """Long chains of AND and OR are translated; other deep nesting is refused instead of crashing."""
 
@@ -1444,8 +1958,6 @@ class RefusalTest(ShopTestCase):
             "SELECT count(*) FILTER (WHERE id > 1) AS c FROM nation",
             "FILTER of an aggregate",
         ),
-        ("SELECT id FROM nation ORDER BY id", "ORDER BY"),
-        ("SELECT id FROM nation LIMIT 1", "LIMIT"),
         ("SELECT DISTINCT id FROM nation", "DISTINCT"),
         ("SELECT id FROM nation WHERE EXISTS (SELECT id FROM customer)", "EXISTS"),
         (
@@ -1638,6 +2150,8 @@ class RefusalTest(ShopTestCase):
         for sql in (
             "SELECT x FROM missing GROUP BY ALL",
             "SELECT x FROM missing OFFSET 1",
+            "SELECT x FROM missing ORDER BY x NULLS FIRST",
+            "SELECT x FROM missing LIMIT 1.5",
             "SELECT x FROM missing WHERE x ILIKE 'a%'",
         ):
             with self.subTest(sql=sql):
@@ -1652,9 +2166,9 @@ class RefusalTest(ShopTestCase):
                 "SELECT id FROM nation WHERE name ILIKE 'F%' GROUP BY ALL",
                 "GROUP BY ALL",
             ),
-            # a DISTINCT aggregate comes before ORDER BY, although ORDER BY is outside of it:
+            # a DISTINCT aggregate comes before ORDER BY ALL, although ORDER BY ALL is outside of it:
             (
-                "SELECT count(DISTINCT id) AS c FROM nation ORDER BY c",
+                "SELECT count(DISTINCT id) AS c FROM nation ORDER BY ALL",
                 "DISTINCT inside an aggregate",
             ),
             # EXISTS comes before other subqueries:
@@ -2255,18 +2769,6 @@ def spj_part(text: str) -> str:
     return select.sql("duckdb")
 
 
-def without_order_and_limit(text: str) -> str:
-    """A TPC-H query text without its ORDER BY and LIMIT, which are not translated yet.
-
-    :param text: The query text.
-    :return: The query as SQL, otherwise unchanged; its rows are those of the query, in any order and all of them.
-    """
-    tree: exp.Expr = sqlglot.parse_one(text, read="duckdb")
-    tree.set("order", None)
-    tree.set("limit", None)
-    return tree.sql("duckdb")
-
-
 def _kept_output(expression: exp.Expr) -> exp.Expr | None:
     """The entry of the SELECT list of :func:`spj_part` that an entry of a TPC-H query becomes, if not its columns.
 
@@ -2326,20 +2828,16 @@ class TpchTest(unittest.TestCase):
 
     #: the construct each query is refused for: the first one in the fixed order of the checks:
     EXPECTED: dict[int, str] = {
-        **{number: "ORDER BY" for number in (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)},
-        **{number: "ORDER BY" for number in (18, 20, 21, 22)},
+        **{number: "subquery" for number in (2, 7, 8, 9, 11, 17, 18, 20)},
+        **{number: "EXISTS" for number in (4, 21, 22)},
+        **{number: "CASE" for number in (12, 14)},
         13: "explicit JOIN",
-        14: "CASE",
         15: "WITH",
         16: "DISTINCT inside an aggregate",
-        17: "subquery",
     }
 
-    #: the queries whose full text is translated:
-    FULL_QUERIES: tuple[int, ...] = (6, 19)
-
-    #: the queries that are translated without their ORDER BY and LIMIT, see :func:`without_order_and_limit`:
-    GROUPED_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 10, 19)
+    #: the queries whose full text is translated, with GROUP BY, ORDER BY and LIMIT:
+    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 10, 19)
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 14, 19, 21)
@@ -2399,42 +2897,43 @@ class TpchTest(unittest.TestCase):
                 self.assertEqual(raised.exception.construct, construct)
 
     def test_full_texts_are_translated(self) -> None:
-        """The texts of FULL_QUERIES translate as they are: one output, the sum named ``revenue``, over all rows."""
+        """The texts of FULL_QUERIES give graphs with the outputs of DuckDB and the group keys, sort keys and limit
+        of the text."""
         for number in self.FULL_QUERIES:
             with self.subTest(query=number):
-                graph: QueryGraph = sql_to_query_graph(
-                    self.texts[number], self.store, None, "tpch"
-                )
-                self.assertTrue(graph.is_connected())
-                self.assertEqual([output.name for output in graph.outputs], ["revenue"])
-                self.assertEqual(graph.group_by, ())
-                self.assertEqual([call.function for call in graph.aggregates], ["sum"])
-
-    def test_grouped_texts_are_translated_without_order_and_limit(self) -> None:
-        """Without ORDER BY and LIMIT, the texts of GROUPED_QUERIES give graphs with the outputs and group keys of
-        DuckDB."""
-        for number in self.GROUPED_QUERIES:
-            with self.subTest(query=number):
-                sql: str = without_order_and_limit(self.texts[number])
+                sql: str = self.texts[number]
                 graph: QueryGraph = sql_to_query_graph(sql, self.store, None, "tpch")
+                self.assertTrue(graph.is_connected())
 
                 # the outputs have DuckDB's names, in its order:
-                description: Any = self.duckdb_connection.execute(
-                    f"SELECT * FROM ({sql}) LIMIT 0"
-                ).description
+                description: Any = self.duckdb_connection.execute(sql).description
                 self.assertEqual(
                     [output.name for output in graph.outputs],
                     [column[0] for column in description],
                 )
 
-                # the group keys are the columns of GROUP BY:
-                group: exp.Expr | None = sqlglot.parse_one(sql, read="duckdb").args.get(
-                    "group"
+                # the group keys are the columns of GROUP BY, the sort keys the names of ORDER BY, which are output
+                # names in these texts:
+                tree: exp.Expr = sqlglot.parse_one(sql, read="duckdb")
+                group: exp.Expr | None = tree.args.get("group")
+                self.assertEqual(
+                    [key.column for key in graph.group_by],
+                    [] if group is None else [key.name for key in group.expressions],
                 )
-                keys: list[str] = (
-                    [] if group is None else [key.name for key in group.expressions]
+                order: exp.Expr | None = tree.args.get("order")
+                self.assertEqual(
+                    [(key.attribute, key.descending) for key in graph.order_by],
+                    [
+                        (item.this.name, bool(item.args.get("desc")))
+                        for item in (order.expressions if order is not None else [])
+                    ],
                 )
-                self.assertEqual([key.column for key in graph.group_by], keys)
+
+                # the limit is the number of LIMIT:
+                limit: exp.Expr | None = tree.args.get("limit")
+                self.assertEqual(
+                    graph.limit, None if limit is None else int(limit.expression.this)
+                )
 
     def test_select_project_join_parts_are_translated(self) -> None:
         """The select-project-join part of each of SPJ_QUERIES gives a connected graph that selects what DuckDB does.
@@ -2488,11 +2987,9 @@ class TpchTest(unittest.TestCase):
         self.assertEqual(structure_of(self.graph_of(9)), Q9_STRUCTURE)
 
     def test_q1_graph(self) -> None:
-        """Q1, derived from TPC-H, without ORDER BY: a filter on lineitem, two group keys and aggregates over computed
-        values."""
-        graph: QueryGraph = sql_to_query_graph(
-            without_order_and_limit(self.texts[1]), self.store, None, "tpch"
-        )
+        """Q1, derived from TPC-H: a filter on lineitem, two group keys, aggregates over computed values and the two
+        group keys as sort keys."""
+        graph: QueryGraph = sql_to_query_graph(self.texts[1], self.store, None, "tpch")
         self.assertEqual(structure_of(graph), Q1_STRUCTURE)
 
     def test_q19_graph(self) -> None:
@@ -2570,7 +3067,7 @@ def string_and_date_literals(sql: str) -> set[str | datetime.date]:
     }
 
 
-#: the structure of the graph of Q1 without ORDER BY, derived from TPC-H, without its constants:
+#: the structure of the graph of Q1, derived from TPC-H, without its constants:
 Q1_STRUCTURE: str = textwrap.dedent("""\
     nodes:
       0 lineitem: tpch.lineitem AS lineitem
@@ -2592,7 +3089,10 @@ Q1_STRUCTURE: str = textwrap.dedent("""\
       avg(lineitem.l_quantity) AS avg_qty
       avg(lineitem.l_extendedprice) AS avg_price
       avg(lineitem.l_discount) AS avg_disc
-      count(*) AS count_order""")
+      count(*) AS count_order
+    order by:
+      l_returnflag ASC
+      l_linestatus ASC""")
 
 #: the structure of the graph of Q5, derived from TPC-H, without its constants:
 Q5_STRUCTURE: str = textwrap.dedent("""\

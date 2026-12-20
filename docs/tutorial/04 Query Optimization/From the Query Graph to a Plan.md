@@ -25,7 +25,10 @@ with a fixed order already runs every select-project-join query whose relations 
 6. **Compute.** Outputs that are neither a plain column nor an aggregate, such as `o.total * 2 AS doubled` or
    `sum(o.total) / count(*) AS mean`, are computed by one `Map` above the joins and the grouping, each as a new column
    named after its output. A query without such outputs has no `Map`.
-7. **Project.** The output columns are kept, in the order of the `SELECT` list.
+7. **Sort and limit.** `ORDER BY` becomes a `Sort` above that `Map`, where every output is a column: a sort key reads
+   the column of its output (`o.customer_id`, `sum(o.total)` or the name of a computed output). `LIMIT` becomes a
+   `Limit` above the `Sort`, which passes on the first rows of the sorted order.
+8. **Project.** The output columns are kept, in the order of the `SELECT` list.
 
 Because each hash table holds one filtered base relation and the first relation streams through all joins, the plan
 is a **right-deep tree** (in ExplainDB the left child of a hash join is its build side): no intermediate result is
@@ -39,10 +42,13 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
 - **Tests:**
   [`system/tests/query_optimization/test_simple_plan.py`](../../../system/tests/query_optimization/test_simple_plan.py)
   compare every result with DuckDB, on a small shop and on the select-project-join parts of the TPC-H queries at
-  scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q10 and Q19 also with their grouping
-  (Q1, Q3, Q5 and Q10 without `ORDER BY` and `LIMIT`).
+  scale factor 0.01, whose texts DuckDB provides at run time; Q1, Q3, Q5, Q6, Q10 and Q19 also in full, with their
+  grouping, `ORDER BY` and `LIMIT`. A sorted result is compared in DuckDB's order, as far as the order is determined:
+  rows with equal sort keys may come in any order, and under a `LIMIT` any of the rows tied at the cut may be kept.
 - **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md),
-  for the grouping [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md).
+  for the grouping [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md),
+  for the order and the limit
+  [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which
@@ -131,3 +137,5 @@ Collect
 
 ITALY has one customer only, so `HAVING` drops its group. The sum of integers is an `int`, as DuckDB's HUGEINT; a sum
 of a DECIMAL(15,2) column would be a `Decimal` with two digits after the point, and `avg` gives a `float`.
+Drop `HAVING` and add `ORDER BY points DESC LIMIT 1`: a `Sort` on `sum(c.id * 10) DESC` and a `Limit` to one row
+appear below the `Project`, and only the nation with the most points is left.

@@ -17,8 +17,8 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 #
-"""The query graph: relations, filters, joins, grouping and output columns; factories for chain, star, cycle and clique
-queries."""
+"""The query graph: relations, filters, joins, grouping, output columns, order and limit; factories for chain, star,
+cycle and clique queries."""
 
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ from system.query_processing.expressions import (
     Value,
     aggregates_in,
 )
+from system.query_processing.operators import SortKey
 
 # the name of a relation in a query, unique in the whole query, e.g. "n1" or "lineitem_2":
 type RelationName = str
@@ -65,7 +66,7 @@ def _qualified_columns(expression: Expression) -> list[QualifiedColumn]:
     ]
 
 
-def _columns_outside_aggregates(expression: Expression) -> list[QualifiedColumn]:
+def columns_outside_aggregates(expression: Expression) -> list[QualifiedColumn]:
     """Collects the columns an expression reads outside of its aggregate calls.
 
     :param expression: The expression, e.g. ``Div(n.id, AggregateCall('count', None))``.
@@ -78,7 +79,7 @@ def _columns_outside_aggregates(expression: Expression) -> list[QualifiedColumn]
     return [
         column
         for child in expression.children()
-        for column in _columns_outside_aggregates(child)
+        for column in columns_outside_aggregates(child)
     ]
 
 
@@ -318,6 +319,10 @@ class QueryGraph:
 
           graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, group_by=keys, having=conjuncts)
 
+      a query with ORDER BY and LIMIT has sort keys over its output names and a number of rows::
+
+          graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, order_by=keys, limit=10)
+
     The methods that take or give names (:meth:`node`, :meth:`relation_id`, :meth:`name_of`,
     :meth:`edges_between`, :meth:`predicates_between`) need the graph of a query.
 
@@ -343,6 +348,8 @@ class QueryGraph:
         self._group_by: tuple[QualifiedColumn, ...] = ()
         self._having: tuple[Predicate, ...] = ()
         self._aggregates: tuple[AggregateCall, ...] = ()
+        self._order_by: tuple[SortKey, ...] = ()
+        self._limit: int | None = None
         # the relation id of every node name:
         self._ids: dict[RelationName, int] = {}
 
@@ -406,6 +413,16 @@ class QueryGraph:
         """
         return bool(self._group_by or self._aggregates)
 
+    @property
+    def order_by(self) -> tuple[SortKey, ...]:
+        """The keys of ORDER BY, the most significant first; each names an output; empty without ORDER BY."""
+        return self._order_by
+
+    @property
+    def limit(self) -> int | None:
+        """The number of rows of LIMIT, 0 or larger; None without LIMIT."""
+        return self._limit
+
     @classmethod
     def of_query(
         cls,
@@ -416,6 +433,8 @@ class QueryGraph:
         *,
         group_by: Iterable[QualifiedColumn] = (),
         having: Iterable[Predicate] = (),
+        order_by: Iterable[SortKey] = (),
+        limit: int | None = None,
     ) -> QueryGraph:
         """Builds the graph of a query and checks that its parts fit together.
 
@@ -425,14 +444,17 @@ class QueryGraph:
         :param outputs: The columns of the result, in order; they may hold aggregate calls.
         :param group_by: The group keys of GROUP BY.
         :param having: The conjuncts of HAVING; they may hold aggregate calls.
+        :param order_by: The keys of ORDER BY, the most significant first; the attribute of each is an output name.
+        :param limit: The number of rows of LIMIT; None for no LIMIT.
         :return: The graph; a pair that an edge and a join predicate (or several join predicates) connect is joined
             once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
             predicate names an unknown relation or has ``right`` before ``left`` in node order, two edges join the
             same pair, a column is not in the schema of its relation, a filter or join predicate holds an aggregate, a
-            group key repeats, two different aggregates have the same text, or in an aggregated query or one with
-            HAVING a column outside an aggregate is no group key.
-        :raises TypeError: If a part has the wrong type.
+            group key repeats, two different aggregates have the same text, in an aggregated query or one with
+            HAVING a column outside an aggregate is no group key, a sort key names no output, or the limit is
+            negative.
+        :raises TypeError: If a part has the wrong type, e.g. a limit that is not exactly an ``int`` (a ``bool``).
         """
         node_tuple: tuple[Any, ...] = _tuple_of("the nodes", nodes)
         edge_tuple: tuple[Any, ...] = _tuple_of("the edges", edges)
@@ -442,6 +464,7 @@ class QueryGraph:
         output_tuple: tuple[Any, ...] = _tuple_of("the outputs", outputs)
         group_tuple: tuple[Any, ...] = _tuple_of("the group keys", group_by)
         having_tuple: tuple[Any, ...] = _tuple_of("the having conjuncts", having)
+        order_tuple: tuple[Any, ...] = _tuple_of("the sort keys", order_by)
         for parts, kind in (
             (node_tuple, RelationNode),
             (edge_tuple, JoinEdge),
@@ -449,6 +472,7 @@ class QueryGraph:
             (output_tuple, OutputColumn),
             (group_tuple, QualifiedColumn),
             (having_tuple, Predicate),
+            (order_tuple, SortKey),
         ):
             for part in parts:
                 if not isinstance(part, kind):
@@ -505,7 +529,32 @@ class QueryGraph:
             graph._join(left, right)
 
         graph._set_grouping(group_tuple, having_tuple)
+        graph._set_order_and_limit(order_tuple, limit)
         return graph
+
+    def _set_order_and_limit(
+        self, order_by: tuple[SortKey, ...], limit: int | None
+    ) -> None:
+        """Sets the keys of ORDER BY and the limit of a query graph and checks them.
+
+        :param order_by: The sort keys, each naming an output.
+        :param limit: The number of rows, or None.
+        :raises ValueError: If a sort key names no output, or the limit is negative.
+        :raises TypeError: If the limit is neither None nor exactly an ``int``.
+        """
+        names: set[str] = {output.name for output in self.outputs}
+        for key in order_by:
+            if key.attribute not in names:
+                raise ValueError(
+                    f"the sort key {key.attribute} names no output: {sorted(names)}"
+                )
+        # `type(...) is int` refuses bool, a subclass of int, as the Limit operator does:
+        if limit is not None and type(limit) is not int:
+            raise TypeError(f"a limit is an int, not {limit!r}")
+        if limit is not None and limit < 0:
+            raise ValueError(f"a limit is 0 or larger, not {limit}")
+        self._order_by = order_by
+        self._limit = limit
 
     def _set_grouping(
         self, group_by: tuple[QualifiedColumn, ...], having: tuple[Predicate, ...]
@@ -554,7 +603,7 @@ class QueryGraph:
         if self.is_aggregated or having:
             keys: set[QualifiedColumn] = set(group_by)
             for value in values:
-                for column in _columns_outside_aggregates(value):
+                for column in columns_outside_aggregates(value):
                     if column not in keys:
                         raise ValueError(
                             f"column {column} must appear in the GROUP BY clause or be used in an "
@@ -785,7 +834,7 @@ class QueryGraph:
               1 - 2
 
         The graph of a query shows one line per node, filter, edge, join predicate and output, and, only if set, per
-        group key and conjunct of HAVING, e.g.::
+        group key, conjunct of HAVING and sort key, and the limit, e.g.::
 
             nodes:
               0 n1: shop.nation AS n1
@@ -797,6 +846,9 @@ class QueryGraph:
               (none)
             outputs:
               c.name AS customer
+            order by:
+              customer DESC
+            limit: 10
         """
         if not self.nodes:
             return self._numbered_as_text()
@@ -825,6 +877,14 @@ class QueryGraph:
             lines.extend(f"  {conjunct}" for conjunct in self.having)
         lines.append("outputs:")
         lines.extend(f"  {output.value} AS {output.name}" for output in self.outputs)
+        if self.order_by:
+            lines.append("order by:")
+            lines.extend(
+                f"  {key.attribute} {'DESC' if key.descending else 'ASC'}"
+                for key in self.order_by
+            )
+        if self.limit is not None:
+            lines.append(f"limit: {self.limit}")
         return "\n".join(lines)
 
     def _numbered_as_text(self) -> str:

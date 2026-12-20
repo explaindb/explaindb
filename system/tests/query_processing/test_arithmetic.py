@@ -334,30 +334,81 @@ class FunctionsTest(ArithmeticTestCase):
                 with self.assertRaises(error):
                     arithmetic.add_to_sum(None, value)
 
+    def duckdb_aggregate(self, aggregate: str, values: list[int]) -> Any:
+        """Runs ``sum`` or ``avg`` in DuckDB over a column of DECIMAL(38,0) values, in the given order.
+
+        :param aggregate: ``sum`` or ``avg``.
+        :param values: The values, integers of at most 38 digits.
+        :return: DuckDB's result.
+        :raises duckdb.OutOfRangeException: If DuckDB's 128-bit sum overflows.
+        """
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        rows: str = ", ".join(f"({value}::DECIMAL(38,0))" for value in values)
+        row: tuple[Any, ...] | None = connection.execute(
+            f"SELECT {aggregate}(v) FROM (VALUES {rows}) t(v)"
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    @staticmethod
+    def running_sum(values: list[int]) -> Number | None:
+        """Adds values with ``add_to_sum`` as ``GroupBy`` does, each as a Decimal of scale 0.
+
+        :param values: The values, integers of at most 38 digits.
+        :return: The running sum after the last value.
+        """
+        total: Number | None = None
+        for value in values:
+            total = arithmetic.add_to_sum(total, Decimal(value))
+        return total
+
     def test_a_running_decimal_sum_is_exact_within_128_bits(self) -> None:
         """``add_to_sum`` adds Decimals exactly, as DuckDB's 128-bit sum: the running sum may need 39 digits, and
-        only an unscaled value beyond ±(2**127 - 1) fails, also when the sum needs more digits than 39.
+        only an unscaled value beyond ±(2**127 - 1) fails, also when the sum needs more digits than 39. DuckDB checks
+        the same sums, but its bound below is -2**127.
         """
-        six: Decimal = Decimal(6 * 10**37)
+        six: int = 6 * 10**37
 
-        # 6E37 + 6E37 - 6E37 passes 1.2E38, which has 39 digits, and ends at 6E37:
-        total: Number | None = None
-        for value in [six, six, -six]:
-            total = arithmetic.add_to_sum(total, value)
-        self.assertSameNumber(total, six)
+        # 6E37 + 6E37 - 6E37 passes 1.2E38, which has 39 digits, and ends at 6E37, in DuckDB too:
+        total: Number | None = self.running_sum([six, six, -six])
+        self.assertSameNumber(total, Decimal(six))
+        self.assertSameNumber(
+            arithmetic.sum_result(total), self.duckdb_aggregate("sum", [six, six, -six])
+        )
 
         # a running sum reaches ±(2**127 - 1) from 38-digit values, but not one unit more:
         nines: int = 10**38 - 1
+        rest: int = arithmetic.SUM_LIMIT - nines
         for sign in (1, -1):
             with self.subTest(sign=sign):
-                top: Number = arithmetic.add_to_sum(
-                    Decimal(sign * nines),
-                    Decimal(sign * (arithmetic.SUM_LIMIT - nines)),
-                )
+                top: Number | None = self.running_sum([sign * nines, sign * rest])
                 self.assertSameNumber(top, Decimal(sign * arithmetic.SUM_LIMIT))
                 with self.assertRaises(ValueError) as caught:
                     arithmetic.add_to_sum(top, Decimal(sign))
                 self.assertIn("overflows DuckDB's 128-bit sum", str(caught.exception))
+
+                # DuckDB reaches the bound too, and its sum is ours once a value takes it back to 38 digits:
+                values: list[int] = [sign * nines, sign * rest, -sign * nines]
+                self.assertSameNumber(
+                    arithmetic.sum_result(self.running_sum(values)),
+                    self.duckdb_aggregate("sum", values),
+                )
+
+                # two units more overflow DuckDB's sum, too; one unit more overflows it only upwards, as its HUGEINT
+                # reaches -2**127, one unit below the bound here:
+                with self.assertRaisesRegex(
+                    duckdb.OutOfRangeException, "Overflow in HUGEINT addition"
+                ):
+                    self.duckdb_aggregate(
+                        "sum", [sign * nines, sign * rest, 2 * sign, -sign * nines]
+                    )
+                if sign == 1:
+                    with self.assertRaisesRegex(
+                        duckdb.OutOfRangeException, "Overflow in HUGEINT addition"
+                    ):
+                        self.duckdb_aggregate("sum", [nines, rest, 1, -nines])
 
         # a sum of more than 39 digits fails too, here after an int sum so far:
         with self.assertRaises(ValueError):
@@ -381,6 +432,9 @@ class FunctionsTest(ArithmeticTestCase):
     def test_sum_result_checks_the_38_digits_of_a_decimal_sum(self) -> None:
         """``sum_result`` gives a Decimal sum of at most 38 digits in DuckDB's form and refuses one of 39 digits;
         an int, a float and None are given as they are.
+
+        DuckDB gives a sum of 39 digits within its 128-bit sum as a DECIMAL(38,0), a value outside its type that fails
+        in the next computation; ``sum_result`` refuses it at once.
         """
         # each case: the running sum and the result:
         cases: list[tuple[Number | None, Number | None]] = [
@@ -394,16 +448,50 @@ class FunctionsTest(ArithmeticTestCase):
             with self.subTest(total=total):
                 self.assertSameNumber(arithmetic.sum_result(total), expected)
 
+        # DuckDB's sum of 38 nines and 0 is the 38 nines, and its sum of -0.00 is 0.00:
+        connection: duckdb.DuckDBPyConnection = self.enterContext(
+            duckdb.connect(":memory:")
+        )
+        self.assertSameNumber(
+            self.duckdb_aggregate("sum", [10**38 - 1, 0]),
+            arithmetic.sum_result(Decimal("9" * 38)),
+        )
+        row: tuple[Any, ...] | None = connection.execute(
+            "SELECT sum(v) FROM (VALUES (-0.00::DECIMAL(15,2))) t(v)"
+        ).fetchone()
+        assert row is not None
+        self.assertSameNumber(arithmetic.sum_result(Decimal("-0.00")), row[0])
+
         # a Decimal sum of 39 digits fails:
         with self.assertRaises(ValueError) as caught:
             arithmetic.sum_result(Decimal(12 * 10**37))
         self.assertIn("needs more than 38 digits", str(caught.exception))
 
+        # DuckDB gives this sum, but fails as soon as it computes with it:
+        six: int = 6 * 10**37
+        self.assertEqual(self.duckdb_aggregate("sum", [six, six]), Decimal(2 * six))
+        with self.assertRaisesRegex(duckdb.OutOfRangeException, "Overflow in addition"):
+            connection.execute(
+                f"SELECT sum(v) + 0 FROM (VALUES ({six}::DECIMAL(38,0)), ({six}::DECIMAL(38,0))) t(v)"
+            ).fetchall()
+
     def test_average_of_a_decimal_total_beyond_38_digits(self) -> None:
         """``average`` takes a Decimal total of 39 digits within the 128-bit sum, as DuckDB's avg, and a total with
-        a positive exponent; DuckDB's avg of 6E37 and 6E37 is 6E37.
+        a positive exponent; DuckDB's avg of 6E37 and 6E37 is 6E37, that of three times 6E37 overflows.
         """
-        self.assertEqual(arithmetic.average(Decimal(12 * 10**37), 2), 6e37)
+        six: int = 6 * 10**37
+
+        # the avg of 6E37 and 6E37, whose sum has 39 digits:
+        self.assertEqual(arithmetic.average(Decimal(2 * six), 2), 6e37)
+        self.assertEqual(self.duckdb_aggregate("avg", [six, six]), 6e37)
+
+        # three times 6E37 leave the 128-bit sum, here and in DuckDB:
+        with self.assertRaises(ValueError):
+            self.running_sum([six, six, six])
+        with self.assertRaises(duckdb.OutOfRangeException):
+            self.duckdb_aggregate("avg", [six, six, six])
+
+        # a total with a positive exponent:
         self.assertEqual(arithmetic.average(Decimal("1E+2"), 4), 25.0)
 
     def test_decimal_results_of_exactly_38_digits_are_kept(self) -> None:

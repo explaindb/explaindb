@@ -23,6 +23,7 @@
 """Tests for simple plans: the right-deep plan of a query graph selects the rows DuckDB selects."""
 
 import math
+import re
 import tempfile
 import unittest
 from collections import Counter
@@ -62,7 +63,6 @@ from system.tests.query_optimization.test_sql_to_query_graph import (
     shop_store,
     spj_part,
     tpch_texts,
-    without_order_and_limit,
 )
 from system.tests.query_processing.plan_descriptions import (
     run_compiled_plan,
@@ -178,19 +178,23 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
         "FROM orders o WHERE o.total < 2",
     ]
 
-    def rows_of_both(self, sql: str) -> tuple[Counter[Any], Counter[Any]]:
-        """The rows of a query from DuckDB and from the simple plan, values paired with their types.
+    def rows_of_both(self, sql: str) -> tuple[Counter[Any], Counter[Any], Counter[Any]]:
+        """The rows of a query from DuckDB and from the simple plan in both modes, values paired with their types.
 
         :param sql: The query over the shop tables.
-        :return: The multiset of rows of DuckDB and that of the simple plan.
+        :return: The multiset of rows of DuckDB, that of the simple plan run interpreted and that of it run compiled.
         """
+        graph: QueryGraph = self.graph_of(sql)
         expected: Counter[Any] = Counter(
             typed_rows(self.connection.execute(sql).fetchall())
         )
-        actual: Counter[Any] = Counter(
-            typed_rows(run_simple_plan(self.graph_of(sql), self.store, self.TA_id))
+        interpreted: Counter[Any] = Counter(
+            typed_rows(run_simple_plan(graph, self.store, self.TA_id))
         )
-        return expected, actual
+        compiled: Counter[Any] = Counter(
+            typed_rows(query_rows_compiled(graph, self.store, self.TA_id))
+        )
+        return expected, interpreted, compiled
 
     @staticmethod
     def cross_product_size(*tables: str) -> int:
@@ -211,8 +215,9 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
         """
         for sql in self.QUERIES:
             with self.subTest(sql=sql):
-                # the rows of DuckDB and of the simple plan, values paired with their types:
-                expected, actual = self.rows_of_both(sql)
+                # the rows of DuckDB and of the simple plan, values paired with their types (the compiled plan is
+                # compared in test_compiled_simple_plans_select_the_rows_of_duckdb):
+                expected, actual, _ = self.rows_of_both(sql)
                 self.assertEqual(actual, expected)
 
                 # the query selects some but not all rows of the cross product of its tables:
@@ -253,7 +258,8 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
                 self.assertEqual(actual, expected)
 
     def test_columns_in_parentheses_have_the_names_and_rows_of_duckdb(self) -> None:
-        """An unnamed column in one or two pairs of parentheses has DuckDB's name and rows."""
+        """An unnamed column in one or two pairs of parentheses has DuckDB's name and rows, interpreted and
+        compiled."""
         for sql in (
             "SELECT (o.id), ((o.total)) FROM orders o WHERE o.total < 2",
             "SELECT ((o.id)), (((c.name))) FROM customer c, orders o WHERE c.id = o.customer_id",
@@ -269,13 +275,15 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
                 )
                 self.assertNotIn("_col_0", names)
 
-                # so are the rows:
-                expected, actual = self.rows_of_both(sql)
-                self.assertEqual(actual, expected)
+                # so are the rows, interpreted and compiled:
+                expected, interpreted, compiled = self.rows_of_both(sql)
+                self.assertEqual(interpreted, expected)
+                self.assertEqual(compiled, expected)
                 self.assertGreater(len(expected), 0)
 
     def test_join_predicates_and_keys_select_the_rows_of_duckdb(self) -> None:
-        """Join predicates, a negation and keys that repeat a column select the rows DuckDB selects.
+        """Join predicates, a negation and keys that repeat a column select the rows DuckDB selects, interpreted and
+        compiled.
 
         Each query selects fewer rows than the cross product of its tables, so its filters and joins take effect.
         """
@@ -319,9 +327,10 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
         ]
         for sql, tables in cases:
             with self.subTest(sql=sql):
-                # the simple plan returns the rows of DuckDB:
-                expected, actual = self.rows_of_both(sql)
-                self.assertEqual(actual, expected)
+                # the simple plan returns the rows of DuckDB, interpreted and compiled:
+                expected, interpreted, compiled = self.rows_of_both(sql)
+                self.assertEqual(interpreted, expected)
+                self.assertEqual(compiled, expected)
 
                 # some rows, but fewer than the cross product:
                 self.assertGreater(len(expected), 0)
@@ -330,13 +339,14 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
                 )
 
     def test_empty_result(self) -> None:
-        """A join whose filter matches no row returns no row, as in DuckDB."""
-        expected, actual = self.rows_of_both(
+        """A join whose filter matches no row returns no row, as in DuckDB, interpreted and compiled."""
+        expected, interpreted, compiled = self.rows_of_both(
             "SELECT c.id AS c_id, o.id AS o_id FROM customer c, orders o "
             "WHERE c.id = o.customer_id AND o.total > 1000"
         )
         self.assertEqual(expected, Counter())
-        self.assertEqual(actual, Counter())
+        self.assertEqual(interpreted, Counter())
+        self.assertEqual(compiled, Counter())
 
     def test_plan_is_right_deep_with_filters_above_their_scans(self) -> None:
         """The first relation of FROM is probed; each later one is the build side of a join, its filter above its scan.
@@ -668,11 +678,6 @@ class ShopGroupBySimplePlanTest(ShopDuckDBTestCase):
             "SELECT sum(o.total * 100.0) AS a, max(o.total * 1e2) AS b, avg(o.total * 1e2) AS c FROM orders o",
             REL_TOL,
         ),
-        # in HAVING, total is the group key o.total, not the output of that name:
-        (
-            "SELECT sum(o.id) AS total FROM orders o GROUP BY o.total HAVING total > 5",
-            0.0,
-        ),
     ]
 
     def test_grouped_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
@@ -690,6 +695,32 @@ class ShopGroupBySimplePlanTest(ShopDuckDBTestCase):
                 ):
                     with self.subTest(mode=mode):
                         self.assertSameRowsInAnyOrder(rows, expected, rel_tol)
+
+    def test_keys_and_having_by_name_return_the_rows_of_duckdb_in_both_modes(
+        self,
+    ) -> None:
+        """The queries of ``GroupByTest`` whose group keys are written by number, by output name or twice, and those
+        whose HAVING names a column that is also an output, return DuckDB's rows, interpreted and compiled.
+        """
+        cases: list[str] = [
+            sql for sql, _ in test_sql_to_query_graph.GroupByTest.KEY_CASES
+        ] + [sql for sql, _ in test_sql_to_query_graph.GroupByTest.HAVING_CASES]
+        for sql in cases:
+            with self.subTest(sql=sql):
+                # DuckDB returns some rows:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                self.assertGreater(len(expected), 0)
+
+                # so does the plan, in both modes:
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInAnyOrder(rows, expected, 0.0)
 
     def test_having_without_grouping_filters_the_rows_as_duckdb(self) -> None:
         """HAVING without GROUP BY and aggregates does not group: it keeps every row or none, as in DuckDB, interpreted
@@ -762,6 +793,148 @@ class ShopGroupBySimplePlanTest(ShopDuckDBTestCase):
                 "            SHJ on `o.customer_id=c.id`",
             ],
         )
+
+
+class ShopOrderByLimitSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with ORDER BY and LIMIT return the rows of DuckDB in its order, in both modes.
+
+    Rows are compared only as far as their order is determined (see
+    :meth:`~system.tests.duckdb_rows.DuckDBRowsTestCase.assertSameRowsInSortOrder`): the sequence of the sort keys
+    exactly, rows with equal sort keys as multisets, and under a LIMIT that cuts the rows the rows with the last key
+    value as rows that DuckDB has with that key without the LIMIT, as the tied rows that the limit keeps may differ.
+    """
+
+    #: the queries over nation n, customer c and orders o that are compared, each with the tolerance of its floats:
+    QUERIES: list[tuple[str, float]] = [
+        # ties: two customers per nation:
+        ("SELECT c.name, c.nation_id FROM customer c ORDER BY c.nation_id DESC", 0.0),
+        # strings in DuckDB's order, by code point (a backslash before a lowercase letter):
+        ("SELECT c.name FROM customer c ORDER BY c.name", 0.0),
+        ("SELECT c.name AS n FROM customer c ORDER BY 1 DESC", 0.0),
+        # dates, LIMIT:
+        (
+            "SELECT o.id, o.order_date FROM orders o ORDER BY o.order_date DESC LIMIT 3",
+            0.0,
+        ),
+        # two keys in different directions, ties in the first:
+        (
+            "SELECT o.customer_id, o.total FROM orders o ORDER BY o.customer_id, o.total DESC",
+            0.0,
+        ),
+        # a computed output by its name, then a column by its number:
+        (
+            "SELECT o.id, o.total * 2 AS doubled FROM orders o ORDER BY doubled DESC, 1",
+            0.0,
+        ),
+        # an aggregate by its value, a join and HAVING:
+        (
+            "SELECT c.nation_id, count(*) AS n, sum(o.total) AS s FROM customer c, orders o "
+            "WHERE c.id = o.customer_id GROUP BY c.nation_id HAVING count(*) > 1 "
+            "ORDER BY sum(o.total) DESC LIMIT 2",
+            0.0,
+        ),
+        # an average (a float) by its number:
+        (
+            "SELECT o.customer_id, avg(o.total) AS a FROM orders o GROUP BY 1 ORDER BY 2 DESC",
+            REL_TOL,
+        ),
+        # LIMIT that cuts a run of ties: the rows of the last key are any of DuckDB's rows with that key:
+        (
+            "SELECT c.name, c.nation_id FROM customer c ORDER BY c.nation_id LIMIT 3",
+            0.0,
+        ),
+        # LIMIT without ORDER BY: any of DuckDB's rows, only their number is determined:
+        ("SELECT o.id FROM orders o LIMIT 3", 0.0),
+        # LIMIT 0, a LIMIT above the number of rows:
+        ("SELECT o.id FROM orders o ORDER BY o.id LIMIT 0", 0.0),
+        ("SELECT o.id FROM orders o ORDER BY o.id DESC LIMIT 100", 0.0),
+        # a LIMIT above the number of rows cuts no run of ties, so every run is compared:
+        (
+            "SELECT c.name, c.nation_id FROM customer c ORDER BY c.nation_id LIMIT 100",
+            0.0,
+        ),
+        # a name in parentheses is the output of that name, not the column of that name:
+        (
+            "SELECT o.id AS total, o.total AS id FROM orders o ORDER BY (total) DESC",
+            0.0,
+        ),
+        # one row of an aggregate over all rows:
+        ("SELECT count(*) AS c FROM orders o ORDER BY c LIMIT 5", 0.0),
+        # two outputs that show the same column, which the plan holds once:
+        ("SELECT o.id AS a, o.id AS b FROM orders o ORDER BY b DESC", 0.0),
+    ]
+
+    def test_ordered_plans_return_the_rows_of_duckdb_in_order_in_both_modes(
+        self,
+    ) -> None:
+        """For every query, the simple plan returns DuckDB's rows in DuckDB's order, interpreted and compiled."""
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows, with and without the LIMIT:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                unlimited: list[tuple[Any, ...]] = self.connection.execute(
+                    without_limit(sql)
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+
+                # the rows of both modes, in DuckDB's order:
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows,
+                            expected,
+                            sort_positions(graph),
+                            graph.limit,
+                            rel_tol,
+                            unlimited,
+                        )
+
+    def test_sort_and_limit_are_above_the_map_and_below_the_projection(self) -> None:
+        """The sort reads the attributes of its outputs: a qualified column, an aggregate's text, a computed output's
+        name."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT o.customer_id AS c, sum(o.total) AS s, max(o.id) * 2 AS m FROM orders o "
+            "GROUP BY o.customer_id ORDER BY s DESC, m, c LIMIT 2"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `o.customer_id, sum(o.total), m`",
+                "    Limit to `2` rows",
+                "      Sort on `sum(o.total) DESC, m ASC, o.customer_id ASC`",
+                "        Map computing `m = max(o.id) * 2`",
+                "          GroupBy `o.customer_id` computing `sum(o.total) AS sum(o.total), max(o.id) AS max(o.id)`",
+                "            TableScan(shop.orders AS o)",
+            ],
+        )
+
+
+def without_limit(sql: str) -> str:
+    """The text of a query without the LIMIT at its end, so DuckDB returns all the rows that the LIMIT chooses from.
+
+    :param sql: The query; its LIMIT, if any, is its last clause, optionally followed by a semicolon.
+    :return: The query without its LIMIT.
+    """
+    return re.sub(r"\s+LIMIT\s+\d+\s*;?\s*$", "", sql, flags=re.IGNORECASE)
+
+
+def sort_positions(graph: QueryGraph) -> list[int]:
+    """The positions of the sort keys of a graph in its rows, as :func:`run_simple_plan` returns them.
+
+    :param graph: The query graph.
+    :return: The position of the output of every sort key, the most significant first.
+    """
+    names: list[str] = [output.name for output in graph.outputs]
+    return [names.index(key.attribute) for key in graph.order_by]
 
 
 class TpchSimplePlanTest(DuckDBRowsTestCase):
@@ -846,15 +1019,25 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                 self.assertTrue(actual == expected, "the rows differ")
                 self.assertGreater(len(expected), 0)
 
-    def test_grouped_queries_return_the_rows_of_duckdb_in_both_modes(self) -> None:
-        """For each of TpchTest.GROUPED_QUERIES without ORDER BY and LIMIT, the simple plan returns DuckDB's rows,
-        interpreted and compiled, with DuckDB's types; an average is compared up to :data:`REL_TOL`.
+    def test_full_queries_return_the_rows_of_duckdb_in_order_in_both_modes(
+        self,
+    ) -> None:
+        """For each of TpchTest.FULL_QUERIES, the simple plan returns DuckDB's rows in DuckDB's order, interpreted and
+        compiled, with DuckDB's types; an average is compared up to :data:`REL_TOL`.
+
+        The order is compared as far as it is determined, see :meth:`assertSameRowsInSortOrder`: rows with equal sort
+        keys as multisets, and under a LIMIT that cuts the rows the rows with the last key value as rows that DuckDB
+        has with that key without the LIMIT.
         """
-        for number in test_sql_to_query_graph.TpchTest.GROUPED_QUERIES:
+        for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
             with self.subTest(query=number):
-                sql: str = without_order_and_limit(self.texts[number])
+                sql: str = self.texts[number]
+                # DuckDB's rows, with and without the LIMIT:
                 expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(
                     sql
+                ).fetchall()
+                unlimited: list[tuple[Any, ...]] = self.duckdb_connection.execute(
+                    without_limit(sql)
                 ).fetchall()
                 graph: QueryGraph = sql_to_query_graph(
                     sql, self.store, self.TA_id, "tpch"
@@ -867,7 +1050,14 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                     with self.subTest(mode=mode):
                         # compared without printing the rows, which would show TPC-H data:
                         try:
-                            self.assertSameRowsInAnyOrder(rows, expected, REL_TOL)
+                            self.assertSameRowsInSortOrder(
+                                rows,
+                                expected,
+                                sort_positions(graph),
+                                graph.limit,
+                                REL_TOL,
+                                unlimited,
+                            )
                         except AssertionError:
                             self.fail("the rows differ")
 

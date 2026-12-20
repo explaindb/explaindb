@@ -17,8 +17,8 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 #
-"""From SQL text to a query graph, for select-project-join queries with grouping: ``SELECT outputs FROM tables WHERE
-condition GROUP BY columns HAVING condition``.
+"""From SQL text to a query graph, for select-project-join queries with grouping, order and limit: ``SELECT outputs
+FROM tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs LIMIT n``.
 
 sqlglot parses the text, lower-cases the identifiers (as DuckDB does) and resolves every column to its table; the
 translation into a :class:`QueryGraph` is done here. Every sqlglot node type that is not listed here is refused, so
@@ -29,7 +29,7 @@ integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` an
 (``1e2``) give a ``float``, as DuckDB's DOUBLE. Arithmetic over columns becomes an expression tree (``Add``, ``Sub``,
 ``Mul``, ``Div``, ``Neg``), which computes with the same types when the plan runs. The aggregates ``count``, ``sum``,
 ``avg``, ``min`` and ``max`` become :class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in
-HAVING.
+HAVING. ORDER BY sorts by outputs, named by their name, their number or their value; LIMIT takes an integer.
 """
 
 from __future__ import annotations
@@ -38,11 +38,11 @@ import datetime
 import math
 import re
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Callable, cast
 
 import sqlglot
-from sqlglot import exp
+from sqlglot import TokenType, exp
 from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
@@ -59,6 +59,7 @@ from system.query_optimization.query_graph import (
     RelationName,
     RelationNames,
     RelationNode,
+    columns_outside_aggregates,
     relations_of,
 )
 from system.query_processing import arithmetic
@@ -88,6 +89,7 @@ from system.query_processing.expressions import (
     Value,
     aggregates_in,
 )
+from system.query_processing.operators import SortKey
 
 # the comparisons of sqlglot and the predicates they become:
 _COMPARISONS: dict[type[exp.Expr], Callable[[Value, Value], Predicate]] = {
@@ -103,9 +105,12 @@ _COMPARISONS: dict[type[exp.Expr], Callable[[Value, Value], Predicate]] = {
 # a third name part, * EXCLUDE, …) is refused:
 _ALLOWED_ARGUMENTS: dict[type[exp.Expr], frozenset[str]] = {
     exp.Select: frozenset(
-        {"expressions", "from_", "joins", "where", "group", "having"}
+        {"expressions", "from_", "joins", "where", "group", "having", "order", "limit"}
     ),
     exp.Group: frozenset({"expressions"}),
+    exp.Order: frozenset({"expressions"}),
+    exp.Ordered: frozenset({"this", "desc", "nulls_first"}),
+    exp.Limit: frozenset({"expression"}),
     exp.Having: frozenset({"this"}),
     exp.From: frozenset({"this"}),
     exp.Join: frozenset({"this"}),
@@ -128,6 +133,39 @@ _ARGUMENT_WORDS: dict[str, str] = {
 
 # the largest integer literal of DuckDB (HUGEINT); a larger one is a DOUBLE:
 _LARGEST_INTEGER: int = 2**127 - 1
+
+# the largest LIMIT of DuckDB, which takes the limit as a BIGINT:
+_LARGEST_LIMIT: int = 2**63 - 1
+
+# the digits of a string that DuckDB casts to an integer, maybe with single underscores between:
+_DIGITS: str = "[0-9]+(?:_[0-9]+)*"
+
+# a string that DuckDB casts to a decimal number, after the whitespace around it is removed, e.g. '-1.5e0':
+_DECIMAL_STRING_PATTERN: re.Pattern[str] = re.compile(
+    f"[+-]?(?:{_DIGITS}(?:[.](?:{_DIGITS})?)?|[.]{_DIGITS})(?:[eE][+-]?{_DIGITS})?"
+)
+
+# a string that DuckDB may cast to a hexadecimal or binary number, e.g. '0x1f' or '0b101', without sign and whitespace:
+_BASED_INTEGER_PATTERN: re.Pattern[str] = re.compile("0[xX][0-9a-fA-F_]+|0[bB][01_]+")
+
+# the whitespace that DuckDB removes around a string it casts to a number:
+_ASCII_WHITESPACE: str = " \t\n\v\f\r"
+
+# the tokens that may stand at the start of an item of ORDER BY before a unary plus, see :func:`_unary_plus_items`:
+_SIGNS: frozenset[TokenType] = frozenset(
+    {TokenType.L_PAREN, TokenType.DASH, TokenType.PLUS}
+)
+
+# the tokens that open and close a nesting, and those that end the items of ORDER BY, see :func:`_unary_plus_items`:
+_OPENING: frozenset[TokenType] = frozenset(
+    {TokenType.L_PAREN, TokenType.L_BRACKET, TokenType.L_BRACE}
+)
+_CLOSING: frozenset[TokenType] = frozenset(
+    {TokenType.R_PAREN, TokenType.R_BRACKET, TokenType.R_BRACE}
+)
+_ORDER_BY_ENDS: frozenset[TokenType] = frozenset(
+    {TokenType.LIMIT, TokenType.OFFSET, TokenType.FETCH, TokenType.SEMICOLON}
+)
 
 # the date arithmetic DuckDB accepts, as (operator, kind of left, kind of right); see _date_operand_kind:
 _DATE_ARITHMETIC: frozenset[tuple[str, str, str]] = frozenset(
@@ -199,20 +237,20 @@ _NAME_PATTERN: str = "[a-z_][a-z0-9_]*"
 
 
 class UnsupportedSQLError(ValueError):
-    """Valid SQL that cannot be translated into a query graph yet, e.g. a query with ORDER BY."""
+    """Valid SQL that cannot be translated into a query graph yet, e.g. a query with DISTINCT."""
 
     def __init__(self, construct: str, detail: str = ""):
         """Create the error for an SQL construct.
 
-        :param construct: The construct, e.g. ``"ORDER BY"``.
+        :param construct: The construct, e.g. ``"DISTINCT"``.
         :param detail: Further explanation, appended to the message.
         """
         message: str = (
             f"{construct} is not supported: only SELECT outputs FROM tables WHERE condition GROUP BY columns "
-            "HAVING condition is translated"
+            "HAVING condition ORDER BY outputs LIMIT n is translated"
         )
         super().__init__(f"{message}; {detail}" if detail else message)
-        #: the construct that is not supported, e.g. ``"ORDER BY"``:
+        #: the construct that is not supported, e.g. ``"DISTINCT"``:
         self.construct: str = construct
 
 
@@ -237,17 +275,19 @@ class _Relations:
 def sql_to_query_graph(
     sql: str, store: SchemaCheckingStore, TA_id: int | None, namespace: str
 ) -> QueryGraph:
-    """Translates a select-project-join query, maybe with grouping, into its query graph.
+    """Translates a select-project-join query, maybe with grouping, order and limit, into its query graph.
 
-    The query is ``SELECT outputs FROM t1 a, t2 b, … WHERE condition GROUP BY columns HAVING condition``, GROUP BY and
-    HAVING optional. An output is a column, a constant, an aggregate (``count(*)``, ``count``, ``sum``, ``avg``,
-    ``min``, ``max`` over such a value) or arithmetic (``+ - * /``, unary minus) over them; an output that is no
-    column needs a name with AS. GROUP BY lists columns, also by their number or output name; HAVING is a condition
-    over group keys and aggregates, translated into conjuncts as WHERE is. Every conjunct
-    of the condition that reads one relation becomes a filter of its node, an equality of two columns of two
-    relations a join edge, any other conjunct over two relations (also one with arithmetic) a join predicate.
-    ``BETWEEN`` becomes two comparisons, ``IN (list)`` an OR of equalities, and arithmetic on numbers is folded into a
-    constant with DuckDB's types. Conjuncts common to all branches of an OR are pulled out of it.
+    The query is ``SELECT outputs FROM t1 a, t2 b, … WHERE condition GROUP BY columns HAVING condition ORDER BY
+    outputs LIMIT n``, all clauses after FROM optional. An output is a column, a constant, an aggregate
+    (``count(*)``, ``count``, ``sum``, ``avg``, ``min``, ``max`` over such a value) or arithmetic (``+ - * /``, unary
+    minus) over them; an output that is no column needs a name with AS. GROUP BY lists columns, also by their number
+    or output name; HAVING is a condition over group keys and aggregates, translated into conjuncts as WHERE is.
+    ORDER BY lists outputs, ASC or DESC, by their number, their name or an expression equal to their value (see
+    :func:`_sort_keys`); LIMIT is an integer. Every conjunct of the condition that reads one relation becomes a
+    filter of its node, an equality of two columns of two relations a join edge, any other conjunct over two relations
+    (also one with arithmetic) a join predicate. ``BETWEEN`` becomes two comparisons, ``IN (list)`` an OR of
+    equalities, and arithmetic on numbers is folded into a constant with DuckDB's types. Conjuncts common to
+    all branches of an OR are pulled out of it.
 
     :param sql: The query, in DuckDB's dialect.
     :param store: The store whose catalog has the tables.
@@ -260,8 +300,10 @@ def sql_to_query_graph(
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
         literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, a
         division by zero, a number that is not finite, an aggregate in WHERE or GROUP BY or inside another aggregate,
-        ``count`` with two arguments, a GROUP BY number out of range, or in a query that groups its rows a column that
-        is neither a group key nor inside an aggregate.
+        ``count`` with two arguments, a GROUP BY or ORDER BY number out of range, a literal in ORDER BY that is no
+        integer, a LIMIT that DuckDB rejects (negative or beyond a BIGINT, also after rounding, a column, an aggregate),
+        or in a query that groups its rows a column (also of ORDER BY) that is neither a group key nor inside an
+        aggregate.
     """
     check_name("namespace", namespace)
     if namespace == CATALOG_NAMESPACE:
@@ -296,6 +338,8 @@ def _translate(
     _check_structure(tree)
     _check_aggregate_places(tree)
     _check_group_numbers(tree)
+    _check_order_numbers(tree, sql)
+    limit: int | None = _limit(tree)
     _drop_parentheses_around_columns(tree)
 
     # look up the tables, then let sqlglot resolve every column to its table:
@@ -340,7 +384,12 @@ def _translate(
     )
     if not group_by:
         _refuse_negated_null(having_conjuncts)
-    return _build_graph(conjuncts, outputs, relations, group_by, having_conjuncts)
+    order_by: list[SortKey] = _sort_keys(
+        tree, outputs, group_by, having_conjuncts, relations
+    )
+    return _build_graph(
+        conjuncts, outputs, relations, group_by, having_conjuncts, order_by, limit
+    )
 
 
 def _parse(sql: str) -> exp.Expr:
@@ -349,7 +398,7 @@ def _parse(sql: str) -> exp.Expr:
     :param sql: The SQL text.
     :return: The tree of the statement.
     :raises ValueError: If the text does not parse, holds no or several statements, is no query (e.g. INSERT), a
-        SELECT has no columns, or ``*`` stands inside an expression.
+        SELECT has no columns, ``*`` stands inside an expression, or it has ``WITH TIES`` or ``FETCH … PERCENT``.
     """
     try:
         statements: list[exp.Expr] = [
@@ -369,6 +418,17 @@ def _parse(sql: str) -> exp.Expr:
     for select in statements[0].find_all(exp.Select):
         if not select.expressions:
             raise ValueError("a SELECT has no columns")
+    # sqlglot accepts WITH TIES and FETCH … PERCENT, which DuckDB refuses:
+    for limit in statements[0].find_all(exp.Limit, exp.Fetch):
+        options: exp.Expr | None = limit.args.get("limit_options")
+        if options is not None and options.args.get("with_ties"):
+            raise ValueError("DuckDB has no WITH TIES")
+        if (
+            isinstance(limit, exp.Fetch)
+            and options is not None
+            and options.args.get("percent")
+        ):
+            raise ValueError("DuckDB has no FETCH … PERCENT: write LIMIT … PERCENT")
     # DuckDB refuses * inside an expression, e.g. (o.*) + 1, but accepts (o.*) as an entry of the SELECT list:
     for star in statements[0].find_all(exp.Star):
         around: exp.Expr | None = _expression_around_star(star)
@@ -403,9 +463,9 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
     operations, explicit JOIN; GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT,
-    ORDER BY and FILTER inside an aggregate; ORDER BY, LIMIT, DISTINCT; EXISTS; other subqueries; ILIKE, LIKE …
-    ESCAPE, CASE, functions other than the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max``; in the SELECT
-    list, ``*`` with a name and a computed output (no column) without a name.
+    ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT; EXISTS;
+    other subqueries; ILIKE, LIKE … ESCAPE, CASE, functions other than the aggregates ``count``, ``sum``, ``avg``,
+    ``min`` and ``max``; in the SELECT list, ``*`` with a name and a computed output (no column) without a name.
 
     :param tree: The tree of the statement.
     :return: The tree, which is a SELECT: a set operation is refused.
@@ -428,14 +488,10 @@ def _refuse_unsupported(tree: exp.Expr) -> exp.Select:
     # forms of grouping and of aggregates that are not translated:
     _refuse_unsupported_grouping(tree)
 
-    # clauses of the later steps:
-    for key, construct in (
-        ("order", "ORDER BY"),
-        ("limit", "LIMIT"),
-        ("distinct", "DISTINCT"),
-    ):
-        if any(select.args.get(key) for select in selects):
-            raise UnsupportedSQLError(construct)
+    # forms of ORDER BY and LIMIT that are not translated, then the clauses of the later steps:
+    _refuse_unsupported_order_and_limit(tree)
+    if any(select.args.get("distinct") for select in selects):
+        raise UnsupportedSQLError("DISTINCT")
 
     # subqueries, EXISTS first:
     if tree.find(exp.Exists) is not None:
@@ -511,6 +567,34 @@ def _refuse_unsupported_grouping(tree: exp.Select) -> None:
         raise UnsupportedSQLError("FILTER of an aggregate")
 
 
+def _refuse_unsupported_order_and_limit(tree: exp.Select) -> None:
+    """Refuses the forms of ORDER BY and LIMIT that are not translated, see :func:`_refuse_unsupported`.
+
+    sqlglot fills ``nulls_first`` with DuckDB's default, NULL last, so an explicit ``NULLS LAST`` cannot be told apart
+    from the default and is accepted.
+
+    :param tree: The tree of the statement, a SELECT.
+    :raises UnsupportedSQLError: For ``ORDER BY ALL``, ``NULLS FIRST``, ``FETCH FIRST`` or ``LIMIT … %``
+        (``PERCENT``).
+    """
+    order: exp.Expr | None = tree.args.get("order")
+    for ordered in order.expressions if order is not None else []:
+        if isinstance(ordered.this, exp.Var) and ordered.this.name.upper() == "ALL":
+            raise UnsupportedSQLError("ORDER BY ALL", "list the outputs")
+        if ordered.args.get("nulls_first"):
+            raise UnsupportedSQLError(
+                "NULLS FIRST", "NULL is not modelled yet; DuckDB sorts it last"
+            )
+    limit: exp.Expr | None = tree.args.get("limit")
+    if isinstance(limit, exp.Fetch):
+        raise UnsupportedSQLError("FETCH", "write LIMIT")
+    options: exp.Expr | None = (
+        None if limit is None else limit.args.get("limit_options")
+    )
+    if options is not None and options.args.get("percent"):
+        raise UnsupportedSQLError("LIMIT … PERCENT", "write the number of rows")
+
+
 def _check_aggregate_places(select: exp.Select) -> None:
     """Rejects an aggregate in WHERE or GROUP BY, as DuckDB does.
 
@@ -551,6 +635,173 @@ def _check_group_numbers(select: exp.Select) -> None:
             raise ValueError(
                 f"the GROUP BY number {_sql(key)} is out of range: outputs are numbered from 1"
             )
+
+
+def _check_order_numbers(select: exp.Select, sql: str) -> None:
+    """Rejects a literal in ORDER BY that DuckDB rejects, refuses a unary plus and removes the parentheses around every
+    item.
+
+    As in DuckDB, a number, also in parentheses (``(1)``), names an output by its position, and a negated number
+    (``-1``, ``-0``) or a number below 1 is out of range; a literal that is no integer (``1.5``, ``.5``, ``1e0``,
+    ``'x'``, ``NULL``) sorts by a constant, which DuckDB rejects. DuckDB reads an item after a unary plus as an
+    expression: ``+1`` (also ``+(1)``, ``- +1``) is a constant, which does not sort, and in ``+total`` the name is a
+    column, not an output name. sqlglot drops the plus, so such an item is refused here, after every other item has
+    been checked. DuckDB's parser drops the parentheses around an item, so ``(total)`` names the output ``total`` as
+    ``total`` does. sqlglot would take ``ORDER BY 0`` as the last output, ``(1)`` as a constant and ``(total)`` as a
+    column, so this check runs before ``qualify``, which resolves a number to the name of its output and rejects a
+    number above the number of outputs.
+
+    :param select: The SELECT statement, changed in place.
+    :param sql: The SQL text of the statement, whose tokens show a unary plus.
+    :raises ValueError: For a number out of range or a literal that is no integer.
+    :raises UnsupportedSQLError: For an item after a unary plus, which DuckDB may accept.
+    """
+    order: exp.Expr | None = select.args.get("order")
+    if order is None:
+        return
+    refusal: UnsupportedSQLError | None = None
+    for ordered, after_plus in zip(
+        order.expressions, _unary_plus_items(sql), strict=True
+    ):
+        written: exp.Expr = ordered.this
+        item: exp.Expr = _unwrap(written)
+        ordered.set("this", item)
+        if after_plus:
+            refusal = refusal or UnsupportedSQLError(
+                "a unary plus in ORDER BY",
+                f"{_sql(written)}: DuckDB reads +1 as a constant and the name in +total as a column, not as an output",
+            )
+            continue
+        # DuckDB reads -1 and -1.5 as literals, too:
+        negated: bool = isinstance(item, exp.Neg)
+        literal: exp.Expr = _unwrap(item.this) if negated else item
+        if negated and not (isinstance(literal, exp.Literal) and literal.is_number):
+            continue
+        if isinstance(literal, exp.Null) or (
+            isinstance(literal, exp.Literal) and not literal.is_int
+        ):
+            raise ValueError(
+                f"ORDER BY a literal that is no integer has no effect: {_sql(written)}"
+            )
+        if isinstance(literal, exp.Literal):
+            if negated or int(literal.this) < 1:
+                raise ValueError(
+                    f"the ORDER BY number {_sql(written)} is out of range: outputs are numbered from 1"
+                )
+            ordered.set("this", literal)
+    if refusal is not None:
+        raise refusal
+
+
+def _unary_plus_items(sql: str) -> list[bool]:
+    """Whether a unary plus stands at the start of each item of ORDER BY, maybe after parentheses and minus signs.
+
+    sqlglot drops a unary plus from the tree, so the tokens of the SQL text are read: the items follow the ORDER BY
+    outside of any parentheses up to LIMIT, OFFSET, FETCH, ``;`` or the end and are separated by the commas outside
+    of any parentheses. :func:`_refuse_unsupported` has refused every other ORDER BY, e.g. one inside an aggregate.
+
+    :param sql: The SQL text of a SELECT statement.
+    :return: One flag per item of ORDER BY, in order: True for e.g. ``+1``, ``+total``, ``(+ o.id)`` or ``- +1``;
+        False for ``1``, ``(total)``, ``-1`` or ``o.id + +1``. Empty without ORDER BY.
+    """
+    flags: list[bool] = []
+    in_order: bool = False
+    # whether the tokens read so far of the current item are all (, - or +:
+    at_start: bool = False
+    depth: int = 0
+    for token in sqlglot.tokenize(sql, read="duckdb"):
+        kind: TokenType = token.token_type
+        if depth == 0 and (
+            kind == TokenType.ORDER_BY or (in_order and kind == TokenType.COMMA)
+        ):
+            in_order, at_start = True, True
+            flags.append(False)
+            continue
+        if in_order and depth == 0 and kind in _ORDER_BY_ENDS:
+            break
+        at_start = at_start and kind in _SIGNS
+        if at_start and kind == TokenType.PLUS:
+            flags[-1] = True
+        depth += (kind in _OPENING) - (kind in _CLOSING)
+    return flags
+
+
+def _limit(select: exp.Select) -> int | None:
+    """The number of rows of LIMIT, which must be an integer literal.
+
+    DuckDB computes the limit from any constant and casts it to a BIGINT; only an integer literal is translated. A
+    limit that DuckDB rejects is a ValueError also when it is no integer literal, see :func:`_limit_count`.
+
+    :param select: The SELECT statement, already checked by :func:`_refuse_unsupported`.
+    :return: The number, 0 or larger; None without LIMIT.
+    :raises UnsupportedSQLError: For any other limit that is no integer literal, e.g. ``1.5``, ``'2'``, ``NULL`` or
+        ``1 + 1``, which DuckDB accepts.
+    :raises ValueError: For a limit that reads a column or holds an aggregate, a constant that DuckDB rejects (see
+        :func:`_constant`), or a value that is negative or above 2⁶³ - 1, DuckDB's largest, after DuckDB's rounding
+        (``-0`` and ``-0.4`` are 0, as in DuckDB), a date or a string that DuckDB cannot cast, see :func:`_limit_count`.
+    """
+    limit: exp.Expr | None = select.args.get("limit")
+    if limit is None:
+        return None
+    written: exp.Expr = limit.expression
+    # DuckDB computes the limit before it reads any row:
+    if written.find(exp.Column) is not None:
+        raise ValueError(f"LIMIT cannot read a column: {_sql(written)}")
+    if written.find(exp.AggFunc) is not None:
+        raise ValueError(f"LIMIT cannot hold an aggregate: {_sql(written)}")
+    refusal: UnsupportedSQLError = UnsupportedSQLError(
+        f"LIMIT {_sql(written)}", "write the number of rows, e.g. LIMIT 10"
+    )
+    try:
+        value: _ConstantValue = _constant(written)
+    except UnsupportedSQLError as error:
+        raise refusal from error
+    count: int | None = _limit_count(value, written)
+    if count is not None and count < 0:
+        raise ValueError(f"LIMIT cannot be negative: {_sql(written)}")
+    if count is not None and count > _LARGEST_LIMIT:
+        raise ValueError(
+            f"the LIMIT {_sql(written)} is out of range: DuckDB's largest limit is 2^63 - 1"
+        )
+    # sqlglot reads -1 as the negation of the literal 1:
+    unwrapped: exp.Expr = _unwrap(written)
+    number: exp.Expr = (
+        _unwrap(unwrapped.this) if isinstance(unwrapped, exp.Neg) else unwrapped
+    )
+    if count is None or not (isinstance(number, exp.Literal) and number.is_int):
+        raise refusal
+    return count
+
+
+def _limit_count(value: _ConstantValue, written: exp.Expr) -> int | None:
+    """The number of rows that DuckDB takes for the value of a LIMIT, as it casts the value to a BIGINT.
+
+    DuckDB rounds a DECIMAL half away from zero (``-0.5`` is -1) and a DOUBLE half to even (``-0.5e0`` is 0) and
+    rejects a date. It casts a string with ASCII digits, maybe with a sign, a decimal point, an exponent, underscores
+    between digits and whitespace around, to the number it spells, rounded half away from zero (``'1.5'`` is 2,
+    ``'-0.5'`` is -1), and a string ``0x…`` or ``0b…`` to a hexadecimal or binary number; it rejects any other
+    string, e.g. ``'1abc'``, ``'٣'`` or ``'1 2'``.
+
+    :param value: The value of the limit.
+    :param written: The limit as written, for the message.
+    :return: The number of rows, maybe negative or too large; for a string out of range -1 or 2⁶³, the next numbers
+        out of range. None for a hexadecimal or binary string, which DuckDB accepts.
+    :raises ValueError: For a date or a string that DuckDB cannot cast, e.g. ``'abc'``.
+    """
+    if isinstance(value, datetime.date):
+        raise ValueError(f"DuckDB cannot take a date as a limit: {_sql(written)}")
+    if isinstance(value, str):
+        if _BASED_INTEGER_PATTERN.fullmatch(value):
+            return None
+        if not _DECIMAL_STRING_PATTERN.fullmatch(value.strip(_ASCII_WHITESPACE)):
+            raise ValueError(f"the LIMIT {_sql(written)} is no number")
+        number: Decimal = Decimal(value.strip(_ASCII_WHITESPACE).replace("_", ""))
+        # a bound before the rounding keeps e.g. '1e999999999' from becoming a huge integer:
+        value = min(max(number, Decimal(-1)), Decimal(_LARGEST_LIMIT + 1))
+    if isinstance(value, Decimal):
+        return int(value.to_integral_value(rounding=ROUND_HALF_UP))
+    # round() rounds a float half to even:
+    return round(value)
 
 
 def _drop_parentheses_around_columns(select: exp.Select) -> None:
@@ -609,8 +860,12 @@ def _check_structure(select: exp.Select) -> None:
     nodes: list[exp.Expr] = [select, select.args["from_"]]
     nodes.extend(select.args.get("joins") or [])
     clauses: list[exp.Expr] = [
-        select.args[key] for key in ("group", "having") if select.args.get(key)
+        select.args[key]
+        for key in ("group", "having", "order", "limit")
+        if select.args.get(key)
     ]
+    order: exp.Expr | None = select.args.get("order")
+    clauses.extend(order.expressions if order is not None else [])
     for source in list(nodes[1:]):
         if not isinstance(source.this, exp.Table) or not isinstance(
             source.this.this, exp.Identifier
@@ -815,6 +1070,172 @@ def _group_keys(select: exp.Select, relations: _Relations) -> list[QualifiedColu
         keys.append(_column(key, relations))
     # DuckDB accepts a key twice and groups by it once:
     return list(dict.fromkeys(keys))
+
+
+def _sort_keys(
+    select: exp.Select,
+    outputs: list[OutputColumn],
+    group_by: list[QualifiedColumn],
+    having: list[Predicate],
+    relations: _Relations,
+) -> list[SortKey]:
+    """The keys of ORDER BY of a qualified SELECT, each naming an output.
+
+    An item of ORDER BY is resolved as DuckDB resolves it: sqlglot has replaced a number by the name of its output and
+    left a name of an output unqualified, also a name that is a column, too; any other item, e.g. a column or an
+    aggregate, is translated and must equal the value of an output, e.g. ``o.total`` for the output ``o.total AS t``.
+    Inside such an expression, a name that is no column is an output name and stands for the value of its output.
+    Every item and the rules of grouping are checked before an item is refused, so that what DuckDB rejects is a
+    ValueError.
+
+    :param select: The qualified SELECT statement.
+    :param outputs: The outputs.
+    :param group_by: The group keys.
+    :param having: The conjuncts of HAVING.
+    :param relations: The relations of the query.
+    :return: The sort keys, the most significant first; empty without ORDER BY.
+    :raises UnsupportedSQLError: For an output name inside an expression (``ORDER BY t * 2``), a constant, or a value
+        that is no output, all of which DuckDB accepts.
+    :raises ValueError: For a value that DuckDB rejects, see :func:`_expression`, or in a query that groups its rows
+        a column outside an aggregate that is no group key.
+    """
+    order: exp.Expr | None = select.args.get("order")
+    by_name: dict[str, OutputColumn] = {output.name: output for output in outputs}
+    keys: list[SortKey] = []
+    values: list[Value] = []
+    refusal: UnsupportedSQLError | None = None
+    for ordered in order.expressions if order is not None else []:
+        item: exp.Expr = ordered.this
+        descending: bool = bool(ordered.args.get("desc"))
+        if isinstance(item, exp.Column) and not item.table:
+            keys.append(SortKey(by_name[item.name].name, descending))
+            continue
+        try:
+            keys.append(
+                SortKey(
+                    _sorted_output(item, select, outputs, relations, values), descending
+                )
+            )
+        except UnsupportedSQLError as error:
+            refusal = refusal or error
+    # an aggregate in ORDER BY groups the rows, too, so the outputs must be grouped:
+    _check_grouped_columns(values, outputs, group_by, having)
+    if refusal is not None:
+        raise refusal
+    return keys
+
+
+def _sorted_output(
+    item: exp.Expr,
+    select: exp.Select,
+    outputs: list[OutputColumn],
+    relations: _Relations,
+    values: list[Value],
+) -> str:
+    """The name of the output whose value an ORDER BY expression is, see :func:`_sort_keys`.
+
+    :param item: The expression of ORDER BY, no output name.
+    :param select: The qualified SELECT statement, whose entries are the outputs.
+    :param outputs: The outputs.
+    :param relations: The relations of the query.
+    :param values: The translated values of ORDER BY, to which the value of ``item`` is appended; for an item that is
+        not translated, its columns outside aggregates and its aggregates, see :func:`_grouping_parts`.
+    :return: The name of the output.
+    :raises UnsupportedSQLError: For a constant, an expression with an output name or a value that is no output.
+    :raises ValueError: For a value that DuckDB rejects, see :func:`_expression`.
+    """
+    if item.find(exp.Column, exp.AggFunc) is None:
+        try:
+            # computed only for its errors: DuckDB rejects e.g. 'a' + 1:
+            _constant(item)
+        except UnsupportedSQLError:
+            pass
+        raise UnsupportedSQLError(
+            f"ORDER BY the constant {_sql(item)}", "a constant does not sort"
+        )
+    # an output name stands for the value of its output, e.g. t in t * 2 for o.id * 2 AS t:
+    written: exp.Expr = item
+    item = item.copy()
+    entries: dict[str, exp.Expr] = {
+        cast(exp.Alias, entry).alias: cast(exp.Alias, entry).this
+        for entry in select.expressions
+    }
+    names: list[exp.Column] = [
+        column for column in item.find_all(exp.Column) if not column.table
+    ]
+    for name in names:
+        name.replace(entries[name.name].copy())
+    try:
+        value: Value = _expression(item, relations)
+    except UnsupportedSQLError:
+        # the rules of grouping still apply to the columns and aggregates of the item:
+        values.extend(_grouping_parts(item, relations))
+        raise
+    values.append(value)
+    if names:
+        raise UnsupportedSQLError(
+            "an output name inside an ORDER BY expression",
+            f"{_sql(written)}: add the expression as an output and sort by its name",
+        )
+    output: OutputColumn | None = next(
+        (output for output in outputs if output.value == value), None
+    )
+    if output is None:
+        raise UnsupportedSQLError(
+            f"ORDER BY {value}, which is no output",
+            "add it as an output and sort by its name",
+        )
+    return output.name
+
+
+def _grouping_parts(item: exp.Expr, relations: _Relations) -> list[Value]:
+    """The columns outside aggregates and the aggregates of an ORDER BY expression that is not translated as a whole,
+    e.g. ``o.id`` and ``count(*)`` of ``o.id = count(*)``, for the check of grouping.
+
+    :param item: The qualified expression, whose output names stand for the values of their outputs.
+    :param relations: The relations of the query.
+    :return: The columns and aggregates, in the order of a breadth-first walk.
+    :raises UnsupportedSQLError: For an aggregate that is not translated, see :func:`_aggregate`.
+    :raises ValueError: For an aggregate that DuckDB rejects, see :func:`_aggregate`.
+    """
+    parts: list[Value] = []
+    for node in item.walk(prune=lambda node: isinstance(node, exp.AggFunc)):
+        if isinstance(node, exp.Column):
+            parts.append(_column(node, relations))
+        elif isinstance(node, exp.AggFunc):
+            parts.append(_expression(node, relations))
+    return parts
+
+
+def _check_grouped_columns(
+    order_values: list[Value],
+    outputs: list[OutputColumn],
+    group_by: list[QualifiedColumn],
+    having: list[Predicate],
+) -> None:
+    """Rejects a column outside an aggregate that is no group key in a query that groups its rows, also because of a
+    value of ORDER BY, as DuckDB does.
+
+    E.g. ``SELECT o.id FROM orders o ORDER BY count(*)`` groups its rows because of ``count(*)``, so ``o.id`` must be
+    a group key.
+
+    :param order_values: The values of ORDER BY that are expressions, not output names.
+    :param outputs: The outputs.
+    :param group_by: The group keys.
+    :param having: The conjuncts of HAVING.
+    :raises ValueError: For such a column.
+    """
+    values: list[Expression] = [output.value for output in outputs]
+    values.extend(having)
+    values.extend(order_values)
+    if not (group_by or having or any(aggregates_in(v) for v in values)):
+        return
+    for expression in values:
+        for column in columns_outside_aggregates(expression):
+            if column not in group_by:
+                raise ValueError(
+                    f"column {column} must appear in the GROUP BY clause or be used in an aggregate function"
+                )
 
 
 def _refuse_aggregates_written_alike(expressions: list[Value | Predicate]) -> None:
@@ -1679,6 +2100,8 @@ def _build_graph(
     relations: _Relations,
     group_by: list[QualifiedColumn],
     having: list[Predicate],
+    order_by: list[SortKey],
+    limit: int | None,
 ) -> QueryGraph:
     """Sorts the conjuncts of WHERE by the relations they read and builds the graph.
 
@@ -1690,6 +2113,8 @@ def _build_graph(
     :param relations: The relations of the query.
     :param group_by: The group keys.
     :param having: The conjuncts of HAVING.
+    :param order_by: The sort keys.
+    :param limit: The number of rows of LIMIT, or None.
     :return: The query graph.
     :raises UnsupportedSQLError: For a conjunct that reads no column or three or more relations.
     :raises ValueError: If the query groups its rows and a column outside an aggregate is no group key.
@@ -1739,4 +2164,6 @@ def _build_graph(
         tuple(outputs),
         group_by=tuple(group_by),
         having=tuple(having),
+        order_by=tuple(order_by),
+        limit=limit,
     )
