@@ -34,7 +34,9 @@ from system.query_optimization.query_graph import (
 )
 from system.query_processing.expressions import (
     AggregateCall,
+    And,
     Column,
+    Predicate,
     QualifiedColumn,
     Value,
 )
@@ -131,8 +133,8 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     the relation. Its filters, the conjuncts of its ON condition that read only it, sit above its scan, below the join.
 
     A semi or anti edge (``a SEMI JOIN b ON …``) is a :class:`SemiJ` or :class:`AntiJ` directly above the filtered scan
-    of its relation ``a``, with the filtered scan of the joined relation ``b`` as build side; ``a`` then enters the
-    hash joins with its reduced rows. Its ON reads only ``a`` and ``b``, so the filters and joins above it give the
+    of its relation ``a``, with the filtered scan of the joined relation ``b`` as build side and the residuals of the
+    edge (e.g. ``a.x <> b.y``) as its residual; ``a`` then enters the hash joins with its reduced rows. Its ON reads only ``a`` and ``b``, so the filters and joins above it give the
     same rows as if it were the last step. Joined relations take no part in the join order.
 
     A query that groups its rows (see :attr:`QueryGraph.is_aggregated`) gets, above the joins: a :class:`Map` that
@@ -359,7 +361,7 @@ def _filtered_scan(
 
     Each semi or anti edge of the relation (see :meth:`QueryGraph.semi_joins_of`), in the order of the graph, becomes a
     :class:`SemiJ` or :class:`AntiJ` whose probe side is the plan so far and whose build side is the filtered scan of
-    the joined relation, with its own semi and anti joins.
+    the joined relation, with its own semi and anti joins; the residuals of the edge are its residual.
 
     :param node: The node of the relation.
     :param graph: The query graph, for the semi and anti edges and the joined relations.
@@ -385,7 +387,13 @@ def _filtered_scan(
         semi_or_anti: type[SemiJ] | type[AntiJ] = (
             SemiJ if edge.kind == "semi" else AntiJ
         )
-        plan = semi_or_anti(plan, joined, keep_key, joined_key)
+        # the residuals of the edge as one predicate, None without any:
+        residual: Predicate | None = (
+            None
+            if not edge.residuals
+            else edge.residuals[0] if len(edge.residuals) == 1 else And(*edge.residuals)
+        )
+        plan = semi_or_anti(plan, joined, keep_key, joined_key, residual)
     return plan
 
 

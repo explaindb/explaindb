@@ -40,7 +40,9 @@ from faker import Faker
 import unittest
 from unittest import mock
 
-from system.query_processing.expressions import Column, Gt, Lt
+from decimal import Decimal
+
+from system.query_processing.expressions import Column, Constant, Gt, Lt, Ne, Or
 from system.query_processing.operators import (
     Scan,
     Filter,
@@ -939,6 +941,122 @@ class OperatorTest(unittest.TestCase):
             ],
         )
 
+    def test_semi_and_anti_joins_with_a_residual(self) -> None:
+        """With a residual, a left tuple matches only a right tuple of equal key for which the residual on their merge
+        is true: the semi-join pushes it once if one does, the anti-join if none does, in both modes; a residual that
+        reads only the left tuple decides for every right tuple of equal key alike."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            # key k, the left value s, the right value t:
+            "a": [
+                {"k": 1, "s": 10, "av": "a1"},
+                {"k": 2, "s": 20, "av": "a2"},
+                {"k": 3, "s": 30, "av": "a3"},
+                {"k": 4, "s": 40, "av": "a4"},
+            ],
+            # k = 1: one right tuple with t = s, one with t <> s; k = 2: only t = s, twice; k = 3: only t <> s; no 4:
+            "b": [
+                {"k2": 1, "t": 10},
+                {"k2": 1, "t": 11},
+                {"k2": 2, "t": 20},
+                {"k2": 2, "t": 20},
+                {"k2": 3, "t": 31},
+            ],
+        }
+        # per case: the join, its residual and the values av of the left tuples it pushes:
+        cases: list[tuple[type[SemiJ] | type[AntiJ], Any, list[str]]] = [
+            (SemiJ, Ne(Column("s"), Column("t")), ["a1", "a3"]),
+            (AntiJ, Ne(Column("s"), Column("t")), ["a2", "a4"]),
+            # an OR over both tuples and a Decimal constant, whose import the compiled code needs:
+            (
+                SemiJ,
+                Or(
+                    Lt(Column("t"), Column("s")),
+                    Gt(Column("t"), Constant(Decimal("30.5"))),
+                ),
+                ["a3"],
+            ),
+            # a residual over the left tuple only: true for a3 and a4, but a4 has no right tuple of equal key:
+            (SemiJ, Gt(Column("s"), Constant(25)), ["a3"]),
+            (AntiJ, Gt(Column("s"), Constant(25)), ["a1", "a2", "a4"]),
+        ]
+        for join, residual, values in cases:
+
+            def make_plan(
+                directory: str,
+                join: type[SemiJ] | type[AntiJ] = join,
+                residual: Any = residual,
+            ) -> Collect:
+                """Build the plan join(a, b) with the residual over the relations in ``directory``."""
+                return Collect(
+                    join(
+                        Scan(os.path.join(directory, "a.pkl")),
+                        Scan(os.path.join(directory, "b.pkl")),
+                        "k",
+                        "k2",
+                        residual,
+                    )
+                )
+
+            # both modes push the left tuples, unchanged and in their order:
+            interpreted, compiled = self._run_both(make_plan, relations)
+            for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+                with self.subTest(join.__name__, residual=str(residual), mode=mode):
+                    self.assertEqual([row[2] for row in result], values)
+                    self.assertTrue(all(len(row) == 3 for row in result))
+
+    def test_semi_joins_with_residuals_nested_in_each_other(self) -> None:
+        """An anti-join with a residual whose left side is a semi-join with a residual compiles with a hash table and a
+        probe tuple per join and gives the rows of the interpreter; the parent sees the left tuple, not a merge.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"x": x, "s": x % 2} for x in range(6)],
+            "b": [{"y": y, "t": 0} for y in range(6)],
+            "c": [{"z": 1, "u": 1}, {"z": 5, "u": 0}],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build the plan anti(semi(A, B), C) over the relations in ``directory``."""
+
+            def scan(name: str) -> Scan:
+                """The scan of one relation in ``directory``."""
+                return Scan(os.path.join(directory, f"{name}.pkl"))
+
+            return Collect(
+                AntiJ(
+                    SemiJ(scan("a"), scan("b"), "x", "y", Ne(Column("s"), Column("t"))),
+                    scan("c"),
+                    "x",
+                    "z",
+                    Ne(Column("s"), Column("u")),
+                )
+            )
+
+        # the code holds a hash table and a probe tuple per join, numbered from the root down:
+        code: str = make_plan("unused").compile()
+        for number in (1, 2):
+            self.assertIn(f"ht_{number} = dict()", code)
+            self.assertIn(f"probe_{number} = tup", code)
+
+        # A with an odd s (semi-join with B, whose t is 0), without 5, whose s differs from u of C; 1 stays, as its s
+        # equals u, and 3 has no z in C:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        self.assertEqual(interpreted, [(1, 1), (3, 1)])
+        self.assertEqual(compiled, interpreted)
+
+    def test_dump_of_a_semi_join_with_a_residual(self) -> None:
+        """``dump`` prints the residual after the pairs of the key columns."""
+        plan: Collect = Collect(
+            SemiJ(Scan("a.pkl"), Scan("b.pkl"), "x", "u", Ne(Column("y"), Column("v")))
+        )
+
+        # capture what dump prints:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            plan.dump()
+        self.assertEqual(
+            output.getvalue().splitlines()[1], "  SemiJ on `x=u AND y <> v`"
+        )
+
     def test_semi_and_anti_joins_check_their_keys(self) -> None:
         """A semi-join and an anti-join refuse keys as the hash join does: no column, or different numbers of
         columns."""
@@ -950,6 +1068,8 @@ class OperatorTest(unittest.TestCase):
                     join(Scan("a.pkl"), Scan("b.pkl"), ("x", "y"), "u")
                 with self.assertRaisesRegex(TypeError, "must be a str"):
                     join(Scan("a.pkl"), Scan("b.pkl"), [1], "u")  # type: ignore[list-item]
+                with self.assertRaisesRegex(TypeError, "a residual is a Predicate"):
+                    join(Scan("a.pkl"), Scan("b.pkl"), "x", "u", "x <> u")  # type: ignore[arg-type]
 
     @staticmethod
     def _books() -> list[dict[str, Any]]:

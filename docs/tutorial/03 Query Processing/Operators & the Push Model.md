@@ -119,8 +119,9 @@ columns.
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
   (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `AntiJ`, `LeftOuterJ`, `Project`, `Map`, `Sort`,
   `Limit`, `GroupBy`, `Print`, `Collect`, `Count`; the semi-join `SemiJ` and the anti-join `AntiJ` push each row of
-  their left input once and unchanged if the right input has a row with an equal key, or has none); the predicates of
-  a `Filter` and the expressions of a `Map` are expression trees from
+  their left input once and unchanged if the right input has a row with an equal key, or has none, and with a
+  residual predicate only rows of equal key for which it holds on the merged row count); the predicates of a `Filter`
+  and the expressions of a `Map` are expression trees from
   [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see [Code
   Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in
   [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized operators

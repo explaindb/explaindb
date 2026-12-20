@@ -629,6 +629,10 @@ class _HashSemiJoin(Operator):
 
     ``__init__`` stores both keys as tuples of column names of the same length, the probe key in ``left_attrs`` and the
     build key in ``right_attrs``.
+
+    An optional **residual** is a predicate over a left tuple merged with a right tuple, e.g. ``l1.l_suppkey <>
+    l2.l_suppkey``: a left tuple then matches only a right tuple with an equal key for which the residual is true. With
+    a residual, the join keeps the right tuples themselves, by key, instead of only their keys.
     """
 
     # the list with the left and the right child operator, never None as __init__ always sets it:
@@ -646,6 +650,7 @@ class _HashSemiJoin(Operator):
         right_child: Operator,
         left_attr: JoinKey,
         right_attr: JoinKey,
+        residual: Predicate | None = None,
     ):
         """Create the join over a left (probe) and a right (build) child.
 
@@ -653,7 +658,10 @@ class _HashSemiJoin(Operator):
         :param right_child: Build-side child operator.
         :param left_attr: Join key on the probe (left) side: a column name, or a list or tuple of column names.
         :param right_attr: Join key on the build (right) side, with as many columns as ``left_attr``.
-        :raises TypeError: If a key is no column name or list or tuple of them, or a name is not exactly a str.
+        :param residual: The predicate that a left tuple merged with a right tuple of equal key must fulfil for a
+            match; None if an equal key suffices.
+        :raises TypeError: If a key is no column name or list or tuple of them, a name is not exactly a str, or the
+            residual is neither None nor a :class:`Predicate`.
         :raises ValueError: If a key has no column, or the two keys have different numbers of columns.
         """
         super().__init__(None, [left_child, right_child])
@@ -661,16 +669,23 @@ class _HashSemiJoin(Operator):
         self.left_attrs: tuple[str, ...]
         self.right_attrs: tuple[str, ...]
         self.left_attrs, self.right_attrs = join_key_columns(left_attr, right_attr)
+        if residual is not None and not isinstance(residual, Predicate):
+            raise TypeError(
+                f"a residual is a Predicate or None, not {type(residual).__name__}"
+            )
+        self.residual: Predicate | None = residual
         left_child.set_parent(self)
         right_child.set_parent(self)
 
     def interpret_open(self):
         """See :meth:`Operator.interpret_open`.
 
-        Collects the keys of the RIGHT child, then probes them with the LEFT child.
+        Collects the keys of the RIGHT child (with a residual: its tuples by key), then probes them with the LEFT
+        child.
         """
-        # create a fresh set of the build keys
+        # create a fresh set of the build keys and a fresh hash table of the build tuples, used with a residual:
         self.keys: set[Any] = set()
+        self.ht: dict[Any, list[dict[str, Any]]] = {}
         # set to build phase
         self.is_build_phase = True
         # open RIGHT child as build operator
@@ -683,13 +698,27 @@ class _HashSemiJoin(Operator):
     def interpret_next(self, tup):
         """See :meth:`Operator.interpret_next`.
 
-        In the build phase adds the key of the right tuple to the set of keys; in the probe phase pushes the left tuple
-        unchanged if the set has its key (semi-join) or has not (anti-join).
+        In the build phase adds the key of the right tuple to the set of keys (with a residual: the tuple to the hash
+        table); in the probe phase pushes the left tuple unchanged if it has a match (semi-join) or has none
+        (anti-join).
         """
         if self.is_build_phase:
-            # remember the key of the right tuple:
-            self.keys.add(join_key(tup, self.right_attrs))
-        elif (join_key(tup, self.left_attrs) in self.keys) == self._keeps_matches:
+            # remember the key of the right tuple, with a residual the tuple itself:
+            if self.residual is None:
+                self.keys.add(join_key(tup, self.right_attrs))
+            else:
+                self.ht.setdefault(join_key(tup, self.right_attrs), []).append(tup)
+            return
+        key: Any = join_key(tup, self.left_attrs)
+        # a match is a right tuple with an equal key for which the residual, if any, is true:
+        matches: bool = (
+            key in self.keys
+            if self.residual is None
+            else any(
+                self.residual.evaluate(tup | right) for right in self.ht.get(key, [])
+            )
+        )
+        if matches == self._keeps_matches:
             # the operator pushes to its parent, so it cannot be the root of the QEP:
             assert self.parent is not None
             # push the left tuple as it is:
@@ -710,9 +739,16 @@ class _HashSemiJoin(Operator):
         Emits the build loop over the right child, which adds every key to a set (``keys_1``, ``keys_2``, ..., so that
         a join nested in this one does not overwrite it), followed by the probe loop over the left child, which emits
         the parent's code under ``if <key> in keys_1:`` (semi-join) or ``if <key> not in keys_1:`` (anti-join).
+
+        With a residual, the build loop appends every tuple to the list of its key in a hash table ``ht_1``. The probe
+        loop names the left tuple ``probe_1``, evaluates the residual on its merge with each right tuple of equal key
+        until one is true (``found_1``), sets ``tup`` back to the left tuple and emits the parent's code under ``if
+        found_1:`` (semi-join) or ``if not found_1:`` (anti-join).
         """
         # only a sink at the root of the QEP compiles without code to emit:
         assert emit is not None
+        if self.residual is not None:
+            return self._compile_with_residual(emit, self.residual)
         # draw the number before compiling the children, so the joins are numbered from the root down:
         keys: str = f"keys_{_variable_numbers.next()}"
         test: str = "in" if self._keeps_matches else "not in"
@@ -727,11 +763,48 @@ class _HashSemiJoin(Operator):
             )
         )
 
+    def _compile_with_residual(self, emit: str, residual: Predicate) -> str:
+        """The code of :meth:`compile` for a join with a residual.
+
+        :param emit: The parent's code for a left tuple that is pushed.
+        :param residual: The residual of the join.
+        :return: The build loop that fills the hash table, followed by the probe loop.
+        """
+        # draw the number before compiling the children, so the joins are numbered from the root down:
+        number: int = _variable_numbers.next()
+        ht: str = f"ht_{number}"
+        probe: str = f"probe_{number}"
+        build: str = f"build_{number}"
+        found: str = f"found_{number}"
+        test: str = found if self._keeps_matches else f"not {found}"
+        # the residual on the merge of the left tuple with each right tuple of equal key, until one is true:
+        probe_code: str = (
+            f"{probe} = tup\n"
+            f"{found} = False\n"
+            f"for {build} in {ht}.get({join_key_code(probe, self.left_attrs)}, list()):\n"
+            f"    tup = {probe} | {build}\n"
+            f"    if {residual.compile()}:\n"
+            f"        {found} = True\n"
+            f"        break\n"
+            f"tup = {probe}\n"
+            f"if {test}:\n"
+            f"    {self.indent_emit_(emit)}"
+        )
+        return (
+            f"{ht} = dict()\n"
+            + self.children[1].compile(
+                f"{ht}.setdefault({join_key_code('tup', self.right_attrs)}, list()).append(tup)"
+            )
+            + "\n"
+            + self.children[0].compile(probe_code)
+        )
+
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
+        residual: str = "" if self.residual is None else f" AND {self.residual}"
         print(
             self.indent_(indent)
-            + f"{self._name} on `{join_key_text(self.left_attrs, self.right_attrs)}`"
+            + f"{self._name} on `{join_key_text(self.left_attrs, self.right_attrs)}{residual}`"
         )
         self.children[0].dump(indent + 2)
         self.children[1].dump(indent + 2)
@@ -742,8 +815,8 @@ class SemiJ(_HashSemiJoin):
     (Left) Semi-join operator to reduce the first input relation based on the join results according to the given
     join attributes with the second input relation.
 
-    It pushes every tuple of the left child that has at least one tuple of the right child with an equal key, once and
-    unchanged; see :class:`_HashSemiJoin` for keys, NaN and ``None``.
+    It pushes every tuple of the left child that has at least one tuple of the right child with an equal key (and a true
+    residual, if any), once and unchanged; see :class:`_HashSemiJoin` for keys, residuals, NaN and ``None``.
     """
 
     _keeps_matches = True
@@ -755,8 +828,8 @@ class AntiJ(_HashSemiJoin):
     (Left) Anti-join operator, the opposite of :class:`SemiJ`: it keeps the tuples of the first input relation that have
     no join partner in the second input relation according to the given join attributes.
 
-    It pushes every tuple of the left child that has no tuple of the right child with an equal key, once and unchanged;
-    see :class:`_HashSemiJoin` for keys, NaN and ``None``.
+    It pushes every tuple of the left child that has no tuple of the right child with an equal key (and a true residual,
+    if any), once and unchanged; see :class:`_HashSemiJoin` for keys, residuals, NaN and ``None``.
     """
 
     _keeps_matches = False
@@ -1604,13 +1677,16 @@ def _imports_of(operator: Operator) -> frozenset[str]:
     :param operator: The root of the plan.
     :return: The import lines of the predicates of all filters, the expressions of all maps and the module
         ``arithmetic`` for every hash join, semi-join, anti-join and left outer join and every grouping of the plan
-        with grouping attributes or an aggregate other than count.
+        with grouping attributes or an aggregate other than count; for a semi-join or anti-join with a residual also
+        the import lines of the residual.
     """
     own: frozenset[str] = frozenset()
     if isinstance(operator, Filter):
         own = operator.predicate.imports()
     elif isinstance(operator, Map):
         own = own.union(*(e.imports() for e in operator.computations.values()))
+    elif isinstance(operator, _HashSemiJoin) and operator.residual is not None:
+        own = operator.residual.imports() | {arithmetic.ARITHMETIC_IMPORT}
     elif isinstance(operator, (SHJ, _HashSemiJoin, LeftOuterJ)) or (
         isinstance(operator, GroupBy)
         and (

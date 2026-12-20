@@ -313,11 +313,19 @@ def _rebuild(
         )
     if type(operator) is SemiJ:  # pylint: disable=unidiomatic-typecheck
         return SemiJ(
-            children[0], children[1], operator.left_attrs, operator.right_attrs
+            children[0],
+            children[1],
+            operator.left_attrs,
+            operator.right_attrs,
+            operator.residual,
         )
     if type(operator) is AntiJ:  # pylint: disable=unidiomatic-typecheck
         return AntiJ(
-            children[0], children[1], operator.left_attrs, operator.right_attrs
+            children[0],
+            children[1],
+            operator.left_attrs,
+            operator.right_attrs,
+            operator.residual,
         )
     raise AssertionError("_refuse_uncompilable refuses every other operator")
 

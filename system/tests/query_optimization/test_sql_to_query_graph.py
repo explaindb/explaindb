@@ -71,6 +71,7 @@ from system.query_processing.expressions import (
     Lt,
     Lte,
     Mul,
+    Ne,
     Neg,
     Not,
     Or,
@@ -2782,7 +2783,14 @@ class RefusalTest(ShopTestCase):
             "FILTER of an aggregate",
         ),
         ("SELECT DISTINCT id FROM nation", "DISTINCT"),
-        ("SELECT id FROM nation WHERE EXISTS (SELECT id FROM customer)", "EXISTS"),
+        (
+            "SELECT id FROM nation WHERE EXISTS (SELECT id FROM customer)",
+            "an uncorrelated EXISTS",
+        ),
+        (
+            "SELECT id FROM nation n WHERE EXISTS (SELECT 1 FROM customer c WHERE c.nation_id = n.id) OR n.id = 1",
+            "EXISTS outside a conjunct of WHERE",
+        ),
         (
             "SELECT id FROM nation WHERE id IN (SELECT nation_id FROM customer) OR id = 1",
             "subquery",
@@ -3273,11 +3281,11 @@ class RefusalTest(ShopTestCase):
                 "SELECT sum(DISTINCT id) AS c FROM nation ORDER BY ALL",
                 "DISTINCT inside an aggregate",
             ),
-            # EXISTS comes before other subqueries:
+            # other subqueries come before EXISTS:
             (
-                "SELECT id FROM nation WHERE id IN (SELECT id FROM customer) "
-                "AND EXISTS (SELECT id FROM orders)",
-                "EXISTS",
+                "SELECT id FROM nation WHERE EXISTS (SELECT id FROM orders) "
+                "AND id = ANY (SELECT id FROM customer)",
+                "subquery",
             ),
             # GROUP BY ALL inside a subquery comes before the subquery:
             (
@@ -3500,6 +3508,24 @@ class SemiAntiJoinTest(ShopTestCase):
         )
         self.assertEqual(graph.having, (Gt(col("c", "id"), 1),))
 
+    def test_other_conjuncts_of_on_are_residuals(self) -> None:
+        """A conjunct of ON that is no equality of a column of each table and does not read only the joined table is
+        a residual of the edge, also one that reads only the table on the left."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.name FROM customer c ANTI JOIN orders o "
+            "ON c.id = o.customer_id AND c.nation_id < o.id AND c.nation_id > 1 AND o.total > 2"
+        )
+        (edge,) = graph.edges
+        self.assertEqual(
+            edge.column_pairs, ((col("c", "id"), col("o", "customer_id")),)
+        )
+        self.assertEqual(
+            edge.residuals,
+            (Lt(col("c", "nation_id"), col("o", "id")), Gt(col("c", "nation_id"), 1)),
+        )
+        self.assertEqual(graph.node("o").filters, (Gt(col("o", "total"), 2),))
+        self.assertEqual(graph.node("c").filters, ())
+
     def test_what_duckdb_rejects_is_a_value_error(self) -> None:
         """Invalid SEMI and ANTI JOINs raise a ValueError, and DuckDB rejects them, too."""
         cases: list[tuple[str, str]] = [
@@ -3639,7 +3665,7 @@ class SemiAntiJoinTest(ShopTestCase):
             # an ON without an equality of a column of each table gives no hash key:
             (
                 "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id < o.customer_id",
-                "the condition c.id < o.customer_id in the ON of a SEMI JOIN",
+                "a SEMI JOIN without an equality of a column of each table",
             ),
             (
                 "SELECT c.name FROM customer c SEMI JOIN orders o ON o.total > 1",
@@ -3649,28 +3675,14 @@ class SemiAntiJoinTest(ShopTestCase):
                 "SELECT c.name FROM customer c ANTI JOIN orders o ON TRUE",
                 "an ANTI JOIN without an equality of a column of each table",
             ),
-            # conjuncts other than equalities and conditions on the joined table:
-            (
-                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND c.nation_id > 1",
-                "the condition c.nation_id > 1 in the ON of a SEMI JOIN, which reads only c is not supported: only "
-                "SELECT outputs FROM tables or derived tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs LIMIT n "
-                "is translated; write it in WHERE",
-            ),
-            # in an ANTI JOIN, such a conjunct is no filter, so the message gives no hint; also an equality of two
-            # columns of the left table:
-            (
-                "SELECT c.name FROM customer c ANTI JOIN orders o ON c.id = o.customer_id AND c.id = c.nation_id",
-                "the condition c.id = c.nation_id in the ON of an ANTI JOIN, which reads only c is not supported: "
-                "only SELECT outputs FROM tables or derived tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs "
-                "LIMIT n is translated",
-            ),
+            # an OR or arithmetic over a key is a residual, so no equality is left as the hash key:
             (
                 "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id OR c.nation_id = o.id",
-                "in the ON of a SEMI JOIN",
+                "a SEMI JOIN without an equality of a column of each table",
             ),
             (
-                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id + 0",
-                "the condition c.id = o.customer_id + 0 in the ON of a SEMI JOIN",
+                "SELECT c.name FROM customer c ANTI JOIN orders o ON c.id = o.customer_id + 0",
+                "an ANTI JOIN without an equality of a column of each table",
             ),
             (
                 "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND 1 = 1",
@@ -3695,9 +3707,6 @@ class SemiAntiJoinTest(ShopTestCase):
                 with self.assertRaises(UnsupportedSQLError) as raised:
                     self.translate(sql)
                 self.assertIn(message, str(raised.exception))
-                if "which reads only" in message:
-                    # the whole message, so the hint of a SEMI JOIN is there and an ANTI JOIN has none:
-                    self.assertEqual(str(raised.exception), message)
                 self.assertTrue(self.duckdb_accepts(sql))
 
 
@@ -3920,10 +3929,6 @@ class InSubqueryTest(ShopTestCase):
                 "SELECT c.id FROM customer c WHERE c.id = ANY (SELECT o.customer_id FROM orders o)",
                 "subquery",
             ),
-            (
-                "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.id FROM orders o WHERE o.customer_id = c.id)",
-                "EXISTS",
-            ),
             # a correlated subquery, by a qualified or an unqualified name, also in its output:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = c.nation_id)",
@@ -4031,6 +4036,297 @@ class InSubqueryTest(ShopTestCase):
                 "SELECT t.x FROM (SELECT o.customer_id AS x FROM nation n LEFT JOIN orders o ON n.id = o.id) t "
                 "WHERE t.x NOT IN (SELECT c.id FROM customer c WHERE c.id > 2)",
                 "the join key t.x = c.id over the column t.x of a derived table that may be NULL",
+            ),
+        ]
+        for sql, construct in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertIn(construct, str(raised.exception))
+                self.assertTrue(SemiAntiJoinTest.duckdb_accepts(sql))
+
+
+class ExistsTest(ShopTestCase):
+    """A conjunct ``EXISTS (…)`` or ``NOT EXISTS (…)`` of WHERE becomes a semi or anti edge; what DuckDB accepts or
+    rejects is checked."""
+
+    def test_exists_and_not_exists_become_semi_and_anti_edges(self) -> None:
+        """The condition of the subquery gives the column pairs from the table of the query to the subquery's table,
+        the filters of that table and the residuals; the subquery's table is not visible to the query.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT c.*, n.name AS n_name FROM customer c, nation n WHERE c.nation_id = n.id "
+            "AND EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > 1) "
+            "AND NOT EXISTS (SELECT 1 FROM orders o2 WHERE o2.customer_id = c.id AND o2.id <> c.nation_id) "
+            "AND n.name <> 'SPAIN'"
+        )
+
+        # the tables of EXISTS come after those of FROM, and the query sees only c and n:
+        self.assertEqual([node.name for node in graph.nodes], ["c", "n", "o", "o2"])
+        self.assertEqual(graph.joined_relations, frozenset({"o", "o2"}))
+        self.assertEqual(
+            [output.name for output in graph.outputs],
+            ["id", "name", "nation_id", "n_name"],
+        )
+
+        # the inner edge from WHERE, then a semi and an anti edge from c:
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge("c", "n", ((col("c", "nation_id"), col("n", "id")),)),
+                JoinEdge(
+                    "c", "o", ((col("c", "id"), col("o", "customer_id")),), "semi"
+                ),
+                JoinEdge(
+                    "c",
+                    "o2",
+                    ((col("c", "id"), col("o2", "customer_id")),),
+                    "anti",
+                    (Ne(col("o2", "id"), col("c", "nation_id")),),
+                ),
+            ),
+        )
+
+        # the conjuncts that read only the subquery's table are its filters; WHERE keeps the others:
+        self.assertEqual(graph.node("o").filters, (Gt(col("o", "total"), 1),))
+        self.assertEqual(graph.node("n").filters, (Ne(col("n", "name"), "SPAIN"),))
+
+    def test_names_in_the_subquery_and_forms_of_exists(self) -> None:
+        """An unqualified name is a column of the subquery's table if it has one, else of the query; EXISTS stands
+        alone in WHERE, in parentheses or under NOT, and its SELECT list is not read."""
+        # per case: the WHERE of the query over customer c, the kind and the pairs (column of c, column of orders):
+        cases: list[tuple[str, str, tuple[tuple[str, str], ...]]] = [
+            # id is orders' column, nation_id only c's:
+            (
+                "EXISTS (SELECT * FROM orders WHERE customer_id = nation_id AND id = c.id)",
+                "semi",
+                (("nation_id", "customer_id"), ("id", "id")),
+            ),
+            (
+                "(NOT (EXISTS ((SELECT o.total * 2 AS t, c.name FROM orders o WHERE c.id = o.customer_id))))",
+                "anti",
+                (("id", "customer_id"),),
+            ),
+            (
+                "c.id > 1 AND (c.id < 9 AND EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id))",
+                "semi",
+                (("id", "customer_id"),),
+            ),
+        ]
+        for where, kind, pairs in cases:
+            with self.subTest(where=where):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.name FROM customer c WHERE {where}"
+                )
+                edge: JoinEdge = graph.edges[-1]
+                self.assertEqual(edge.kind, kind)
+                self.assertEqual(
+                    [(a.column, b.column) for a, b in edge.column_pairs], list(pairs)
+                )
+                self.assertTrue(
+                    SemiAntiJoinTest.duckdb_accepts(
+                        f"SELECT c.name FROM customer c WHERE {where}"
+                    )
+                )
+
+    def test_a_conjunct_over_the_query_only_is_a_residual(self) -> None:
+        """In NOT EXISTS, a conjunct that reads only the table of the query keeps every row for which it is false, so
+        it stays a residual of the anti edge, as in EXISTS."""
+        for keyword, kind in (("EXISTS", "semi"), ("NOT EXISTS", "anti")):
+            with self.subTest(keyword=keyword):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.name FROM customer c WHERE {keyword} "
+                    "(SELECT * FROM orders o WHERE o.customer_id = c.id AND c.nation_id > 1)"
+                )
+                (edge,) = graph.edges
+                self.assertEqual(edge.kind, kind)
+                self.assertEqual(edge.residuals, (Gt(col("c", "nation_id"), 1),))
+                self.assertEqual(graph.node("c").filters, ())
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """Invalid subqueries of EXISTS raise a ValueError, and DuckDB rejects them, too."""
+        cases: list[tuple[str, str]] = [
+            # an aggregate in the subquery's WHERE, or over the query's columns only in its SELECT list:
+            (
+                "SELECT c.name FROM customer c WHERE EXISTS "
+                "(SELECT * FROM orders o WHERE o.customer_id = c.id AND sum(o.total) > 1)",
+                "WHERE cannot contain aggregates",
+            ),
+            (
+                "SELECT c.name FROM customer c WHERE EXISTS "
+                "(SELECT max(c.id) FROM orders o WHERE o.customer_id = c.id)",
+                "WHERE cannot contain aggregates: MAX(c.id)",
+            ),
+            # unknown and ambiguous columns, also in the SELECT list:
+            (
+                "SELECT c.name FROM customer c WHERE EXISTS (SELECT o.missing FROM orders o WHERE o.customer_id = c.id)",
+                "Unknown column: missing",
+            ),
+            (
+                "SELECT c.name FROM customer c, nation n WHERE EXISTS (SELECT * FROM orders o WHERE o.id = name)",
+                "could not be resolved",
+            ),
+            # the subquery's table is not seen outside it, a joined table of a SEMI JOIN not inside it:
+            (
+                "SELECT o.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id)",
+                "Column 'id' could not be resolved for table: 'o'",
+            ),
+            (
+                "SELECT c.name FROM customer c SEMI JOIN nation n ON c.nation_id = n.id "
+                "WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = n.id)",
+                "Column 'id' could not be resolved for table: 'n'",
+            ),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
+                self.assertFalse(SemiAntiJoinTest.duckdb_accepts(sql))
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """EXISTS that does not become a semi or anti edge raises UnsupportedSQLError; DuckDB runs it."""
+        correlated: str = "(SELECT * FROM orders o WHERE o.customer_id = c.id)"
+        # per case: the query and its construct:
+        cases: list[tuple[str, str]] = [
+            # EXISTS outside a conjunct of WHERE:
+            (
+                f"SELECT c.id FROM customer c WHERE EXISTS {correlated} OR c.id = 1",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                f"SELECT c.id FROM customer c WHERE NOT NOT EXISTS {correlated}",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                f"SELECT c.id FROM customer c WHERE NOT (c.id = 1 AND EXISTS {correlated})",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                f"SELECT EXISTS {correlated} AS e FROM customer c",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                f"SELECT c.id FROM customer c GROUP BY c.id HAVING EXISTS {correlated}",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+                "AND EXISTS (SELECT * FROM nation n WHERE n.id = o.id))",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            # other subqueries come first:
+            (
+                f"SELECT c.id FROM customer c WHERE EXISTS {correlated} AND c.id = ANY (SELECT id FROM nation)",
+                "subquery",
+            ),
+            # subqueries that are not translated:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (VALUES (1))",
+                "a subquery of EXISTS that is no SELECT",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.customer_id = c.id)",
+                "a subquery of EXISTS with several tables or a JOIN",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o SEMI JOIN nation n ON o.id = n.id "
+                "WHERE o.customer_id = c.id)",
+                "a subquery of EXISTS with several tables or a JOIN",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS "
+                "(SELECT o.id FROM orders o WHERE o.customer_id = c.id GROUP BY o.id)",
+                "GROUP BY in EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS "
+                "(SELECT o.id FROM orders o WHERE o.customer_id = c.id ORDER BY o.id)",
+                "ORDER BY in EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id LIMIT 1)",
+                "LIMIT in EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id OFFSET 1)",
+                "OFFSET in EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT DISTINCT o.id FROM orders o WHERE o.customer_id = c.id)",
+                "DISTINCT",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT count(*) FROM orders o WHERE o.customer_id = c.id)",
+                "an aggregate in an EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE NOT EXISTS "
+                "(SELECT max(o.total + c.id) FROM orders o WHERE o.customer_id = c.id)",
+                "an aggregate in a NOT EXISTS",
+            ),
+            # conditions that give no semi or anti edge:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.total > 1)",
+                "an uncorrelated EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o)",
+                "an uncorrelated NOT EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c, nation n WHERE EXISTS "
+                "(SELECT * FROM orders o WHERE o.customer_id = c.id AND o.id = n.id)",
+                "an EXISTS correlated with several tables",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id < c.id)",
+                "an EXISTS without an equality of a column of each table",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id + 1)",
+                "a NOT EXISTS without an equality of a column of each table",
+            ),
+            # an alias of the subquery's table that the query uses, too:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders c WHERE c.customer_id = 1)",
+                "the alias c twice in the query, once for the table of EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c, orders o WHERE c.id = o.customer_id AND EXISTS "
+                "(SELECT * FROM orders o WHERE o.customer_id = c.id)",
+                "the alias o twice in the query, once for the table of EXISTS",
+            ),
+            (
+                "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id WHERE EXISTS "
+                "(SELECT * FROM orders o WHERE o.customer_id = c.id)",
+                "the alias o twice in the query, once for the table of EXISTS",
+            ),
+            (
+                f"SELECT c.id FROM customer c WHERE EXISTS {correlated} AND NOT EXISTS {correlated}",
+                "the alias o twice in the query, once for the table of EXISTS",
+            ),
+            # an EXISTS in a derived table or a scalar subquery:
+            (
+                f"SELECT t.cid FROM (SELECT c.id AS cid FROM customer c WHERE EXISTS {correlated}) t",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                f"SELECT n.id FROM nation n WHERE n.id < (SELECT count(*) FROM customer c WHERE EXISTS {correlated})",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            # a correlation with the right table of a LEFT JOIN, which WHERE reads after the join:
+            (
+                "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "WHERE EXISTS (SELECT * FROM nation n WHERE n.id = o.id)",
+                "a semi join of o, the right table of a LEFT JOIN",
+            ),
+            # NOT in a residual over a column of a derived table that may be NULL:
+            (
+                "SELECT t.nid FROM (SELECT n.id AS nid, o.total AS x FROM nation n LEFT JOIN orders o "
+                "ON n.id = o.id) t WHERE NOT EXISTS (SELECT * FROM customer c WHERE c.id = t.nid AND NOT (t.x > 5))",
+                "NOT over a value that may be NULL",
             ),
         ]
         for sql, construct in cases:
@@ -4755,7 +5051,7 @@ class TpchTest(unittest.TestCase):
     #: the checks:
     EXPECTED: dict[int, str] = {
         **{number: "subquery" for number in (20,)},
-        **{number: "EXISTS" for number in (4, 21, 22)},
+        22: "EXISTS outside a conjunct of WHERE",
         13: "a computed output without a name",
         15: "WITH",
         18: "an IN subquery with GROUP BY or HAVING",
@@ -4767,9 +5063,9 @@ class TpchTest(unittest.TestCase):
         number: "a correlated subquery" for number in (2, 17)
     }
 
-    #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries
-    #: and IN subqueries:
-    FULL_QUERIES: tuple[int, ...] = (1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 19)
+    #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries,
+    #: IN subqueries and EXISTS:
+    FULL_QUERIES: tuple[int, ...] = (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 19, 21)
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 19, 21)
@@ -4934,6 +5230,14 @@ class TpchTest(unittest.TestCase):
         graph: QueryGraph = sql_to_query_graph(self.texts[1], self.store, None, "tpch")
         self.assertEqual(structure_of(graph), Q1_STRUCTURE)
 
+    def test_q21_graph(self) -> None:
+        """Q21, derived from TPC-H: EXISTS and NOT EXISTS over lineitem become a semi and an anti edge from l1, each
+        with a residual that compares the suppliers; a filter of l3 comes from the NOT EXISTS.
+        """
+        graph: QueryGraph = sql_to_query_graph(self.texts[21], self.store, None, "tpch")
+        # the structure without the line of the limit:
+        self.assertEqual(structure_of(graph).partition("\nlimit:")[0], Q21_STRUCTURE)
+
     def test_q19_graph(self) -> None:
         """Q19, derived from TPC-H: OR factoring pulls out the join edge and three filters; the rest stays an OR."""
         self.assertEqual(structure_of(self.graph_of(19)), Q19_STRUCTURE)
@@ -5016,6 +5320,36 @@ def string_and_date_literals(sql: str) -> set[str | datetime.date]:
         if literal.is_string
     }
 
+
+#: the structure of the graph of Q21, derived from TPC-H, without its constants and its limit:
+Q21_STRUCTURE: str = textwrap.dedent("""\
+    nodes:
+      0 supplier: tpch.supplier AS supplier
+      1 l1: tpch.lineitem AS l1
+        filter: l1.l_receiptdate > l1.l_commitdate
+      2 orders: tpch.orders AS orders
+        filter: orders.o_orderstatus = <constant>
+      3 nation: tpch.nation AS nation
+        filter: nation.n_name = <constant>
+      4 l2: tpch.lineitem AS l2
+      5 l3: tpch.lineitem AS l3
+        filter: l3.l_receiptdate > l3.l_commitdate
+    edges:
+      supplier - l1: supplier.s_suppkey = l1.l_suppkey
+      l1 - orders: l1.l_orderkey = orders.o_orderkey
+      supplier - nation: supplier.s_nationkey = nation.n_nationkey
+      l1 ⋉ l2: l1.l_orderkey = l2.l_orderkey AND l2.l_suppkey <> l1.l_suppkey
+      l1 ▷ l3: l1.l_orderkey = l3.l_orderkey AND l3.l_suppkey <> l1.l_suppkey
+    join predicates:
+      (none)
+    group by:
+      supplier.s_name
+    outputs:
+      supplier.s_name AS s_name
+      count(*) AS numwait
+    order by:
+      numwait DESC
+      s_name ASC""")
 
 #: the structure of the graph of Q1, derived from TPC-H, without its constants:
 Q1_STRUCTURE: str = textwrap.dedent("""\

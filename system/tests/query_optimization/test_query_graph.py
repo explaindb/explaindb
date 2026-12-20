@@ -39,6 +39,7 @@ from system.query_optimization.query_graph import (
     CliqueQueryFactory,
     DerivedTableNode,
     JoinEdge,
+    JoinKind,
     JoinPredicate,
     OutputColumn,
     QueryGraph,
@@ -67,6 +68,7 @@ from system.query_processing.expressions import (
     Neg,
     Not,
     Null,
+    Or,
     Predicate,
     QualifiedColumn,
     Sub,
@@ -2358,6 +2360,72 @@ class TestSemiAndAntiEdges(unittest.TestCase):
                         having=having,
                     )
                 self.assertIn(message, str(caught.exception))
+
+
+class TestResidualsOfSemiAndAntiEdges(unittest.TestCase):
+    """The residuals of a semi or anti edge: conditions besides the column pairs over its two relations."""
+
+    #: the nodes c (customer), o (orders) and n (nation), in this order:
+    NODES: tuple[RelationNode, ...] = TestSemiAndAntiEdges.NODES
+    #: the column pair c.id = o.customer_id:
+    PAIRS: tuple[tuple[QualifiedColumn, QualifiedColumn], ...] = (
+        (col("c", "id"), col("o", "customer_id")),
+    )
+
+    def test_residuals_in_the_edge_and_its_text(self) -> None:
+        """An anti edge keeps its residuals in order; the text shows them after the pairs, an OR in parentheses."""
+        residuals: tuple[Predicate, ...] = (
+            Ne(col("c", "nation_id"), col("o", "id")),
+            Or(Gt(col("c", "id"), 1), Lt(col("o", "total"), Decimal("2"))),
+            Gt(col("c", "id"), 5),
+        )
+        anti: JoinEdge = JoinEdge("c", "o", self.PAIRS, "anti", residuals)
+        graph: QueryGraph = build_graph(self.NODES[:2], (anti,))
+
+        # the residuals are part of the edge, also in the text of the graph:
+        self.assertEqual(graph.edges[0].residuals, residuals)
+        self.assertIn(
+            "  c ▷ o: c.id = o.customer_id AND c.nation_id <> o.id AND (c.id > 1 OR o.total < 2) AND c.id > 5\n",
+            str(graph),
+        )
+
+        # a list of residuals becomes a tuple, and an edge without residuals has none:
+        listed: JoinEdge = JoinEdge(
+            "c", "o", self.PAIRS, "semi", list(residuals)  # type: ignore[arg-type]
+        )
+        self.assertEqual(listed.residuals, residuals)
+        self.assertEqual(JoinEdge("c", "o", self.PAIRS, "semi").residuals, ())
+
+    def test_invalid_residuals_are_refused(self) -> None:
+        """An inner edge has no residual; a residual is a predicate that reads one or both ends of its edge and no other
+        relation; its columns are in the schemas and it holds no aggregate."""
+        # residuals that the edge itself refuses:
+        cases: list[tuple[JoinKind, Any, type[Exception], str]] = [
+            ("inner", (Gt(col("c", "id"), 1),), ValueError, "has residuals"),
+            ("semi", (Gt(col("n", "id"), 1),), ValueError, "reads other relations"),
+            ("semi", (Gt(Constant(2), 1),), ValueError, "reads other relations"),
+            ("semi", (col("c", "id"),), TypeError, "a residual is a Predicate"),
+            ("anti", (Gt(PlainColumn("id"), 1),), TypeError, "Column"),
+        ]
+        for kind, residuals, error, message in cases:
+            with self.subTest(kind=kind, residuals=str(residuals)):
+                with self.assertRaisesRegex(error, message):
+                    JoinEdge("c", "o", self.PAIRS, kind, residuals)
+
+        # residuals that the graph refuses: an unknown column and an aggregate:
+        for residual, message in (
+            (Gt(col("o", "missing"), 1), "missing"),
+            (
+                Gt(AggregateCall("sum", col("o", "total")), col("c", "id")),
+                "WHERE cannot contain aggregates",
+            ),
+        ):
+            with self.subTest(residual=str(residual)):
+                with self.assertRaisesRegex(ValueError, message):
+                    build_graph(
+                        self.NODES[:2],
+                        (JoinEdge("c", "o", self.PAIRS, "semi", (residual,)),),
+                    )
 
 
 if __name__ == "__main__":

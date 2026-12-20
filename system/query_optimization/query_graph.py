@@ -39,6 +39,7 @@ from system.query_processing.expressions import (
     Constant,
     Expression,
     Null,
+    Or,
     Predicate,
     QualifiedColumn,
     Value,
@@ -413,7 +414,10 @@ class JoinEdge:
 
     An edge of kind ``"inner"`` joins the two relations. An edge of kind ``"semi"`` (``a SEMI JOIN b ON …``) keeps the
     rows of ``left`` that have a matching row in ``right``, one of kind ``"anti"`` (``a ANTI JOIN b ON …``) those that
-    have none; ``right`` is then a **joined relation**, whose columns are not visible above the join.
+    have none; ``right`` is then a **joined relation**, whose columns are not visible above the join. A semi or anti
+    edge may have **residuals**, further conditions on a pair of rows with equal columns, e.g. ``l1.l_suppkey <>
+    l2.l_suppkey``: a row of ``left`` matches a row of ``right`` if the columns of every pair are equal and every
+    residual is true.
     An edge of a LEFT OUTER JOIN (``left_outer``) holds the equalities of the ON condition of ``left LEFT JOIN
     right``: a row of ``left`` without a match is kept, with NULL for the columns of ``right``.
     """
@@ -426,6 +430,8 @@ class JoinEdge:
     column_pairs: tuple[tuple[QualifiedColumn, QualifiedColumn], ...]
     #: the kind of the join: ``"inner"``, ``"semi"`` or ``"anti"``:
     kind: JoinKind = "inner"
+    #: the residuals of a semi or anti edge, each reading ``left``, ``right`` or both and no other relation:
+    residuals: tuple[Predicate, ...] = ()
     #: whether the edge joins ``right`` to ``left`` by a LEFT OUTER JOIN, so ``right`` is a nullable relation:
     left_outer: bool = False
 
@@ -434,9 +440,11 @@ class JoinEdge:
 
         :raises ValueError: If an end does not match ``[a-z_][a-z0-9_]*``, both ends are the same relation, there is
             no pair, a pair has not two columns, a pair repeats, a pair is not (column of ``left``, column of
-            ``right``), the kind is none of ``"inner"``, ``"semi"`` and ``"anti"``, or a semi or anti edge is
-            ``left_outer``.
-        :raises TypeError: If a column of a pair is no :class:`QualifiedColumn`, or ``left_outer`` is no bool.
+            ``right``), the kind is none of ``"inner"``, ``"semi"`` and ``"anti"``, a semi or anti edge is
+            ``left_outer``, an inner edge has a residual, or a residual reads no column or a relation other than
+            ``left`` and ``right``.
+        :raises TypeError: If a column of a pair is no :class:`QualifiedColumn`, ``left_outer`` is no bool, or a
+            residual is no :class:`Predicate`.
         """
         if self.kind not in get_args(JoinKind.__value__):
             raise ValueError(
@@ -482,10 +490,40 @@ class JoinEdge:
                 raise ValueError(
                     f"the pair {left_column} = {right_column} is no (column of {self.left}, column of {self.right})"
                 )
+        self._check_residuals()
+
+    def _check_residuals(self) -> None:
+        """Checks the residuals, see :meth:`__post_init__`.
+
+        :raises ValueError: If an inner edge has a residual, or a residual reads no column or another relation.
+        :raises TypeError: If a residual is no :class:`Predicate`.
+        """
+        object.__setattr__(
+            self, "residuals", _tuple_of("the residuals", self.residuals)
+        )
+        if self.kind == "inner" and self.residuals:
+            raise ValueError(
+                f"the inner edge {self.left} - {self.right} has residuals; write them as join predicates"
+            )
+        for residual in self.residuals:
+            if not isinstance(residual, Predicate):
+                raise TypeError(f"a residual is a Predicate, not {residual!r}")
+            read: frozenset[RelationName] = relations_of(residual)
+            if not read or not read <= {self.left, self.right}:
+                raise ValueError(
+                    f"the residual {residual} reads other relations than {self.left} and {self.right}"
+                )
 
     def __str__(self) -> str:
-        """E.g. ``o.customer_id = c.id AND o.order_date = c.since``, whatever the kind."""
-        return " AND ".join(f"{left} = {right}" for left, right in self.column_pairs)
+        """E.g. ``o.customer_id = c.id AND o.order_date = c.since``, whatever the kind, followed by the residuals, an OR
+        among them in parentheses."""
+        return " AND ".join(
+            [f"{left} = {right}" for left, right in self.column_pairs]
+            + [
+                f"({residual})" if isinstance(residual, Or) else str(residual)
+                for residual in self.residuals
+            ]
+        )
 
 
 @dataclass(frozen=True)
@@ -751,9 +789,9 @@ class QueryGraph:
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
             predicate names an unknown relation or has ``right`` before ``left`` in node order, two edges join the
             same pair, a column is not in the schema of its relation, an inner edge or a join predicate reads a
-            nullable relation (see :attr:`nullable_relations`), a filter or join predicate holds an aggregate, a
-            group key repeats, two different aggregates have the same text, in an aggregated query or one with
-            HAVING a column outside an aggregate is no group key, a sort key names no output, the limit is
+            nullable relation (see :attr:`nullable_relations`), a filter, join predicate or residual holds an
+            aggregate, a group key repeats, two different aggregates have the same text, in an aggregated query or one
+            with HAVING a column outside an aggregate is no group key, a sort key names no output, the limit is
             negative, a subquery has not exactly one output, a :class:`ScalarSubquery` has a number above the number
             of subqueries, or a joined relation of a semi or anti edge is read above its join (see :class:`JoinEdge`).
         :raises TypeError: If a part has the wrong type, e.g. a limit that is not exactly an ``int`` (a ``bool``).
@@ -820,6 +858,8 @@ class QueryGraph:
         for edge in graph.edges:
             for pair in edge.column_pairs:
                 graph._check_columns(list(pair))
+            for residual in edge.residuals:
+                graph._check_columns(_qualified_columns(residual))
         for predicate in graph.join_predicates:
             graph._check_columns(_qualified_columns(predicate.predicate))
         graph._set_nullable_relations()
@@ -852,7 +892,7 @@ class QueryGraph:
 
         :param subqueries: The graphs of the subqueries.
         :raises ValueError: If a subquery has not exactly one output, or a :class:`ScalarSubquery` of the filters,
-            join predicates, outputs or HAVING has a number above the number of subqueries.
+            residuals, join predicates, outputs or HAVING has a number above the number of subqueries.
         """
         for number, subquery in enumerate(subqueries, start=1):
             if len(subquery.outputs) != 1:
@@ -868,13 +908,17 @@ class QueryGraph:
         self._subqueries = subqueries
 
     def _expressions(self) -> list[Expression]:
-        """The expressions of a query graph that may hold a scalar subquery: filters, join predicates, outputs, HAVING.
+        """The expressions of a query graph that may hold a scalar subquery: filters, residuals of edges, join
+        predicates, outputs, HAVING.
 
         :return: The expressions, in this order.
         """
         expressions: list[Expression] = [
             predicate for node in self.nodes for predicate in node.filters
         ]
+        expressions.extend(
+            residual for edge in self.edges for residual in edge.residuals
+        )
         expressions.extend(join.predicate for join in self.join_predicates)
         expressions.extend(output.value for output in self.outputs)
         expressions.extend(self.having)
@@ -903,7 +947,13 @@ class QueryGraph:
                 )
                 for node in self.nodes
             ],
-            self.edges,
+            [
+                dataclasses.replace(
+                    edge,
+                    residuals=tuple(_bound(r, values) for r in edge.residuals),
+                )
+                for edge in self.edges
+            ],
             [
                 dataclasses.replace(join, predicate=_bound(join.predicate, values))
                 for join in self.join_predicates
@@ -1017,14 +1067,16 @@ class QueryGraph:
 
         :param group_by: The group keys.
         :param having: The conjuncts of HAVING.
-        :raises ValueError: If a filter or join predicate holds an aggregate, a group key repeats, a column is not in
-            the schema of its relation, two different aggregates have the same text, or in an aggregated query or
+        :raises ValueError: If a filter, join predicate or residual holds an aggregate, a group key repeats, a column
+            is not in the schema of its relation, two different aggregates have the same text, or in an aggregated query or
             one with HAVING a column outside an aggregate is no group key.
         """
         # aggregates only above the grouping, not in the conditions of the rows:
-        conditions: list[Predicate] = [
-            predicate for node in self.nodes for predicate in node.filters
-        ] + [join.predicate for join in self.join_predicates]
+        conditions: list[Predicate] = (
+            [predicate for node in self.nodes for predicate in node.filters]
+            + [join.predicate for join in self.join_predicates]
+            + [residual for edge in self.edges for residual in edge.residuals]
+        )
         for condition in conditions:
             if aggregates_in(condition):
                 raise ValueError(f"WHERE cannot contain aggregates: {condition}")

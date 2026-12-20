@@ -95,8 +95,11 @@ none. Only the columns of the table on the left are seen outside the `ON`: `SELE
 `o.total` in `SELECT` or `WHERE` is an error. The table on the left is the one directly before the join in its `FROM`
 item (a comma binds less tightly than a join), and the `ON` sees only these two tables. The `ON` is split and
 normalized like `WHERE`; a conjunct that reads only the joined table becomes a filter of its node (`o.total > 5`), an
-equality of a column of each table a column pair of a **semi edge** `c ⋉ o` or an **anti edge** `c ▷ o`. The joined
-table `o` is a node that nothing else in the graph may read.
+equality of a column of each table a column pair of a **semi edge** `c ⋉ o` or an **anti edge** `c ▷ o`, and any other
+conjunct a **residual** of the edge (`o.id <> c.nation_id`, also `c.id > 1`): a row of `c` matches a row of `o` if the
+pairs are equal and every residual is true. A conjunct over `c` alone is no filter of `c`: in an `ANTI JOIN`, it keeps
+every row of `c` for which it is false. The joined table `o` is a node that nothing else in the graph may read. The
+`ON` needs at least one equality of a column of each table, the key of the hash join that runs it.
 
 A conjunct `x IN (SELECT y FROM t WHERE …)` of `WHERE` becomes the same edge: the subquery's table `t` is a joined
 table, its `WHERE` gives the filters of `t`, and `x = y` the column pair of a semi edge from the table of `x`;
@@ -111,7 +114,23 @@ subquery are looked up in its own table first, as in DuckDB. This holds only as 
 SQL, `x NOT IN (…)` is never true once the subquery returns a `NULL`, while the anti join would keep the row; the
 tables of the catalog have no `NULL` yet. A subquery that reads a column of the query (**correlated**), groups its
 rows, reads several tables or computes its output is refused, as is an `IN` subquery under `OR`, in `SELECT` or in
-`HAVING`; step 7f of the roadmap will unnest `EXISTS` and correlated subqueries.
+`HAVING`.
+
+A correlated subquery with `EXISTS` is **unnested** into the same edges, the simple case of Neumann and Kemper,
+"Unnesting Arbitrary Queries" (BTW 2015): a correlated subquery is a join that depends on each row of the query,
+and if the correlation is an equality of columns and the subquery has no aggregate, that join is a semi join for
+`EXISTS` and an anti join for `NOT EXISTS`. So
+
+```sql
+SELECT c.name FROM customer c
+WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > 5)
+```
+
+gives the anti edge `c ▷ o: c.id = o.customer_id` and the filter `o.total > 5` of `o`, as `c ANTI JOIN orders o ON
+…` would. Inside the subquery, a name that its table has is that table's column, any other a column of the query. The
+`EXISTS` must be a conjunct of `WHERE` (maybe with `NOT`), its subquery must read one table, and its condition must
+read exactly one table of the query, with an equality of a column of each; the `SELECT` list of the subquery is not
+read. Step 7g of the roadmap will unnest subqueries with aggregates.
 
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
@@ -137,7 +156,8 @@ enumeration algorithms can use.
   LEFT JOIN [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for
   SEMI JOIN and ANTI JOIN
   [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md), for IN subqueries
-  and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md).
+  and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md), for
+  EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -148,20 +168,22 @@ What cannot be translated yet is refused **before** any table is looked up, with
 (`JOIN … ON`, `RIGHT JOIN`, `USING`, …), a `SEMI JOIN` or `ANTI JOIN` after a `LEFT JOIN`, `GROUP BY ALL`, `ROLLUP`
 and the like, `DISTINCT` inside an aggregate other than `count`, window functions, `ORDER BY ALL`, `NULLS FIRST`,
 `ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `WITH`,
-`EXISTS`, `LATERAL`, subqueries other than derived tables, scalar subqueries and `x [NOT] IN (SELECT …)` as a conjunct of `WHERE` (also under `OR`, after `ANY` or `ALL`)
-and the forms of such an `IN` that are not translated, a derived table without a name or with `ORDER BY` or
-`LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`, inside an aggregate or a derived table, or with an
-`ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`, functions other than `CASE`, the aggregates and `extract`
-of the year, and computed outputs without a name (also `count(*)` without `AS`, also inside a derived table). A
-correlated derived table, a correlated subquery, `NOT` over a comparison with a subquery (which is NULL without a
-row), a join of a computed number of a derived table (which may be a `float`) with a DECIMAL, a join on a column of
-a derived table that may be NULL (e.g. a column of the right table of a LEFT JOIN inside it), an expression as a group
-key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT o.id … ORDER BY o.total`), a `NULL` in a
-`CASE`, a string literal next to a number or date in a `CASE` (DuckDB casts it) and `NOT` over a `CASE` without
-`ELSE` or over another value that may be NULL (NULL is not modelled) are refused after the tables are looked up,
-and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an equality of a column of each table, or with a conjunct
-that is neither such an equality nor a condition on the joined table alone. A correlated `IN` subquery, a subquery
-table with an alias of the query, and an output name left of `IN` that stands for an expression are refused after the
+`LATERAL`, subqueries other than derived tables, scalar subqueries, `x [NOT] IN (SELECT …)` as a conjunct of `WHERE`
+(also under `OR`, after `ANY` or `ALL`) and `EXISTS`, the forms of such an `IN` that are not translated, `EXISTS`
+outside a conjunct of the `WHERE` of the query and with a subquery of several tables, grouping, order or limit, a
+derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`,
+inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`,
+functions other than `CASE`, the aggregates and `extract` of the year, and computed outputs without a name (also
+`count(*)` without `AS`, also inside a derived table). A correlated derived table, a correlated subquery, `NOT` over a
+comparison with a subquery (which is NULL without a row), a join of a computed number of a derived table (which may
+be a `float`) with a DECIMAL, a join on a column of a derived table that may be NULL (e.g. a column of the right
+table of a LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no
+output (`SELECT o.id … ORDER BY o.total`), a `NULL` in a `CASE`, a string literal next to a number or date in a
+`CASE` (DuckDB casts it) and `NOT` over a `CASE` without `ELSE` or over another value that may be NULL (NULL is not
+modelled) are refused after the tables are looked up, and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an
+equality of a column of each table. A correlated `IN` subquery, a subquery table with an alias of the query, an
+output name left of `IN` that stands for an expression, and an `EXISTS` whose condition reads no table of the query
+or several, has no such equality, or whose subquery has an aggregate in its `SELECT` list are refused after the
 lookup, too.
 The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
 string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
@@ -197,8 +219,9 @@ of the outer query; of the `SELECT` list they keep columns and arithmetic over c
 `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
 printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
 dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
-Q1, Q3, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q14 and Q19 translate as they are, with their grouping, `ORDER BY` and
-`LIMIT`.
+Q1, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q14, Q16, Q19 and Q21 translate as they are, with their grouping,
+`ORDER BY` and `LIMIT`; in Q4 and Q21, `EXISTS` and `NOT EXISTS` become semi and anti edges, in Q21 with the residual
+`l2.l_suppkey <> l1.l_suppkey`.
 To see the constants, load TPC-H and run the tests' helpers yourself:
 
 ```python

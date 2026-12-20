@@ -37,7 +37,10 @@ SELECT list, WHERE or HAVING that reads no column of the outer query gets a grap
 :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs it before the outer
 query. ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of FROM may be
 followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which become semi and anti edges of the
-graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE.
+graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE. A conjunct ``EXISTS (SELECT … FROM t WHERE condition)`` of
+WHERE, whose condition correlates ``t`` with one table of the query by an equality of columns, becomes a semi edge,
+``NOT EXISTS (…)`` an anti edge: the simple case of unnesting by Neumann and Kemper, "Unnesting Arbitrary Queries"
+(BTW 2015).
 """
 
 from __future__ import annotations
@@ -341,13 +344,14 @@ class _Relations:
     #: the DuckDB type of the value of every scalar subquery that is a number (see :func:`_number_type`), else None,
     #: subquery ``n`` at position ``n - 1``:
     subquery_number_types: tuple[_NumberType | None, ...] = ()
-    #: the joined relations of SEMI and ANTI JOINs, whose columns only their ON sees:
+    #: the joined relations of SEMI and ANTI JOINs and of IN subqueries and the tables of EXISTS, whose columns only
+    #: their ON or their subquery sees:
     joined: frozenset[RelationName] = frozenset()
 
     def visible(self) -> _Relations:
-        """The relations whose columns the query sees outside the ON of a SEMI or ANTI JOIN.
+        """The relations whose columns the query sees outside the ON of a SEMI or ANTI JOIN and outside EXISTS.
 
-        :return: The relations without the joined relations of SEMI and ANTI JOINs.
+        :return: The relations without the joined relations of SEMI and ANTI JOINs and the tables of EXISTS.
         """
         return dataclasses.replace(
             self,
@@ -413,6 +417,26 @@ class _InSubquery:
     negated: bool
 
 
+@dataclass(frozen=True)
+class _Exists:
+    """A conjunct ``EXISTS (subquery)`` or ``NOT EXISTS (subquery)`` of WHERE, taken out of the qualified WHERE."""
+
+    #: ``"semi"`` for EXISTS, ``"anti"`` for NOT EXISTS:
+    kind: JoinKind
+    #: the SELECT of the subquery, qualified:
+    select: exp.Select
+
+    @property
+    def table(self) -> exp.Table:
+        """The one table of the subquery's FROM."""
+        return self.select.args["from_"].this
+
+    @property
+    def words(self) -> str:
+        """The SQL words of the conjunct with an article, for a message: ``an EXISTS`` or ``a NOT EXISTS``."""
+        return "an EXISTS" if self.kind == "semi" else "a NOT EXISTS"
+
+
 def sql_to_query_graph(
     sql: str, store: SchemaCheckingStore, TA_id: int | None, namespace: str
 ) -> QueryGraph:
@@ -436,7 +460,12 @@ def sql_to_query_graph(
     A table of FROM may be followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, as in DuckDB:
     only the ON sees the columns of the joined table ``t``. Its condition is translated as WHERE is; a conjunct that
     reads only ``t`` becomes a filter of its node, an equality of a column of each side a column pair of the semi or
-    anti edge from the table on the left to ``t``.
+    anti edge from the table on the left to ``t``; any other conjunct over both tables, also one that reads only the
+    table on the left, a residual of the edge.
+
+    A conjunct ``EXISTS (SELECT … FROM t WHERE condition)`` of WHERE becomes a semi edge from the one table of the query
+    that the condition reads to ``t``, ``NOT EXISTS (…)`` an anti edge; its condition is sorted as the ON of a SEMI or
+    ANTI JOIN, so it needs an equality of a column of each table. Its SELECT list is not read.
 
     A conjunct ``x IN (SELECT y FROM t WHERE condition)`` of WHERE, with a column ``x``, is translated as
     ``SEMI JOIN t ON x = y AND condition`` from the table of ``x``, and ``x NOT IN (…)`` as an ANTI JOIN. The subquery
@@ -452,8 +481,9 @@ def sql_to_query_graph(
     :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet, e.g. a correlated subquery;
         ``construct`` names it.
     :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column
-        (also a column of a table joined by SEMI or ANTI JOIN outside its ON), an invalid SEMI or ANTI JOIN, an IN
-        subquery with more than one output,
+        (also a column of a table joined by SEMI or ANTI JOIN outside its ON or of the table of EXISTS outside its
+        subquery), an invalid SEMI or ANTI JOIN, an IN subquery with more than one output, an aggregate over columns
+        of the query only in the SELECT list of EXISTS,
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
         literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, an
         integer too large for a ``float`` in a computation with a ``float``, an aggregate in WHERE, ON or GROUP BY or
@@ -518,7 +548,8 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
         )
     )
     subtrees: list[exp.Select] = _extract_scalar_subqueries(select)
-    # the SELECT, its derived tables, whose scalar subqueries stay in them and are refused, and their IN subqueries:
+    # the SELECT, its derived tables, whose scalar subqueries stay in them and are refused, their IN subqueries and
+    # its EXISTS:
     selects: list[exp.Select] = list(select.find_all(exp.Select))
     in_selects: list[exp.Select] = [
         in_subquery.select
@@ -526,6 +557,10 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
         if each is select or _is_derived_table(each)
         for in_subquery in _in_subqueries(each)
     ]
+    # the SELECTs of the EXISTS conjuncts of the WHERE of the SELECT, see _refuse_unsupported_exists:
+    in_selects.extend(
+        _subquery_of(exists) for _, exists, _ in _exists_conjuncts(select)
+    )
     for inner in selects[1:]:
         if not _is_derived_table(inner) and all(inner is not s for s in in_selects):
             raise UnsupportedSQLError(
@@ -656,8 +691,9 @@ def _translate_select(
             for column in schema.columns
         }
     sqlglot_schema: dict[str, object] = dict(tables_of)
-    # let sqlglot resolve every column to its table: in the query and its IN subqueries, each column in its own scope
-    # first, as DuckDB does; then in each ON, which sees its two tables only:
+    # let sqlglot resolve every column to its table: in the query, its IN subqueries and its EXISTS, each column in its
+    # own scope first, as DuckDB does, where a column of the subquery's table hides one of the query; then in each ON,
+    # which sees its two tables only:
     tree = cast(exp.Select, _qualified(tree, sqlglot_schema))
     ons: list[exp.Expr] = [
         _qualified(
@@ -673,6 +709,8 @@ def _translate_select(
     ]
     # a GROUP BY number or an output name may have brought an aggregate into GROUP BY or WHERE:
     _check_aggregate_places(tree)
+    exists_conjuncts: list[_Exists] = _detach_exists(tree)
+
     # each IN subquery becomes a semi or anti join, whose ON sqlglot has qualified already:
     for semi_join in _semi_joins_of_in_subqueries(tree):
         semi_joins.append(semi_join)
@@ -702,10 +740,31 @@ def _translate_select(
     joined_filters: list[Predicate] = []
     for semi_join, on in zip(semi_joins, ons, strict=True):
         edge, filters = _semi_join_parts(
-            semi_join, _conjuncts_of_where(on, relations), relations
+            semi_join.kind,
+            semi_join.words,
+            relations.names[semi_join.outer.alias_or_name],
+            relations.names[semi_join.joined.alias_or_name],
+            _conjuncts_of_where(on, relations),
+            relations,
         )
         semi_edges.append(edge)
         joined_filters.extend(filters)
+    # translate each EXISTS into the edge from the table it correlates with and the filters of its table:
+    for exists in exists_conjuncts:
+        edge, filters = _exists_parts(exists, relations)
+        semi_edges.append(edge)
+        joined_filters.extend(filters)
+    # WHERE reads the right table of a LEFT JOIN after the join, where its columns may be NULL:
+    nullable: set[RelationName] = {edge.right for edge in outer_edges}
+    for edge in semi_edges:
+        if edge.left in nullable:
+            raise UnsupportedSQLError(
+                f"a {edge.kind} join of {edge.left}, the right table of a LEFT JOIN",
+                "DuckDB applies WHERE after the join, where the columns of that table may be NULL",
+            )
+    residuals: list[Predicate] = [
+        residual for edge in semi_edges for residual in edge.residuals
+    ]
 
     # the grouping: the group keys, the conjuncts of HAVING and the aggregates of the outputs and of HAVING:
     outputs: list[OutputColumn] = _outputs(tree, relations)
@@ -720,7 +779,9 @@ def _translate_select(
     _refuse_aggregates_written_alike(
         [output.value for output in outputs] + having_conjuncts
     )
-    _refuse_negated_subqueries(conjuncts + having_conjuncts)
+    _refuse_negated_subqueries(
+        conjuncts + joined_filters + residuals + having_conjuncts
+    )
     order_by: list[SortKey] = _sort_keys(
         tree, outputs, group_by, having_conjuncts, relations
     )
@@ -744,11 +805,12 @@ def _translate_select(
         graph.nullable_relations,
         _null_columns(relations),
     )
-    # a filter reads the rows of its relation before any LEFT JOIN pads them, so only a derived table gives NULL:
+    # a filter or a residual reads rows before any LEFT JOIN pads them, so only a derived table gives NULL there:
     _refuse_negated_null(
         [
             *(predicate for node in graph.nodes for predicate in node.filters),
             *(join.predicate for join in graph.join_predicates),
+            *residuals,
         ],
         bool(group_by),
         frozenset(),
@@ -849,13 +911,14 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     operations, explicit JOIN other than ``LEFT [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see
     :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT
     inside an aggregate other than ``count``, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST,
-    FETCH, LIMIT … PERCENT; DISTINCT; EXISTS; LATERAL; subqueries other than derived tables (a SELECT in parentheses
-    with a name in FROM), scalar subqueries (see :func:`_is_scalar_subquery`) and ``x [NOT] IN (SELECT …)`` as a
-    conjunct of WHERE of the query, of a derived table or of a scalar subquery, then the forms of such an IN that are
-    not translated (see :func:`_refuse_unsupported_in`); ORDER BY and LIMIT in a derived table; parameters; ILIKE,
-    LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max`` and
-    ``extract`` of the year; in the SELECT list and in that of every derived table, ``*`` with a name and a computed
-    output (no column) without a name.
+    FETCH, LIMIT … PERCENT; DISTINCT; LATERAL; subqueries other than derived tables (a SELECT in parentheses with a
+    name in FROM), scalar subqueries (see :func:`_is_scalar_subquery`), ``x [NOT] IN (SELECT …)`` as a conjunct of
+    WHERE of the query, of a derived table or of a scalar subquery, and EXISTS; then the forms of such an IN that are
+    not translated (see :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT …
+    FROM t WHERE …)`` of the WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a
+    derived table; parameters; ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``,
+    ``avg``, ``min`` and ``max`` and ``extract`` of the year; in the SELECT list and in that of every derived table,
+    ``*`` with a name and a computed output (no column) without a name.
 
     :param tree: The tree of the statement.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
@@ -881,10 +944,10 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     if any(select.args.get("distinct") for select in selects):
         raise UnsupportedSQLError("DISTINCT")
 
-    # subqueries, EXISTS and LATERAL first; a derived table and a scalar subquery are translated, see
-    # _extract_scalar_subqueries, and so is x [NOT] IN (SELECT …) as a conjunct of WHERE of a translated SELECT:
-    if tree.find(exp.Exists) is not None:
-        raise UnsupportedSQLError("EXISTS")
+    # subqueries and LATERAL first; a derived table and a scalar subquery are translated, see
+    # _extract_scalar_subqueries, and so is x [NOT] IN (SELECT …) as a conjunct of WHERE of a translated SELECT; the
+    # SELECT of an EXISTS is checked below:
+    exists_selects: list[exp.Select] = _exists_selects(tree)
     if tree.find(exp.Lateral) is not None:
         raise UnsupportedSQLError(
             "LATERAL", "a derived table cannot read the other tables of FROM"
@@ -893,6 +956,8 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     translated: list[exp.Select] = [tree]
     in_subqueries: list[_InSubquery] = []
     for select in selects[1:]:
+        if any(select is inner for inner in exists_selects):
+            continue
         # the innermost SELECT around it, which find_all has visited before:
         parent: exp.Select = cast(exp.Select, select.parent_select)
         is_inside_translated: bool = any(parent is each for each in translated) and all(
@@ -920,11 +985,13 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         translated.append(select)
     for in_subquery in in_subqueries:
         _refuse_unsupported_in(in_subquery)
+    _refuse_unsupported_exists(tree)
     # a parameter ($1, ?) of a prepared statement; _extract_scalar_subqueries uses placeholders of its own:
     if tree.find(exp.Placeholder, exp.Parameter) is not None:
         raise UnsupportedSQLError("a parameter")
 
-    # predicates and functions without a counterpart in the expression trees; AND, OR and XOR are no functions:
+    # predicates and functions without a counterpart in the expression trees; AND, OR and XOR are no functions, EXISTS
+    # is checked above:
     if tree.find(exp.ILike) is not None:
         raise UnsupportedSQLError("ILIKE", "write LIKE, which is case-sensitive")
     if tree.find(exp.Escape) is not None:
@@ -932,7 +999,7 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     for function in tree.find_all(exp.Func):
         # sqlglot takes CASE and each of its branches (an If) for functions:
         if (
-            isinstance(function, (exp.Connector, exp.Case))
+            isinstance(function, (exp.Connector, exp.Case, exp.Exists))
             or (
                 isinstance(function, exp.If)
                 and isinstance(function.parent, exp.Case)
@@ -981,6 +1048,106 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
                     f"{_sql(expression)}: name it with AS",
                 )
     return tree
+
+
+def _exists_selects(tree: exp.Expr) -> list[exp.Select]:
+    """The SELECTs of all EXISTS of a tree, also of an EXISTS inside a subquery, which a later check refuses.
+
+    :param tree: The tree of the statement, without set operations.
+    :return: The SELECTs, in the order of the tree; the parentheses of ``EXISTS ((SELECT …))`` removed.
+    """
+    return [_subquery_of(exists) for exists in tree.find_all(exp.Exists)]
+
+
+def _subquery_of(exists: exp.Exists) -> exp.Select:
+    """The SELECT of an EXISTS.
+
+    :param exists: The EXISTS, in a tree without set operations.
+    :return: The SELECT, without the parentheses of ``EXISTS ((SELECT …))``; another node, e.g. ``VALUES``, typed as
+        a SELECT, which :func:`_refuse_unsupported_exists` refuses.
+    """
+    inner: exp.Expr = exists.this
+    while isinstance(inner, (exp.Subquery, exp.Paren)):
+        inner = inner.this
+    return cast(exp.Select, inner)
+
+
+def _exists_conjuncts(
+    select: exp.Select,
+) -> list[tuple[exp.Expr, exp.Exists, JoinKind]]:
+    """The conjuncts ``EXISTS (…)`` and ``NOT EXISTS (…)`` of the WHERE of a SELECT, also in parentheses.
+
+    :param select: The SELECT.
+    :return: For each such conjunct: the conjunct, its EXISTS, and ``"semi"`` for EXISTS or ``"anti"`` for NOT EXISTS;
+        in the order of WHERE. ``NOT NOT EXISTS (…)`` is none of them.
+    """
+    where: exp.Expr | None = select.args.get("where")
+    conjuncts: list[tuple[exp.Expr, exp.Exists, JoinKind]] = []
+    for part in [] if where is None else _flatten(_unwrap(where.this), exp.And):
+        negated: bool = isinstance(part, exp.Not)
+        inner: exp.Expr = _unwrap(part.this) if negated else part
+        if isinstance(inner, exp.Exists):
+            conjuncts.append((part, inner, "anti" if negated else "semi"))
+    return conjuncts
+
+
+def _refuse_unsupported_exists(tree: exp.Select) -> None:
+    """Refuses an EXISTS that is no conjunct of WHERE and an EXISTS whose subquery is not translated.
+
+    The subquery of a translated EXISTS is ``SELECT … FROM t WHERE condition``: one table, no GROUP BY, HAVING, ORDER
+    BY, LIMIT or OFFSET; DISTINCT, any other subquery and the other clauses are refused by the other checks.
+
+    :param tree: The tree of the statement, whose subqueries other than those of EXISTS are refused.
+    :raises UnsupportedSQLError: For an EXISTS whose subquery is no SELECT, e.g. ``EXISTS (VALUES (1))``; an EXISTS in
+        the SELECT list, in an OR, under a NOT other than ``NOT EXISTS``, in ON, HAVING or a subquery; a subquery of
+        EXISTS with several tables or a JOIN; or one of the clauses above.
+    """
+    for exists in tree.find_all(exp.Exists):
+        if not isinstance(_subquery_of(exists), exp.Select):
+            raise UnsupportedSQLError(
+                "a subquery of EXISTS that is no SELECT",
+                f"{_sql(exists)}: write EXISTS (SELECT … FROM t WHERE …)",
+            )
+    conjuncts: list[exp.Exists] = [exists for _, exists, _ in _exists_conjuncts(tree)]
+    for exists in tree.find_all(exp.Exists):
+        if all(exists is not conjunct for conjunct in conjuncts):
+            raise UnsupportedSQLError(
+                "EXISTS outside a conjunct of WHERE",
+                "EXISTS and NOT EXISTS are translated as conjuncts of the WHERE of the query",
+            )
+    for select in _exists_selects(tree):
+        if select.args.get("joins"):
+            raise UnsupportedSQLError(
+                "a subquery of EXISTS with several tables or a JOIN",
+                "the subquery of EXISTS reads one table",
+            )
+        for key, words in (
+            ("group", "GROUP BY"),
+            ("having", "HAVING"),
+            ("order", "ORDER BY"),
+            ("limit", "LIMIT"),
+            ("offset", "OFFSET"),
+        ):
+            if select.args.get(key):
+                raise UnsupportedSQLError(f"{words} in EXISTS")
+
+
+def _in_exists_select_list(node: exp.Expr) -> bool:
+    """Whether a node stands in the SELECT list of the subquery of an EXISTS.
+
+    :param node: The node, e.g. an aggregate.
+    :return: True for e.g. ``count(*)`` in ``EXISTS (SELECT count(*) FROM t)``.
+    """
+    child: exp.Expr = node
+    parent: exp.Expr | None = node.parent
+    while parent is not None and not isinstance(parent, exp.Select):
+        child, parent = parent, parent.parent
+    if parent is None or child.arg_key != "expressions":
+        return False
+    above: exp.Expr | None = parent.parent
+    while isinstance(above, (exp.Subquery, exp.Paren)):
+        above = above.parent
+    return isinstance(above, exp.Exists)
 
 
 def _is_derived_table(select: exp.Select) -> bool:
@@ -1039,8 +1206,9 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
     """Takes the scalar subqueries out of a SELECT: each becomes the placeholder ``$n``, numbered from 1 in the order of
     the SQL text, which :func:`_expression` translates into a :class:`ScalarSubquery`.
 
-    A derived table stays in FROM, and an IN subquery in its IN, see :func:`_in_subqueries`. A subquery inside a
-    subquery stays in it; it is taken out when that subquery is prepared. The checks of the outer SELECT therefore see neither the columns nor the aggregates of a subquery.
+    A derived table stays in FROM, an IN subquery in its IN, see :func:`_in_subqueries`, and the subquery of an EXISTS
+    in it. A subquery inside a subquery stays in it; it is taken out when that subquery is prepared. The checks of the
+    outer SELECT therefore see neither the columns nor the aggregates of a subquery.
 
     :param select: The SELECT, checked by :func:`_refuse_unsupported`, changed in place.
     :return: The SELECT of each subquery, subquery ``n`` at position ``n - 1``.
@@ -1057,6 +1225,8 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
         if isinstance(node, exp.Subquery)
         and not isinstance(node.parent, (exp.From, exp.Join))
         and not (isinstance(node.parent, exp.In) and node.arg_key == "query")
+        # the subquery of an EXISTS, maybe in parentheses:
+        and not isinstance(node.find_ancestor(exp.Exists, exp.Select), exp.Exists)
     ]
     subtrees: list[exp.Select] = []
     for number, top in enumerate(tops, start=1):
@@ -1307,7 +1477,8 @@ def _refuse_unsupported_order_and_limit(tree: exp.Select) -> None:
 
 
 def _check_aggregate_places(select: exp.Select) -> None:
-    """Rejects an aggregate in WHERE, in the ON condition of a join or in GROUP BY, as DuckDB does.
+    """Rejects an aggregate in WHERE (also in the WHERE of EXISTS), in the ON condition of a join or in GROUP BY, as
+    DuckDB does.
 
     It runs before and after sqlglot's ``qualify``: only after it, a GROUP BY number or an output name in GROUP BY or
     WHERE stands for the output it names, e.g. ``count(*)`` in ``SELECT count(*) AS c … GROUP BY 1``.
@@ -1316,7 +1487,11 @@ def _check_aggregate_places(select: exp.Select) -> None:
     :raises ValueError: For an aggregate in WHERE, ON or GROUP BY.
     """
     where: exp.Expr | None = select.args.get("where")
-    if where is not None and where.find(exp.AggFunc) is not None:
+    # an aggregate in the SELECT list of EXISTS belongs to its subquery, see _check_exists_aggregates:
+    if where is not None and any(
+        not _in_exists_select_list(aggregate)
+        for aggregate in where.find_all(exp.AggFunc)
+    ):
         raise ValueError(f"WHERE cannot contain aggregates: {_sql(where.this)}")
     for join in select.args.get("joins") or []:
         on: exp.Expr | None = join.args.get("on")
@@ -1671,13 +1846,14 @@ def _look_up_tables(
     outer: _Scopes,
     around: tuple[_Relations, ...],
 ) -> _Relations:
-    """Looks up every table of the FROM list in the catalog, translates every derived table and gives every relation
-    its name, unique in the whole query.
+    """Looks up every table of the FROM list, of each IN subquery and of each EXISTS in the catalog, translates every
+    derived table and gives every relation its name, unique in the whole query.
 
     A table written without a namespace gets ``namespace``, so sqlglot later resolves it to that table. Every item of
     FROM gets its name before the relations of a derived table's query, so an item keeps its alias as its name. A
     derived table is replaced in ``select`` by a placeholder table of the namespace ``derived table``, whose columns
-    sqlglot finds in the schema of the derived table.
+    sqlglot finds in the schema of the derived table. The tables of EXISTS follow all others, so each comes after the
+    table it correlates with in the nodes of the graph.
 
     :param select: The SELECT statement with lower-case identifiers, changed in place.
     :param store: The store whose catalog has the tables.
@@ -1688,14 +1864,16 @@ def _look_up_tables(
     :param around: The relations of the queries around the scalar subquery that holds the SELECT, see
         :func:`_translate_select`.
     :return: The names and schemas of the relations, in the order of the FROM list followed by the tables of the IN
-        subqueries, and the joined relations of the SEMI and ANTI JOINs and of the IN subqueries.
+        subqueries and of EXISTS, and the joined relations of the SEMI and ANTI JOINs, of the IN subqueries and of
+        EXISTS.
     :raises ValueError: If a name is malformed, an alias repeats among the relations that the query sees or a joined
         relation repeats the alias of the relation on its left (DuckDB: duplicate alias), the namespace is
         ``catalog``, a table does not exist, or the query of a derived table is invalid, see :func:`_derived_schema`.
     :raises UnsupportedSQLError: If any other alias repeats, which DuckDB accepts as the query does not see a joined
         relation, e.g. ``a SEMI JOIN b ON … , b``, the table of an IN subquery has the alias of a relation of the
-        query, e.g. ``FROM t WHERE t.a IN (SELECT t.b FROM t)``, or the query of a derived table cannot be translated,
-        see :func:`_derived_schema`.
+        query, e.g. ``FROM t WHERE t.a IN (SELECT t.b FROM t)``, so has the table of an EXISTS, which hides the table
+        of the query with that alias inside the subquery, or the query of a derived table cannot be translated, see
+        :func:`_derived_schema`.
     """
     # every item with whether it is joined by a SEMI or ANTI JOIN, then the tables of the IN subqueries:
     sources: list[tuple[exp.Expr, bool]] = [(select.args["from_"].this, False)] + [
@@ -1705,6 +1883,13 @@ def _look_up_tables(
         in_subquery.select.args["from_"].this for in_subquery in _in_subqueries(select)
     ]
     sources.extend((table, True) for table in in_tables)
+    # the tables of the EXISTS conjuncts of WHERE, each the one table of its subquery:
+    exists_tables: list[exp.Table] = [
+        _subquery_of(exists).args["from_"].this
+        for _, exists, _ in _exists_conjuncts(select)
+    ]
+    sources.extend((table, True) for table in exists_tables)
+    exists_aliases: set[str] = set()
     # the names of the items first, in the order of FROM:
     names: dict[str, RelationName] = {}
     joined: set[RelationName] = set()
@@ -1726,6 +1911,13 @@ def _look_up_tables(
                 f"the alias {alias} twice in the query, the second time for the table of an IN subquery",
                 "give the tables different aliases",
             )
+        if alias in names and (
+            any(source is t for t in exists_tables) or alias in exists_aliases
+        ):
+            raise UnsupportedSQLError(
+                f"the alias {alias} twice in the query, once for the table of EXISTS",
+                "give the tables different aliases",
+            )
         if alias in names:
             if (not is_joined and names[alias] not in joined) or (
                 is_joined and alias == left
@@ -1736,6 +1928,8 @@ def _look_up_tables(
                 "give the tables different aliases",
             )
         names[alias] = relation_names.fresh(alias)
+        if any(source is t for t in exists_tables):
+            exists_aliases.add(alias)
         if is_joined:
             joined.add(names[alias])
         else:
@@ -2070,6 +2264,26 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
         )
         in_subquery.conjunct.replace(exp.true())
     return semi_joins
+
+
+def _detach_exists(select: exp.Select) -> list[_Exists]:
+    """Takes every conjunct ``EXISTS (…)`` and ``NOT EXISTS (…)`` out of the WHERE of the qualified query.
+
+    :param select: The qualified SELECT statement, changed in place: its WHERE keeps the other conjuncts, and is
+        dropped if there are none.
+    :return: The conjuncts, in the order of WHERE.
+    """
+    conjuncts: list[tuple[exp.Expr, exp.Exists, JoinKind]] = _exists_conjuncts(select)
+    if not conjuncts:
+        return []
+    detached: list[exp.Expr] = [part for part, _, _ in conjuncts]
+    kept: list[exp.Expr] = [
+        part
+        for part in _flatten(_unwrap(select.args["where"].this), exp.And)
+        if all(part is not conjunct for conjunct in detached)
+    ]
+    select.set("where", exp.Where(this=exp.and_(*kept)) if kept else None)
+    return [_Exists(kind, _subquery_of(exists)) for _, exists, kind in conjuncts]
 
 
 def _qualify_having_columns(select: exp.Select, relations: _Relations) -> None:
@@ -2489,13 +2703,14 @@ def _aliases_with(
 
 
 def _refuse_negated_subqueries(conjuncts: list[Predicate]) -> None:
-    """Refuses NOT over a predicate with a scalar subquery, in WHERE and HAVING.
+    """Refuses NOT over a predicate with a scalar subquery, in WHERE, the ON of a semi or anti join and HAVING.
 
     A subquery without a row is NULL. A comparison with NULL is false (see
     :func:`~system.query_processing.arithmetic.compare`), so NOT of it would be true and keep the row, while in DuckDB
     it is NULL and keeps no row.
 
-    :param conjuncts: The conjuncts of WHERE and HAVING.
+    :param conjuncts: The conjuncts of WHERE, the filters and residuals of the semi and anti joins, and the conjuncts
+        of HAVING.
     :raises UnsupportedSQLError: For such a NOT, e.g. in ``WHERE NOT (o.total > (SELECT …))``.
     """
     pending: list[Expression] = list(conjuncts)
@@ -3865,25 +4080,103 @@ def _factor(disjunction: Or, relations: _Relations) -> list[Predicate]:
     return common + [Or(*[rest[0] if len(rest) == 1 else And(*rest) for rest in rests])]
 
 
-def _semi_join_parts(
-    semi_join: _SemiJoin, conjuncts: list[Predicate], relations: _Relations
+def _exists_parts(
+    exists: _Exists, relations: _Relations
 ) -> tuple[JoinEdge, list[Predicate]]:
-    """Sorts the conjuncts of the ON of a SEMI or ANTI JOIN into the column pairs of its edge and the filters of its
-    joined table.
+    """Unnests a conjunct ``EXISTS (…)`` or ``NOT EXISTS (…)`` of WHERE into a semi or anti edge.
 
-    :param semi_join: The join.
-    :param conjuncts: The conjuncts of its ON, without repetitions.
+    The condition of the subquery correlates its table with exactly one table of the query, the left end of the edge;
+    its conjuncts are sorted as those of the ON of a SEMI or ANTI JOIN, see :func:`_semi_join_parts`.
+
+    :param exists: The conjunct, with its qualified subquery.
     :param relations: The relations of the query.
-    :return: The semi or anti edge from the table on the left to the joined table, and the conjuncts that read only
-        the joined table.
-    :raises UnsupportedSQLError: For a conjunct that reads no column or only the table on the left, or reads both
-        tables without being an equality of a column of each; for such an equality that is no exact hash key (see
-        :func:`_refuse_inexact_join_key`) or reads a column of a derived table that may be NULL; or if no conjunct is
-        such an equality, which the join needs as its hash key.
+    :return: The semi or anti edge from the table of the query to the table of the subquery, and the conjuncts that read
+        only the table of the subquery.
+    :raises ValueError: For an aggregate in the SELECT list of the subquery that reads columns of the query only, which
+        DuckDB takes as an aggregate of the query's WHERE.
+    :raises UnsupportedSQLError: For any other aggregate in the SELECT list of the subquery; for a condition that reads
+        no table of the query or several; or as :func:`_semi_join_parts`.
     """
-    outer: RelationName = relations.names[semi_join.outer.alias_or_name]
-    joined: RelationName = relations.names[semi_join.joined.alias_or_name]
+    joined: RelationName = relations.names[exists.table.alias_or_name]
+    _check_exists_aggregates(exists)
+    where: exp.Expr | None = exists.select.args.get("where")
+    conjuncts: list[Predicate] = (
+        [] if where is None else _conjuncts_of_where(where.this, relations)
+    )
+    # the tables of the query that the condition reads besides the table of the subquery:
+    outer: list[RelationName] = sorted(
+        frozenset[RelationName]().union(*map(relations_of, conjuncts)) - {joined},
+        key=relations.position,
+    )
+    exists_words: str = "EXISTS" if exists.kind == "semi" else "NOT EXISTS"
+    if not outer:
+        raise UnsupportedSQLError(
+            f"an uncorrelated {exists_words}",
+            f"its WHERE needs an equality of a column of {joined} and a column of the query",
+        )
+    if len(outer) > 1:
+        raise UnsupportedSQLError(
+            f"{exists.words} correlated with several tables",
+            f"its WHERE reads {', '.join(outer)} besides {joined}; it may read one table of the query",
+        )
+    return _semi_join_parts(
+        exists.kind, exists.words, outer[0], joined, conjuncts, relations
+    )
+
+
+def _check_exists_aggregates(exists: _Exists) -> None:
+    """Rejects or refuses an aggregate in the SELECT list of the subquery of EXISTS.
+
+    :param exists: The conjunct, with its qualified subquery.
+    :raises ValueError: For an aggregate that reads columns of the query only, e.g. ``max(o.total)``, which DuckDB
+        computes over the query's rows, in its WHERE.
+    :raises UnsupportedSQLError: For any other aggregate, e.g. ``count(*)``, which makes the subquery give one row.
+    """
+    inner: str = exists.table.alias_or_name
+    aggregates: list[exp.Expr] = [
+        aggregate
+        for expression in exists.select.expressions
+        for aggregate in expression.find_all(exp.AggFunc)
+    ]
+    for aggregate in aggregates:
+        tables: set[str] = {column.table for column in aggregate.find_all(exp.Column)}
+        if tables and inner not in tables:
+            raise ValueError(f"WHERE cannot contain aggregates: {_sql(aggregate)}")
+    if aggregates:
+        raise UnsupportedSQLError(
+            f"an aggregate in {exists.words}",
+            f"{_sql(aggregates[0])}: unnesting a subquery with aggregates is a later step",
+        )
+
+
+def _semi_join_parts(
+    kind: JoinKind,
+    words: str,
+    outer: RelationName,
+    joined: RelationName,
+    conjuncts: list[Predicate],
+    relations: _Relations,
+) -> tuple[JoinEdge, list[Predicate]]:
+    """Sorts the conjuncts of the ON of a SEMI or ANTI JOIN, or of the WHERE of EXISTS, into the column pairs and the
+    residuals of its edge and the filters of its joined table.
+
+    A conjunct that reads only the joined table is a filter of it; an equality of a column of each table a column pair;
+    any other conjunct a residual, also one that reads only the table on the left: in an anti join, such a conjunct
+    keeps every row of the table on the left for which it is false, so it is no filter.
+
+    :param kind: ``"semi"`` or ``"anti"``.
+    :param words: The SQL words of the join with an article, for a message, e.g. ``a SEMI JOIN`` or ``an EXISTS``.
+    :param outer: The relation on the left, whose rows the join keeps.
+    :param joined: The joined relation.
+    :param conjuncts: The conjuncts, without repetitions, each reading only ``outer`` and ``joined``.
+    :param relations: The relations of the query.
+    :return: The semi or anti edge from ``outer`` to ``joined``, and the conjuncts that read only ``joined``.
+    :raises UnsupportedSQLError: For a conjunct that reads no column, for an equality of a column of each table that is
+        no exact hash key (see :func:`_refuse_inexact_join_key`) or reads a column of a derived table that may be
+        NULL, or if no conjunct is an equality of a column of each table, which the join needs as its hash key.
+    """
     pairs: list[tuple[QualifiedColumn, QualifiedColumn]] = []
+    residuals: list[Predicate] = []
     filters: list[Predicate] = []
     for conjunct in conjuncts:
         read: frozenset[RelationName] = relations_of(conjunct)
@@ -3894,28 +4187,19 @@ def _semi_join_parts(
             filters.append(conjunct)
         elif not read:
             raise UnsupportedSQLError(f"the condition {conjunct} without a column")
-        elif read == {outer}:
-            # in an ANTI JOIN, such a conjunct keeps every row of outer for which it is false, so it is no filter:
-            raise UnsupportedSQLError(
-                f"the condition {conjunct} in the ON of {semi_join.words}, which reads only {outer}",
-                "write it in WHERE" if semi_join.kind == "semi" else "",
-            )
-        elif pair is not None:
-            # the ON sees only the two tables, so the pair is (column of outer, column of joined) in node order:
+        elif pair is not None and read == {outer, joined}:
+            # outer comes before joined in the nodes, so the pair is (column of outer, column of joined):
             _refuse_inexact_join_key(pair, relations)
             _refuse_null_join_key(pair, relations)
             pairs.append(pair)
         else:
-            raise UnsupportedSQLError(
-                f"the condition {conjunct} in the ON of {semi_join.words}",
-                "the ON holds equalities of a column of each table and conditions on the joined table only",
-            )
+            residuals.append(conjunct)
     if not pairs:
         raise UnsupportedSQLError(
-            f"{semi_join.words} without an equality of a column of each table",
+            f"{words} without an equality of a column of each table",
             "the join needs one as its hash key",
         )
-    return JoinEdge(outer, joined, tuple(pairs), semi_join.kind), filters
+    return JoinEdge(outer, joined, tuple(pairs), kind, tuple(residuals)), filters
 
 
 def _build_graph(

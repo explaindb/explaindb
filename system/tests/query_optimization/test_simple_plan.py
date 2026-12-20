@@ -1724,6 +1724,121 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
                 self.assertEqual(typed_rows(rows), typed_rows(expected))
 
 
+class ShopExistsSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with EXISTS and NOT EXISTS, and of semi and anti joins with residuals, return the rows
+    of DuckDB, interpreted and compiled."""
+
+    #: the queries over nation n, customer c and orders o that are compared:
+    QUERIES: list[str] = [
+        # the customers with an order, and those without:
+        "SELECT c.name FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id)",
+        "SELECT c.name FROM customer c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)",
+        # unqualified names, a filter of the subquery's table and one of the query's table:
+        "SELECT name FROM customer WHERE id > 1 AND EXISTS (SELECT * FROM orders WHERE customer_id = customer.id "
+        "AND total > 5)",
+        "SELECT name FROM customer WHERE id > 1 AND NOT EXISTS (SELECT * FROM orders WHERE customer_id = customer.id "
+        "AND total > 5)",
+        # a residual over both tables:
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+        "AND o.total > c.id)",
+        "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+        "AND o.total > c.id)",
+        # a residual over the query's table only, which is no filter in NOT EXISTS:
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+        "AND c.nation_id > 1)",
+        "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+        "AND c.nation_id > 1)",
+        # two residuals, one an OR:
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+        "AND (o.total < c.id OR o.id > c.nation_id) AND o.id <> c.id)",
+        # EXISTS and NOT EXISTS with residuals on one table, joined with another table in WHERE:
+        "SELECT c.name, n.name AS n_name FROM customer c, nation n WHERE c.nation_id = n.id "
+        "AND EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > c.id) "
+        "AND NOT EXISTS (SELECT * FROM orders o2 WHERE o2.customer_id = c.id AND o2.id < c.nation_id)",
+        # EXISTS on the second table, the build side of the hash join, and grouping above it:
+        "SELECT n.name, count(*) AS customers FROM nation n, customer c WHERE n.id = c.nation_id "
+        "AND EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > c.nation_id) GROUP BY n.name",
+        # an EXISTS next to a SEMI JOIN, and residuals in the ON of an explicit ANTI JOIN:
+        "SELECT c.id FROM customer c SEMI JOIN nation n ON c.nation_id = n.id "
+        "WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > 5)",
+        "SELECT c.id FROM customer c ANTI JOIN orders o ON c.id = o.customer_id AND c.nation_id > 1 "
+        "AND o.id <> c.id",
+        # an EXISTS over a derived table, also with a residual against a computed column of it:
+        "SELECT t.cid, t.s FROM (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o "
+        "GROUP BY o.customer_id) t WHERE EXISTS (SELECT * FROM customer c WHERE c.id = t.cid AND c.nation_id = 1)",
+        "SELECT t.cid FROM (SELECT o.customer_id AS cid, avg(o.total) AS a FROM orders o GROUP BY o.customer_id) t "
+        "WHERE EXISTS (SELECT * FROM orders o2 WHERE o2.customer_id = t.cid AND o2.total > t.a)",
+        # EXISTS next to IN, a scalar subquery, a LEFT JOIN, a CASE and an explicit SEMI JOIN with a residual:
+        "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+        "AND o.total > 5) AND c.nation_id IN (SELECT n.id FROM nation n) "
+        "AND c.id < (SELECT max(o2.customer_id) FROM orders o2)",
+        "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+        "WHERE EXISTS (SELECT * FROM nation n WHERE n.id = c.nation_id AND n.name <> 'ITALY')",
+        "SELECT c.id, CASE WHEN c.nation_id = 1 THEN 'a' ELSE 'b' END AS k FROM customer c "
+        "WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.id <> c.nation_id)",
+        "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND o.id <> c.nation_id "
+        "WHERE NOT EXISTS (SELECT * FROM nation n WHERE n.id = c.nation_id AND n.id > 1)",
+    ]
+
+    def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(sql).fetchall())
+                )
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertEqual(Counter(typed_rows(rows)), expected)
+
+    def test_residuals_differ_from_filters(self) -> None:
+        """A residual over the query's table only selects other rows in NOT EXISTS than the same condition in WHERE,
+        and a residual over both tables other rows than the subquery without it; DuckDB agrees, see above.
+        """
+        rows: dict[str, set[Any]] = {
+            sql: set(run_simple_plan(self.graph_of(sql), self.store, self.TA_id))
+            for sql in (
+                "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+                "AND c.nation_id > 1)",
+                "SELECT c.id FROM customer c WHERE c.nation_id > 1 AND NOT EXISTS "
+                "(SELECT * FROM orders o WHERE o.customer_id = c.id)",
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+                "AND o.total > c.id)",
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id)",
+            )
+        }
+        first, second, third, fourth = rows.values()
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(third, fourth)
+
+    def test_a_residual_sits_in_its_semi_join(self) -> None:
+        """The residual of an EXISTS is part of its semi join, directly above the filtered scan of its table."""
+        root: Collect = simple_plan(
+            self.graph_of(
+                "SELECT c.id FROM customer c WHERE c.id > 1 AND EXISTS "
+                "(SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > 5 AND o.id <> c.nation_id)"
+            ),
+            self.store,
+            self.TA_id,
+        )
+        self.assertEqual(
+            dump_of(root).splitlines(),
+            [
+                "Collect",
+                "  Project on `c.id`",
+                "    SemiJ on `c.id=o.customer_id AND o.id <> c.nation_id`",
+                "      Filter on `c.id > 1`",
+                "        TableScan(shop.customer AS c)",
+                "      Filter on `o.total > 5`",
+                "        TableScan(shop.orders AS o)",
+            ],
+        )
+
+
 def without_limit(sql: str) -> str:
     """The text of a query without the LIMIT at its end, so DuckDB returns all the rows that the LIMIT chooses from.
 
