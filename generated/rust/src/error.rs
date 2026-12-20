@@ -1,4 +1,4 @@
-// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py, system/indexes/radix_trie.py, system/indexes/christmas_tree.py, system/storage/storage_layer.py. DO NOT EDIT.
+// Code generated from system/stores/VersionedKeyValueStore.py, system/stores/MVCC.py, system/indexes/indexes.py, system/stores/keys.py, system/stores/IndexedMVCC.py, system/indexes/btree.py, system/indexes/adaptive_radix_tree.py, system/indexes/radix_trie.py, system/indexes/christmas_tree.py, system/storage/storage_layer.py, system/interfaces/bit_sequence.py, system/indexes/bit_sequences.py. DO NOT EDIT.
 //
 //    This is ExplainDB, educational database systems materials.
 //
@@ -19,17 +19,17 @@
 //
 //
 
-//! Errors returned by the stores, their indexes, the object ids of table rows and the storage layer where the Python
-//! original raises an exception.
+//! Errors returned by the stores, their indexes, the object ids of table rows, the storage layer and the bit sequences
+//! where the Python original raises an exception.
 
 use std::fmt;
 
-/// An error of a store operation, of an index, of building or splitting an object id, or of a storage layer. Each
-/// variant carries what it is about: an object id, a transaction id, a message, the key (and value) of an index or the
-/// key and the name of a storage layer.
+/// An error of a store operation, of an index, of building or splitting an object id, of a storage layer or of a bit
+/// sequence. Each variant carries what it is about: an object id, a transaction id, a message, the key (and value) of
+/// an index or the key and the name of a storage layer.
 ///
-/// The Python stores, indexes, `system/stores/keys.py` and `system/storage/storage_layer.py` raise an exception in
-/// these cases (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`,
+/// The Python stores, indexes, `system/stores/keys.py`, `system/storage/storage_layer.py` and the bit sequences
+/// (`system/interfaces/bit_sequence.py`, `system/indexes/bit_sequences.py`) raise an exception in these cases (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`,
 /// `NotImplementedError`, `TransactionAbortedException` or `LogWriteFailedError`). Rust panics on the programming
 /// errors that Python checks with `assert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,9 +73,11 @@ pub enum StoreError {
     /// message is the one of the log.
     LogRefused(String),
     /// The settings of a new store do not fit together, the key length of a new adaptive radix tree is 0, the
-    /// buffer of a new buffered inner node of a Christmas tree has no room, or a new storage layer has the capacity 0;
-    /// the message says why (Python: `ValueError` in `TransactionalKeyValueStore.__init__`, in
-    /// `AdaptiveRadixTree.__init__`, in `ChristmasTree.BufferedInnerNode.__init__` and in `StorageLayer.__init__`).
+    /// buffer of a new buffered inner node of a Christmas tree has no room, a new storage layer has the capacity 0, or
+    /// the number of bits of a new integer or list bit sequence does not fit its number or list; the message says why
+    /// (Python: `ValueError` in `TransactionalKeyValueStore.__init__`, in `AdaptiveRadixTree.__init__`, in
+    /// `ChristmasTree.BufferedInnerNode.__init__`, in `StorageLayer.__init__` and in the constructors of
+    /// `IntegerBitSequence` and `BitListBitSequence`).
     InvalidConfiguration(String),
     /// The committed versions of the object are not ordered by the start of their validity (Python:
     /// `RuntimeError` in `_get_visible_object_version`).
@@ -168,10 +170,15 @@ pub enum StoreError {
     /// the message says which, in Python's words (Python: `ValueError` of `int(offset)` in `StorageLayer.get` and
     /// `put`, and of `_page_with_unit`).
     InvalidOffsetOrUnit(String),
+    /// A bit index or a range of bits lies outside the bit sequence; the message is Python's, "Key out of bounds for
+    /// this bit-sequence." for a single bit and "Range out of bounds." for a range (Python: `ValueError` in `set_bit`,
+    /// `unset_bit` and `get_bit_sequence_for_range` of `BitSequence`).
+    BitOutOfBounds(String),
 }
 
 impl fmt::Display for StoreError {
-    /// Writes the messages of the Python stores, of the indexes, of `system/stores/keys.py` and of the storage layer;
+    /// Writes the messages of the Python stores, of the indexes, of `system/stores/keys.py`, of the storage layer and
+    /// of the bit sequences;
     /// the message of `VersionsNotOrdered` also names the object, the message of `InvalidConfiguration` for snapshot
     /// isolation names the Rust settings (`Validation::BruteForce`, `IsolationLevel::Serializable`) instead of
     /// Python's parameters, the message of `AutocommitRequired` writes Rust's `true` (`autocommit=true`) instead of
@@ -260,6 +267,7 @@ impl fmt::Display for StoreError {
             StoreError::CannotEvict(message) => write!(f, "{message}"),
             StoreError::OffsetOutsidePage(message) => write!(f, "{message}"),
             StoreError::InvalidOffsetOrUnit(message) => write!(f, "{message}"),
+            StoreError::BitOutOfBounds(message) => write!(f, "{message}"),
         }
     }
 }

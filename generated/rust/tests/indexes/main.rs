@@ -20,12 +20,15 @@
 //
 
 //! The tests of the package `indexes`, one module per Python test file in `system/tests/indexes/`, and the Rust-only
-//! tests of the B+-tree in `btree`, of the Christmas tree in `christmas_tree` and of the radix trie in `radix_trie`.
+//! tests of the bit sequences in `bit_sequences`, of the B+-tree in `btree`, of the Christmas tree in `christmas_tree`
+//! and of the radix trie in `radix_trie`.
 
+mod bit_sequences;
 mod btree;
 mod christmas_tree;
 mod radix_trie;
 mod test_adaptive_radix_tree;
+mod test_bit_sequences;
 mod test_btree_counting_leaves;
 mod test_btree_dot;
 mod test_btree_invariants;

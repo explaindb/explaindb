@@ -21,20 +21,23 @@
 
 //! The store core of ExplainDB in Rust: WHERE-clause predicates, a versioned key-value store, a transactional (MVCC)
 //! store, an indexed transactional store, the object ids of the rows of tables in a store, a B+-tree index, an
-//! adaptive radix tree, a radix trie, a Christmas tree and a layer of a storage hierarchy.
+//! adaptive radix tree, a radix trie, a Christmas tree, a layer of a storage hierarchy and bit sequences.
 
 pub mod error;
 pub mod indexes;
+pub mod interfaces;
 pub mod query_processing;
 pub mod storage;
 pub mod stores;
 
 pub use error::StoreError;
 pub use indexes::adaptive_radix_tree::AdaptiveRadixTree;
+pub use indexes::bit_sequences::{BitListBitSequence, IntegerBitSequence};
 pub use indexes::btree::BPlusTree;
 pub use indexes::christmas_tree::ChristmasTree;
 pub use indexes::indexes::{DictionaryIndex, IndexProperties};
 pub use indexes::radix_trie::RadixTrie;
+pub use interfaces::bit_sequence::{BitSequence, CompressedBitSequence, UncompressedBitSequence};
 pub use query_processing::predicates::{
     Attributes, Clause, Disjunction, FalseClause, Operator, Scalar, ScalarRef, TrueClause,
     WhereClause,

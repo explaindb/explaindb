@@ -58,6 +58,7 @@ The port is built in steps (see
 | 5 | adaptive radix tree index (`AdaptiveRadixTree`) | done |
 | 6 | radix trie (`RadixTrie`) and Christmas tree (`ChristmasTree`) | done |
 | 7 | layer of a storage hierarchy (`StorageLayer`) with address conversion | done |
+| 8 | bit sequences, bitmap indexes and Bloom filter | in progress: the integer and the list bit sequence (`IntegerBitSequence`, `BitListBitSequence`); WAH, the bitmap indexes and the Bloom filter follow |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -173,7 +174,9 @@ committed results.
 | [`system/indexes/christmas_tree.py`](../../system/indexes/christmas_tree.py) (Christmas tree) | [`src/indexes/christmas_tree.rs`](src/indexes/christmas_tree.rs) (`ChristmasTree`, `BufferedInnerNode`, `CrystalBallBufferedInnerNode`, `as_buffered`, `as_crystal_ball`, `NodeConfig`, `ChristmasTreeInnerNodeFactory`, `ChristmasTreeLeafFactory`) |
 | [`system/indexes/utils.py`](../../system/indexes/utils.py) (vectors, descriptors and triangles, without the drawing) | [`src/indexes/utils.rs`](src/indexes/utils.rs) (`Vector`, trait `Descriptor`, `Triangle`) |
 | [`system/storage/storage_layer.py`](../../system/storage/storage_layer.py) (layer of a storage hierarchy) and the contracts of `size`, `put` and `delete` of [`system/interfaces/indexing/Index.py`](../../system/interfaces/indexing/Index.py) | [`src/storage/storage_layer.rs`](src/storage/storage_layer.rs) (`StorageLayer`, `LayerBelow`, trait `AddressConversionStrategy`, `Offset`, traits `Page` and `PageLayer`) |
-| exceptions raised by the stores, by the indexes, by `system/stores/keys.py` and by the storage layer (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
+| [`system/interfaces/bit_sequence.py`](../../system/interfaces/bit_sequence.py) (the interfaces of bit sequences) | [`src/interfaces/bit_sequence.rs`](src/interfaces/bit_sequence.rs) (traits `BitSequence`, `UncompressedBitSequence` and `CompressedBitSequence`, `write_as_set`) |
+| [`system/indexes/bit_sequences.py`](../../system/indexes/bit_sequences.py) (bit sequences: `IntegerBitSequence` and `BitListBitSequence`) | [`src/indexes/bit_sequences.rs`](src/indexes/bit_sequences.rs) (`IntegerBitSequence`, `BitListBitSequence` and their iterators) |
+| exceptions raised by the stores, by the indexes, by `system/stores/keys.py`, by the storage layer and by the bit sequences (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
@@ -189,6 +192,8 @@ committed results.
 | [`system/tests/indexes/test_utils.py`](../../system/tests/indexes/test_utils.py) | [`tests/indexes/test_utils.rs`](tests/indexes/test_utils.rs) |
 | [`system/tests/indexes/test_christmas_tree.py`](../../system/tests/indexes/test_christmas_tree.py) | [`tests/indexes/test_christmas_tree.rs`](tests/indexes/test_christmas_tree.rs) |
 | [`system/tests/storage/test_storage.py`](../../system/tests/storage/test_storage.py) | [`tests/storage/test_storage.rs`](tests/storage/test_storage.rs) |
+| [`system/tests/indexes/test_bit_sequences.py`](../../system/tests/indexes/test_bit_sequences.py) | [`tests/indexes/test_bit_sequences.rs`](tests/indexes/test_bit_sequences.rs) |
+| (no Python test file; tests of [`system/indexes/bit_sequences.py`](../../system/indexes/bit_sequences.py)) | [`tests/indexes/bit_sequences.rs`](tests/indexes/bit_sequences.rs): numbers of more than 64 bits, the errors and their messages, the panics of operations on an integer sequence whose number is wider than its length, the list type's errors and lengths, the text and the equality |
 | (no Python test file; tests of [`system/storage/storage_layer.py`](../../system/storage/storage_layer.py)) | [`tests/storage/storage_layer.rs`](tests/storage/storage_layer.rs): the messages of the errors, missing keys and keys that are not fixed, the order of the keys, evictions that the layer below refuses, three layers, the order in which `get` and `put` read the page and the offset, offsets outside the page and in other forms, pages of text with characters of several bytes, `Page` and `Offset` on their own, integer addresses, pages of lists of lists, a hierarchy that leads back to itself and the text of a layer |
 | (no Python test file; tests of [`system/indexes/btree.py`](../../system/indexes/btree.py)) | [`tests/indexes/btree.rs`](tests/indexes/btree.rs): the order of insert and split, the errors, the DOT text of single nodes, keys of another type, range scans, bulkload, the constructors of the nodes, a split inside the chain of leaves and the checks of the links of a single leaf |
 | (no Python test file of its own; tests of [`system/indexes/radix_trie.py`](../../system/indexes/radix_trie.py) and [`system/indexes/utils.py`](../../system/indexes/utils.py) beyond those of `test_radix_trie.py`, `test_utils.py` and `test_indexing.py`) | [`tests/indexes/radix_trie.rs`](tests/indexes/radix_trie.rs): vectors and triangles, routing by descriptors, the errors and panics of the routing and of the key mappings, a trie with `BitSliceMapping`, the chain of the leaves, the printed text, the shapes with more or fewer children than sub-triangles, lookups of keys that were not put and factories other than the default ones |
@@ -298,6 +303,13 @@ includes the test files of that folder and, where they need them, the shared tes
 | `get` of `StorageLayer` returns the stored unit | returns `Result<&U, StoreError>`, a reference to the stored unit, and takes `&mut self` | a miss fills the layer; errors are values in Rust |
 | `KeyError`, `ValueError` and `IndexError` of `StorageLayer` | `Err(StoreError::KeyNotInLayer)`, `KeyNotFixed`, `CannotEvict`, `OffsetOutsidePage`, `InvalidOffsetOrUnit`; `InvalidConfiguration` for the capacity 0 | errors are values in Rust |
 | `show` of `StorageLayer` prints the name and the storage dict | `Display` writes this text, `show` prints it | a test can compare the text |
+| the abstract class `BitSequence` with the operators `&`, `\|`, `^`, `~`, `+` and `-` | the trait `BitSequence` with the methods `and`, `or`, `xor`, `invert`, `add` and `sub`; the other operand has the same type | generic code (indexes, filters, tests) calls trait methods; operators would need extra bounds |
+| the methods of `BitSequence` for which Python's compressed bit sequence raises `NotImplementedError` (`[]`, `in`, `set_bit`, ranges, counts, ...) or `TypeError` (`reversed`, as it defines no `SetBitsReverseIterator`), and `_out_of_bounds`, which only these methods use | methods of the trait `UncompressedBitSequence` | a method that only raises an error is not ported, so calling it on a compressed bit sequence does not compile |
+| `len`, `in`, `bit_sequence[i]`, `bit_sequence[i] = value`, `iter`, `reversed`, `str` | `len`, `contains`, `get`, `set`, `iter`, `reversed` (both return a boxed iterator), `Display` | Rust has no such operators for user types |
+| `_perform_binary_operation(other, lambda x, y: x & y)`, applied to whole numbers or booleans | `perform_binary_operation(other, \|x, y\| x & y)` with a `fn(u64, u64) -> u64`, applied to 64-bit words, or to single bits as 0 and 1 | a Rust function has one type for its operands |
+| the `int` of `IntegerBitSequence`, a whole number of any size | the private `BigNumber`, a list of 64-bit words with the few operations the class needs | Rust's integers have a fixed size, and the port adds no crate for large numbers |
+| the nested classes `SetBitsIterator` and `SetBitsReverseIterator` | the structs `IntegerSetBitsIterator`, `IntegerSetBitsReverseIterator`, `BitListSetBitsIterator` and `BitListSetBitsReverseIterator` | Rust has no nested classes |
+| `ValueError` of `set_bit`, `unset_bit` and `get_bit_sequence_for_range`; of the constructors of `IntegerBitSequence` and `BitListBitSequence` | `Err(StoreError::BitOutOfBounds(message))`; `Err(StoreError::InvalidConfiguration(message))`, with Python's messages | errors are values in Rust |
 
 ## Deviations from Python
 
@@ -468,6 +480,27 @@ includes the test files of that folder and, where they need them, the shared tes
   until it raises a `RecursionError`.
 - `show` of a storage layer writes the storage map as Rust's `Debug` text, e.g. `{"0": "a"}`; Python writes `repr`,
   e.g. `{'0': 'a'}`.
+- The two operands of a binary operation of bit sequences, of `intersects` and of `contains_bit_sequence` have the
+  same type; Python's list type also combines a list with an integer sequence.
+- `Display` of a bit sequence writes the positions of its set bits in ascending order, e.g. `{1, 8}`; Python writes
+  `str` of a set, whose order follows its hash table, e.g. `{8, 1}`.
+- The number given to `IntegerBitSequence::new`, the number of `increase_represented_integer` and the result of
+  `get_represented_integer` are `u64`; the latter panics if a bit at the position 64 or above is set. Python's whole
+  numbers have no size limit; a negative number, which Python's integer sequence would add, cannot be written.
+- `and`, `or`, `xor`, `invert`, `sub`, `add` and the least and most significant bit of an integer sequence panic where
+  Python's constructor raises its `ValueError` for the result: if the length is above 0 and the result has a set bit at
+  or above it. This takes an operand whose number has a set bit beyond its length, which only `set` or
+  `increase_represented_integer` past the length, or `new` with the length 0, can make; Python allows all three.
+- `get`, `set` and `contains` of a list bit sequence, `contains_bit_sequence` with another sequence that has a set
+  bit past the list, and a range whose `represented_number_of_bits` is smaller than the range, panic outside the list;
+  Python raises `IndexError`. A bit index cannot be negative (`usize`).
+- `get_bit_sequence_for_range` returns `BitOutOfBounds` ("Range out of bounds.") if the upper index lies more than one
+  below the lower one; Python's integer sequence raises `ValueError("negative shift count")`, and its list sequence
+  raises the constructor's `ValueError` or, with `represented_number_of_bits` given, returns a sequence without set
+  bits.
+- `increase_represented_integer` returns a `Result`: the list sequence returns `InvalidConfiguration` for a number
+  wider than the list and `BitOutOfBounds` for a list of length 0 and a number above 0, where Python raises the
+  `ValueError`s of the integer constructor and of `set_bit`; the integer sequence always returns `Ok`.
 
 ## Which Python test became which Rust test
 
@@ -580,6 +613,10 @@ includes the test files of that folder and, where they need them, the shared tes
 | `test_storage.py::test_storage_layer_accepts_interface_keyword_names` | not ported: Rust has no keyword arguments |
 | `system/tests/storage/RAID/test_RAID.py`, `test_RAID_failures.py`, `test_nesting.py` | not ported: RAID is not part of the port |
 | (no Python test file) | `tests/storage/storage_layer.rs`: Rust-only tests of the storage layer (`system/storage/storage_layer.py`): the exact messages of its errors, a full layer without a layer below, a miss in every layer (the error names the bottom layer), `delete` and `unfix` of absent or unfixed keys, `fix` of a key not yet stored, the order of the keys after `delete`, an eviction that the layer below refuses (the entry stays), evictions and copies through three layers, Python's order of reading the page and the offset in `get` (page first) and in `put` (offset first), offsets with a sign, spaces or underscores, negative offsets and offsets outside the page of text and list pages, pages of text with characters of several bytes, `Page` and `Offset` on their own up to the limits of `i64`, integer addresses with the test strategy `PagesOfFour` (`Offset::Int`; the largest address is the largest number), pages of lists of lists, the panic of a hierarchy that leads back to itself, and the text of `Display` |
+| `test_bit_sequences.py::test_UncompressedBitSequenceOperations`, `..._UncompressedIterators` | `test_bit_sequences.rs::test_uncompressed_bit_sequence_operations`, `..._uncompressed_iterators`; the local functions of Python's tests become generic functions, called once per type; without `set_bit(-1)`, as a `usize` cannot be negative |
+| `test_bit_sequences.py::test_bit_list_bit_sequence_without_arguments_is_empty`, `..._significant_bits_without_set_bits` | `test_bit_sequences.rs`, same names; the compiler checks the type of the result, which Python checks with `assertIs`; each case is named in the assertion message instead of a subtest |
+| `test_bit_sequences.py`: the tests of `WAHBitSequence`, among them `test_operations_on_bit_sequences_of_length_zero`, which checks uncompressed and compressed sequences | not yet ported: WAH follows in the next part of step 8; until then the Rust-only `sequence_of_length_zero_has_no_set_bits` checks the operations on uncompressed sequences of length 0 |
+| (no Python test file) | `tests/indexes/bit_sequences.rs`: Rust-only tests of the integer and the list bit sequence (see above) |
 
 The other tests in the Rust files have no Python counterpart; they check the behaviour of each operator, the errors,
 several of the deviations listed above and further edge cases of the stores, the index and the predicates.

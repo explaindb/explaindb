@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:0b2a72137ba4a5c4",
+      "sha256": "sha256:e8b2d1500937c859",
       "sources": [],
       "path": "README.md"
     },
@@ -35,7 +35,7 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:7a53a7ae327390b0",
+      "sha256": "sha256:8fbd73ff82777d16",
       "sources": [
         {
           "sha256": "sha256:2badddba761e1ebf",
@@ -76,12 +76,20 @@
         {
           "sha256": "sha256:c8df30a5bc5d9764",
           "path": "system/storage/storage_layer.py"
+        },
+        {
+          "sha256": "sha256:3bcbb7045e201779",
+          "path": "system/interfaces/bit_sequence.py"
+        },
+        {
+          "sha256": "sha256:ab03a4853639c30e",
+          "path": "system/indexes/bit_sequences.py"
         }
       ],
       "path": "src/error.rs"
     },
     {
-      "sha256": "sha256:8ff4b7161474eae9",
+      "sha256": "sha256:6a0cb1843e8af267",
       "sources": [],
       "path": "src/indexes.rs"
     },
@@ -98,6 +106,16 @@
         }
       ],
       "path": "src/indexes/adaptive_radix_tree.rs"
+    },
+    {
+      "sha256": "sha256:b33f24f4147b1f91",
+      "sources": [
+        {
+          "sha256": "sha256:ab03a4853639c30e",
+          "path": "system/indexes/bit_sequences.py"
+        }
+      ],
+      "path": "src/indexes/bit_sequences.rs"
     },
     {
       "sha256": "sha256:617b903d9e9a97e1",
@@ -162,7 +180,22 @@
       "path": "src/indexes/utils.rs"
     },
     {
-      "sha256": "sha256:c10af937a43cd891",
+      "sha256": "sha256:87ff41e9a2d479f2",
+      "sources": [],
+      "path": "src/interfaces.rs"
+    },
+    {
+      "sha256": "sha256:1818d71765f34e13",
+      "sources": [
+        {
+          "sha256": "sha256:3bcbb7045e201779",
+          "path": "system/interfaces/bit_sequence.py"
+        }
+      ],
+      "path": "src/interfaces/bit_sequence.rs"
+    },
+    {
+      "sha256": "sha256:36dac000bbe80cb7",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -280,6 +313,20 @@
       "path": "tests/common/mod.rs"
     },
     {
+      "sha256": "sha256:a43f5f3fbb42fd00",
+      "sources": [
+        {
+          "sha256": "sha256:ab03a4853639c30e",
+          "path": "system/indexes/bit_sequences.py"
+        },
+        {
+          "sha256": "sha256:3bcbb7045e201779",
+          "path": "system/interfaces/bit_sequence.py"
+        }
+      ],
+      "path": "tests/indexes/bit_sequences.rs"
+    },
+    {
       "sha256": "sha256:b16a0c9532dec5e1",
       "sources": [
         {
@@ -300,7 +347,7 @@
       "path": "tests/indexes/christmas_tree.rs"
     },
     {
-      "sha256": "sha256:7c0ff7af74c39d4c",
+      "sha256": "sha256:3764b7e3b22e1e74",
       "sources": [],
       "path": "tests/indexes/main.rs"
     },
@@ -327,6 +374,16 @@
         }
       ],
       "path": "tests/indexes/test_adaptive_radix_tree.rs"
+    },
+    {
+      "sha256": "sha256:c63861c7380d4101",
+      "sources": [
+        {
+          "sha256": "sha256:d1dcbc8664dc4458",
+          "path": "system/tests/indexes/test_bit_sequences.py"
+        }
+      ],
+      "path": "tests/indexes/test_bit_sequences.rs"
     },
     {
       "sha256": "sha256:e8eba8b8d431ba77",

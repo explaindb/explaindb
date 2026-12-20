@@ -22,6 +22,7 @@
 //! Indexes (Python: the package `system/indexes/`).
 
 pub mod adaptive_radix_tree;
+pub mod bit_sequences;
 pub mod btree;
 pub mod christmas_tree;
 // The module has the name of its package, as `system/indexes/indexes.py` has; clippy would report this.
