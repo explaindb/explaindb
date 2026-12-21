@@ -83,8 +83,9 @@ into a schema-checking store; the query texts, too, come from DuckDB at run time
 repository. 18 of the 22 queries translate and run in full, with the same rows as in DuckDB: Q1, Q3 to Q16, Q18, Q19
 and Q21. Not yet translated are Q2 and Q17 with their correlated scalar subqueries, Q20 with an `IN` subquery inside
 another and Q22 with a `NOT EXISTS` inside a derived table. The tests also run these queries with other constants,
-as TPC-H does, and `uv run python -m system.benchmarks.tpch` times them interpreted, compiled and in DuckDB (see
-[Running the Tests](#running-the-tests)). The tutorial pages
+as TPC-H does, a nightly CI job compares them with DuckDB at scale factor 0.1 with new constants each night (see
+[CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-nightly)), and `uv run python -m system.benchmarks.tpch` times them
+interpreted, compiled and in DuckDB (see [Running the Tests](#running-the-tests)). The tutorial pages
 [From SQL to the Query Graph](<docs/tutorial/04 Query Optimization/From SQL to the Query Graph.md>) and
 [From the Query Graph to a Plan](<docs/tutorial/04 Query Optimization/From the Query Graph to a Plan.md>) explain
 the translation and the plans. This workload is derived from the TPC-H Benchmark and is not comparable to published

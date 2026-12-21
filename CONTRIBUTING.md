@@ -656,9 +656,9 @@ across tables.
 The larger spaces (three transactions, voluntary aborts, longer transactions) take about half an
 hour locally (about two hours on CI). They run in the job `serializability_nightly` of the nightly
 scheduled pipeline on main; in a merge request the job can be started by hand. Only this job, `py_test`,
-`py_test_coverage`, `dependency_audit`, `rust_dependency_audit` and `generated_rust_check` run in scheduled
-pipelines: every new CI job must extend `.not_in_scheduled_pipelines` or
-`.not_in_scheduled_or_main_push_pipelines` (or start its own rules with the same
+`py_test_coverage`, `tpch_nightly` (see [TPC-H nightly](#tpc-h-nightly)), `dependency_audit`,
+`rust_dependency_audit` and `generated_rust_check` run in scheduled pipelines: every new CI job must extend
+`.not_in_scheduled_pipelines` or `.not_in_scheduled_or_main_push_pipelines` (or start its own rules with the same
 `schedule`/`never` rule), which `system/tests/repo/test_ci_config.py` checks. A job meant for
 scheduled pipelines is added to `SCHEDULED_JOBS` in that test instead. To run the larger spaces
 locally:
@@ -692,6 +692,24 @@ short smoke test (`system/tests/benchmarks/test_tpch_benchmark.py`).
 
 This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this
 implementation does not comply with all requirements of the TPC-H Benchmark.
+
+## TPC-H nightly
+
+The job `tpch_nightly` of the nightly scheduled pipeline runs the TPC-H queries that translate in full
+(`TpchTest.FULL_QUERIES`) at scale factor 0.1, each without and with the semi-join reduction: with its own
+constants interpreted and compiled, and with four variants of other constants interpreted. It compares their rows
+with DuckDB's (`NightlyTpchTest` in `system/tests/query_optimization/test_simple_plan.py`). The variants change
+every night; the log shows the line `EXPLAINDB_TPCH_SEED=<seed>`, and a failure names the same
+seed. The workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H
+Benchmark results. To run the test locally (about 23 minutes and 8 GB of memory), with the seed of a
+failed night or without it for new variants:
+
+```sh
+EXPLAINDB_NIGHTLY=1 EXPLAINDB_TPCH_SEED=<seed> uv run python -m unittest -v system.tests.query_optimization.test_simple_plan.NightlyTpchTest
+```
+
+A failed night is repeated by running the whole test as above with the seed from the job's log; single queries or
+variants cannot be chosen.
 
 ## API documentation
 

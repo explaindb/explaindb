@@ -65,6 +65,7 @@ SCHEDULED_JOBS: frozenset[str] = frozenset(
         "serializability_nightly",
         "py_test",
         "py_test_coverage",
+        "tpch_nightly",
         "dependency_audit",
         "rust_dependency_audit",
         "generated_rust_check",

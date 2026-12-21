@@ -20,7 +20,7 @@ workflow:
 # published advisory does not stop the tests of an unrelated merge request.
 # generated_rust_check runs here as well: it fails on main and in the nightly
 # pipeline (in a merge request it only warns), and in check it would then stop
-# the tests there, including serializability_nightly. deploy: the pages, on main
+# the tests there, including the nightly tests. deploy: the pages, on main
 # only. system/tests/repo/test_ci_config.py checks this order.
 stages:
   - prepare
@@ -29,8 +29,8 @@ stages:
   - deploy
 
 # Scheduled pipelines (the nightly run on main) run only serializability_nightly,
-# py_test, py_test_coverage, dependency_audit, rust_dependency_audit and
-# generated_rust_check; every other job extends this template (or
+# py_test, py_test_coverage, tpch_nightly, dependency_audit, rust_dependency_audit
+# and generated_rust_check; every other job extends this template (or
 # .not_in_scheduled_or_main_push_pipelines below) to stay out of them. A job that needs its own
 # `rules` cannot use this template (its rules would replace the template's); it
 # starts its rules with the `schedule ... when: never` rule instead, as
@@ -809,6 +809,11 @@ serializability_nightly:
       allow_failure: true
   variables:
     EXPLAINDB_NIGHTLY: "1"
+  # One at a time with tpch_nightly: each needs several GB of memory, and both
+  # on one machine at once could run it out of memory. GitLab starts a job of
+  # the group only when no other job of it runs, in any pipeline; the waiting
+  # job does not use up its timeout.
+  resource_group: nightly-large-memory
   timeout: 4h
   script:
     - uv sync --frozen
@@ -833,6 +838,47 @@ serializability_nightly:
           system.tests.stores.test_mvcc_serializability.SerializabilityTest.test_validation_method_1_brute_force \
           system.tests.stores.test_mvcc_serializability.SerializabilityTest.test_validation_method_2_write_sets || exit 1
       done
+  interruptible: true
+
+# Runs the TPC-H queries that translate in full (TpchTest.FULL_QUERIES) at scale
+# factor 0.1, each without and with the semi-join reduction: with its own
+# constants interpreted and compiled, and with four variants of other constants
+# interpreted; it compares their rows with DuckDB's
+# (system/tests/query_optimization/test_simple_plan.py, NightlyTpchTest). The
+# variants change every night; the log names the seed that repeats them
+# (EXPLAINDB_TPCH_SEED). It takes about 23 minutes and 8 GB of memory locally
+# (18 queries), an estimated 70 minutes on CI, and grows with every query added
+# to FULL_QUERIES: lower NightlyTpchTest.VARIANTS or raise the timeout before
+# it comes close. Runs in the nightly scheduled pipeline on main; in a merge
+# request it can be started by hand and does not block the merge. The job
+# fails if all tests were skipped, e.g. because EXPLAINDB_NIGHTLY did not
+# reach them.
+tpch_nightly:
+  stage: test
+  tags:
+    - test
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'schedule'
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+      when: manual
+      allow_failure: true
+  variables:
+    EXPLAINDB_NIGHTLY: "1"
+  # One at a time with serializability_nightly, see there.
+  resource_group: nightly-large-memory
+  timeout: 2h
+  script:
+    - uv sync --frozen
+    # Show the output and keep the exit status of the tests, as in
+    # serializability_nightly:
+    - |
+      { status=0; uv run python -m unittest -v system.tests.query_optimization.test_simple_plan.NightlyTpchTest || status=$?; echo "$status" > tpch_nightly.status; } 2>&1 | tee tpch_nightly.log
+      if [ "$(cat tpch_nightly.status)" != "0" ]; then exit 1; fi
+      # fail if every test was skipped; -le, as a skip in setUpClass (e.g. when
+      # DuckDB cannot load tpch) runs no test: "Ran 0 tests", "skipped=1":
+      ran=$(sed -n 's/^Ran \([0-9]*\) tests\{0,1\} in .*/\1/p' tpch_nightly.log | tail -n 1)
+      skipped=$(sed -n 's/.*skipped=\([0-9]*\).*/\1/p' tpch_nightly.log | tail -n 1)
+      if [ -z "$ran" ] || [ "$ran" -le "${skipped:-0}" ]; then echo "All nightly tests were skipped; is EXPLAINDB_NIGHTLY set?"; exit 1; fi
   interruptible: true
 
 ipynb_test:

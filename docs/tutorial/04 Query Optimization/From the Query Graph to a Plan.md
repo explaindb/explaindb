@@ -132,7 +132,8 @@ all dimension tables of a star join at the scan of the fact table; here the same
   These queries also run with other constants, as TPC-H runs each query with other parameters:
   [`tpch_variants.py`](../../../system/tests/query_optimization/tpch_variants.py) shifts their dates, moves their
   numbers by a few steps and draws their names from the data, in every `WHERE` and `HAVING`, also of derived tables,
-  common table expressions and subqueries, all at run time.
+  common table expressions and subqueries, all at run time. A nightly test runs them at scale factor 0.1 with four
+  new variants each night.
 - **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md),
   for the semi-join reduction
   [`docs/changes/semi-join-reduction/DECISION.md`](../../changes/semi-join-reduction/DECISION.md),
@@ -151,7 +152,8 @@ all dimension tables of a star join at the scan of the fact table; here the same
   for their residuals [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md),
   for post-join filters
   [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md), for set
-  operations [`docs/changes/sql-set-operations/DECISION.md`](../../changes/sql-set-operations/DECISION.md).
+  operations [`docs/changes/sql-set-operations/DECISION.md`](../../changes/sql-set-operations/DECISION.md), for the
+  nightly test [`docs/changes/tpch-nightly/DECISION.md`](../../changes/tpch-nightly/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which

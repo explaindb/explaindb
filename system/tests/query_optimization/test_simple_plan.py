@@ -23,11 +23,18 @@
 """Tests for simple plans: the right-deep plan of a query graph selects the rows DuckDB selects."""
 
 import itertools
+import ipaddress
 import math
+import os
+import random
 import re
+import sys
 import tempfile
+import time
+import traceback
 import unittest
 from collections import Counter
+from pathlib import Path
 from typing import Any, cast
 
 import duckdb
@@ -2443,6 +2450,30 @@ def is_empty(rows: list[tuple[Any, ...]]) -> bool:
     return not rows or (len(rows) == 1 and all(value is None for value in rows[0]))
 
 
+#: the Python code of this repository, whose files and line numbers an error message of the TPC-H tests may name:
+SYSTEM_ROOT: Path = Path(__file__).resolve().parents[2]
+
+
+def error_without_values(error: Exception) -> str:
+    """The name of an error's type and the place in this repository's code where it was raised, as ``"KeyError at
+    system/query_processing/operators.py:123"``, without its message, which may show TPC-H data or queries.
+
+    :param error: The error.
+    :return: The name of its type, followed by the file and line of the innermost frame of its traceback in
+        :data:`SYSTEM_ROOT`, if any.
+    """
+    name: str = type(error).__name__
+    places: list[traceback.FrameSummary] = [
+        frame
+        for frame in traceback.extract_tb(error.__traceback__)
+        if Path(frame.filename).resolve().is_relative_to(SYSTEM_ROOT)
+    ]
+    if not places:
+        return name
+    path: Path = Path(places[-1].filename).resolve().relative_to(SYSTEM_ROOT.parent)
+    return f"{name} at {path.as_posix()}:{places[-1].lineno}"
+
+
 def sort_positions(graph: QueryGraph) -> list[int]:
     """The positions of the sort keys of a graph in its rows, as :func:`run_simple_plan` returns them.
 
@@ -4587,8 +4618,37 @@ class ShopStringFunctionSimplePlanTest(ShopDuckDBTestCase):
                                 self.assertSameRowsInAnyOrder(rows, expected, 0.0)
 
 
-class TpchSimplePlanTest(DuckDBRowsTestCase):
-    """Simple plans of the select-project-join parts of TPC-H queries select the same rows as DuckDB.
+class ErrorWithoutValuesTest(unittest.TestCase):
+    """:func:`error_without_values` names an error's type and its place in the repository, never its message."""
+
+    def test_names_the_type_and_the_innermost_place_in_the_repository(self) -> None:
+        """An error raised in Python's library through this file is named with the line of this file that called the
+        library, the library's own frames left out; its message, which shows the value, is not part of the result.
+        """
+        # an error raised inside the module ipaddress, called from the line below the try (caught by hand, as
+        # assertRaises drops the traceback):
+        described: str = ""
+        line: int = sys._getframe().f_lineno + 2  # pylint: disable=protected-access
+        try:
+            ipaddress.ip_address("secret_value")
+        except ValueError as error:
+            self.assertIn("secret_value", str(error))
+            described = error_without_values(error)
+
+        # the type and the place, without the message:
+        self.assertEqual(
+            f"ValueError at system/tests/query_optimization/test_simple_plan.py:{line}",
+            described,
+        )
+        self.assertNotIn("secret_value", described)
+
+    def test_an_error_without_a_traceback_is_named_by_its_type(self) -> None:
+        """An error that was never raised has no place, so only its type is named."""
+        self.assertEqual("ValueError", error_without_values(ValueError("values")))
+
+
+class TpchDuckDBTestCase(DuckDBRowsTestCase):
+    """The base of the TPC-H test classes: TPC-H at SCALE_FACTOR, generated in DuckDB and loaded into a store.
 
     The query texts are not part of this repository: DuckDB provides them at run time, see ``TpchTest``
     in ``test_sql_to_query_graph``.
@@ -4599,17 +4659,8 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
     The tests run in CI and are skipped elsewhere when DuckDB cannot load its extension ``tpch``.
     """
 
-    #: the queries whose select-project-join part is compared: those of TpchTest and Q1, Q4 and Q6, whose parts read
-    #: one table each:
-    QUERIES: tuple[int, ...] = tuple(
-        sorted(test_sql_to_query_graph.TpchTest.SPJ_QUERIES + (1, 4, 6))
-    )
-
-    #: the number of variants of each query with other constants:
-    VARIANTS: int = 3
-
-    #: the queries whose WHERE and HAVING hold only LIKE patterns, so their variants equal the query:
-    UNVARIED_QUERIES: frozenset[int] = frozenset({9, 13})
+    #: the scale factor of TPC-H in DuckDB and in the store:
+    SCALE_FACTOR: float = 0.01
 
     texts: dict[int, str]
     duckdb_connection: duckdb.DuckDBPyConnection
@@ -4618,20 +4669,102 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Generates TPC-H at scale factor 0.01 in DuckDB and loads it into a store, in a transaction left open.
+        """Generates TPC-H at SCALE_FACTOR in DuckDB and loads it into a store, in a transaction left open.
 
         Skips the class outside CI if DuckDB cannot load its extension ``tpch``; in CI, the error stands.
         """
-        cls.duckdb_connection = generate_tpch_or_skip()
+        cls.duckdb_connection = generate_tpch_or_skip(cls.SCALE_FACTOR)
         cls.texts = tpch_texts()
         cls.store = SchemaCheckingStore(IndexedTransactionalKeyValueStore())
         cls.TA_id = cls.store.begin_transaction()
-        load_tpch(cls.store, cls.TA_id)
+        load_tpch(cls.store, cls.TA_id, scale_factor=cls.SCALE_FACTOR)
 
     @classmethod
     def tearDownClass(cls) -> None:
         """Closes the DuckDB connection."""
         cls.duckdb_connection.close()
+
+    def assertSameRowsAsDuckDBInBothModes(
+        self,
+        sql: str,
+        semi_join_reductions: tuple[bool, ...] = (False, True),
+        compiled: bool = True,
+    ) -> list[tuple[Any, ...]]:
+        """Asserts that the simple plan of a query returns DuckDB's rows in DuckDB's order, interpreted and (unless
+        `compiled` is false) compiled, each with every setting of `semi_join_reductions`, with DuckDB's types; an
+        average is compared up to :data:`REL_TOL`.
+
+        The order is compared as far as it is determined, see :meth:`assertSameRowsInSortOrder`: rows with equal sort
+        keys as multisets, and under a LIMIT that cuts the rows the rows with the last key value as rows that DuckDB
+        has with that key without the LIMIT. A failure does not print the rows, which would show TPC-H data: a wrong
+        result fails with "the rows differ", any other error of a run or of the comparison with the name of its type
+        and its place, see :func:`error_without_values`. Each setting is a subtest of its own, so an error in one does
+        not skip the others.
+
+        :param sql: The query.
+        :param semi_join_reductions: The settings of ``semi_join_reduction`` to run the plan with; the parameter
+            variants pass ``(False,)``, as each setting adds a run in both modes to every pipeline.
+        :param compiled: Whether the plan also runs compiled; the nightly variants run it interpreted only, see
+            :class:`NightlyTpchTest`.
+        :return: DuckDB's rows.
+        """
+        # DuckDB's rows, with and without the LIMIT:
+        expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(sql).fetchall()
+        unlimited: list[tuple[Any, ...]] = self.duckdb_connection.execute(
+            without_limit(sql)
+        ).fetchall()
+        graph: QueryGraph = sql_to_query_graph(sql, self.store, self.TA_id, "tpch")
+        for mode, run, reduction in (
+            (mode, run, reduction)
+            for mode, run in (
+                ("interpreted", run_simple_plan),
+                ("compiled", query_rows_compiled),
+            )
+            if compiled or mode == "interpreted"
+            for reduction in semi_join_reductions
+        ):
+            with self.subTest(mode=mode, semi_join_reduction=reduction):
+                # the plan's rows; an error of the run fails with its type and place only, as its message may show
+                # the values ("from None" drops the original error):
+                try:
+                    rows: list[tuple[Any, ...]] = run(
+                        graph, self.store, self.TA_id, semi_join_reduction=reduction
+                    )
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    raise self.failureException(error_without_values(error)) from None
+
+                # compared with DuckDB's rows, without printing them ("from None" again):
+                try:
+                    self.assertSameRowsInSortOrder(
+                        rows,
+                        expected,
+                        sort_positions(graph),
+                        graph.limit,
+                        REL_TOL,
+                        unlimited,
+                    )
+                except AssertionError:
+                    raise self.failureException("the rows differ") from None
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    raise self.failureException(error_without_values(error)) from None
+        return expected
+
+
+class TpchSimplePlanTest(TpchDuckDBTestCase):
+    """Simple plans of TPC-H queries and of their select-project-join parts select the same rows as DuckDB, at scale
+    factor 0.01."""
+
+    #: the queries whose select-project-join part is compared: those of TpchTest and Q1, Q4 and Q6, whose parts read
+    #: one table each:
+    QUERIES: tuple[int, ...] = tuple(
+        sorted(test_sql_to_query_graph.TpchTest.SPJ_QUERIES + (1, 4, 6))
+    )
+
+    #: the queries whose WHERE and HAVING hold only LIKE patterns, so their variants equal the query:
+    UNVARIED_QUERIES: frozenset[int] = frozenset({9, 13})
+
+    #: the number of variants of each query with other constants:
+    VARIANTS: int = 3
 
     def test_simple_plans_select_the_rows_of_duckdb(self) -> None:
         """For each of QUERIES, the simple plan returns the multiset of rows DuckDB returns, with the same types."""
@@ -4674,55 +4807,6 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                 # compared without printing the rows, which would show TPC-H data:
                 self.assertTrue(actual == expected, "the rows differ")
                 self.assertGreater(len(expected), 0)
-
-    def assertSameRowsAsDuckDBInBothModes(
-        self, sql: str, semi_join_reductions: tuple[bool, ...] = (False, True)
-    ) -> list[tuple[Any, ...]]:
-        """Asserts that the simple plan of a query returns DuckDB's rows in DuckDB's order, interpreted and compiled,
-        each with every setting of `semi_join_reductions`, with DuckDB's types; an average is compared up to
-        :data:`REL_TOL`.
-
-        The order is compared as far as it is determined, see :meth:`assertSameRowsInSortOrder`: rows with equal sort
-        keys as multisets, and under a LIMIT that cuts the rows the rows with the last key value as rows that DuckDB
-        has with that key without the LIMIT. A failure does not print the rows, which would show TPC-H data.
-
-        :param sql: The query.
-        :param semi_join_reductions: The settings of ``semi_join_reduction`` to run the plan with; the parameter
-            variants pass ``(False,)``, as each setting adds a run in both modes to every pipeline.
-        :return: DuckDB's rows.
-        """
-        # DuckDB's rows, with and without the LIMIT:
-        expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(sql).fetchall()
-        unlimited: list[tuple[Any, ...]] = self.duckdb_connection.execute(
-            without_limit(sql)
-        ).fetchall()
-        graph: QueryGraph = sql_to_query_graph(sql, self.store, self.TA_id, "tpch")
-        for mode, reduction, rows in (
-            (
-                mode,
-                reduction,
-                run(graph, self.store, self.TA_id, semi_join_reduction=reduction),
-            )
-            for mode, run in (
-                ("interpreted", run_simple_plan),
-                ("compiled", query_rows_compiled),
-            )
-            for reduction in semi_join_reductions
-        ):
-            with self.subTest(mode=mode, semi_join_reduction=reduction):
-                try:
-                    self.assertSameRowsInSortOrder(
-                        rows,
-                        expected,
-                        sort_positions(graph),
-                        graph.limit,
-                        REL_TOL,
-                        unlimited,
-                    )
-                except AssertionError:
-                    # "from None" drops the original error, whose message shows the values:
-                    raise self.failureException("the rows differ") from None
-        return expected
 
     def test_q22_without_its_subqueries_returns_the_rows_of_duckdb(self) -> None:
         """TPC-H Q22 groups by ``substring(c_phone FROM 1 FOR 2)``. It is refused for its NOT EXISTS inside a
@@ -4826,6 +4910,116 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
             test_sql_to_query_graph.TpchTest.FULL_QUERIES
         )
         self.assertLess(2 * empty, variants)
+
+
+@unittest.skipUnless(
+    os.environ.get("EXPLAINDB_NIGHTLY") == "1",
+    "takes about 23 minutes and 8 GB of memory; set EXPLAINDB_NIGHTLY=1 (the nightly CI pipeline does)",
+)
+class NightlyTpchTest(TpchDuckDBTestCase):
+    """The queries of TpchTest.FULL_QUERIES with their own constants and with VARIANTS variants of other constants each,
+    at scale factor 0.1 (nightly), each without and with the semi-join reduction.
+
+    A query with its own constants runs interpreted and compiled, its variants interpreted only: a compiled run takes
+    about twice as long, mostly to write the rows of the table scans to files, and the merge-request tests run the
+    variants compiled at scale factor 0.01. So the job stays at about 23 minutes locally (see
+    ``docs/changes/tpch-nightly/DECISION.md``).
+
+    The seeds of the variants change from run to run, so every night checks other variants. They derive from one
+    base seed, which the environment variable ``EXPLAINDB_TPCH_SEED`` sets; without it, the base seed is drawn at
+    random. The base seed is printed at the start and named by every failure, so a failing run can be repeated:
+
+    .. code-block:: sh
+
+        EXPLAINDB_NIGHTLY=1 EXPLAINDB_TPCH_SEED=<seed> uv run python -m unittest -v \\
+            system.tests.query_optimization.test_simple_plan.NightlyTpchTest
+    """
+
+    SCALE_FACTOR: float = 0.1
+
+    #: the number of variants of each query with other constants:
+    VARIANTS: int = 4
+
+    base_seed: int
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Takes the base seed from ``EXPLAINDB_TPCH_SEED`` or draws it, prints it, and loads TPC-H, see
+        :meth:`TpchDuckDBTestCase.setUpClass`. An empty ``EXPLAINDB_TPCH_SEED`` counts as unset.
+        """
+        seed: str = os.environ.get("EXPLAINDB_TPCH_SEED", "")
+        cls.base_seed = int(seed) if seed else random.SystemRandom().randrange(10**6)
+        print(f"EXPLAINDB_TPCH_SEED={cls.base_seed}", file=sys.stderr)
+        super().setUpClass()
+
+    def assertSameRowsAsDuckDBWithoutText(
+        self, sql: str, compiled: bool = True
+    ) -> list[tuple[Any, ...]]:
+        """Like :meth:`assertSameRowsAsDuckDBInBothModes`, without and with the semi-join reduction, but an error,
+        e.g. of the translation, fails with the name of its type and its place only, see
+        :func:`error_without_values`, as its message may show the query.
+
+        :param sql: The query.
+        :param compiled: Whether the plan also runs compiled.
+        :return: DuckDB's rows.
+        """
+        try:
+            return self.assertSameRowsAsDuckDBInBothModes(sql, compiled=compiled)
+        except self.failureException:
+            raise
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            # "from None" drops the original error, whose message may show the query:
+            raise self.failureException(error_without_values(error)) from None
+
+    def test_queries_and_their_variants_return_the_rows_of_duckdb_in_order_in_both_modes(
+        self,
+    ) -> None:
+        """For each of TpchTest.FULL_QUERIES, the query and VARIANTS variants of it with other constants, see
+        :mod:`tpch_variants`, return DuckDB's rows in DuckDB's order, without and with the semi-join reduction: the
+        query interpreted and compiled, the variants interpreted.
+
+        The query with its own constants selects rows; a variant may select none. Neither the rows nor the query
+        texts are printed, as they show TPC-H's data and queries; for each query, a line on stderr gives the number
+        of empty variants and the time taken.
+        """
+        for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
+            started: float = time.monotonic()
+
+            # the query with its own constants:
+            with self.subTest(query=number, base_seed=self.base_seed):
+                expected: list[tuple[Any, ...]] = (
+                    self.assertSameRowsAsDuckDBWithoutText(self.texts[number])
+                )
+                self.assertGreater(len(expected), 0)
+
+            # its variants, each named with the base seed, which repeats them:
+            empty: int = 0
+            for index in range(self.VARIANTS):
+                with self.subTest(
+                    query=number, variant=index, base_seed=self.base_seed
+                ):
+                    try:
+                        sql: str = parameter_variant(
+                            self.texts[number],
+                            self.duckdb_connection,
+                            seed=self.base_seed + 100 * number + index,
+                        )
+                    except Exception as error:  # pylint: disable=broad-exception-caught
+                        # "from None" drops the original error, whose message may show the query:
+                        raise self.failureException(
+                            error_without_values(error)
+                        ) from None
+                    if is_empty(
+                        self.assertSameRowsAsDuckDBWithoutText(sql, compiled=False)
+                    ):
+                        empty += 1
+
+            # progress, without data: the number of empty variants and the time taken:
+            print(
+                f"Q{number}: {empty} of {self.VARIANTS} variants empty, "
+                f"{time.monotonic() - started:.0f} s",
+                file=sys.stderr,
+            )
 
 
 if __name__ == "__main__":
