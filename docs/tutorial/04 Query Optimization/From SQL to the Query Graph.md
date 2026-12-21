@@ -139,9 +139,12 @@ tables of the catalog have no `NULL` yet. A subquery with `GROUP BY` or `HAVING`
 derived table: `x IN (SELECT y FROM t GROUP BY y HAVING …)` becomes
 `x IN (SELECT * FROM (SELECT y FROM t GROUP BY y HAVING …) AS unnamed_subquery)`, so the semi edge goes from the
 table of `x` to the derived table `unnamed_subquery` (DuckDB's name for a derived table without one), and the plan
-groups the rows of `t` before the semi join reads them. A subquery that reads a column of the query (**correlated**),
-reads several tables or computes its output is refused, as is an `IN` subquery under `OR`, in `SELECT` or in
-`HAVING`.
+groups the rows of `t` before the semi join reads them. So is a subquery over several tables or with a computed
+output, e.g. `x IN (SELECT max(o.id) FROM orders o GROUP BY o.customer_id)`; an output without a name is the column
+`_col_0` of the derived table. A column of a derived table that may be `NULL` (an aggregate without `GROUP BY`, a
+`CASE` without `ELSE`, a column of the padded side of an outer join) is refused as the key of the semi or anti join.
+A subquery that reads a column of the query (**correlated**) or has `ORDER BY` or `LIMIT` is refused, as is an `IN`
+subquery under `OR`, in `SELECT` or in `HAVING`.
 
 A correlated subquery with `EXISTS` is **unnested** into the same edges, the simple case of Neumann and Kemper,
 "Unnesting Arbitrary Queries" (BTW 2015): a correlated subquery is a join that depends on each row of the query,
@@ -188,7 +191,9 @@ enumeration algorithms can use.
   and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md), for
   IN subqueries with GROUP BY and HAVING
   [`docs/changes/sql-in-subquery-grouped/DECISION.md`](../../changes/sql-in-subquery-grouped/DECISION.md), for
-  EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
+  IN subqueries with a computed output or several tables
+  [`docs/changes/sql-in-subquery-grouped-general/DECISION.md`](../../changes/sql-in-subquery-grouped-general/DECISION.md),
+  for EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so

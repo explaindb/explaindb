@@ -507,8 +507,10 @@ def sql_to_query_graph(
 
     A conjunct ``x IN (SELECT y FROM t WHERE condition)`` of WHERE, with a column ``x``, is translated as
     ``SEMI JOIN t ON x = y AND condition`` from the table of ``x``, and ``x NOT IN (…)`` as an ANTI JOIN. The subquery
-    reads one table and no column of the query (it is uncorrelated), and its output is a column; its names are
-    resolved in its own table first, as in DuckDB. ``count(DISTINCT x)`` counts the different values of ``x``.
+    reads no column of the query (it is uncorrelated); its names are resolved in its own tables first, as in DuckDB.
+    A subquery with GROUP BY or HAVING, over several tables or with an output that is no column is the derived table
+    ``unnamed_subquery`` that the join reads, see :func:`_read_rows_from_derived_table`. ``count(DISTINCT x)`` counts
+    the different values of ``x``.
 
     ``WITH r AS (SELECT …), … SELECT …`` names queries, common table expressions; each reference to one, also in a
     subquery or in another common table expression, is translated as the derived table ``(SELECT …) AS r``, see
@@ -619,14 +621,12 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
         )
     )
     subtrees: list[exp.Select] = _extract_scalar_subqueries(select)
-    # an IN subquery with GROUP BY or HAVING of the SELECT or of a derived table reads a derived table:
+    # an IN subquery of the SELECT or of a derived table whose rows are no column of one table reads a derived table:
     for each in list(select.find_all(exp.Select)):
         if each is select or _is_derived_table(each):
             for in_subquery in _in_subqueries(each):
-                if in_subquery.select.args.get("group") or in_subquery.select.args.get(
-                    "having"
-                ):
-                    _read_grouped_rows_from_derived_table(in_subquery, select)
+                if _needs_derived_table(in_subquery.select):
+                    _read_rows_from_derived_table(in_subquery, select)
     # the SELECT, its derived tables, whose scalar subqueries stay in them and are refused, their IN subqueries and
     # its EXISTS:
     selects: list[exp.Select] = list(select.find_all(exp.Select))
@@ -1320,24 +1320,6 @@ def _refuse_unsupported_exists(tree: exp.Select) -> None:
                 raise UnsupportedSQLError(f"{words} in EXISTS")
 
 
-def _in_exists_select_list(node: exp.Expr) -> bool:
-    """Whether a node stands in the SELECT list of the subquery of an EXISTS.
-
-    :param node: The node, e.g. an aggregate.
-    :return: True for e.g. ``count(*)`` in ``EXISTS (SELECT count(*) FROM t)``.
-    """
-    child: exp.Expr = node
-    parent: exp.Expr | None = node.parent
-    while parent is not None and not isinstance(parent, exp.Select):
-        child, parent = parent, parent.parent
-    if parent is None or child.arg_key != "expressions":
-        return False
-    above: exp.Expr | None = parent.parent
-    while isinstance(above, (exp.Subquery, exp.Paren)):
-        above = above.parent
-    return isinstance(above, exp.Exists)
-
-
 def _is_derived_table(select: exp.Select) -> bool:
     """Whether a SELECT is the query of a derived table: in parentheses, maybe several, as an item of FROM.
 
@@ -1550,14 +1532,33 @@ def _in_subqueries(select: exp.Select) -> list[_InSubquery]:
     return in_subqueries
 
 
-def _read_grouped_rows_from_derived_table(
-    in_subquery: _InSubquery, tree: exp.Select
-) -> None:
-    """Moves the SELECT of an IN subquery with GROUP BY or HAVING into a derived table that the subquery reads.
+def _needs_derived_table(select: exp.Select) -> bool:
+    """Whether the rows of an IN subquery are no column of one of its tables, so a derived table computes them.
+
+    :param select: The SELECT of the IN subquery, checked by :func:`_refuse_unsupported_in`.
+    :return: True for a subquery with GROUP BY or HAVING, with several tables or with an output that is no column
+        (an aggregate or an expression).
+    """
+    entry: exp.Expr = select.expressions[0]
+    output: exp.Expr = _unwrap(entry.this if isinstance(entry, exp.Alias) else entry)
+    return (
+        bool(select.args.get("group"))
+        or bool(select.args.get("having"))
+        or bool(select.args.get("joins"))
+        or not isinstance(output, (exp.Column, exp.Star))
+    )
+
+
+def _read_rows_from_derived_table(in_subquery: _InSubquery, tree: exp.Select) -> None:
+    """Moves the SELECT of an IN subquery into a derived table that the subquery reads, see
+    :func:`_needs_derived_table`.
 
     ``x IN (SELECT y FROM t … GROUP BY … HAVING …)`` becomes ``x IN (SELECT * FROM (SELECT y FROM t … GROUP BY …
-    HAVING …) AS unnamed_subquery)``, so the semi join reads the grouped rows as it reads any derived table. The alias
-    is DuckDB's name for a derived table without one, followed by ``_1``, ``_2``, … if the statement has it already.
+    HAVING …) AS unnamed_subquery)``, so the semi join reads the rows as it reads any derived table; so does a
+    subquery over several tables or with an aggregate or an expression as its output. The alias is DuckDB's name for
+    a derived table without one, followed by ``_1``, ``_2``, … if the statement has it already. An output without a
+    name, e.g. ``sum(l.quantity)``, gets the name ``_col_0``, with ``_`` appended until it is no name written in the
+    statement, so no clause of the subquery reads it; DuckDB's name of it is never shown, as IN reads only its values.
 
     :param in_subquery: The IN subquery, checked by :func:`_refuse_unsupported_in`; its SELECT is replaced in the
         tree, so ``in_subquery.select`` no longer stands in it afterwards.
@@ -1571,10 +1572,22 @@ def _read_grouped_rows_from_derived_table(
     while alias in taken:
         number += 1
         alias = f"unnamed_subquery_{number}"
+    select: exp.Select = in_subquery.select.copy()
+    output: exp.Expr = select.expressions[0]
+    if not isinstance(output, exp.Alias) and not isinstance(
+        _unwrap(output), (exp.Column, exp.Star)
+    ):
+        names: set[str] = {
+            identifier.name.lower() for identifier in tree.find_all(exp.Identifier)
+        }
+        name: str = "_col_0"
+        while name in names:
+            name += "_"
+        output.replace(exp.alias_(output.copy(), name))
     in_subquery.select.replace(
         exp.select("*").from_(
             exp.Subquery(
-                this=in_subquery.select.copy(),
+                this=select,
                 alias=exp.TableAlias(this=exp.to_identifier(alias)),
             )
         )
@@ -1584,9 +1597,10 @@ def _read_grouped_rows_from_derived_table(
 def _refuse_unsupported_in(in_subquery: _InSubquery) -> None:
     """Refuses the forms of ``x [NOT] IN (SELECT …)`` that are not translated, or that DuckDB rejects.
 
-    Only a column ``x`` and a subquery ``SELECT y FROM t WHERE condition GROUP BY columns HAVING condition`` over one
-    table, all clauses after FROM optional, whose output ``y`` is a column of it (or ``*`` of a table with one column,
-    checked after the lookup), are translated.
+    Only a column ``x`` and a subquery ``SELECT y FROM … WHERE condition GROUP BY columns HAVING condition``, all
+    clauses after FROM optional, whose output ``y`` is one value (or ``*`` of a table with one column, checked after
+    the lookup), are translated; the subquery becomes a derived table unless it reads one table and ``y`` is a column
+    of it, see :func:`_needs_derived_table`.
 
     What DuckDB rejects is checked first, so it is a ValueError also when the IN is not translated; only a ``*`` that
     stands for several columns is known after the lookup, so in a subquery that is refused here it is not found.
@@ -1594,10 +1608,11 @@ def _refuse_unsupported_in(in_subquery: _InSubquery) -> None:
     :param in_subquery: The IN subquery, a conjunct of WHERE.
     :raises ValueError: For a subquery with more than one output, as DuckDB returns one column to IN, a row of values
         ``(a, b)`` as the operand, which DuckDB cannot compare with one column, an aggregate in the subquery's WHERE or
-        GROUP BY or in the operand ``x`` (which stands in WHERE), or ``t.*`` as the output of a subquery over one
-        table that is not ``t``.
-    :raises UnsupportedSQLError: For a subquery with ORDER BY or LIMIT (also FETCH), a SEMI or ANTI JOIN or several
-        tables, an aggregate in its outputs, an output that is no column, or an operand ``x`` that is no column.
+        GROUP BY or in the operand ``x`` (which stands in WHERE), ``t.*`` as the output of a subquery whose SELECT list
+        sees no table ``t``, or ``*`` as the output of a subquery over several tables (not counting those of a SEMI or
+        ANTI JOIN).
+    :raises UnsupportedSQLError: For a subquery with ORDER BY or LIMIT (also FETCH), or an operand ``x`` that is no
+        column.
     """
     select: exp.Select = in_subquery.select
     operand: exp.Expr = _unwrap(in_subquery.node.this)
@@ -1615,32 +1630,31 @@ def _refuse_unsupported_in(in_subquery: _InSubquery) -> None:
         raise ValueError(f"WHERE cannot contain aggregates: {_sql(operand)}")
     entry: exp.Expr = select.expressions[0]
     output: exp.Expr = _unwrap(entry.this if isinstance(entry, exp.Alias) else entry)
+    # the items of FROM that the subquery's SELECT list sees, not those of a SEMI or ANTI JOIN:
+    joins: list[exp.Join] = select.args.get("joins") or []
+    items: list[exp.Expr] = [select.args["from_"].this] + [
+        join.this for join in joins if not _is_semi_or_anti(join)
+    ]
     # DuckDB's identifiers match without regard to case, also quoted ones:
-    table: exp.Expr = select.args["from_"].this
     if (
         isinstance(output, exp.Column)
         and isinstance(output.this, exp.Star)
-        and isinstance(table, exp.Table)
-        and not select.args.get("joins")
-        and output.table.lower() != table.alias_or_name.lower()
+        and all(output.table.lower() != item.alias_or_name.lower() for item in items)
     ):
         raise ValueError(
             f'Referenced table "{output.table}" not found in the subquery: {_sql(output)}'
         )
+    # * without EXCLUDE, REPLACE or RENAME stands for the columns of every item, at least one of each:
+    if (
+        isinstance(output, exp.Star)
+        and not any(output.args.values())
+        and len(items) > 1
+    ):
+        raise ValueError(
+            f"Subquery returns more than 1 column - expected 1: {_sql(in_subquery.node)}"
+        )
     if select.args.get("order") or select.args.get("limit"):
         raise UnsupportedSQLError("an IN subquery with ORDER BY or LIMIT")
-    if select.args.get("joins"):
-        raise UnsupportedSQLError(
-            "an IN subquery over several tables",
-            "only an IN subquery over one table is translated",
-        )
-    if output.find(exp.AggFunc) is not None:
-        raise UnsupportedSQLError("an aggregate in an IN subquery", _sql(output))
-    # * stands for the columns of the table, which only the lookup knows:
-    if not isinstance(output, (exp.Column, exp.Star)):
-        raise UnsupportedSQLError(
-            "an IN subquery whose output is no column", _sql(output)
-        )
     if not isinstance(operand, exp.Column):
         raise UnsupportedSQLError(
             "an expression on the left of IN (SELECT …)", _sql(operand)
@@ -1713,11 +1727,10 @@ def _check_aggregate_places(select: exp.Select) -> None:
     :raises ValueError: For an aggregate in WHERE, ON or GROUP BY.
     """
     where: exp.Expr | None = select.args.get("where")
-    # an aggregate in the SELECT list of EXISTS belongs to its subquery, see _check_exists_aggregates, and so does one
-    # in the HAVING of an IN subquery:
+    # an aggregate of a subquery, e.g. in the SELECT list of EXISTS (see _check_exists_aggregates) or in the SELECT
+    # list or the HAVING of an IN subquery, belongs to the subquery:
     if where is not None and any(
-        not _in_exists_select_list(aggregate)
-        and not _in_having_of_subquery(aggregate, select)
+        not _in_subquery_of(aggregate, select)
         for aggregate in where.find_all(exp.AggFunc)
     ):
         raise ValueError(f"WHERE cannot contain aggregates: {_sql(where.this)}")
@@ -1732,15 +1745,15 @@ def _check_aggregate_places(select: exp.Select) -> None:
             raise ValueError(f"GROUP BY cannot contain aggregates: {_sql(key)}")
 
 
-def _in_having_of_subquery(aggregate: exp.AggFunc, select: exp.Select) -> bool:
-    """Whether an aggregate stands in the HAVING of a subquery of a SELECT, not in the SELECT's own HAVING.
+def _in_subquery_of(aggregate: exp.AggFunc, select: exp.Select) -> bool:
+    """Whether an aggregate belongs to a subquery of a SELECT, whose own check sees it, not to the SELECT itself.
 
     :param aggregate: The aggregate, inside the SELECT.
     :param select: The SELECT.
-    :return: True for e.g. ``sum(l.quantity)`` in ``WHERE x IN (SELECT … GROUP BY … HAVING sum(l.quantity) > 300)``.
+    :return: True for e.g. ``sum(l.quantity)`` in ``WHERE x IN (SELECT … GROUP BY … HAVING sum(l.quantity) > 300)``
+        and ``max(o.id)`` in ``WHERE x IN (SELECT max(o.id) FROM orders o GROUP BY o.customer_id)``.
     """
-    having: exp.Expr | None = aggregate.find_ancestor(exp.Having, exp.Select)
-    return isinstance(having, exp.Having) and having.parent is not select
+    return aggregate.find_ancestor(exp.Select) is not select
 
 
 def _check_group_numbers(select: exp.Select) -> None:
@@ -2159,14 +2172,14 @@ def _look_up_tables(
         relation, e.g. ``a SEMI JOIN b ON … , b``, the table of an IN subquery has the alias of a relation of the
         query, e.g. ``FROM t WHERE t.a IN (SELECT t.b FROM t)``, so has the table of an EXISTS, which hides the table
         of the query with that alias inside the subquery, or the query of a derived table cannot be translated, see
-        :func:`_derived_schema`; the derived table of an IN subquery with GROUP BY or HAVING, which sees only the
-        items of FROM, is refused as a correlated subquery when it reads one of them.
+        :func:`_derived_schema`; the derived table of an IN subquery (see :func:`_read_rows_from_derived_table`),
+        which sees only the items of FROM, is refused as a correlated subquery when it reads one of them.
     """
     # every item with whether it is joined by a SEMI or ANTI JOIN, then the tables of the IN subqueries:
     sources: list[tuple[exp.Expr, bool]] = [(select.args["from_"].this, False)] + [
         (join.this, _is_semi_or_anti(join)) for join in select.args.get("joins") or []
     ]
-    # a table, or the derived table of a grouped IN subquery, see _read_grouped_rows_from_derived_table:
+    # a table, or the derived table of an IN subquery, see _read_rows_from_derived_table:
     in_tables: list[exp.Expr] = [
         in_subquery.select.args["from_"].this for in_subquery in _in_subqueries(select)
     ]
@@ -2249,12 +2262,12 @@ def _look_up_tables(
                     around,
                 )
             except UnsupportedSQLError as error:
-                # the derived table of a grouped IN subquery, see _read_grouped_rows_from_derived_table, is no
+                # the derived table of an IN subquery, see _read_rows_from_derived_table, is no
                 # LATERAL of the query: what it reads makes the IN subquery correlated:
                 if any(source is t for t in in_tables) and error.construct == _LATERAL:
                     raise UnsupportedSQLError(
                         "a correlated subquery",
-                        "the IN subquery with GROUP BY or HAVING reads a column of the query",
+                        "the IN subquery reads a column of the query",
                     ) from error
                 raise
             source.replace(
@@ -2653,7 +2666,7 @@ def _reject_unknown_having_columns(select: exp.Select, is_subquery: bool) -> Non
         around it.
     :raises ValueError: For such a column, with DuckDB's message and a hint: inside an aggregate or a scalar subquery
         the column is not found, else it must appear in the GROUP BY. The SELECT of an IN subquery with GROUP BY or
-        HAVING is translated as a derived table (see :func:`_read_grouped_rows_from_derived_table`), so it gets the
+        HAVING is translated as a derived table (see :func:`_read_rows_from_derived_table`), so it gets the
         GROUP BY message, where DuckDB says that the column is not found.
     """
     having: exp.Expr | None = select.args.get("having")
@@ -3248,13 +3261,23 @@ def _may_be_null(
     :param grouped: Whether the query has GROUP BY.
     :param nullable: The nullable relations.
     :param null_columns: The columns of derived tables that may be NULL.
-    :return: True if it reads a column of a nullable relation or a column of ``null_columns`` outside an aggregate,
-        or ``sum``, ``avg``, ``min`` or ``max`` without GROUP BY or over an argument that reads such a column.
+    :return: True if it reads a column of a nullable relation or a column of ``null_columns`` or holds a CASE without
+        ELSE, each outside an aggregate, or ``sum``, ``avg``, ``min`` or ``max`` without GROUP BY or over an argument
+        that reads such a column or holds such a CASE.
     """
 
+    def holds_case_without_else(value: Expression) -> bool:
+        """Whether a value holds a CASE without ELSE, which may be NULL, outside of its aggregates."""
+        if isinstance(value, AggregateCall):
+            return False
+        if isinstance(value, Case) and value.default is None:
+            return True
+        return any(holds_case_without_else(child) for child in value.children())
+
     def reads_null(value: Expression) -> bool:
-        """Whether a value without aggregates reads a column that may be NULL."""
-        return any(
+        """Whether a value reads a column that may be NULL or holds a CASE without ELSE, outside of its
+        aggregates."""
+        return holds_case_without_else(value) or any(
             column.relation in nullable or column in null_columns
             for column in columns_outside_aggregates(value)
         )

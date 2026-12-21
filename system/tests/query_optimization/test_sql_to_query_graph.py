@@ -3347,8 +3347,9 @@ class RefusalTest(ShopTestCase):
             "subquery",
         ),
         (
-            "SELECT x.id FROM nation x WHERE x.id IN (SELECT 1 FROM nation)",
-            "an IN subquery whose output is no column",
+            "SELECT x.id FROM nation x WHERE x.id IN (SELECT max(id) FROM nation)",
+            "the join key x.id = unnamed_subquery._col_0 over the column unnamed_subquery._col_0 of a derived table "
+            "that may be NULL",
         ),
         # scalar subqueries in places and forms that are not translated:
         (
@@ -3786,6 +3787,17 @@ class RefusalTest(ShopTestCase):
             "SELECT t.cid FROM (SELECT c.id AS cid, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id) t "
             "WHERE NOT (t.oid > 2)",
             "NOT over a value that may be NULL",
+        ),
+        # so may a column of a derived table that is a CASE without ELSE, also as a join key, unlike a count of it:
+        (
+            "SELECT t.k FROM (SELECT CASE WHEN o.id > 2 THEN o.customer_id END AS k FROM orders o) t "
+            "WHERE NOT (t.k > 2)",
+            "NOT over a value that may be NULL",
+        ),
+        (
+            "SELECT t.k FROM (SELECT CASE WHEN o.id > 2 THEN o.customer_id END AS k FROM orders o) t, customer c "
+            "WHERE t.k = c.id",
+            "the join key t.k = c.id over the column t.k of a derived table that may be NULL",
         ),
         (
             "SELECT n.id FROM nation n ASOF RIGHT JOIN customer c ON n.id >= c.id",
@@ -4581,6 +4593,88 @@ class InSubqueryTest(ShopTestCase):
             ["unnamed_subquery", "unnamed_subquery_1"],
         )
 
+    def test_a_computed_output_is_a_column_of_a_derived_table(self) -> None:
+        """A subquery whose output is an aggregate or an expression becomes a derived table, whose one column
+        ``_col_0`` holds the output; a name ``_col_0`` written in the query gets an ``_`` appended.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c WHERE c.id IN (SELECT max(o.id) FROM orders o GROUP BY o.customer_id)"
+        )
+
+        # a semi edge from c to the column _col_0 of the derived table:
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "c",
+                    "unnamed_subquery",
+                    ((col("c", "id"), col("unnamed_subquery", "_col_0")),),
+                    "semi",
+                ),
+            ),
+        )
+
+        # the derived table groups o and computes the aggregate as _col_0:
+        node: DerivedTableNode = cast(DerivedTableNode, graph.node("unnamed_subquery"))
+        self.assertEqual(node.columns, ("_col_0",))
+        self.assertEqual(node.query.group_by, (col("o", "customer_id"),))
+        self.assertEqual(
+            node.query.outputs[0].value, AggregateCall("max", col("o", "id"))
+        )
+
+        # NOT IN over an expression, in a query that names an output _col_0:
+        graph = self.translate(
+            "SELECT c.id AS _col_0 FROM customer c WHERE c.id NOT IN (SELECT o.customer_id + 1 FROM orders o)"
+        )
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "c",
+                    "unnamed_subquery",
+                    ((col("c", "id"), col("unnamed_subquery", "_col_0_")),),
+                    "anti",
+                ),
+            ),
+        )
+        node = cast(DerivedTableNode, graph.node("unnamed_subquery"))
+        self.assertEqual(
+            node.query.outputs[0].value, Add(col("o", "customer_id"), Constant(1))
+        )
+
+    def test_a_subquery_over_several_tables_is_a_derived_table(self) -> None:
+        """A subquery over several tables becomes a derived table that joins them; its tables keep their own scope,
+        so one may have the alias of a table of the query.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, customer c "
+            "WHERE o.customer_id = c.id AND c.nation_id > 1)"
+        )
+
+        # a semi edge from c to the derived table:
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "c",
+                    "unnamed_subquery",
+                    ((col("c", "id"), col("unnamed_subquery", "customer_id")),),
+                    "semi",
+                ),
+            ),
+        )
+
+        # the subquery's customer c is the relation c_1, joined with o and filtered by the subquery's WHERE:
+        node: DerivedTableNode = cast(DerivedTableNode, graph.node("unnamed_subquery"))
+        self.assertEqual([each.name for each in node.query.nodes], ["o", "c_1"])
+        self.assertEqual(
+            node.query.edges,
+            (JoinEdge("o", "c_1", ((col("o", "customer_id"), col("c_1", "id")),)),),
+        )
+        self.assertEqual(
+            node.query.node("c_1").filters, (Gt(col("c_1", "nation_id"), 1),)
+        )
+
     def test_what_duckdb_rejects_is_a_value_error(self) -> None:
         """Invalid IN subqueries raise a ValueError, and DuckDB rejects them, too."""
         cases: list[tuple[str, str]] = [
@@ -4600,6 +4694,28 @@ class InSubqueryTest(ShopTestCase):
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.* FROM orders o LIMIT 1)",
                 'Referenced table "c" not found',
+            ),
+            # * of a subquery over several tables stands for a column of each:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT * FROM orders o, nation n)",
+                "Subquery returns more than 1 column - expected 1",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT * FROM orders o LEFT JOIN nation n ON o.id = n.id)",
+                "Subquery returns more than 1 column - expected 1",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT * FROM nation n SEMI JOIN orders o ON n.id = o.id)",
+                "Subquery returns 2 columns - expected 1",
+            ),
+            # t.* of a subquery over several tables needs a table t that its SELECT list sees:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.* FROM orders o, nation n ORDER BY 1)",
+                'Referenced table "c" not found',
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT n.* FROM orders o SEMI JOIN nation n ON o.id = n.id)",
+                'Referenced table "n" not found',
             ),
             # a row of values cannot be compared with one column, * is no value:
             (
@@ -4749,27 +4865,55 @@ class InSubqueryTest(ShopTestCase):
                 "WHERE o.id = nation_id GROUP BY o.customer_id HAVING count(*) > 1)",
                 "a correlated subquery",
             ),
-            # an aggregate as the output of a grouped subquery:
-            (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT max(o.id) FROM orders o GROUP BY o.customer_id)",
-                "an aggregate in an IN subquery",
-            ),
-            # a subquery whose rows would be a derived table:
+            # a subquery over several tables or with a computed output that reads a column of the query:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n "
-                "WHERE o.id = n.id)",
-                "an IN subquery over several tables",
+                "WHERE o.id = n.id AND n.id = c.nation_id)",
+                "a correlated subquery",
             ),
             (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
-                "SEMI JOIN nation n ON o.id = n.id)",
-                "an IN subquery over several tables",
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id + c.nation_id FROM orders o)",
+                "a correlated subquery",
             ),
+            # an output that may be NULL: an aggregate over no group, a column of the padded side of an outer join, a
+            # CASE without ELSE, also inside sum; NULL equals nothing, and makes NOT IN keep no row:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT max(o.customer_id) FROM orders o)",
-                "an aggregate in an IN subquery",
+                "the join key c.id = unnamed_subquery._col_0 over the column unnamed_subquery._col_0 of a derived "
+                "table that may be NULL",
             ),
-            # forms of the subquery that change its rows or are no column:
+            (
+                "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT n.id FROM orders o "
+                "LEFT JOIN nation n ON o.id = n.id)",
+                "the join key c.id = unnamed_subquery.id over the column unnamed_subquery.id of a derived table that "
+                "may be NULL",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT CASE WHEN o.id > 2 THEN o.customer_id END "
+                "FROM orders o)",
+                "of a derived table that may be NULL",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT sum(CASE WHEN o.id > 2 THEN o.customer_id END) "
+                "FROM orders o GROUP BY o.id)",
+                "of a derived table that may be NULL",
+            ),
+            # a computed number, maybe a DOUBLE, as the key of a DECIMAL column:
+            (
+                "SELECT o.id FROM orders o WHERE o.total IN (SELECT avg(o2.total) FROM orders o2 "
+                "GROUP BY o2.customer_id)",
+                "the join of o.total and unnamed_subquery._col_0, which may be a DOUBLE and a DECIMAL",
+            ),
+            (
+                "SELECT o.id FROM orders o WHERE o.total NOT IN (SELECT o2.total * 2 FROM orders o2)",
+                "the join of o.total and unnamed_subquery._col_0, which may be a DOUBLE and a DECIMAL",
+            ),
+            # forms of the subquery that change its rows:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n "
+                "WHERE o.id = n.id ORDER BY 1)",
+                "an IN subquery with ORDER BY or LIMIT",
+            ),
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o LIMIT 1)",
                 "an IN subquery with ORDER BY or LIMIT",
@@ -4785,14 +4929,6 @@ class InSubqueryTest(ShopTestCase):
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT DISTINCT o.customer_id FROM orders o)",
                 "DISTINCT",
-            ),
-            (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id + 0 FROM orders o)",
-                "an IN subquery whose output is no column",
-            ),
-            (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT 1 FROM orders o)",
-                "an IN subquery whose output is no column",
             ),
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT 1)",

@@ -2043,6 +2043,29 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
         "GROUP BY o.customer_id) t",
         "SELECT o.id FROM orders o WHERE o.total > (SELECT avg(o2.total) FROM orders o2 "
         "WHERE o2.customer_id NOT IN (SELECT c.id FROM customer c GROUP BY c.id HAVING c.id > 2))",
+        # an aggregate as the output, with HAVING, a count of a CASE without ELSE, and an average (a DOUBLE) as the key
+        # of an integer column:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT max(o.customer_id) FROM orders o GROUP BY o.customer_id)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT count(*) FROM orders o GROUP BY o.customer_id "
+        "HAVING count(*) > 1)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT count(CASE WHEN o.id > 2 THEN o.id END) "
+        "FROM orders o GROUP BY o.customer_id)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT avg(o.customer_id) FROM orders o GROUP BY o.id)",
+        "SELECT c.name FROM customer c WHERE c.name IN (SELECT max(c2.name) FROM customer c2 GROUP BY c2.nation_id)",
+        # an expression or a constant as the output, also a CASE with ELSE:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id + 1 FROM orders o)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id * 1.0 FROM orders o WHERE o.total > 5)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT 1 FROM orders o)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT CASE WHEN o.id > 2 THEN o.customer_id ELSE 0 END "
+        "FROM orders o)",
+        # several tables: a comma, also grouped, a SEMI JOIN and a LEFT JOIN, whose padded side is not the output:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n WHERE o.id = n.id)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o, customer c "
+        "WHERE o.customer_id = c.id AND c.nation_id > 1 GROUP BY o.customer_id HAVING count(*) > 0)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+        "SEMI JOIN nation n ON o.id = n.id)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
+        "LEFT JOIN nation n ON o.id = n.id WHERE o.total > 5)",
     ]
 
     def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
