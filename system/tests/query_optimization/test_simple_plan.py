@@ -3214,6 +3214,34 @@ class ShopNullSimplePlanTest(ShopDuckDBTestCase):
                 "FROM orders o) t GROUP BY t.k ORDER BY t.k",
             ]
         )
+
+        # NOT over a scalar subquery without a row (NULL, so the condition is UNKNOWN) and with a value (99.99), in
+        # CASE conditions, WHERE and HAVING:
+        for subquery in (
+            "(SELECT max(o2.total) FROM orders o2 WHERE o2.id > 100)",
+            "(SELECT max(o2.total) FROM orders o2)",
+        ):
+            queries.extend(
+                [
+                    f"SELECT o.id, CASE WHEN NOT (o.total = {subquery}) THEN 'F' WHEN o.total = {subquery} "
+                    "THEN 'T' ELSE 'U' END AS v FROM orders o",
+                    f"SELECT o.id, CASE WHEN o.total NOT BETWEEN {subquery} AND 200 THEN 1 ELSE 0 END AS v "
+                    "FROM orders o",
+                    f"SELECT o.id, CASE WHEN o.total NOT IN (1.50, {subquery}) THEN 1 ELSE 0 END AS v "
+                    "FROM orders o",
+                    f"SELECT o.id FROM orders o WHERE NOT (o.total < {subquery})",
+                    f"SELECT o.id FROM orders o WHERE CASE WHEN NOT (o.total < {subquery}) THEN 1 ELSE 0 END = 0",
+                    "SELECT o.customer_id FROM orders o GROUP BY o.customer_id "
+                    f"HAVING NOT (sum(o.total) < {subquery})",
+                    f"SELECT o.customer_id, CASE WHEN NOT (sum(o.total) < {subquery}) THEN 1 ELSE 0 END AS v "
+                    "FROM orders o GROUP BY o.customer_id",
+                    # UNKNOWN from NOT under OR, and NOT in the ON of an inner JOIN (DuckDB 1.1.3 runs no scalar
+                    # subquery in the ON of a SEMI JOIN):
+                    f"SELECT o.id FROM orders o WHERE NOT (o.total < {subquery}) OR o.id = 1",
+                    f"SELECT c.id, o.id AS oid FROM customer c JOIN orders o ON c.id = o.customer_id "
+                    f"AND NOT (o.total < {subquery})",
+                ]
+            )
         return queries
 
     def test_queries_return_the_rows_of_duckdb_in_every_mode(self) -> None:
