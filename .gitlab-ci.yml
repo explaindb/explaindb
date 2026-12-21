@@ -29,8 +29,9 @@ stages:
   - deploy
 
 # Scheduled pipelines (the nightly run on main) run only serializability_nightly,
-# dependency_audit, rust_dependency_audit and generated_rust_check; every other
-# job extends this template to stay out of them. A job that needs its own
+# py_test, py_test_coverage, dependency_audit, rust_dependency_audit and
+# generated_rust_check; every other job extends this template (or
+# .not_in_scheduled_or_main_push_pipelines below) to stay out of them. A job that needs its own
 # `rules` cannot use this template (its rules would replace the template's); it
 # starts its rules with the `schedule ... when: never` rule instead, as
 # `docs_build` and `pages` do. system/tests/repo/test_ci_config.py fails for a
@@ -39,6 +40,36 @@ stages:
 .not_in_scheduled_pipelines:
   rules:
     - if: $CI_PIPELINE_SOURCE == 'schedule'
+      when: never
+    - when: on_success
+
+# The push pipeline on main, after a merge, runs no job that only tests the code
+# again (see docs/changes/lean-main-pipeline). The project merges by fast-forward
+# only and nobody may push to main directly, so a commit on main has exactly the
+# file tree whose merge-request pipeline has just passed (a squashed commit too:
+# same tree, new hash), and the tests would only repeat that result while the
+# pages wait for them. The jobs that only test the code (py_test,
+# py_test_coverage, rust_test, ipynb_test, stats_and_linting, visualization_test,
+# render_video_test) extend one of the two templates below or, with rules of
+# their own, add their rule, which must come before any rule that lets them run.
+# Still run on main: the quick checks of the stage check, the dependency audits
+# (an advisory may be published between the merge request and the merge),
+# generated_rust_check (it fails only on main and in the nightly pipeline) and
+# pages. A pipeline started by hand on main (Build > Pipelines > Run pipeline) is
+# no push pipeline and runs every job. system/tests/repo/test_ci_config.py checks
+# which jobs run on a push to main (MAIN_PUSH_JOBS).
+.not_in_main_push_pipelines:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'push' && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+      when: never
+    - when: on_success
+
+# The jobs that run neither in scheduled pipelines nor on a push to main.
+.not_in_scheduled_or_main_push_pipelines:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'schedule'
+      when: never
+    - if: $CI_PIPELINE_SOURCE == 'push' && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
       when: never
     - when: on_success
 
@@ -634,10 +665,11 @@ semgrep_sast:
 # time (.ci/test_weights.tsv, LPT bin-packing as for the notebooks). Each job
 # measures coverage on its own share (-p: a data file of its own,
 # .coverage.<host>.<pid>.<random>) and hands it to py_test_coverage, which
-# combines the files and reports the total.
+# combines the files and reports the total. Not on a push to main, but in the
+# nightly scheduled pipeline, so that main gets a coverage value once a day.
 py_test:
   stage: test
-  extends: .not_in_scheduled_pipelines
+  extends: .not_in_main_push_pipelines
   tags:
     - test
     # arm64 selects the project's runner on a Mac mini, which runs these tests
@@ -668,14 +700,17 @@ py_test:
 # GitLab shows, and the HTML report. `needs` lets it start as soon as all
 # py_test jobs have passed, without waiting for the rest of the stage test; it
 # must name detect-docs-only too, as a job with `needs` receives the dotenv
-# report (DOCS_ONLY) only from the jobs it names.
+# report (DOCS_ONLY) only from the jobs it names. Optional, as the nightly
+# scheduled pipeline, in which the job runs like py_test, has no
+# detect-docs-only.
 py_test_coverage:
   stage: test
-  extends: .not_in_scheduled_pipelines
+  extends: .not_in_main_push_pipelines
   tags:
     - test
   needs:
-    - detect-docs-only
+    - job: detect-docs-only
+      optional: true
     - py_test
   script:
     # Skip when the merge request only changes Markdown (see detect-docs-only).
@@ -686,7 +721,8 @@ py_test_coverage:
     - uv run coverage report
     - uv run coverage html
   # GitLab reads the coverage value from the TOTAL line of `coverage report`
-  # (shown in merge requests and in the project's coverage badge). Keep the
+  # (shown in merge requests, and for main in the nightly pipeline, from which
+  # the project's coverage badge can read it). Keep the
   # capture group: GitLab uses it as the value; without it, GitLab would take
   # the first number on the line (the statement count). Changing the report
   # layout (e.g. branch coverage or show_missing in .coveragerc, or a coverage
@@ -712,7 +748,7 @@ py_test_coverage:
 # detect-docs-only; a `needs` list would have to name detect-docs-only.
 rust_test:
   stage: test
-  extends: .not_in_scheduled_pipelines
+  extends: .not_in_scheduled_or_main_push_pipelines
   tags:
     - test
   image: rust:1.98.1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730
@@ -801,7 +837,7 @@ serializability_nightly:
 
 ipynb_test:
   stage: test
-  extends: .not_in_scheduled_pipelines
+  extends: .not_in_scheduled_or_main_push_pipelines
   tags:
     - test
   # Run the notebooks in parallel across several jobs to cut wall-clock time.
@@ -883,8 +919,11 @@ visualization_test:
   parallel: 8
   rules:
     # Not in the nightly scheduled pipeline (see .not_in_scheduled_pipelines),
-    # which system/tests/repo/test_ci_config.py requires:
+    # which system/tests/repo/test_ci_config.py requires, and not on a push to
+    # main (see .not_in_main_push_pipelines):
     - if: $CI_PIPELINE_SOURCE == 'schedule'
+      when: never
+    - if: $CI_PIPELINE_SOURCE == 'push' && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
       when: never
     - changes:
         - visualizations/**/*
@@ -916,8 +955,11 @@ render_video_test:
     - test
   rules:
     # Not in the nightly scheduled pipeline (see .not_in_scheduled_pipelines),
-    # which system/tests/repo/test_ci_config.py requires:
+    # which system/tests/repo/test_ci_config.py requires, and not on a push to
+    # main (see .not_in_main_push_pipelines):
     - if: $CI_PIPELINE_SOURCE == 'schedule'
+      when: never
+    - if: $CI_PIPELINE_SOURCE == 'push' && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
       when: never
     - changes:
         - tools/render_video.py
@@ -944,7 +986,7 @@ render_video_test:
 
 stats_and_linting:
   stage: test
-  extends: .not_in_scheduled_pipelines
+  extends: .not_in_scheduled_or_main_push_pipelines
   tags:
     - test
   script:
@@ -994,7 +1036,9 @@ docs_build:
 
 # Publish the API documentation to GitLab Pages from the default branch only.
 # Pages serves the `public/` artifact; access is restricted to project members
-# (pages_access_level=private on this project).
+# (pages_access_level=private on this project). Without `needs`, the job waits
+# for every job of the earlier stages; on a push to main these are only the
+# quick ones (see .not_in_main_push_pipelines), so it starts within minutes.
 pages:
   stage: deploy
   tags:

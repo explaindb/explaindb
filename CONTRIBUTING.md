@@ -64,6 +64,15 @@ on its own under coverage):
 uv run python .ci/assign_tests.py --measure > .ci/test_weights.tsv
 ```
 
+The push pipeline on `main`, after a merge, runs no test job (`py_test`, `ipynb_test`, `rust_test`, the browser
+tests and `stats_and_linting`): the project merges by fast-forward only, so `main` gets exactly the files whose
+merge-request pipeline has just passed. Only the quick checks, the dependency audits, `generated_rust_check` and the
+publication of the API documentation run there (see `docs/changes/lean-main-pipeline`). `py_test` and
+`py_test_coverage` run in the nightly scheduled pipeline instead, which gives `main` a coverage value once a day; a
+pipeline started by hand on `main` runs every job. A new CI job that only tests the code extends
+`.not_in_scheduled_or_main_push_pipelines`; `system/tests/repo/test_ci_config.py` lists the jobs that run on a push to
+`main` in `MAIN_PUSH_JOBS`.
+
 ## Dependencies
 
 Dependencies are managed with [uv](https://docs.astral.sh/uv/) in `pyproject.toml`
@@ -628,9 +637,10 @@ across tables.
 
 The larger spaces (three transactions, voluntary aborts, longer transactions) take about half an
 hour locally (about two hours on CI). They run in the job `serializability_nightly` of the nightly
-scheduled pipeline on main; in a merge request the job can be started by hand. Only this job,
-`dependency_audit`, `rust_dependency_audit` and `generated_rust_check` run in scheduled pipelines:
-every new CI job must extend `.not_in_scheduled_pipelines` (or start its own rules with the same
+scheduled pipeline on main; in a merge request the job can be started by hand. Only this job, `py_test`,
+`py_test_coverage`, `dependency_audit`, `rust_dependency_audit` and `generated_rust_check` run in scheduled
+pipelines: every new CI job must extend `.not_in_scheduled_pipelines` or
+`.not_in_scheduled_or_main_push_pipelines` (or start its own rules with the same
 `schedule`/`never` rule), which `system/tests/repo/test_ci_config.py` checks. A job meant for
 scheduled pipelines is added to `SCHEDULED_JOBS` in that test instead. To run the larger spaces
 locally:

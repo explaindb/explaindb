@@ -20,7 +20,7 @@
 
 # This module exceeds pylint's 1000 lines, as it holds one test class per security property of the audit jobs.
 # pylint: disable=too-many-lines
-"""Tests of ``.gitlab-ci.yml``: stages, jobs of scheduled pipelines, the audit jobs, and visualization_test."""
+"""Tests of ``.gitlab-ci.yml``: stages, jobs of scheduled and main push pipelines, audit jobs, visualization_test."""
 
 import copy
 import functools
@@ -63,6 +63,8 @@ RESERVED_KEYS: frozenset[str] = frozenset(
 SCHEDULED_JOBS: frozenset[str] = frozenset(
     {
         "serializability_nightly",
+        "py_test",
+        "py_test_coverage",
         "dependency_audit",
         "rust_dependency_audit",
         "generated_rust_check",
@@ -79,6 +81,32 @@ NOT_IN_SCHEDULE: dict[str, str] = {
     "if": "$CI_PIPELINE_SOURCE == 'schedule'",
     "when": "never",
 }
+
+# the jobs that run in the push pipeline on main, after a merge: the quick checks, the audits, the check of the
+# generated Rust code and the pages; no job that only tests the code again (see docs/changes/lean-main-pipeline):
+MAIN_PUSH_JOBS: frozenset[str] = frozenset(
+    {
+        "detect-docs-only",
+        "formatting",
+        "type_check",
+        "binder_requirements",
+        "dependency_audit",
+        "rust_dependency_audit",
+        "generated_rust_check",
+        "pages",
+    }
+)
+
+# the rule that keeps a job out of the push pipeline on main:
+NOT_ON_MAIN_PUSH: dict[str, str] = {
+    "if": "$CI_PIPELINE_SOURCE == 'push' && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH",
+    "when": "never",
+}
+
+# conditions of rules that never hold in the push pipeline on main: a scheduled and a merge request pipeline:
+NOT_A_MAIN_PUSH: frozenset[str] = frozenset(
+    {NOT_IN_SCHEDULE["if"], "$CI_PIPELINE_SOURCE == 'merge_request_event'"}
+)
 
 # the jobs that fail the pipeline if a locked dependency has a known vulnerability:
 PYTHON_AUDIT_JOB: str = "dependency_audit"
@@ -626,6 +654,72 @@ def jobs_skipping_the_checks(config: dict[str, Any]) -> list[str]:
     ]
 
 
+def may_run_on_main_push(config: dict[str, Any], job: dict[str, Any]) -> bool:
+    """Tells whether a job may run in the push pipeline on main, judged by its effective rules (see
+    :func:`effective_rules`).
+
+    A job without rules runs. Otherwise the rules are read in order, as GitLab does: a rule whose ``if`` is in
+    NOT_A_MAIN_PUSH never matches; a rule without ``changes`` and ``exists`` whose ``if`` is that of
+    NOT_ON_MAIN_PUSH, or that has no ``if``, matches, and the job runs unless its ``when`` is ``never``. A rule
+    with any other condition (another ``if``, ``changes``, ``exists``) may or may not match: if it lets the job
+    run, the job may run; if it is a ``never`` rule, it is not relied on and the next rule is read. A job none of
+    whose rules matches does not run.
+    """
+    rules: list[Any] | None = effective_rules(config, job)
+    if rules is None:
+        return True
+    for rule in rules:
+        condition: str | None = rule.get("if")
+        if condition in NOT_A_MAIN_PUSH:
+            continue
+        runs: bool = rule.get("when", "on_success") != "never"
+        certain: bool = condition in (NOT_ON_MAIN_PUSH["if"], None) and (
+            "changes" not in rule and "exists" not in rule
+        )
+        if certain or runs:
+            return runs
+    return False
+
+
+def jobs_on_main_push(config: dict[str, Any]) -> set[str]:
+    """Returns the jobs that may run in the push pipeline on main, see :func:`may_run_on_main_push`."""
+    return {
+        name
+        for name in job_stages(config)
+        if may_run_on_main_push(config, config[name])
+    }
+
+
+def effective_needs(config: dict[str, Any], job: dict[str, Any]) -> list[Any]:
+    """Returns the ``needs`` of a job: its own, else those of the last template it extends that has any, through every
+    level of ``extends`` as in :func:`effective_rules`; an empty list if none has ``needs``.
+    """
+    if "needs" in job:
+        return job["needs"]
+    for template in reversed(extended_templates(job)):
+        needs: list[Any] = effective_needs(config, config[template])
+        if needs:
+            return needs
+    return []
+
+
+def required_needs_outside(config: dict[str, Any], jobs: frozenset[str]) -> list[str]:
+    """Returns, as ``"job -> needed"``, every job that one of ``jobs`` needs, not as ``optional``, but that is not
+    itself in ``jobs``.
+
+    GitLab refuses to create a pipeline in which a job needs another job that is not in it, unless that need is
+    ``optional``. A needed job is a plain name or a dict whose ``job`` is the name.
+    """
+    return [
+        f"{name} -> {needed_name}"
+        for name in sorted(jobs)
+        for needed in effective_needs(config, config[name])
+        if not (isinstance(needed, dict) and needed.get("optional", False))
+        for needed_name in [needed.get("job") if isinstance(needed, dict) else needed]
+        if needed_name not in jobs
+    ]
+
+
 class StageTest(unittest.TestCase):
     """Checks that the quick static checks run in their own stage, before every test job."""
 
@@ -714,6 +808,37 @@ class ScheduledPipelineTest(unittest.TestCase):
             [],
             jobs_not_kept_out_of_schedules(config),
             "extend .not_in_scheduled_pipelines or start the job's rules with the schedule/never rule",
+        )
+
+    def test_scheduled_jobs_need_only_scheduled_jobs(self) -> None:
+        """Every job of SCHEDULED_JOBS needs, unless as ``optional``, only jobs of SCHEDULED_JOBS.
+
+        Would fail if py_test_coverage named detect-docs-only, which is not in scheduled pipelines, without
+        ``optional``: GitLab would then refuse to create the nightly pipeline.
+        """
+        self.assertEqual([], required_needs_outside(load_ci_config(), SCHEDULED_JOBS))
+
+    def test_required_needs_outside_the_jobs_are_found(self) -> None:
+        """A need, plain, as a dict or from a template, on a job outside the given jobs is found; an ``optional``
+        one and one on a job among them are not.
+
+        Would fail if the dict form or the ``optional`` key were not read, or if templates were not followed.
+        """
+        config: dict[str, Any] = {
+            ".needs_outside": {"needs": ["outside"]},
+            "plain": {"needs": ["outside", "inside"]},
+            "as_dict": {"needs": [{"job": "outside"}]},
+            "optional": {"needs": [{"job": "outside", "optional": True}]},
+            "from_template": {"extends": ".needs_outside"},
+            "inside": {"script": ["true"]},
+            "outside": {"script": ["true"]},
+        }
+        self.assertEqual(
+            ["as_dict -> outside", "from_template -> outside", "plain -> outside"],
+            required_needs_outside(
+                config,
+                frozenset({"plain", "as_dict", "optional", "from_template", "inside"}),
+            ),
         )
 
     def test_job_without_the_rule_is_found(self) -> None:
@@ -853,6 +978,92 @@ class ScheduledPipelineTest(unittest.TestCase):
         self.assertEqual(
             ["extended", "own_rules"],
             jobs_kept_out_of_schedules(config, list(config)[1:]),
+        )
+
+
+class MainPushPipelineTest(unittest.TestCase):
+    """Checks which jobs run in the push pipeline on main, after a merge."""
+
+    def test_only_main_push_jobs_run_on_a_push_to_main(self) -> None:
+        """Exactly MAIN_PUSH_JOBS may run on a push to main; every job that only tests the code again stays out.
+
+        Would fail if a new test job did not extend ``.not_in_main_push_pipelines`` or
+        ``.not_in_scheduled_or_main_push_pipelines`` (or add NOT_ON_MAIN_PUSH to rules of its own), or if a check, an
+        audit or the pages stopped running on main.
+        """
+        config: dict[str, Any] = load_ci_config()
+        self.assertEqual(
+            set(MAIN_PUSH_JOBS),
+            jobs_on_main_push(config),
+            "add the job to MAIN_PUSH_JOBS or keep it out of the push pipeline on main",
+        )
+
+    def test_main_push_jobs_need_only_main_push_jobs(self) -> None:
+        """Every job of MAIN_PUSH_JOBS needs, unless as ``optional``, only jobs of MAIN_PUSH_JOBS, so that GitLab
+        can create the push pipeline on main."""
+        self.assertEqual([], required_needs_outside(load_ci_config(), MAIN_PUSH_JOBS))
+
+    def test_pages_waits_for_every_job_of_main(self) -> None:
+        """``pages`` has no ``needs``, so it waits for the checks and audits that run on main, and no other job of
+        the deploy stage exists.
+        """
+        config: dict[str, Any] = load_ci_config()
+        stages: dict[str, str] = job_stages(config)
+        self.assertEqual(
+            ["pages"], [name for name, stage in stages.items() if stage == "deploy"]
+        )
+        self.assertNotIn("needs", config["pages"])
+
+    def test_rules_of_a_main_push_are_read_in_order(self) -> None:
+        """A job without rules, and jobs whose first matching rule lets them run, are found; jobs kept out by
+        NOT_ON_MAIN_PUSH, or matched only by rules of scheduled and merge-request pipelines, are not.
+
+        A rule of unknown outcome (``changes``, another ``if``) that lets the job run counts as running, while a
+        ``never`` rule of unknown outcome is not relied on. Would fail if the rules were not read in order, if a
+        ``changes`` rule were trusted to keep a job out, or if templates were not followed.
+        """
+        # a job's rules may come from a template, as in .gitlab-ci.yml:
+        config: dict[str, Any] = {
+            ".not_in_scheduled_or_main_push_pipelines": {
+                "rules": [NOT_IN_SCHEDULE, NOT_ON_MAIN_PUSH, {"when": "on_success"}]
+            },
+            "without_rules": {"script": ["true"]},
+            "extends_the_template": {
+                "extends": ".not_in_scheduled_or_main_push_pipelines"
+            },
+            "schedule_rule_only": {"rules": [NOT_IN_SCHEDULE, {"when": "on_success"}]},
+            "merge_requests_only": {
+                "rules": [
+                    NOT_IN_SCHEDULE,
+                    {"if": "$CI_PIPELINE_SOURCE == 'merge_request_event'"},
+                ]
+            },
+            "main_push_rule_too_late": {
+                "rules": [{"when": "on_success"}, NOT_ON_MAIN_PUSH]
+            },
+            "on_changes": {"rules": [NOT_IN_SCHEDULE, {"changes": ["a/**/*"]}]},
+            "never_on_changes": {
+                "rules": [
+                    {"changes": ["a/**/*"], "when": "never"},
+                    {"when": "on_success"},
+                ]
+            },
+            "on_main_push_explicitly": {
+                "rules": [{"if": NOT_ON_MAIN_PUSH["if"], "when": "on_success"}]
+            },
+        }
+
+        # exactly the jobs that may run on a push to main are found:
+        self.assertEqual(
+            {
+                "without_rules",
+                "schedule_rule_only",
+                "main_push_rule_too_late",
+                "on_changes",
+                "never_on_changes",
+                "on_main_push_explicitly",
+            },
+            jobs_on_main_push(config),
         )
 
 
