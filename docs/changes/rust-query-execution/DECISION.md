@@ -30,6 +30,11 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
   computation DuckDB refuses); a `TypeError` (an operand that is no number) is a panic.
 - **Index keys**: the equality indexes of the indexed store key the attribute values by `HashKey`, so a read through an
   index finds the same objects as a scan, also for a constant of another number type (`a == 1.0` finds `a = 1`).
+- **Strings** (`strings.rs`): a port of `strings.py`. LIKE matches the segments of the pattern between `%` directly,
+  each at its earliest position, instead of a regular expression (no crate for it); the segments are those of
+  `like_regex`. Rust's case tables are of a newer Unicode version than Python 3.12's (15.0): the code points whose
+  case pair came later are kept unchanged, as in Python and DuckDB 1.1.3 (found by comparing Python and Rust over
+  all code points; a test over all code points guards it).
 - **Hash keys**: `HashKey` (`key_value`) has Python's dict equality: every number that equals a decimal of the port is
   that decimal with as few digits after the point as possible (`1`, `1.0`, `Decimal("1.00")` one key), any other float
   its bits; all NaNs one key; `0.0` and `-0.0` one key.

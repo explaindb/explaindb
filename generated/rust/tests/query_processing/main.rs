@@ -25,5 +25,7 @@
 mod common;
 
 mod arithmetic;
+mod strings;
 mod test_arithmetic;
 mod test_query_processing;
+mod test_strings;

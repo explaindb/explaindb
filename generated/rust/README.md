@@ -59,7 +59,7 @@ The port is built in steps (see
 | 6 | radix trie (`RadixTrie`) and Christmas tree (`ChristmasTree`) | done |
 | 7 | layer of a storage hierarchy (`StorageLayer`) with address conversion | done |
 | 8 | bit sequences, bitmap indexes and Bloom filter | in progress: the integer, the list and the WAH bit sequence (`IntegerBitSequence`, `BitListBitSequence`, `WahBitSequence`); the bitmap indexes and the Bloom filter follow |
-| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`) and DuckDB's arithmetic (`arithmetic.rs`); expressions, operators, the plan reader and the query program follow |
+| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`), DuckDB's arithmetic (`arithmetic.rs`) and the string functions of SQL (`strings.rs`); expressions, operators, the plan reader and the query program follow |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -165,6 +165,7 @@ committed results.
 |---|---|
 | [`system/query_processing/predicates.py`](../../system/query_processing/predicates.py), and the values of Python that the query code computes with (`int`, `str`, `float`, `Decimal`, `datetime.date`, `None`) | [`src/query_processing/predicates.rs`](src/query_processing/predicates.rs) (`WhereClause`, `Scalar`, `ScalarRef`, `Decimal`, `Date`) |
 | [`system/query_processing/arithmetic.py`](../../system/query_processing/arithmetic.py) (arithmetic with DuckDB's types) | [`src/query_processing/arithmetic.rs`](src/query_processing/arithmetic.rs) (`add`, `sub`, `mul`, `div`, `neg`, `add_to_sum`, `sum_result`, `average`, `compare`, `minimum`, `maximum`, `key_value` with `HashKey`, `aggregate_of_distinct`, `QueryError`) |
+| [`system/query_processing/strings.py`](../../system/query_processing/strings.py) (the string functions of SQL) | [`src/query_processing/strings.rs`](src/query_processing/strings.rs) (`substring`, `substring_for`, `trim`, `ltrim`, `rtrim`, `upper`, `lower`, `position`, `char_length`, `concat`, `like`, `not_like`, `check_escape`, `LikePattern`) |
 | [`system/stores/VersionedKeyValueStore.py`](../../system/stores/VersionedKeyValueStore.py) | [`src/stores/versioned_key_value_store.rs`](src/stores/versioned_key_value_store.rs) |
 | [`system/stores/MVCC.py`](../../system/stores/MVCC.py) | [`src/stores/mvcc.rs`](src/stores/mvcc.rs) |
 | [`system/stores/keys.py`](../../system/stores/keys.py) (object ids of table rows) | [`src/stores/keys.rs`](src/stores/keys.rs) |
@@ -181,6 +182,8 @@ committed results.
 | exceptions raised by the stores, by the indexes, by `system/stores/keys.py`, by the storage layer and by the bit sequences (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
+| [`system/tests/query_processing/test_strings.py`](../../system/tests/query_processing/test_strings.py) | [`tests/query_processing/test_strings.rs`](tests/query_processing/test_strings.rs) |
+| (no Python test file; tests of [`system/query_processing/strings.py`](../../system/query_processing/strings.py)) | [`tests/query_processing/strings.rs`](tests/query_processing/strings.rs): the LIKE matcher against Python's regular expressions, its time on long values, code points of several bytes |
 | [`system/tests/query_processing/test_arithmetic.py`](../../system/tests/query_processing/test_arithmetic.py) (the tests of `FunctionsTest`) | [`tests/query_processing/test_arithmetic.rs`](tests/query_processing/test_arithmetic.rs) |
 | (no Python test file; tests of [`system/query_processing/arithmetic.py`](../../system/query_processing/arithmetic.py) and of the values) | [`tests/query_processing/arithmetic.rs`](tests/query_processing/arithmetic.rs): the text of floats and decimals as Python writes it, dates, integers beyond 128 bits, exact decimals whose operand at the common scale exceeds 128 bits, correctly rounded averages, the keys of hash tables across number types, Python's comparisons across number types, the equality of scalars by representation |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
@@ -356,6 +359,13 @@ includes the test files of that folder and, where they need them, the shared tes
 - `ScalarRef::compare` (and so `minimum`, `maximum` and a `WhereClause`) orders a decimal and a float NaN as false;
   Python raises `decimal.InvalidOperation` there. A plan never compares the two: DuckDB casts the decimal to a float
   first, as `arithmetic::compare` does.
+- `strings.rs` matches a LIKE pattern directly (`LikePattern`: its segments between `%`, each found at its earliest
+  position) where Python builds a regular expression (`like_regex`), as the crate has no regular expressions; the
+  segments are the same. `upper` and `lower` keep the code points whose case pair Unicode added after version 15.0
+  (`UPPER_KEPT`, `LOWER_KEPT`), as Python 3.12 does, since Rust's tables are newer; DuckDB 1.1.3 keeps them too.
+  `like` translates a pattern on each call (Python keeps the last 1024 in a cache); a plan translates a constant
+  pattern once. `like_regex` and `STRINGS_IMPORT` serve code generation and are not ported. The panic for an argument
+  of a wrong type shows the value as Rust's `Debug` text, e.g. `Int(1)`, where Python's `TypeError` shows `1`.
 - `show` and `show_transaction_dictionary` print all levels; Python's `pprint` stops at depth 3.
 - Validation method 2, and method 1 for a transaction that read objects one by one (`read_object`, `insert_object`),
   returns `Err(StoreError::TransactionNotFound)` for a transaction in the trace of committed transactions that is no
@@ -546,6 +556,7 @@ includes the test files of that folder and, where they need them, the shared tes
 | `test_arithmetic.py::test_integers_beyond_128_bits_are_exact` | not ported: integers are `i128` (see the deviations above); `arithmetic.rs` checks the error instead |
 | `test_arithmetic.py::test_the_decimal_context_of_the_caller_does_not_matter` | not ported: Rust has no decimal context |
 | `test_arithmetic.py::ExpressionsTest` | not ported yet: follows with the expressions |
+| `test_strings.py`: all tests | `test_strings.rs`, same names; a test that compares with DuckDB over many arguments compares the SHA-256 digest of the Rust results with that of Python's results, which the Python test finds equal to DuckDB's; the `none_and_wrong_types` tests of several classes get the class in their name (`test_substring_none_and_wrong_types`, ...), as one Rust file holds them all; `test_regex_of_escaped_wildcards` compares the segments of `LikePattern`s instead of regular expressions; a `TypeError` is a panic; left out: the cases with a `bool` start (no `bool` among the scalars) and with an escape that is no string (the escape is a `&str`); `test_without_characters_only_spaces_are_removed` checks two examples, as the trim digest covers the set `" "` over all values |
 | `test_stores_basics.py::test_KeyValueStore_basics` | `test_stores_basics.rs::test_key_value_store_basics`, for the versioned, the transactional and the indexed transactional store |
 | `test_stores_basics.py::test_get_of_an_object_without_committed_value_raises_key_error` | `test_stores_basics.rs::test_get_of_an_object_without_committed_value_raises_key_error`, checking `Err(StoreError::NotVisible)` and its message where Python checks the `KeyError`; the cases are named in the assertion messages instead of subtests; without the check that the error comes only when the iterator is advanced (Rust's `get` returns it at once) |
 | `test_stores_basics.py::test_delete_of_an_object_without_committed_value_raises_key_error` | `test_stores_basics.rs::test_delete_of_an_object_without_committed_value_raises_key_error`, checking `Err(StoreError::NotVisible)` and its message where Python checks the `KeyError`; the cases are named in the assertion messages instead of subtests; comparing the values of the versions where Python checks that they are the same objects |

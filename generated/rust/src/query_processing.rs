@@ -23,3 +23,4 @@
 
 pub mod arithmetic;
 pub mod predicates;
+pub mod strings;
