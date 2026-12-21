@@ -167,7 +167,7 @@ pub fn neg(number: &Scalar) -> Result<Scalar, QueryError> {
             .ok_or_else(|| integer_overflow(&format!("-{value}"))),
         Scalar::Decimal(value) => Ok(Scalar::Decimal(normalized(
             &Exact::from_decimal(*value).negated(),
-            &format!("-{value}"),
+            || format!("-{value}"),
         )?)),
         Scalar::Float(value) => Ok(Scalar::Float(-value)),
         other => {
@@ -211,13 +211,14 @@ pub fn add_to_sum(total: &Scalar, value: &Scalar) -> Result<Scalar, QueryError> 
     if !decimal || float {
         return add(&start, value);
     }
-    let text: String = format!("{start} + {value}");
     // the value alone must be a value of DuckDB's DECIMAL; an integer too:
-    let checked: Decimal = normalized(&Exact::from_number(value), &value.to_string())?;
+    let checked: Decimal = normalized(&Exact::from_number(value), || value.to_string())?;
     let result: Exact = Exact::from_number(&start).plus(&Exact::from_decimal(checked));
     // the sum must stay within the 128-bit sum of its scale:
     result.to_decimal().map(Scalar::Decimal).ok_or_else(|| {
-        QueryError::new(format!("{text} overflows DuckDB's 128-bit sum of DECIMALs"))
+        QueryError::new(format!(
+            "{start} + {value} overflows DuckDB's 128-bit sum of DECIMALs"
+        ))
     })
 }
 
@@ -234,7 +235,7 @@ pub fn sum_result(total: &Scalar) -> Result<Scalar, QueryError> {
     match total {
         Scalar::Decimal(value) => Ok(Scalar::Decimal(normalized(
             &Exact::from_decimal(*value),
-            &format!("the sum {value}"),
+            || format!("the sum {value}"),
         )?)),
         other => Ok(other.clone()),
     }
@@ -604,7 +605,8 @@ fn compute(operator: &str, left: &Scalar, right: &Scalar) -> Result<Scalar, Quer
     if matches!(left, Scalar::Float(_)) || matches!(right, Scalar::Float(_)) {
         return Ok(Scalar::Float(compute_floats(operator, left, right)));
     }
-    let text: String = format!("{left} {operator} {right}");
+    // the text of the computation, for an error only:
+    let text = || format!("{left} {operator} {right}");
     if let (Scalar::Int(a), Scalar::Int(b)) = (left, right) {
         let result: Option<i128> = match operator {
             "+" => a.checked_add(*b),
@@ -613,7 +615,7 @@ fn compute(operator: &str, left: &Scalar, right: &Scalar) -> Result<Scalar, Quer
         };
         return result
             .map(Scalar::Int)
-            .ok_or_else(|| integer_overflow(&text));
+            .ok_or_else(|| integer_overflow(&text()));
     }
     let (a, b): (Exact, Exact) = (Exact::from_number(left), Exact::from_number(right));
     let result: Exact = match operator {
@@ -621,7 +623,7 @@ fn compute(operator: &str, left: &Scalar, right: &Scalar) -> Result<Scalar, Quer
         "-" => a.plus(&b.negated()),
         _ => a.times(&b),
     };
-    Ok(Scalar::Decimal(normalized(&result, &text)?))
+    Ok(Scalar::Decimal(normalized(&result, text)?))
 }
 
 /// The error of an integer result beyond 128 bits, where Python's integer has no limit.
@@ -632,12 +634,13 @@ fn integer_overflow(text: &str) -> QueryError {
 }
 
 /// Brings an exact decimal result into the form of a value of DuckDB's DECIMAL, or refuses it: at most 38 digits, at
-/// most 38 after the point, and a zero is never negative (`-1 * 0.00` is `0.00`).
+/// most 38 after the point, and a zero is never negative (`-1 * 0.00` is `0.00`). `text` gives the text of the
+/// computation for the message of an error; it runs only then, as building the text costs more than the check.
 ///
 /// # Errors
 ///
 /// If the result needs more than 38 digits, or more than 38 digits after the point.
-fn normalized(result: &Exact, text: &str) -> Result<Decimal, QueryError> {
+fn normalized(result: &Exact, text: impl Fn() -> String) -> Result<Decimal, QueryError> {
     // the 38 digits are checked first, as Python's decimal context does while it computes:
     let digits: Option<i128> = result
         .magnitude
@@ -646,13 +649,15 @@ fn normalized(result: &Exact, text: &str) -> Result<Decimal, QueryError> {
         .map(|magnitude| magnitude as i128);
     let Some(magnitude) = digits else {
         return Err(QueryError::new(format!(
-            "{text} needs more than {DECIMAL_DIGITS} digits, as DuckDB's DECIMAL"
+            "{} needs more than {DECIMAL_DIGITS} digits, as DuckDB's DECIMAL",
+            text()
         )));
     };
     // the digits after the point count too: 1e-20 * 1e-20 has one significant digit but 40 after the point:
     if result.scale > DECIMAL_DIGITS {
         return Err(QueryError::new(format!(
-            "{text} needs more than {DECIMAL_DIGITS} digits after the point, as DuckDB's DECIMAL"
+            "{} needs more than {DECIMAL_DIGITS} digits after the point, as DuckDB's DECIMAL",
+            text()
         )));
     }
     let coefficient: i128 = if result.negative {

@@ -307,6 +307,8 @@ impl Operator for TableScan {
             .borrow_mut()
             .read_objects(self.ta_id, &self.prefix)
             .unwrap_or_else(|error| panic!("a table scan cannot read: {error}"));
+        // the qualified names of the columns of the last row, which the next rows of a table mostly share:
+        let mut qualified: Vec<(String, String)> = Vec::new();
         for (_, row) in rows {
             match &self.relation {
                 None => self.parent.push(&row)?,
@@ -314,7 +316,16 @@ impl Operator for TableScan {
                     // key every column by the relation, in the order of the stored row:
                     let tup: Tuple = row
                         .into_iter()
-                        .map(|(name, value)| (format!("{relation}.{name}"), value))
+                        .enumerate()
+                        .map(|(position, (name, value))| match qualified.get(position) {
+                            Some((known, key)) if *known == name => (key.clone(), value),
+                            _ => {
+                                let key: String = format!("{relation}.{name}");
+                                qualified.truncate(position);
+                                qualified.push((name, key.clone()));
+                                (key, value)
+                            }
+                        })
                         .collect();
                     self.parent.push(&tup)?;
                 }
