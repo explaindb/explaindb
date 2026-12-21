@@ -151,8 +151,66 @@ names = RelationNames()
 # ['lineitem', 'orders', 'lineitem_1', 'lineitem_2']
 ```
 
+## Acyclic queries and the join tree
+
+A query is **acyclic** if its relations can be hung up as a tree whose edges are exactly its equality joins: every
+parent - child pair is joined by an equality, and every equality joins a parent and its child. (Any connected query
+has a tree of the first kind; in the cycle `c - o - l - s - c` below, the equality between `s` and `c` would join two
+relations that are not parent and child.) An acyclic query of inner joins can be reduced before it is joined: each
+relation keeps only the rows with a partner in each of its children, from the leaves up to the root. Afterwards the
+root holds only rows that take part in the result, but the other relations may still hold rows without a partner:
+in the chain `n - c - o` below, a customer whose nation was filtered out keeps its orders. A second pass, from the
+root down to the leaves, removes them too. The first pass is the start of **Yannakakis' algorithm** (Yannakakis, VLDB
+1981), and later steps of this repo run it with Bloom filters built by the hash joins.
+
+`graph.join_tree(root)` tests whether a graph is acyclic and gives the tree with the parent of every relation, or
+`None`. It runs the **GYO reduction** (after Graham, and Yu and Özsoyoğlu, 1979): repeatedly remove an **ear**, a
+relation with at most one remaining neighbour; that neighbour is its **witness** and becomes its parent. The root is
+never removed. If only the root is left, the graph is a tree; if the reduction gets stuck, the remaining relations lie
+on a cycle or between the root and a cycle; an ear without any neighbour means the relations are not all connected.
+
+```text
+chain n - c - o, root n:            cycle c - o - l - s - c (as in TPC-H Q5):
+  remove o (witness c): o -> c        every relation has two neighbours,
+  remove c (witness n): c -> n        no ear: stuck, no join tree
+  only n is left: a tree
+```
+
+For the graph of the example above:
+
+```python
+tree = graph.join_tree("n")
+print(tree.root, dict(tree.parent))
+```
+
+```text
+n {'c': 'n', 'o': 'c'}
+```
+
+Which parts count:
+
+- the edges of kind `"inner"`, outer edges included: they are the joins of the tree. A reduction must still not
+  cross an outer edge where it would drop rows of a preserved side: in `a LEFT JOIN b`, a row of `a` without a
+  partner in `b` stays, with NULL for the columns of `b`;
+- not the semi and anti edges: their joined relation is read only by its edge, hangs off as a leaf and never closes a
+  cycle, so it is not part of the tree;
+- not the join predicates, e.g. the `OR` between `n1` and `n2` in TPC-H Q7: they are checked above the joins and do
+  not decide which rows a reduction may drop.
+
+The GYO reduction comes from **hypergraphs**: there the vertices are the columns, equal columns merged into one, and
+each relation is an edge that holds its columns. An ear is then a relation whose columns shared with other relations
+all lie in one other relation, its witness, and a query is **α-acyclic** if the reduction leaves one relation. With
+one edge per pair of joined relations, as here, an ear is simply a leaf. The test is therefore stricter than
+α-acyclicity: `a.x = b.x AND b.x = c.x AND a.x = c.x` is α-acyclic, as the three relations share the one column `x`,
+but three edges between three relations here, so a cycle.
+
+All TPC-H queries that are translated have a join tree, also inside their derived tables and scalar subqueries,
+except Q5: there `c_nationkey = s_nationkey` closes the cycle customer, orders, lineitem, supplier. Q7 is acyclic
+because its `OR` between the two nations is a join predicate.
+
 ## Try it
 
 In `test_plan_enumeration.py`, look at the neighbour/connectivity tests for the chain, cycle, star, and
 clique topologies — they assert the exact bit-sets, which is the clearest way to see how `Problem`
-encodes a subset of relations.
+encodes a subset of relations. The class `TestJoinTree` of `test_query_graph.py` shows the join trees of chains and
+stars and the graphs that have none.

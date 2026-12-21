@@ -41,6 +41,7 @@ from system.query_optimization.query_graph import (
     JoinEdge,
     JoinKind,
     JoinPredicate,
+    JoinTree,
     OutputColumn,
     QueryGraph,
     RelationNames,
@@ -614,6 +615,200 @@ N1_N2_C: tuple[RelationNode, ...] = (
     RelationNode("n2", "n2", NATION),
     RelationNode("c", "c", CUSTOMER),
 )
+
+
+def nations(*names: str) -> tuple[RelationNode, ...]:
+    """Nodes that all read nation, e.g. for graphs of several shapes over the same table.
+
+    :param names: The names of the relations, in node order.
+    :return: One node per name.
+    """
+    return tuple(RelationNode(name, name, NATION) for name in names)
+
+
+def on_id(
+    left: str,
+    right: str,
+    kind: JoinKind = "inner",
+    left_outer: bool = False,
+    full_outer: bool = False,
+) -> JoinEdge:
+    """An edge ``left.id = right.id``.
+
+    :param left: The left relation.
+    :param right: The right relation.
+    :param kind: The kind of the edge.
+    :param left_outer: Whether the edge is a left outer edge.
+    :param full_outer: Whether the edge is a full outer edge.
+    :return: The edge.
+    """
+    return JoinEdge(
+        left,
+        right,
+        ((col(left, "id"), col(right, "id")),),
+        kind,
+        left_outer=left_outer,
+        full_outer=full_outer,
+    )
+
+
+class TestJoinTree(unittest.TestCase):
+    """The join tree of an acyclic query graph, found by the GYO reduction."""
+
+    def test_chain_from_either_end(self) -> None:
+        """In a chain a - b - c, each relation's parent is its neighbour towards the root."""
+        graph: QueryGraph = build_graph(
+            nations("a", "b", "c"), edges=(on_id("a", "b"), on_id("b", "c"))
+        )
+        self.assertEqual(graph.join_tree("a"), JoinTree("a", {"b": "a", "c": "b"}))
+        self.assertEqual(graph.join_tree("c"), JoinTree("c", {"a": "b", "b": "c"}))
+
+        # from the middle, both ends hang off the root:
+        self.assertEqual(graph.join_tree("b"), JoinTree("b", {"a": "b", "c": "b"}))
+
+    def test_star(self) -> None:
+        """In a star, the centre is the parent of all others; from a leaf, the centre's parent is that leaf."""
+        graph: QueryGraph = build_graph(
+            nations("f", "d1", "d2", "d3"),
+            edges=(on_id("f", "d1"), on_id("f", "d2"), on_id("f", "d3")),
+        )
+        self.assertEqual(
+            graph.join_tree("f"), JoinTree("f", {"d1": "f", "d2": "f", "d3": "f"})
+        )
+        self.assertEqual(
+            graph.join_tree("d2"), JoinTree("d2", {"f": "d2", "d1": "f", "d3": "f"})
+        )
+
+    def test_single_relation(self) -> None:
+        """A single relation is a tree of its root alone."""
+        graph: QueryGraph = build_graph(nations("a"))
+        self.assertEqual(graph.join_tree("a"), JoinTree("a", {}))
+
+    def test_cycles_have_no_join_tree(self) -> None:
+        """A cycle of four relations has no join tree from any root, nor has a leaf hanging off a cycle."""
+        cycle: tuple[JoinEdge, ...] = (
+            on_id("a", "b"),
+            on_id("b", "c"),
+            on_id("c", "d"),
+            on_id("a", "d"),
+        )
+        graph: QueryGraph = build_graph(nations("a", "b", "c", "d"), edges=cycle)
+        for root in "abcd":
+            self.assertIsNone(graph.join_tree(root))
+
+        # a leaf e hanging off the cycle is removed as an ear, the cycle stays, also from e as root:
+        graph = build_graph(
+            nations("a", "b", "c", "d", "e"), edges=(*cycle, on_id("d", "e"))
+        )
+        self.assertIsNone(graph.join_tree("a"))
+        self.assertIsNone(graph.join_tree("e"))
+
+    def test_triangle_on_one_column_is_a_cycle(self) -> None:
+        """``a.id = b.id AND b.id = c.id AND a.id = c.id`` gives three edges between three relations: a cycle, though
+        the equalities over the one column id are acyclic as a hypergraph; without the third equality it is a
+        chain."""
+        graph: QueryGraph = build_graph(
+            nations("a", "b", "c"),
+            edges=(on_id("a", "b"), on_id("b", "c"), on_id("a", "c")),
+        )
+        self.assertIsNone(graph.join_tree("a"))
+
+        # the same without a.id = c.id:
+        graph = build_graph(
+            nations("a", "b", "c"), edges=(on_id("a", "b"), on_id("b", "c"))
+        )
+        self.assertIsNotNone(graph.join_tree("a"))
+
+    def test_disconnected_graphs_have_no_join_tree(self) -> None:
+        """Relations not connected by equality edges have no join tree, also when a join predicate links them."""
+        # two pairs without an edge between them, from a root in either pair:
+        graph: QueryGraph = build_graph(
+            nations("a", "b", "c", "d"), edges=(on_id("a", "b"), on_id("c", "d"))
+        )
+        self.assertIsNone(graph.join_tree("a"))
+        self.assertIsNone(graph.join_tree("d"))
+
+        # a relation linked only by a join predicate:
+        graph = build_graph(
+            nations("a", "b", "c"),
+            edges=(on_id("a", "b"),),
+            join_predicates=(
+                JoinPredicate("b", "c", Ne(col("b", "name"), col("c", "name"))),
+            ),
+        )
+        self.assertIsNone(graph.join_tree("a"))
+
+    def test_join_predicates_do_not_close_a_cycle(self) -> None:
+        """A join predicate between the ends of a chain, as Q7's ``OR`` between n1 and n2, leaves the chain a tree."""
+        graph: QueryGraph = build_graph(
+            nations("a", "b", "c"),
+            edges=(on_id("a", "b"), on_id("b", "c")),
+            join_predicates=(
+                JoinPredicate("a", "c", Ne(col("a", "name"), col("c", "name"))),
+            ),
+        )
+        self.assertEqual(graph.join_tree("a"), JoinTree("a", {"b": "a", "c": "b"}))
+
+    def test_semi_and_anti_edges_are_left_out(self) -> None:
+        """The joined relations of semi and anti edges, also one that a semi edge leads out of, are not part of the
+        tree; a joined relation cannot be the root.
+        """
+        # a - b inner, a ⋉ s, b ▷ t, and s ⋉ u out of a joined relation:
+        graph: QueryGraph = build_graph(
+            nations("a", "b", "s", "t", "u"),
+            edges=(
+                on_id("a", "b"),
+                on_id("a", "s", "semi"),
+                on_id("b", "t", "anti"),
+                on_id("s", "u", "semi"),
+            ),
+        )
+        self.assertEqual(graph.join_tree("a"), JoinTree("a", {"b": "a"}))
+        with self.assertRaises(ValueError) as caught:
+            graph.join_tree("s")
+        self.assertIn(
+            "the root of a join tree is no joined relation, not s",
+            str(caught.exception),
+        )
+
+    def test_outer_edges_count(self) -> None:
+        """Left outer and full outer edges belong to the tree like inner edges."""
+        # a LEFT JOIN b, then b LEFT JOIN c:
+        graph: QueryGraph = build_graph(
+            nations("a", "b", "c"),
+            edges=(
+                on_id("a", "b", left_outer=True),
+                on_id("b", "c", left_outer=True),
+            ),
+        )
+        self.assertEqual(graph.join_tree("a"), JoinTree("a", {"b": "a", "c": "b"}))
+
+        # a FULL JOIN b:
+        graph = build_graph(
+            nations("a", "b"), edges=(on_id("a", "b", full_outer=True),)
+        )
+        self.assertEqual(graph.join_tree("b"), JoinTree("b", {"a": "b"}))
+
+    def test_refusals(self) -> None:
+        """An unknown root and a graph of numbered relations, which has no names, are refused."""
+        graph: QueryGraph = build_graph(nations("a", "b"), edges=(on_id("a", "b"),))
+        with self.assertRaises(ValueError):
+            graph.join_tree("x")
+        with self.assertRaises(ValueError):
+            ChainQueryFactory.construct_query_graph(3).join_tree("a")
+
+    def test_join_tree_is_read_only(self) -> None:
+        """The parents of a join tree cannot be changed, neither through the tree nor through the dict it was built
+        from."""
+        parents: dict[str, str] = {"b": "a"}
+        tree: JoinTree = JoinTree("a", parents)
+        parents["c"] = "b"
+        self.assertEqual(dict(tree.parent), {"b": "a"})
+        with self.assertRaises(TypeError):
+            tree.parent["c"] = "b"  # type: ignore[index]
+
+        # equal trees are equal and hash alike:
+        self.assertEqual(hash(tree), hash(JoinTree("a", {"b": "a"})))
 
 
 class TestGroupingOfQueryGraph(unittest.TestCase):

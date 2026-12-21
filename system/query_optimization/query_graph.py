@@ -26,9 +26,10 @@ import dataclasses
 import itertools
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Deque, Literal, cast, get_args
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from system.catalog.schema import TableSchema, check_name
 from system.query_optimization.problems import Problem
@@ -586,6 +587,22 @@ class JoinPredicate:
 
 
 @dataclass(frozen=True)
+class JoinTree:
+    """The join tree of an acyclic query, see :meth:`QueryGraph.join_tree`: every relation but the root has a parent,
+    each parent - child pair is joined by an equality edge of the graph, and each such edge joins a parent and its
+    child."""
+
+    #: the name of the root relation:
+    root: RelationName
+    #: the parent of every relation but the root, read-only; not part of the hash:
+    parent: Mapping[RelationName, RelationName] = field(hash=False)
+
+    def __post_init__(self) -> None:
+        """Keeps a read-only copy of the parents, so the tree cannot change after it was built."""
+        object.__setattr__(self, "parent", MappingProxyType(dict(self.parent)))
+
+
+@dataclass(frozen=True)
 class OutputColumn:
     """A column of the result of a query: a column of a relation, or a value computed from columns, constants and
     aggregates."""
@@ -730,6 +747,71 @@ class QueryGraph:
         self.relation_id(name)
         return tuple(
             edge for edge in self.edges if edge.kind != "inner" and edge.left == name
+        )
+
+    def join_tree(self, root: RelationName) -> JoinTree | None:
+        """The join tree of the query if the query is acyclic, e.g. to reduce each relation by its children before it
+        is joined with its parent (Yannakakis' algorithm).
+
+        The tree spans the relations of the graph except the joined relations, linked by the edges of kind
+        ``"inner"``, outer edges included, as they belong to the structure of the joins. A reduction must not cross an
+        outer edge where it would drop rows of a preserved side: a row of ``a`` in ``a LEFT JOIN b`` stays without a
+        partner in ``b``; the user of the tree checks the edge of each parent - child pair. Semi and anti edges are left
+        out: their joined relation is read only by its edge, so it hangs off as a leaf and never closes a cycle. Join
+        predicates are left out too: they are checked above the joins.
+
+        The test is the GYO reduction (Graham; Yu and Özsoyoğlu): repeatedly remove an *ear*, a relation other than
+        the root with at most one remaining neighbour, its *witness*, which becomes its parent. The graph is acyclic
+        and connected iff only the root remains. On the hypergraph whose vertices are the (classes of equal) columns
+        and whose edges are the relations, an ear is a relation whose columns shared with other relations all lie in
+        one other relation; with one edge per pair of joined relations an ear is a leaf. The test is stricter than
+        α-acyclicity: ``a.x = b.x AND b.x = c.x AND a.x = c.x`` is α-acyclic, but three edges between three relations
+        here, so a cycle.
+
+        :param root: The name of the relation at the root, e.g. the first relation of FROM.
+        :return: The join tree, or None if the edges form a cycle or do not connect all relations.
+        :raises ValueError: If the graph has no relation of this name (a graph of numbered relations has none), or the
+            root is a joined relation.
+        """
+        self.relation_id(root)
+        joined: frozenset[RelationName] = self.joined_relations
+        if root in joined:
+            raise ValueError(
+                f"the root of a join tree is no joined relation, not {root}"
+            )
+
+        # the remaining neighbours of each relation, over the edges of kind "inner":
+        relations: list[RelationName] = [
+            node.name for node in self.nodes if node.name not in joined
+        ]
+        neighbours: dict[RelationName, set[RelationName]] = {
+            name: set() for name in relations
+        }
+        for edge in self.edges:
+            if edge.kind == "inner":
+                neighbours[edge.left].add(edge.right)
+                neighbours[edge.right].add(edge.left)
+
+        # remove the ears, in node order, until only the root remains or no relation is an ear:
+        parent: dict[RelationName, RelationName] = {}
+        ears: Deque[RelationName] = deque(
+            name for name in relations if name != root and len(neighbours[name]) <= 1
+        )
+        while ears:
+            ear: RelationName = ears.popleft()
+            if not neighbours[ear]:
+                # an ear without witness while the root remains: not connected:
+                return None
+            witness: RelationName = neighbours[ear].pop()
+            parent[ear] = witness
+            neighbours[witness].discard(ear)
+            if witness != root and len(neighbours[witness]) == 1:
+                ears.append(witness)
+        if len(parent) < len(relations) - 1:
+            # the relations left over lie on a cycle or between the root and a cycle:
+            return None
+        return JoinTree(
+            root, {name: parent[name] for name in relations if name != root}
         )
 
     @property

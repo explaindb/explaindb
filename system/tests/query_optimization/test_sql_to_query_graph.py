@@ -48,6 +48,7 @@ from system.query_optimization.query_graph import (
     DerivedTableNode,
     JoinEdge,
     JoinKind,
+    JoinTree,
     QueryGraph,
     RelationNode,
     ScalarSubquery,
@@ -6211,6 +6212,45 @@ class TpchTest(unittest.TestCase):
     def test_q19_graph(self) -> None:
         """Q19, derived from TPC-H: OR factoring pulls out the join edge and three filters; the rest stays an OR."""
         self.assertEqual(structure_of(self.graph_of(19)), Q19_STRUCTURE)
+
+    def test_join_trees(self) -> None:
+        """Every graph of FULL_QUERIES, with the graphs of its derived tables and scalar subqueries, has a join tree from
+        its first relation, except the graph of Q5, whose equalities form a cycle."""
+        for number in self.FULL_QUERIES:
+            graph: QueryGraph = sql_to_query_graph(
+                self.texts[number], self.store, None, "tpch"
+            )
+            # the graph of the query first, then those inside it:
+            graphs: list[QueryGraph] = [graph]
+            for inner in graphs:
+                graphs.extend(
+                    node.query
+                    for node in inner.nodes
+                    if isinstance(node, DerivedTableNode)
+                )
+                graphs.extend(inner.subqueries)
+            for position, inner in enumerate(graphs):
+                with self.subTest(query=number, graph=position):
+                    first: str = next(
+                        node.name
+                        for node in inner.nodes
+                        if node.name not in inner.joined_relations
+                    )
+                    tree: JoinTree | None = inner.join_tree(first)
+                    if (number, position) == (5, 0):
+                        self.assertIsNone(tree)
+                        continue
+
+                    # every relation but the first has a parent, joined with it by an edge:
+                    assert tree is not None
+                    self.assertEqual(
+                        set(tree.parent),
+                        {node.name for node in inner.nodes}
+                        - inner.joined_relations
+                        - {first},
+                    )
+                    for child, parent in tree.parent.items():
+                        self.assertTrue(inner.edges_between({child}, {parent}))
 
 
 def structure_of(graph: QueryGraph) -> str:
