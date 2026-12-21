@@ -15,6 +15,9 @@ currently is until it has seen the whole table.
   `SELECT * FROM stuff WHERE a = 7`-style query, runs several such queries with one scan each, and then with
   one shared scan, once with a result list per query and once with a single list of tagged tuples. All
   queries are known before the scan starts, so the notebook shows a single plain pass, not the cyclic scan.
+- **Visualization:** [`clock-scan.html`](../../../visualizations/clock-scan.html) — the cyclic scan (open it in a
+  browser): one scan runs round a key-value store laid out like a clock and never stops; three queries get on at any
+  position, ride once round and get off again, so the one scan serves them all.
 
 ## The idea in one picture
 

@@ -172,13 +172,16 @@ key columns in their order, with the same types.
 
 ```python
 from system.catalog import catalog
+from system.catalog.schema import Column, PrimaryKey, TableSchema
 from system.catalog.schema_checking_store import SchemaCheckingStore
+from system.catalog.types import INT, VARCHAR
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 
+customer = TableSchema("shop", "customer", [Column("c_id", INT), Column("c_name", VARCHAR)], PrimaryKey(["c_id"]))
 store = SchemaCheckingStore(IndexedTransactionalKeyValueStore())
 t = store.begin_transaction()
 catalog.create_namespace(store, "shop", t)
-catalog.create_table(store, customer, t)  # a TableSchema shop.customer(c_id INT, c_name VARCHAR)
+catalog.create_table(store, customer, t)
 store.insert_object("shop/customer/1/", {"c_name": "Ada", "c_id": 1}, t)  # kept as {"c_id": 1, "c_name": "Ada"}
 store.insert_object("shop/customer/2/", {"c_id": 2, "c_name": None}, t)
 # ValueError: column c_name of shop.customer is not nullable
@@ -200,8 +203,8 @@ anything: the check is a layer on top of the store, not a part of it.
 
 [TPC-H](https://www.tpc.org/tpch/) is the standard benchmark of analytical queries: eight tables about parts,
 suppliers, customers, orders and their line items, and 22 queries over them. ExplainDB loads it into the
-schema-checking store with [`system/datasets/tpch.py`](../../../system/datasets/tpch.py), so that later steps can run
-its queries and compare their results with those of DuckDB.
+schema-checking store with [`system/datasets/tpch.py`](../../../system/datasets/tpch.py); most of its queries run on
+these tables, and the tests compare their results with those of DuckDB.
 
 DuckDB generates the data in memory with its extension `tpch` (`CALL dbgen(sf = 0.01)`, under 0.1 s for scale
 factor 0.01, which gives 60,175 line items). DuckDB's `DESCRIBE` gives the columns and their types, which
@@ -227,6 +230,8 @@ caller aborts, so the whole database appears with the caller's commit or not at 
 its schema on the way in:
 
 ```python
+from system.datasets.tpch import load_tpch
+
 store = SchemaCheckingStore(IndexedTransactionalKeyValueStore())
 t = store.begin_transaction()
 load_tpch(store, t)  # about 1.3 s
@@ -256,6 +261,11 @@ opened; they neither begin nor end that transaction. All scans of a plan therefo
 see the transaction's own writes up to the moment the plan is opened. The order of the rows is not specified.
 
 ```python
+from datetime import date
+
+from system.query_processing.expressions import Column, Constant, Lt
+from system.query_processing.operators import Count, Filter, TableScan
+
 t = store.begin_transaction()
 plan = Count(
     Filter(
@@ -273,7 +283,8 @@ plan.dump()
 ```
 
 A scan does not check that its table exists: a scan of a missing table pushes nothing. Checking names against the
-catalog is the job of the layer that builds the plan from SQL, a later step of the optimizer.
+catalog is the job of the translation from SQL, which refuses an unknown table or column with a `ValueError`, see
+[From SQL to the Query Graph](<../04 Query Optimization/From SQL to the Query Graph.md>).
 
 A scan keys every row by the plain column names of its table (`e_name`). A query that reads a table twice, as
 `FROM employee e, employee b` for each employee and their boss, needs to keep both rows apart: the join merges two
@@ -283,6 +294,10 @@ both scans keys every column by the name of the relation in the query instead, `
 boss is Ada:
 
 ```python
+from system.catalog.schema import Column, PrimaryKey, TableSchema
+from system.query_processing.expressions import Eq, QualifiedColumn
+from system.query_processing.operators import SHJ, Collect, Project
+
 t = store.begin_transaction()
 employee = TableSchema(
     "shop",

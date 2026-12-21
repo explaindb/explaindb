@@ -235,7 +235,8 @@ gives the anti edge `c ▷ o: c.id = o.customer_id` and the filter `o.total > 5`
 …` would. Inside the subquery, a name that its table has is that table's column, any other a column of the query. The
 `EXISTS` must be a conjunct of `WHERE` (maybe with `NOT`), its subquery must read one table, and its condition must
 read exactly one table of the query, with an equality of a column of each; the `SELECT` list of the subquery is not
-read. Step 7g of the roadmap will unnest subqueries with aggregates.
+read. A correlated subquery with an aggregate, e.g. `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id
+= c.id)`, is not unnested and is refused.
 
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
@@ -271,12 +272,20 @@ enumeration algorithms can use.
   IN subqueries with a computed output or several tables
   [`docs/changes/sql-in-subquery-grouped-general/DECISION.md`](../../changes/sql-in-subquery-grouped-general/DECISION.md),
   for EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
-  WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for inner joins
+  WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for LIKE
+  [`docs/changes/sql-like/DECISION.md`](../../changes/sql-like/DECISION.md), for arithmetic in the outputs
+  [`docs/changes/sql-computed-outputs/DECISION.md`](../../changes/sql-computed-outputs/DECISION.md), for the names of
+  outputs without a name
+  [`docs/changes/sql-unnamed-output-names/DECISION.md`](../../changes/sql-unnamed-output-names/DECISION.md) and
+  [`docs/changes/sql-toplevel-output-names/DECISION.md`](../../changes/sql-toplevel-output-names/DECISION.md), for
+  NULL, `IS [NOT] NULL` and three-valued logic
+  [`docs/changes/sql-null-predicates/DECISION.md`](../../changes/sql-null-predicates/DECISION.md), for inner joins
   [`docs/changes/sql-inner-join-on/DECISION.md`](../../changes/sql-inner-join-on/DECISION.md), for COALESCE and NULLIF
   [`docs/changes/sql-coalesce-nullif/DECISION.md`](../../changes/sql-coalesce-nullif/DECISION.md), for
   WHERE over nullable relations
   [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md), for set
-  operations [`docs/changes/sql-set-operations/DECISION.md`](../../changes/sql-set-operations/DECISION.md).
+  operations [`docs/changes/sql-set-operations/DECISION.md`](../../changes/sql-set-operations/DECISION.md), for the
+  SQL shell [`docs/changes/sql-shell/DECISION.md`](../../changes/sql-shell/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -593,20 +602,43 @@ outputs:
 
 `1000 / 8` is the `float` `125.0`; compared with the DECIMAL column `o.total` it stays a `float`, as in DuckDB.
 
-Then change the query: add `ILIKE`, a third relation to the `OR` or `o.total * 2` without a name, and read the message
-that refuses it. Add the condition `o.total > (SELECT avg(x.total) FROM orders x)` and find `subquery 1:` at the end
-of the text; write `x.customer_id = c.id` into the subquery, and it is refused as correlated. Or group it: `SELECT n.name, count(*) AS orders, sum(o.total) AS revenue … GROUP BY n.name` shows
-the sections `group by:` and the aggregates in the outputs; with `o.total` as a plain output it is refused, as
-`o.total` is no group key.
+Then change the query: add `ILIKE`, a third relation to the `OR` or a window function such as `sum(o.total) OVER ()`,
+and read the message that refuses it. Add the condition `o.total > (SELECT avg(x.total) FROM orders x)` and find
+`subquery 1:` at the end of the text; write `x.customer_id = c.id` into the subquery, and it is refused as correlated.
+Or group it: `SELECT n.name, count(*) AS orders, sum(o.total) AS revenue … GROUP BY n.name` shows the sections
+`group by:` and the aggregates in the outputs; with `o.total` as a plain output it is refused, as `o.total` is no
+group key.
 In the tests, `EvaluationTest` checks that the filters, edges and join predicates of a graph select exactly the rows
 that DuckDB selects with the original condition — a good place to try a rewrite of your own.
 
-You can also type queries in the SQL shell. It loads TPC-H with `--tpch`; `EXPLAIN` before a query prints its graph
-as above and its plan as JSON instead of its rows:
+### Try it in the SQL shell
+
+You can also type queries in the SQL shell. With `--shop` it loads the same three tables, `nation`, `customer` and
+`orders`, with a few rows; with `--tpch 0.01` it loads TPC-H. A query prints its rows; `EXPLAIN` before a query prints
+its graph as above and its plan as JSON instead:
 
 ```text
-uv run python -m system.shell --tpch 0.01
-explaindb> EXPLAIN SELECT n_name FROM nation, region WHERE n_regionkey = r_regionkey AND r_name = 'ASIA';
+uv run python -m system.shell --shop
+explaindb> SELECT c.name, o.total FROM customer c, orders o WHERE c.id = o.customer_id AND o.total > 5;
+explaindb> EXPLAIN SELECT c.name, o.total FROM customer c, orders o WHERE c.id = o.customer_id AND o.total > 5;
 ```
+
+```text
+query graph:
+  nodes:
+    0 c: shop.customer AS c
+    1 o: shop.orders AS o
+      filter: o.total > 5
+  edges:
+    c - o: c.id = o.customer_id
+  ...
+plan:
+{
+  "format": "explaindb-plan",
+  ...
+```
+
+The options of the shell and its dot commands, such as `.tables`, are listed in the repository's
+[`README.md`](../../../README.md#sql-shell).
 
 To run the graph, turn it into a plan: [From the Query Graph to a Plan](<From the Query Graph to a Plan.md>).

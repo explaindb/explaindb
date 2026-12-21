@@ -21,6 +21,10 @@ beyond memory, so the algorithm can be written as if everything were in memory.
   — follow run generation by replacement selection on your own input, step by step: main memory as one array, with
   the heap at its front drawn as a tree, its maintenance comparison by comparison and swap by swap, the linear bulk
   load included, the list for the next run behind it, and the output runs.
+- **Visualization:** [`external-sorting.html`](../../../visualizations/external-sorting.html) — external merge sort
+  as an animation (open it in a browser): pass 0 sorts a table of 36 pages four pages at a time into nine runs, the
+  merges combine them three at a time with a heap, and the page reads and writes are counted. The runs and the merge
+  groups are those of the repository's `ExternalMergeSort`.
 - **Implementation:** [`system/query_processing/sorting.py`](../../../system/query_processing/sorting.py) and the
   queues in [`system/query_processing/queues/`](../../../system/query_processing/queues/) — `external_queues.py`
   (spill-to-disk), `list_queues.py` (in-memory), and `queue_factories.py`.

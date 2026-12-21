@@ -12,6 +12,10 @@ Enumeration needs a way to *score* each candidate plan — otherwise "best" has 
 
 The enumerator asks the cost function to score each candidate split and keeps the cheapest.
 
+The cost model is not part of the path from SQL: a plan built from SQL (see
+[From the Query Graph to a Plan](<From the Query Graph to a Plan.md>)) joins its relations in a fixed order taken
+from `FROM`, without estimating any cost.
+
 ## In this repo
 
 - **Implementation:**

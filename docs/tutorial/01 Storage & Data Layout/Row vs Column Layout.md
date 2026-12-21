@@ -26,6 +26,10 @@ levers on analytical performance.
   below): on the same 2 pages as the row layout, the query loads only 2 cache lines; step 07/09
   ([from 1:01](../../../visualizations/row-or-column.html?t=61.7)) compares the three layouts on real pages of 4 KB
   (4,096 bytes): PAX loads as few cache lines as the column layout, but reads every page, like the row layout.
+- **Visualization:** [`compression-press.html`](../../../visualizations/compression-press.html) — compression to
+  save bandwidth (open it in a browser): 15 pages of a column have to cross a bridge of limited bandwidth; a cheap
+  compression makes the transfer faster, an expensive one slower than none, and the time of each way is the sum of
+  compressing, transferring and decompressing.
 
 ## The idea in one picture
 

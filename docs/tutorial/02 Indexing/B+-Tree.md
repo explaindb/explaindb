@@ -18,6 +18,9 @@ range queries, but no deletes and no merges (see *Limits* below).
   06a by hand, inserts four keys and shows the tree after each insert; two of the inserts split a leaf,
   and the last one splits an inner node as well. It then runs a point and a range query, and uses a
   B⁺-tree to partition data.
+- **Visualization:** [`b-tree.html`](../../../visualizations/b-tree.html) — a B⁺-tree as a warehouse (open it in a
+  browser): a robot runs a point query and a range query, then inserts three keys, the last of which splits nodes up
+  to the root, so that the tree grows at the top. The trees are those of the repository's `BPlusTree(8, 16)`.
 - **Implementation:** [`system/indexes/btree.py`](../../../system/indexes/btree.py) holds `BPlusTree`
   and its node classes `Inner` and `Leaf`; `show()` draws the tree with `graphviz`.
 - **Interface:** in [`system/interfaces/indexing/Index.py`](../../../system/interfaces/indexing/Index.py),

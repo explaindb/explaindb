@@ -16,6 +16,10 @@ Several enumeration strategies fill that DP table differently:
 They all share the same DP table and cost model; they differ only in *which* subproblems they visit and
 in what order.
 
+The enumerators are not part of the path from SQL: a plan built from SQL (see
+[From the Query Graph to a Plan](<From the Query Graph to a Plan.md>)) joins its relations in a fixed order
+taken from `FROM`, without looking at their sizes.
+
 ## In this repo
 
 - **Notebook:** [`PlanEnumeration.ipynb`](../../../notebooks/PlanEnumeration.ipynb) — explains the enumeration

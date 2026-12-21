@@ -21,6 +21,10 @@ enumeration algorithms need.
   [`system/query_optimization/problems.py`](../../../system/query_optimization/problems.py) (the bit-set
   `Problem` and its subset enumeration).
 - **Notebook:** [`PlanEnumeration.ipynb`](../../../notebooks/PlanEnumeration.ipynb).
+- **Visualization:** [`yannakakis.html`](../../../visualizations/yannakakis.html) — an animation of Yannakakis'
+  semi-join reduction (open it in a browser): the joins of four relations form a tree, a bottom-up and a top-down
+  pass of semi-joins reduce 18 rows to the 8 that take part in the join, and the query on the reduced relations gives
+  the same result as on the original ones.
 - **From SQL:** [From SQL to the Query Graph](<From SQL to the Query Graph.md>) builds the graph from a query's
   SQL text.
 - **Tests:**
@@ -161,7 +165,8 @@ relation keeps only the rows with a partner in each of its children, from the le
 root holds only rows that take part in the result, but the other relations may still hold rows without a partner:
 in the chain `n - c - o` below, a customer whose nation was filtered out keeps its orders. A second pass, from the
 root down to the leaves, removes them too. The first pass is the start of **Yannakakis' algorithm** (Yannakakis, VLDB
-1981), and later steps of this repo run it with Bloom filters built by the hash joins.
+1981); a plan built from SQL can run this first pass with Bloom filters built by its hash joins, see
+[Semi-join reduction](<From the Query Graph to a Plan.md#semi-join-reduction>).
 
 `graph.join_tree(root)` tests whether a graph is acyclic and gives the tree with the parent of every relation, or
 `None`. It runs the **GYO reduction** (after Graham, and Yu and Özsoyoğlu, 1979): repeatedly remove an **ear**, a

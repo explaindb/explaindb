@@ -223,22 +223,36 @@ A plan can leave Python as text, e.g. to be run by another engine. `plan_to_json
 and per expression, tagged with its class name; a join names its children by their role:
 
 ```python
-from system.query_processing.plan_json import dump_json, parse_json, plan_from_json, plan_to_json
+from decimal import Decimal
 
+from system.query_processing.expressions import Constant, Gt, QualifiedColumn
+from system.query_processing.operators import SHJ, Collect, Filter, Project, TableScan
+from system.query_processing.plan_json import dump_json, parse_json, plan_from_json, plan_to_json
+from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
+
+store = IndexedTransactionalKeyValueStore()
+TA_id = store.begin_transaction()
+orders = Filter(
+    TableScan(store, "shop", "orders", TA_id, relation="o"),
+    Gt(QualifiedColumn("o", "total"), Constant(Decimal("1.50"))),
+)
+customer = TableScan(store, "shop", "customer", TA_id, relation="c")
+plan = Collect(Project(SHJ(orders, customer, "o.customer_id", "c.id"), ["c.name"]))
 text = dump_json(plan_to_json(plan))  # {"op":"Collect","child":{"op":"Project",...}}
 same = plan_from_json(parse_json(text), store, TA_id)
 ```
 
 ```text
-{"op": "SHJ", "build": {"op": "TableScan", "namespace": "shop", "table": "orders", "relation": "o"},
- "probe": {...}, "build_key": ["o.customer_id"], "probe_key": ["c.id"]}
+{"op": "SHJ", "build": {"op": "Filter", "child": {"op": "TableScan", "namespace": "shop", "table": "orders", ...}, ...},
+ "probe": {"op": "TableScan", "namespace": "shop", "table": "customer", "relation": "c"},
+ "build_key": ["o.customer_id"], "probe_key": ["c.id"]}
 {"op": "Gt", "left": {"op": "QualifiedColumn", "relation": "o", "column": "total"},
  "right": {"op": "Constant", "value": {"decimal": "1.50"}}}
 ```
 
 Values are tagged texts (`{"int": "1"}`, `{"decimal": "1.50"}`, `{"float": "1.0"}`), so `1`, `1.0` and `1.50` keep
 their types and scales. The reader refuses every part the writer does not write and names its path, e.g.
-`plan.child.child.predicate.right: …`. A query document also holds the plans of the scalar subqueries;
+`plan.child.child.build.predicate.right: …`. A query document also holds the plans of the scalar subqueries;
 `run_query_json` runs them first and puts their values into the plan; `query_to_json` of
 [`simple_plan.py`](../../../system/query_optimization/simple_plan.py) writes the document of a query graph. Hash
 joins with a Bloom filter are not part of the format yet.
@@ -246,11 +260,11 @@ joins with a Bloom filter are not part of the format yet.
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
-  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `AntiJ`, `LeftOuterJ`, `Project`, `Map`, `Sort`,
-  `Limit`, `GroupBy`, `UnionAll`, `ExceptAll`, `IntersectAll`, `Print`, `Collect`, `Count`; the semi-join `SemiJ`
-  and the anti-join `AntiJ` push each row of their left input once and unchanged if the right input has a row with an equal key, or has none, and with a
-  residual predicate only rows of equal key for which it holds on the merged row count); the predicates of a `Filter`
-  and the expressions of a `Map` are expression trees from
+  (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `AntiJ`, `LeftOuterJ`, `FullOuterJ`, `Project`, `Map`,
+  `Sort`, `Limit`, `GroupBy`, `UnionAll`, `ExceptAll`, `IntersectAll`, `Print`, `Collect`, `Count`; the semi-join
+  `SemiJ` and the anti-join `AntiJ` push each row of their left input once and unchanged if the right input has a row
+  with an equal key, or has none, and with a residual predicate only rows of equal key for which it holds on the merged
+  row count); the predicates of a `Filter` and the expressions of a `Map` are expression trees from
   [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see [Code
   Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in
   [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized operators

@@ -18,6 +18,13 @@ layer caches individual sub-units of the pages held below it.
   addressing.
 - **Interface:** the key/value contract `KeyValueStore` in
   [`system/interfaces/indexing/Index.py`](../../../system/interfaces/indexing/Index.py).
+- **Visualization:** [`storage-hierarchy.html`](../../../visualizations/storage-hierarchy.html) — the hierarchy
+  as a mine shaft whose depth is the access time to scale (open it in a browser): main memory lies 64 m down, an
+  NVMe SSD 32 km and a hard disk at the Earth's centre; on its way up, a copy of the fetched cache line stays in every
+  faster level.
+- **Visualization:** [`database-buffer.html`](../../../visualizations/database-buffer.html) — a database buffer
+  over a disk (open it in a browser): a miss copies a block into a slot of the buffer, a fixed page cannot be evicted, a
+  changed page is written back before it leaves, and the least recently used page that is not fixed is evicted.
 - **Tests:** [`system/tests/storage/test_storage.py`](../../../system/tests/storage/test_storage.py) — including the
   prefix-addressing and eviction behaviour.
 

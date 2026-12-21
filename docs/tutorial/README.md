@@ -21,6 +21,23 @@ uv run jupyter notebook
 
 (See the repository [`README.md`](../../README.md) for environment setup.)
 
+### Try it in the SQL shell
+
+The SQL shell runs SQL queries on the `system/` package. With `--shop` it loads three small sample tables,
+`nation`, `customer` and `orders`; a query prints its rows, and `EXPLAIN` before a query prints its query graph and
+its plan instead:
+
+```text
+uv run python -m system.shell --shop
+explaindb> SELECT n.name, count(*) AS customers FROM nation n, customer c WHERE n.id = c.nation_id GROUP BY n.name;
+explaindb> EXPLAIN SELECT c.name, o.total FROM customer c, orders o WHERE c.id = o.customer_id;
+```
+
+Chapter 04 explains what `EXPLAIN` shows:
+[From SQL to the Query Graph](<04 Query Optimization/From SQL to the Query Graph.md>) and
+[From the Query Graph to a Plan](<04 Query Optimization/From the Query Graph to a Plan.md>). The options of the shell
+and its dot commands are listed in the repository's [`README.md`](../../README.md#sql-shell).
+
 ## Table of Contents
 
 ### [01 Storage & Data Layout](<01 Storage & Data Layout>)
@@ -60,6 +77,8 @@ How a query actually runs, operator by operator.
 How the best plan is chosen before it runs.
 
 - [Join Graphs & Problems](<04 Query Optimization/Join Graphs & Problems.md>)
+- [From SQL to the Query Graph](<04 Query Optimization/From SQL to the Query Graph.md>)
+- [From the Query Graph to a Plan](<04 Query Optimization/From the Query Graph to a Plan.md>)
 - [Plan Enumeration](<04 Query Optimization/Plan Enumeration.md>)
 - [Cost & Cardinality](<04 Query Optimization/Cost & Cardinality.md>)
 - [Distributed Joins](<04 Query Optimization/Distributed Joins.md>)
