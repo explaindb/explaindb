@@ -118,10 +118,10 @@ What it translates:
   subqueries in `WHERE` whose value is computed from aggregates and which read the query only by equalities, e.g.
   `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id = c.id)`: they are unnested into a grouped derived
   table, following Neumann and Kemper (BTW 2015). An `IN` subquery may also read the table of its left side. Also
-  `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE`, linked to one table of the query
-  by an equality of columns; `t` may also be a derived table or a query of `WITH`. A correlated `EXISTS` or `IN` over
-  several tables or with `GROUP BY` is unnested, too: its body becomes a derived table and its correlation is pulled
-  above it. `IN` and `EXISTS` become semi and anti joins.
+  `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE` or of a derived table, linked to
+  one table of the query by an equality of columns; `t` may also be a derived table or a query of `WITH`. A correlated
+  `EXISTS` or `IN` over several tables or with `GROUP BY` is unnested, too: its body becomes a derived table and its
+  correlation is pulled above it. `IN` and `EXISTS` become semi and anti joins.
 - **Expressions**: comparisons, `AND`, `OR` and `NOT` with SQL's three-valued logic (true, false, unknown),
   `BETWEEN`, `IN (list)`, `LIKE … [ESCAPE …]`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `CASE`, `COALESCE`,
   `NULLIF`; arithmetic `+ - * /` with DuckDB's types; the string functions `substring`, `trim`, `upper`, `lower`,
@@ -131,13 +131,13 @@ What it translates:
 
 What it does not translate yet, among others: other correlated scalar subqueries, correlated `IN` and `EXISTS`
 subqueries that read another table of the query, aggregate all their rows or read a column that is no group key, scalar
-subqueries other than correlated ones that are unnested and `EXISTS` inside an `IN` subquery or a derived table, an `IN`
-subquery inside an `EXISTS` subquery or, over several tables or with a subquery of its own, inside an `IN` subquery,
-`EXISTS` under `OR` or with an aggregate; cross products, joins only by `<` or `OR`, and conditions over three or more
-tables; `JOIN … USING` and `NATURAL JOIN`; `GROUP BY` an expression, `ORDER BY` a column that is no output; window
-functions (`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`; `OFFSET` and `NULLS FIRST`; `WITH RECURSIVE`; `SELECT` without
-`FROM`; date arithmetic (`INTERVAL`), `CAST` to other types and further functions such as `abs`. Only queries run:
-`CREATE`, `INSERT` and other statements are refused. A query that cannot run yet ends in an error, mostly an
+subqueries other than correlated ones that are unnested and `EXISTS` inside an `IN` subquery or a scalar subquery, an
+`IN` subquery inside an `EXISTS` subquery or, over several tables or with a subquery of its own, inside an `IN`
+subquery, `EXISTS` under `OR` or with an aggregate; cross products, joins only by `<` or `OR`, and conditions over three
+or more tables; `JOIN … USING` and `NATURAL JOIN`; `GROUP BY` an expression, `ORDER BY` a column that is no output;
+window functions (`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`; `OFFSET` and `NULLS FIRST`; `WITH RECURSIVE`; `SELECT`
+without `FROM`; date arithmetic (`INTERVAL`), `CAST` to other types and further functions such as `abs`. Only queries
+run: `CREATE`, `INSERT` and other statements are refused. A query that cannot run yet ends in an error, mostly an
 `UnsupportedSQLError` that names the construct and often how to write it instead.
 
 ## SQL Shell

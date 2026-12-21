@@ -6917,6 +6917,28 @@ class ExistsTest(ShopTestCase):
     """A conjunct ``EXISTS (…)`` or ``NOT EXISTS (…)`` of WHERE becomes a semi or anti edge; what DuckDB accepts or
     rejects is checked."""
 
+    def test_an_exists_of_a_derived_table_is_an_edge_of_its_graph(self) -> None:
+        """EXISTS and NOT EXISTS in the WHERE of a derived table become a semi or anti edge of the derived table's
+        graph."""
+        for keyword, kind in (("EXISTS", "semi"), ("NOT EXISTS", "anti")):
+            with self.subTest(keyword=keyword):
+                graph: QueryGraph = self.translate(
+                    f"SELECT t.id FROM (SELECT c.id FROM customer c WHERE {keyword} (SELECT * FROM orders o "
+                    "WHERE o.customer_id = c.id)) t"
+                )
+                # the query reads the derived table only:
+                self.assertEqual(graph.edges, ())
+                (node,) = graph.nodes
+                assert isinstance(node, DerivedTableNode)
+                inner: QueryGraph = cast(QueryGraph, node.query)
+
+                # its graph has the edge from customer to orders:
+                (edge,) = inner.edges
+                self.assertEqual((edge.left, edge.right, edge.kind), ("c", "o", kind))
+                self.assertEqual(
+                    edge.column_pairs, ((col("c", "id"), col("o", "customer_id")),)
+                )
+
     def test_exists_and_not_exists_become_semi_and_anti_edges(self) -> None:
         """The condition of the subquery gives the column pairs from the table of the query to the subquery's table,
         the filters of that table and the residuals; the subquery's table is not visible to the query.
@@ -7170,14 +7192,24 @@ class ExistsTest(ShopTestCase):
                 f"SELECT c.id FROM customer c WHERE EXISTS {correlated} AND NOT EXISTS {correlated}",
                 "the alias o twice in the query, once for the table of EXISTS",
             ),
-            # an EXISTS in a derived table or a scalar subquery:
-            (
-                f"SELECT t.cid FROM (SELECT c.id AS cid FROM customer c WHERE EXISTS {correlated}) t",
-                "EXISTS outside a conjunct of WHERE",
-            ),
+            # an EXISTS in a scalar subquery or an IN subquery, under OR in a derived table, and one of a derived
+            # table that reads the query:
             (
                 f"SELECT n.id FROM nation n WHERE n.id < (SELECT count(*) FROM customer c WHERE EXISTS {correlated})",
                 "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                f"SELECT n.id FROM nation n WHERE n.id IN (SELECT c.nation_id FROM customer c WHERE EXISTS {correlated})",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                f"SELECT t.cid FROM (SELECT c.id AS cid FROM customer c WHERE c.id = 1 OR EXISTS {correlated}) t",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            (
+                "SELECT c.id FROM customer c, (SELECT o.id FROM orders o WHERE EXISTS "
+                "(SELECT * FROM nation n WHERE n.id = c.nation_id)) t WHERE t.id = c.id",
+                "a correlated derived table (LATERAL)",
             ),
             # a correlation with the right table of a LEFT JOIN, which WHERE reads after the join:
             (
@@ -8292,7 +8324,7 @@ class TpchTest(unittest.TestCase):
     #: the construct each query is refused for before any lookup in the catalog: the first one in the fixed order of
     #: the checks:
     EXPECTED: dict[int, str] = {
-        22: "EXISTS outside a conjunct of WHERE",
+        22: "a scalar subquery inside a derived table",
     }
 
     #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries,

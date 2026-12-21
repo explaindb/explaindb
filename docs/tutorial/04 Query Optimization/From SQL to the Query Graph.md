@@ -238,10 +238,10 @@ WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total 
 
 gives the anti edge `c ▷ o: c.id = o.customer_id` and the filter `o.total > 5` of `o`, as `c ANTI JOIN orders o ON
 …` would. Inside the subquery, a name that its table has is that table's column, any other a column of the query. The
-`EXISTS` must be a conjunct of `WHERE` (maybe with `NOT`), its subquery must read one table or derived table (also a
-query of `WITH`), and its condition must
-read exactly one table of the query, with an equality of a column of each; the `SELECT` list of the subquery is not
-read.
+`EXISTS` must be a conjunct of `WHERE` (maybe with `NOT`), of the query or of a derived table, whose graph then gets
+the edge; its subquery must read one table or derived table (also a query of `WITH`), and its condition must read
+exactly one table of the query or of that derived table, with an equality of a column of each; the `SELECT` list of the
+subquery is not read.
 
 ### Correlated scalar subqueries: the dependent join and its unnesting
 
@@ -364,6 +364,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-correlated-exists-in-derived/DECISION.md`](../../changes/sql-correlated-exists-in-derived/DECISION.md),
   for subqueries inside IN subqueries
   [`docs/changes/sql-subqueries-inside-in-subqueries/DECISION.md`](../../changes/sql-subqueries-inside-in-subqueries/DECISION.md),
+  for EXISTS in derived tables
+  [`docs/changes/sql-exists-in-derived-tables/DECISION.md`](../../changes/sql-exists-in-derived-tables/DECISION.md),
   for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for LIKE
   [`docs/changes/sql-like/DECISION.md`](../../changes/sql-like/DECISION.md), for arithmetic in the outputs
@@ -397,10 +399,11 @@ number and no name of the first `SELECT`, a string next to a number or date in a
 casts both to VARCHAR), a column of a set operation that is always NULL on one side,
 `LATERAL`, subqueries other than derived tables, scalar subqueries, `x [NOT] IN (SELECT …)` as a conjunct of `WHERE`
 (also under `OR`, after `ANY` or `ALL`) and `EXISTS`, the forms of such an `IN` that are not translated, `EXISTS`
-outside a conjunct of the `WHERE` of the query and with a subquery of several tables, grouping, order or limit, a
-derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`,
-inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `IS TRUE`, `IS FALSE`,
-`NULL` as a condition, a condition as a value, `+`, `-` or `*` of a DECIMAL and NULL and a column of a derived table
+outside a conjunct of the `WHERE` of the query or of a derived table and with a subquery of several tables, grouping,
+order or limit, a derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER
+BY` or `LIMIT`, inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `IS TRUE`,
+`IS FALSE`, `NULL` as a condition, a condition as a value, `+`, `-` or `*` of a DECIMAL and NULL and a column of a
+derived table
 that is always NULL (both of DuckDB's type NULL), date arithmetic with a `CASE` of NULLs only, functions other than
 `CASE`, `COALESCE`, `IFNULL`, `NULLIF`, the aggregates, `extract` of the year and the string functions, computed outputs
 without a name other than columns, constants, arithmetic and aggregates (or with a unary plus or a number such as `.5`,

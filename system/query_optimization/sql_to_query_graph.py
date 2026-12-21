@@ -849,9 +849,13 @@ def _prepare(
         if each is select or _is_derived_table(each)
         for in_subquery in _in_subqueries(each)
     ]
-    # the SELECTs of the EXISTS conjuncts of the WHERE of the SELECT, see _refuse_unsupported_exists:
+    # the SELECTs of the EXISTS conjuncts of the WHERE of the SELECT and of its derived tables, see
+    # _refuse_unsupported_exists:
     in_selects.extend(
-        _subquery_of(exists) for _, exists, _ in _exists_conjuncts(select)
+        _subquery_of(exists)
+        for each in selects
+        if each is select or _is_derived_table(each)
+        for _, exists, _ in _exists_conjuncts(each)
     )
     for inner in selects[1:]:
         # before the unnesting, a scalar subquery inside an IN or EXISTS subquery may still become a derived table:
@@ -1931,7 +1935,8 @@ def _exists_conjuncts(
 
 
 def _refuse_unsupported_exists(tree: exp.Select, unnested: bool = True) -> None:
-    """Refuses an EXISTS that is no conjunct of WHERE and an EXISTS whose subquery is not translated.
+    """Refuses an EXISTS that is no conjunct of the WHERE of the query or of a derived table, and an EXISTS whose
+    subquery is not translated.
 
     The subquery of a translated EXISTS is ``SELECT … FROM t WHERE condition``: one table, no GROUP BY, HAVING, ORDER
     BY, LIMIT or OFFSET; any other subquery and the other clauses are refused by the other checks. Its SELECT list,
@@ -1950,12 +1955,18 @@ def _refuse_unsupported_exists(tree: exp.Select, unnested: bool = True) -> None:
                 "a subquery of EXISTS that is no SELECT",
                 f"{_sql(exists)}: write EXISTS (SELECT … FROM t WHERE …)",
             )
-    conjuncts: list[exp.Exists] = [exists for _, exists, _ in _exists_conjuncts(tree)]
+    # the EXISTS conjuncts of the WHERE of the query and of its derived tables, also those inside a subquery:
+    conjuncts: list[exp.Exists] = [
+        exists
+        for select in tree.find_all(exp.Select)
+        if select is tree or _is_derived_table(select)
+        for _, exists, _ in _exists_conjuncts(select)
+    ]
     for exists in tree.find_all(exp.Exists):
         if all(exists is not conjunct for conjunct in conjuncts):
             raise UnsupportedSQLError(
                 "EXISTS outside a conjunct of WHERE",
-                "EXISTS and NOT EXISTS are translated as conjuncts of the WHERE of the query",
+                "EXISTS and NOT EXISTS are translated as conjuncts of the WHERE of the query or of a derived table",
             )
     for select in _exists_selects(tree):
         # the reason why the unnesting left a correlated subquery, see unnesting.unnest_correlated_subqueries:

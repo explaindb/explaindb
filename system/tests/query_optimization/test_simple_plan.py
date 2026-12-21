@@ -2425,7 +2425,7 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
 
 class ShopExistsSimplePlanTest(ShopDuckDBTestCase):
     """Simple plans of queries with EXISTS and NOT EXISTS, and of semi and anti joins with residuals, return the rows
-    of DuckDB, interpreted and compiled."""
+    of DuckDB, interpreted and compiled, with and without the semi-join reduction."""
 
     #: the queries over nation n, customer c and orders o that are compared:
     QUERIES: list[str] = [
@@ -2484,22 +2484,68 @@ class ShopExistsSimplePlanTest(ShopDuckDBTestCase):
         "UNION SELECT n.id FROM nation n) t WHERE t.k = c.id)",
         "WITH big AS (SELECT o.customer_id AS k FROM orders o WHERE o.total > 20) "
         "SELECT c.name FROM customer c WHERE EXISTS (SELECT * FROM big WHERE big.k = c.id)",
+        # EXISTS and NOT EXISTS in a derived table, joined, grouped over, in a set operation, in a query of WITH,
+        # and in a derived table of an IN subquery and of a scalar subquery:
+        "SELECT t.id FROM (SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o "
+        "WHERE o.customer_id = c.id)) t",
+        "SELECT t.nation_id, count(*) AS n FROM (SELECT c.nation_id FROM customer c WHERE NOT EXISTS "
+        "(SELECT * FROM orders o WHERE o.customer_id = c.id)) t GROUP BY t.nation_id",
+        "SELECT n.name, t.id FROM nation n, (SELECT c.id, c.nation_id FROM customer c WHERE EXISTS "
+        "(SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > 20)) t WHERE t.nation_id = n.id",
+        "SELECT t.id FROM (SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o "
+        "WHERE o.customer_id = c.id) UNION SELECT n.id FROM nation n WHERE NOT EXISTS "
+        "(SELECT * FROM customer c WHERE c.nation_id = n.id)) t",
+        "WITH w AS (SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id)) "
+        "SELECT w.id FROM w",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.id FROM (SELECT c2.id FROM customer c2 "
+        "WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c2.id)) t)",
+        "SELECT c.id FROM customer c WHERE c.id > (SELECT min(t.id) FROM (SELECT c2.id FROM customer c2 "
+        "WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c2.id)) t)",
+        "SELECT c.name FROM customer c WHERE EXISTS (SELECT * FROM (SELECT o.customer_id AS k FROM orders o "
+        "WHERE NOT EXISTS (SELECT * FROM nation n WHERE n.id = o.id)) t WHERE t.k = c.id)",
+        # NOT EXISTS over several tables, which is unnested, EXISTS in derived tables on two levels, and the alias of
+        # the derived table inside its EXISTS:
+        "SELECT t.id FROM (SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o, nation n "
+        "WHERE o.id = n.id AND o.customer_id = c.id)) t",
+        "SELECT u.id FROM (SELECT t.id FROM (SELECT c.id, c.nation_id FROM customer c WHERE EXISTS "
+        "(SELECT * FROM orders o WHERE o.customer_id = c.id)) t WHERE NOT EXISTS (SELECT * FROM nation n "
+        "WHERE n.id = t.nation_id AND n.id > 1)) u",
+        "SELECT t.id FROM (SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders t "
+        "WHERE t.customer_id = c.id)) t",
     ]
 
     def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
-        """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled."""
+        """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled, with and
+        without the semi-join reduction."""
         for sql in self.QUERIES:
             with self.subTest(sql=sql):
                 expected: Counter[Any] = Counter(
                     typed_rows(self.connection.execute(sql).fetchall())
                 )
                 graph: QueryGraph = self.graph_of(sql)
-                for mode, rows in (
-                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
-                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
-                ):
-                    with self.subTest(mode=mode):
-                        self.assertEqual(Counter(typed_rows(rows)), expected)
+                for reduction in (False, True):
+                    for mode, rows in (
+                        (
+                            "interpreted",
+                            run_simple_plan(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                        (
+                            "compiled",
+                            query_rows_compiled(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                    ):
+                        with self.subTest(mode=mode, reduction=reduction):
+                            self.assertEqual(Counter(typed_rows(rows)), expected)
 
     def test_residuals_differ_from_filters(self) -> None:
         """A residual over the query's table only selects other rows in NOT EXISTS than the same condition in WHERE,
@@ -2699,6 +2745,10 @@ class ShopCorrelatedSubquerySimplePlanTest(ShopDuckDBTestCase):
         "WHERE (SELECT count(*) FROM orders o2 WHERE o2.customer_id = o.customer_id AND o2.total > 20) = 0)",
         "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
         "WHERE o.total < (SELECT max(o2.total) FROM orders o2 WHERE o2.customer_id = o.customer_id))",
+        # EXISTS over several tables in a derived table, which is unnested:
+        "SELECT t.id FROM (SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n "
+        "WHERE o.id = n.id AND o.customer_id = c.id) UNION SELECT n.id FROM nation n WHERE NOT EXISTS "
+        "(SELECT * FROM customer c WHERE c.nation_id = n.id)) t",
         # an EXISTS and an IN next to a correlated scalar subquery:
         "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
         "AND o.customer_id = c.id) AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.customer_id = c.id "
