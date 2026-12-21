@@ -121,8 +121,12 @@ SELECT c.name FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM order
 has the same graph as `customer c ANTI JOIN orders o ON c.id = o.customer_id AND o.total > 5`. The names of the
 subquery are looked up in its own table first, as in DuckDB. This holds only as long as no column can be `NULL`: in
 SQL, `x NOT IN (…)` is never true once the subquery returns a `NULL`, while the anti join would keep the row; the
-tables of the catalog have no `NULL` yet. A subquery that reads a column of the query (**correlated**), groups its
-rows, reads several tables or computes its output is refused, as is an `IN` subquery under `OR`, in `SELECT` or in
+tables of the catalog have no `NULL` yet. A subquery with `GROUP BY` or `HAVING`, as in TPC-H Q18, is read as a
+derived table: `x IN (SELECT y FROM t GROUP BY y HAVING …)` becomes
+`x IN (SELECT * FROM (SELECT y FROM t GROUP BY y HAVING …) AS unnamed_subquery)`, so the semi edge goes from the
+table of `x` to the derived table `unnamed_subquery` (DuckDB's name for a derived table without one), and the plan
+groups the rows of `t` before the semi join reads them. A subquery that reads a column of the query (**correlated**),
+reads several tables or computes its output is refused, as is an `IN` subquery under `OR`, in `SELECT` or in
 `HAVING`.
 
 A correlated subquery with `EXISTS` is **unnested** into the same edges, the simple case of Neumann and Kemper,
@@ -166,6 +170,8 @@ enumeration algorithms can use.
   SEMI JOIN and ANTI JOIN
   [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md), for IN subqueries
   and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md), for
+  IN subqueries with GROUP BY and HAVING
+  [`docs/changes/sql-in-subquery-grouped/DECISION.md`](../../changes/sql-in-subquery-grouped/DECISION.md), for
   EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md).
 

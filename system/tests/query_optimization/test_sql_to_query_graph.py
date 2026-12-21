@@ -4105,6 +4105,111 @@ class InSubqueryTest(ShopTestCase):
         )
         self.assertEqual([node.name for node in graph.nodes], ["o", "c", "n", "o2"])
 
+    def test_a_grouped_subquery_is_a_derived_table(self) -> None:
+        """A subquery with GROUP BY and HAVING becomes a derived table ``unnamed_subquery``, the joined relation of
+        the semi edge; its table keeps its own scope, so it may have the alias of a table of the query.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT o.id FROM orders o WHERE o.customer_id IN (SELECT o.customer_id FROM orders o "
+            "WHERE o.total > 1 GROUP BY o.customer_id HAVING count(*) > 1)"
+        )
+
+        # a semi edge from o to the derived table, whose column is the output of the subquery:
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "o",
+                    "unnamed_subquery",
+                    (
+                        (
+                            col("o", "customer_id"),
+                            col("unnamed_subquery", "customer_id"),
+                        ),
+                    ),
+                    "semi",
+                ),
+            ),
+        )
+        self.assertEqual(graph.joined_relations, frozenset({"unnamed_subquery"}))
+        node: DerivedTableNode = cast(DerivedTableNode, graph.node("unnamed_subquery"))
+        self.assertIsInstance(node, DerivedTableNode)
+        self.assertEqual(node.columns, ("customer_id",))
+
+        # the subquery's own orders o is the relation o_1, which its WHERE filters and its GROUP BY groups:
+        self.assertEqual(node.query.node("o_1").filters, (Gt(col("o_1", "total"), 1),))
+        self.assertEqual(node.query.group_by, (col("o_1", "customer_id"),))
+        self.assertEqual(node.query.having, (Gt(AggregateCall("count", None), 1),))
+
+    def test_forms_of_a_grouped_subquery(self) -> None:
+        """NOT IN gives an anti edge; GROUP BY alone, HAVING over a group key, GROUP BY an output name or a number are
+        accepted; the derived table avoids an alias ``unnamed_subquery`` of the query.
+        """
+        cases: list[tuple[str, str, str, JoinKind]] = [
+            (
+                "c.id NOT IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id HAVING sum(o.total) > 9)",
+                "unnamed_subquery",
+                "customer_id",
+                "anti",
+            ),
+            (
+                "c.id IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id, o.id)",
+                "unnamed_subquery",
+                "customer_id",
+                "semi",
+            ),
+            (
+                "c.id IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id HAVING o.customer_id > 1)",
+                "unnamed_subquery",
+                "customer_id",
+                "semi",
+            ),
+            (
+                "c.id IN (SELECT o.customer_id AS k FROM orders o GROUP BY k HAVING count(*) > 1)",
+                "unnamed_subquery",
+                "k",
+                "semi",
+            ),
+            (
+                "c.id IN (SELECT o.customer_id FROM orders o GROUP BY 1)",
+                "unnamed_subquery",
+                "customer_id",
+                "semi",
+            ),
+        ]
+        for where, name, column, kind in cases:
+            with self.subTest(where=where):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.id FROM customer c WHERE {where}"
+                )
+                self.assertEqual(
+                    graph.edges,
+                    (
+                        JoinEdge(
+                            "c", name, ((col("c", "id"), col(name, column)),), kind
+                        ),
+                    ),
+                )
+
+        # two grouped subqueries, and a query whose table has the alias unnamed_subquery: the derived tables get the
+        # next free names:
+        graph = self.translate(
+            "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id) "
+            "AND c.nation_id IN (SELECT n.id FROM nation n GROUP BY n.id HAVING count(*) > 0)"
+        )
+        self.assertEqual(
+            [node.name for node in graph.nodes],
+            ["c", "unnamed_subquery", "unnamed_subquery_1"],
+        )
+        graph = self.translate(
+            "SELECT unnamed_subquery.id FROM customer unnamed_subquery WHERE unnamed_subquery.id IN "
+            "(SELECT o.customer_id FROM orders o GROUP BY o.customer_id)"
+        )
+        self.assertEqual(
+            [node.name for node in graph.nodes],
+            ["unnamed_subquery", "unnamed_subquery_1"],
+        )
+
     def test_what_duckdb_rejects_is_a_value_error(self) -> None:
         """Invalid IN subqueries raise a ValueError, and DuckDB rejects them, too."""
         cases: list[tuple[str, str]] = [
@@ -4179,6 +4284,35 @@ class InSubqueryTest(ShopTestCase):
                 "SELECT count(*) AS k FROM customer c WHERE k IN (SELECT o.id FROM orders o)",
                 "WHERE cannot contain aggregates",
             ),
+            # an output of a grouped subquery that is no group key, also with HAVING alone or with *:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.id FROM orders o GROUP BY o.customer_id)",
+                "must appear in the GROUP BY clause",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.id FROM orders o HAVING count(*) > 1)",
+                "must appear in the GROUP BY clause",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT * FROM orders o GROUP BY o.id)",
+                "must appear in the GROUP BY clause",
+            ),
+            # a grouped subquery sees neither another IN subquery nor the joined table of a SEMI JOIN:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id) "
+                "AND c.nation_id IN (SELECT n.id FROM nation n WHERE n.id = customer_id GROUP BY n.id)",
+                "Column 'customer_id' could not be resolved",
+            ),
+            (
+                "SELECT c.id FROM customer c SEMI JOIN nation n ON c.nation_id = n.id "
+                "WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = n.id GROUP BY o.customer_id)",
+                "could not be resolved for table: 'n'",
+            ),
+            # the output of a grouped subquery, a column of its derived table, has the type of its column:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT n.name FROM nation n GROUP BY n.name)",
+                "c.id is an INT, unnamed_subquery.name is a VARCHAR: they cannot be compared",
+            ),
         ]
         for sql, message in cases:
             with self.subTest(sql=sql):
@@ -4232,12 +4366,24 @@ class InSubqueryTest(ShopTestCase):
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.nation_id FROM orders o)",
                 "a correlated subquery",
             ),
-            # a subquery whose rows would be a derived table:
+            # a grouped subquery that reads a column of the query, in WHERE or in HAVING (where DuckDB moves the
+            # aggregate into the query's WHERE and rejects it):
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
-                "GROUP BY o.customer_id HAVING count(*) > 1)",
-                "an IN subquery with GROUP BY or HAVING",
+                "WHERE o.id = c.nation_id GROUP BY o.customer_id)",
+                "a correlated subquery",
             ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+                "WHERE o.id = nation_id GROUP BY o.customer_id HAVING count(*) > 1)",
+                "a correlated subquery",
+            ),
+            # an aggregate as the output of a grouped subquery:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT max(o.id) FROM orders o GROUP BY o.customer_id)",
+                "an aggregate in an IN subquery",
+            ),
+            # a subquery whose rows would be a derived table:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n "
                 "WHERE o.id = n.id)",
@@ -5342,7 +5488,7 @@ class TpchTest(unittest.TestCase):
     EXPECTED: dict[int, str] = {
         **{number: "subquery" for number in (20,)},
         22: "EXISTS outside a conjunct of WHERE",
-        18: "an IN subquery with GROUP BY or HAVING",
+        18: "a computed output without a name",
     }
 
     #: the construct each query is refused for after the lookup of its tables, which shows a column of the outer

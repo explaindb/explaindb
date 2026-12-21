@@ -1693,6 +1693,24 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
         "WHERE c.nation_id IN (SELECT n.id FROM nation n)",
         "SELECT c.id, CASE WHEN c.nation_id = 1 THEN 'a' ELSE 'b' END AS k FROM customer c "
         "WHERE c.id NOT IN (SELECT o.customer_id FROM orders o) AND c.id < (SELECT max(id) FROM nation)",
+        # grouped subqueries: GROUP BY with HAVING, GROUP BY alone, also with duplicates of the output, HAVING over a
+        # group key, GROUP BY a number, a WHERE before the grouping, and NOT IN, also over no group:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+        "GROUP BY o.customer_id HAVING count(*) > 1)",
+        "SELECT o.id FROM orders o WHERE o.customer_id IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id, o.id)",
+        "SELECT c.id FROM customer c WHERE c.nation_id IN (SELECT c.nation_id FROM customer c "
+        "GROUP BY c.nation_id HAVING c.nation_id > 1)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o WHERE o.total > 5 "
+        "GROUP BY 1 HAVING sum(o.total) > 20)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
+        "GROUP BY o.customer_id HAVING count(*) > 100)",
+        # a grouped subquery in a derived table and in a scalar subquery:
+        "SELECT t.cid, t.s FROM (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o "
+        "WHERE o.customer_id IN (SELECT c.nation_id FROM customer c GROUP BY c.nation_id HAVING count(*) > 1) "
+        "GROUP BY o.customer_id) t",
+        "SELECT o.id FROM orders o WHERE o.total > (SELECT avg(o2.total) FROM orders o2 "
+        "WHERE o2.customer_id NOT IN (SELECT c.id FROM customer c GROUP BY c.id HAVING c.id > 2))",
     ]
 
     def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
@@ -1709,6 +1727,47 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
                 ):
                     with self.subTest(mode=mode):
                         self.assertEqual(Counter(typed_rows(rows)), expected)
+
+    def test_a_query_shaped_like_tpch_q18(self) -> None:
+        """An IN subquery with GROUP BY and HAVING over a table that the query reads, too: the semi join reads the
+        grouped rows of the derived table, and the rows come in DuckDB's order.
+        """
+        sql: str = (
+            "SELECT c.name, o.id, sum(o.total) AS s FROM customer c, orders o "
+            "WHERE o.customer_id IN (SELECT o.customer_id FROM orders o GROUP BY o.customer_id "
+            "HAVING sum(o.total) > 10) AND c.id = o.customer_id GROUP BY c.name, o.id ORDER BY s DESC, o.id"
+        )
+        graph: QueryGraph = self.graph_of(sql)
+
+        # the plan: the semi join above the scan of o, its build side the grouped rows of the subquery's o_1, and the
+        # hash join with c:
+        self.assertEqual(
+            dump_of(simple_plan(graph, self.store, self.TA_id)).splitlines(),
+            [
+                "Collect",
+                "  Project on `c.name, o.id, sum(o.total)`",
+                "    Sort on `sum(o.total) DESC, o.id ASC`",
+                "      GroupBy `c.name, o.id` computing `sum(o.total) AS sum(o.total)`",
+                "        SHJ on `o.customer_id=c.id`",
+                "          SemiJ on `o.customer_id=unnamed_subquery.customer_id`",
+                "            TableScan(shop.orders AS o)",
+                "            Project on `unnamed_subquery.customer_id`",
+                "              Map computing `unnamed_subquery.customer_id = o_1.customer_id`",
+                "                Filter on `sum(o_1.total) > 10`",
+                "                  GroupBy `o_1.customer_id` computing `sum(o_1.total) AS sum(o_1.total)`",
+                "                    TableScan(shop.orders AS o_1)",
+                "          TableScan(shop.customer AS c)",
+            ],
+        )
+
+        # DuckDB's rows in DuckDB's order:
+        expected: list[tuple[Any, ...]] = self.connection.execute(sql).fetchall()
+        for mode, rows in (
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+        ):
+            with self.subTest(mode=mode):
+                self.assertEqual(typed_rows(rows), typed_rows(expected))
 
     def test_a_query_shaped_like_tpch_q16(self) -> None:
         """A NOT IN subquery with a filter, an IN list, a distinct count and ORDER BY by it: the anti join sits above
@@ -2105,6 +2164,31 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                     self.assertSameRowsAsDuckDBInBothModes(self.texts[number])
                 )
                 self.assertGreater(len(expected), 0)
+
+    def test_q18_with_its_output_named_returns_the_rows_of_duckdb_in_both_modes(
+        self,
+    ) -> None:
+        """Q18 and VARIANTS variants of it, with a name for its unnamed output ``sum(…)``, return DuckDB's rows in
+        DuckDB's order, interpreted and compiled: its IN subquery with GROUP BY and HAVING is translated, its unnamed
+        output not yet."""
+        # the text with AS after the unnamed sum, which is the last output:
+        text: str = self.texts[18]
+        named: str = re.sub(
+            r"(sum\(l_quantity\))(\s+FROM)", r"\1 AS s\2", text, count=1
+        )
+        self.assertNotEqual(named, text)
+
+        # the query has rows, and so does one of its variants:
+        self.assertGreater(len(self.assertSameRowsAsDuckDBInBothModes(named)), 0)
+        with_rows: int = 0
+        for index in range(self.VARIANTS):
+            with self.subTest(variant=index):
+                sql: str = parameter_variant(
+                    named, self.duckdb_connection, seed=1800 + index
+                )
+                if not is_empty(self.assertSameRowsAsDuckDBInBothModes(sql)):
+                    with_rows += 1
+        self.assertGreater(with_rows, 0)
 
     def test_parameter_variants_return_the_rows_of_duckdb_in_order_in_both_modes(
         self,
