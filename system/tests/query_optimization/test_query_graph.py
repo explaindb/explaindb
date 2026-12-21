@@ -1474,6 +1474,21 @@ class TestRefusals(unittest.TestCase):
                     lambda name=name: OutputColumn(name, col("c", "name")),
                 )
 
+    def test_output_column_label(self) -> None:
+        """A label is the column name of the result, any text but the empty one; without one the name is."""
+        labelled: OutputColumn = OutputColumn(
+            "_col_0", AggregateCall("sum", col("o", "total")), "sum(total)"
+        )
+        self.assertEqual(labelled.column_name, "sum(total)")
+        self.assertEqual(OutputColumn("total", col("o", "total")).column_name, "total")
+
+        # an empty label is refused:
+        self.assert_refused(
+            ValueError,
+            "the label of an output is None or a name, not empty",
+            lambda: OutputColumn("_col_0", col("o", "total"), ""),
+        )
+
     def test_query_graph_without_nodes_or_outputs(self) -> None:
         """A graph needs at least one node and at least one output column."""
         self.assert_refused(

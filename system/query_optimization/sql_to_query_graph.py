@@ -48,12 +48,14 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import functools
 import math
 import re
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Callable, Literal, cast
 
+import duckdb
 import sqlglot
 from sqlglot import TokenType, exp
 from sqlglot.errors import OptimizeError, SqlglotError
@@ -171,6 +173,21 @@ _BASED_INTEGER_PATTERN: re.Pattern[str] = re.compile("0[xX][0-9a-fA-F_]+|0[bB][0
 # the whitespace that DuckDB removes around a string it casts to a number:
 _ASCII_WHITESPACE: str = " \t\n\v\f\r"
 
+# the tokens after which a plus is unary in an output that _duckdb_name names, see _select_items_with_hidden_tokens:
+_BEFORE_UNARY_PLUS: frozenset[TokenType] = frozenset(
+    {
+        TokenType.SELECT,
+        TokenType.COMMA,
+        TokenType.L_PAREN,
+        TokenType.DISTINCT,
+        TokenType.ALL,
+        TokenType.PLUS,
+        TokenType.DASH,
+        TokenType.STAR,
+        TokenType.SLASH,
+    }
+)
+
 # the tokens that may stand at the start of an item of ORDER BY before a unary plus, see :func:`_unary_plus_items`:
 _SIGNS: frozenset[TokenType] = frozenset(
     {TokenType.L_PAREN, TokenType.DASH, TokenType.PLUS}
@@ -185,6 +202,19 @@ _CLOSING: frozenset[TokenType] = frozenset(
 )
 _ORDER_BY_ENDS: frozenset[TokenType] = frozenset(
     {TokenType.LIMIT, TokenType.OFFSET, TokenType.FETCH, TokenType.SEMICOLON}
+)
+
+# the tokens that end the SELECT list outside of any parentheses, see _select_items_with_hidden_tokens:
+_SELECT_LIST_ENDS: frozenset[TokenType] = _ORDER_BY_ENDS | frozenset(
+    {
+        TokenType.FROM,
+        TokenType.WHERE,
+        TokenType.GROUP_BY,
+        TokenType.HAVING,
+        TokenType.WINDOW,
+        TokenType.QUALIFY,
+        TokenType.ORDER_BY,
+    }
 )
 
 # the date arithmetic DuckDB accepts, as (operator, kind of left, kind of right); see _date_operand_kind:
@@ -234,6 +264,9 @@ _ARITHMETIC: dict[str, Callable[[Value, Value], Value]] = {
     "*": Mul,
     "/": Div,
 }
+
+# the key in the meta data of sqlglot's node of a computed output without a name that holds DuckDB's name for it:
+_DUCKDB_NAME: str = "duckdb_name"
 
 # the aggregate functions of sqlglot and the functions they become:
 _AGGREGATES: dict[type[exp.Expr], AggregateFunction] = {
@@ -449,7 +482,7 @@ def sql_to_query_graph(
     The query is ``SELECT outputs FROM t1 a, t2 b, … WHERE condition GROUP BY columns HAVING condition ORDER BY
     outputs LIMIT n``, all clauses after FROM optional. An output is a column, a constant, an aggregate
     (``count(*)``, ``count``, ``sum``, ``avg``, ``min``, ``max`` over such a value) or arithmetic (``+ - * /``, unary
-    minus) over them; an output that is no column needs a name with AS. GROUP BY lists columns, also by their number
+    minus) over them; an output without a name with AS gets DuckDB's name. GROUP BY lists columns, also by their number
     or output name; HAVING is a condition over group keys and aggregates, translated into conjuncts as WHERE is.
     ORDER BY lists outputs, ASC or DESC, by their number, their name or an expression equal to their value (see
     :func:`_sort_keys`); LIMIT is an integer. A table of FROM may be joined by ``LEFT [OUTER] JOIN r ON condition``,
@@ -550,6 +583,33 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
     :raises ValueError: For SQL that DuckDB rejects, see :func:`sql_to_query_graph`.
     """
     select: exp.Select = _refuse_unsupported(tree, is_subquery)
+    # DuckDB's name of each computed output of the query without a name, kept in the node of its value, which
+    # normalize_identifiers and qualify keep, while * may move it to another position; _outputs reads it. sqlglot
+    # drops a unary plus and writes .5 as 0.5, which DuckDB's name shows, so the tokens of the text are read:
+    if not is_subquery:
+        hidden: list[bool] = _select_items_with_hidden_tokens(sql)
+        # if the tokens are split into other items than sqlglot's, any output may hold a unary plus, so every
+        # output without a name is refused, also a column:
+        if len(hidden) != len(select.expressions):
+            for expression in select.expressions:
+                if not isinstance(_unwrap(expression), (exp.Alias, exp.Star)):
+                    raise UnsupportedSQLError(
+                        "an output without a name",
+                        f"{_sql(expression)}: name it with AS, its tokens in the SQL text are not told apart",
+                    )
+            hidden = [False] * len(select.expressions)
+        for expression, is_hidden in zip(select.expressions, hidden, strict=True):
+            value: exp.Expr = _unwrap(expression)
+            if isinstance(value, exp.Alias):
+                continue
+            # a column after a unary plus, too: DuckDB names +o.id +(o.id):
+            if is_hidden:
+                raise UnsupportedSQLError(
+                    "a computed output without a name",
+                    f"{_sql(expression)}: name it with AS, DuckDB's name shows a unary plus or a number like .5",
+                )
+            if not isinstance(value, (exp.Column, exp.Star)):
+                value.meta[_DUCKDB_NAME] = _duckdb_name(value)
     unnamed_output: bool = (
         is_subquery
         and len(select.expressions) == 1
@@ -712,6 +772,7 @@ def _translate_select(
     # let sqlglot resolve every column to its table: in the query, its IN subqueries and its EXISTS, each column in its
     # own scope first, as DuckDB does, where a column of the subquery's table hides one of the query; then in each ON,
     # which sees its two tables only:
+    _name_unnamed_outputs(tree, relations)
     tree = cast(exp.Select, _qualified(tree, sqlglot_schema))
     ons: list[exp.Expr] = [
         _qualified(
@@ -1029,7 +1090,7 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     derived table; parameters; ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``,
     ``avg``, ``min`` and ``max`` and ``extract`` of the year; in the SELECT list and in that of every derived table,
     ``*`` with a name and a computed output (no column) without a name, unless a column alias of its derived table
-    names it.
+    names it or, in the SELECT list of the query, :func:`_duckdb_name` gives DuckDB's name for it.
 
     :param tree: The tree of the statement.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
@@ -1138,9 +1199,10 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         )
 
     # the SELECT list of the query and of every derived table (a scalar subquery's when it is prepared): * and a.*
-    # without a name, as they stand for several columns; an output that is no column with a name, as DuckDB's name for
-    # it, e.g. (o.total * 2), is no valid name here, but the single value of a scalar subquery needs no name, nor does
-    # an output of a derived table that a column alias names, e.g. count(*) in (SELECT a, count(*) …) AS t(a, n):
+    # without a name, as they stand for several columns; an output that is no column with a name, unless the query
+    # shows it under DuckDB's name, e.g. (o.total * 2), see _duckdb_name, the single value of a scalar subquery, which
+    # needs no name, or an output of a derived table that a column alias names, e.g. count(*) in
+    # (SELECT a, count(*) …) AS t(a, n):
     for select in selects:
         if select is not tree and not _is_derived_table(select):
             continue
@@ -1161,6 +1223,7 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
                 and not (is_subquery and select is tree)
                 and position >= aliased
                 and not isinstance(value, (exp.Column, exp.Star))
+                and not (select is tree and _duckdb_name(value) is not None)
             ):
                 raise UnsupportedSQLError(
                     "a computed output without a name",
@@ -1789,6 +1852,53 @@ def _unary_plus_items(sql: str) -> list[bool]:
         if at_start and kind == TokenType.PLUS:
             flags[-1] = True
         depth += (kind in _OPENING) - (kind in _CLOSING)
+    return flags
+
+
+def _select_items_with_hidden_tokens(sql: str) -> list[bool]:
+    """Whether each item of the SELECT list of a query holds a unary plus or a number with a leading point (``.5``).
+
+    sqlglot's tree shows neither, so the tokens of the SQL text are read: the items follow the first SELECT outside
+    of any parentheses (after the common table expressions, maybe after ``FROM …`` as DuckDB allows) up to the next
+    clause outside of any parentheses (FROM, WHERE, …, but not a keyword after a point or AS, which is a column such
+    as ``t.offset`` or a name such as ``AS limit``) and are separated by the commas outside of any parentheses; a comma before that clause ends the
+    list, as in DuckDB. A plus is unary after the SELECT, a comma, an opening
+    parenthesis, ``DISTINCT``, ``ALL`` or a sign of arithmetic, which covers columns and the outputs that
+    :func:`_duckdb_name` names; a number has a leading point if a point stands before it.
+
+    :param sql: The SQL text of the query, a SELECT statement, maybe after WITH.
+    :return: One flag per item, in order; e.g. True for ``+o.id``, ``o.id * +2`` or ``.5 * o.total``, False for
+        ``o.id + 2`` or ``0.5 * o.total``.
+    """
+    flags: list[bool] = []
+    depth: int = 0
+    previous: TokenType | None = None
+    for token in sqlglot.tokenize(sql, read="duckdb"):
+        kind: TokenType = token.token_type
+        if depth == 0 and kind == TokenType.SELECT and not flags:
+            flags.append(False)
+        elif (
+            flags
+            and depth == 0
+            and kind in _SELECT_LIST_ENDS
+            # the FROM of IS [NOT] DISTINCT FROM belongs to the item:
+            and not (kind == TokenType.FROM and previous == TokenType.DISTINCT)
+            # a keyword after a point is a column, e.g. t.offset, and one after AS a name, e.g. AS limit:
+            and previous not in (TokenType.DOT, TokenType.ALIAS)
+        ):
+            # a comma at the end of the list starts no item:
+            if previous == TokenType.COMMA:
+                flags.pop()
+            break
+        elif flags and depth == 0 and kind == TokenType.COMMA:
+            flags.append(False)
+        elif flags and (
+            (kind == TokenType.PLUS and previous in _BEFORE_UNARY_PLUS)
+            or (kind == TokenType.NUMBER and previous == TokenType.DOT)
+        ):
+            flags[-1] = True
+        depth += (kind in _OPENING) - (kind in _CLOSING)
+        previous = kind
     return flags
 
 
@@ -2548,6 +2658,9 @@ def _refuse_output_names_in_aggregates(
 def _outputs(select: exp.Expr, relations: _Relations) -> list[OutputColumn]:
     """The output columns of a qualified SELECT, in which sqlglot has expanded ``*`` and named every column.
 
+    An output of the query without a name has the name that :func:`_name_unnamed_outputs` has given it and gets
+    DuckDB's name, which :func:`_prepare` has kept in its value, as its label.
+
     :param select: The qualified SELECT statement.
     :param relations: The relations of the query.
     :return: The output columns.
@@ -2566,7 +2679,10 @@ def _outputs(select: exp.Expr, relations: _Relations) -> list[OutputColumn]:
                 f"the output name {named.alias!r}",
                 f"an output name matches {_NAME_PATTERN}",
             ) from error
-        outputs.append(OutputColumn(named.alias, _expression(named.this, relations)))
+        label: str | None = _unwrap(named.this).meta.get(_DUCKDB_NAME)
+        outputs.append(
+            OutputColumn(named.alias, _expression(named.this, relations), label)
+        )
     names: list[str] = [output.name for output in outputs]
     for name in names:
         if names.count(name) > 1:
@@ -2575,6 +2691,150 @@ def _outputs(select: exp.Expr, relations: _Relations) -> list[OutputColumn]:
                 "give them different names with AS",
             )
     return outputs
+
+
+def _name_unnamed_outputs(select: exp.Select, relations: _Relations) -> None:
+    """Gives every output of the query that has DuckDB's name as its label (see :func:`_prepare`) an internal name.
+
+    The name is ``_col_<position>``, with ``_`` appended until it is no name written in the query and no column of
+    its tables. So no clause of the query can read it, as DuckDB's name of the output cannot be read either, and it
+    clashes with no other output, also none of a ``*``.
+
+    :param select: The SELECT of the query, whose tables are looked up, before sqlglot names its outputs.
+    :param relations: The relations of the query.
+    """
+    taken: set[str] = {
+        identifier.name for identifier in select.find_all(exp.Identifier)
+    }
+    taken.update(
+        column.name
+        for schema in relations.schemas.values()
+        for column in schema.columns
+    )
+    for position, expression in enumerate(list(select.expressions)):
+        if _DUCKDB_NAME not in _unwrap(expression).meta:
+            continue
+        name: str = f"_col_{position}"
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        # a copy keeps the meta data:
+        expression.replace(exp.alias_(expression.copy(), name))
+
+
+def _duckdb_name(expression: exp.Expr) -> str | None:
+    """DuckDB's name of a computed output written without a name, the column name that DuckDB's result shows for it.
+
+    DuckDB writes the expression as it has parsed it: a column as written, with each part in double quotes if it is a
+    keyword of DuckDB (``sum(year)`` gives ``sum("year")``), the name of an aggregate in lower case (``count(*)`` and
+    ``count()`` give ``count_star()``), every ``+ - * /`` in parentheses and no parentheses of the text
+    (``(x * 2) + 1`` gives ``((x * 2) + 1)``), a unary minus as ``-(x)``, but folded into a number literal (``-(1)``
+    gives ``-1``, ``-(-1)`` gives ``1``), an integer as its value (``007`` gives ``7``), a decimal without leading
+    zeros, and a string in single quotes.
+
+    :param expression: The output as written, without a name, before its identifiers are made lower case.
+    :return: The name; None for any other expression, e.g. CASE, a date, a scalar subquery or a number with an
+        exponent, whose name DuckDB writes in other ways.
+    """
+    value: exp.Expr = _unwrap(expression)
+    if isinstance(value, exp.Column):
+        if isinstance(value.this, exp.Star):
+            return None
+        return ".".join(_duckdb_identifier(part.name) for part in value.parts)
+    if isinstance(value, exp.Literal):
+        return _duckdb_literal_name(value, negative=False)
+    if isinstance(value, exp.Neg):
+        # DuckDB folds a chain of unary minus over a number literal into the number:
+        negations: int = 0
+        operand: exp.Expr = value
+        while isinstance(operand, exp.Neg):
+            negations += 1
+            operand = _unwrap(operand.this)
+        if isinstance(operand, exp.Literal) and not operand.is_string:
+            return _duckdb_literal_name(operand, negative=negations % 2 == 1)
+        inner: str | None = _duckdb_name(value.this)
+        return None if inner is None else f"-({inner})"
+    if type(value) in _AGGREGATES:
+        return _duckdb_aggregate_name(value)
+    operator: str | None = _operator(value)
+    if operator is not None:
+        left: str | None = _duckdb_name(value.this)
+        right: str | None = _duckdb_name(value.expression)
+        if left is None or right is None:
+            return None
+        return f"({left} {operator} {right})"
+    return None
+
+
+def _duckdb_aggregate_name(call: exp.Expr) -> str | None:
+    """DuckDB's name of a call of ``count``, ``sum``, ``avg``, ``min`` or ``max``, see :func:`_duckdb_name`.
+
+    :param call: The call, as written.
+    :return: The name, e.g. ``sum(l_quantity)``, ``count(DISTINCT x)`` or ``count_star()``; None for a call with
+        another argument than one value, ``DISTINCT`` and one value, or (for ``count``) ``*`` or none.
+    """
+    function: AggregateFunction = _AGGREGATES[type(call)]
+    if set(_set_arguments(call)) - {"this", "big_int"}:
+        return None
+    argument: exp.Expr | None = call.this
+    if function == "count" and (argument is None or isinstance(argument, exp.Star)):
+        return "count_star()"
+    if isinstance(argument, exp.Distinct):
+        values: list[exp.Expr] = argument.expressions
+        name: str | None = _duckdb_name(values[0]) if len(values) == 1 else None
+        return None if name is None else f"{function}(DISTINCT {name})"
+    name = None if argument is None else _duckdb_name(argument)
+    return None if name is None else f"{function}({name})"
+
+
+def _duckdb_literal_name(literal: exp.Literal, negative: bool) -> str | None:
+    """DuckDB's name of a string literal, or of a number literal and the unary minus folded into it.
+
+    :param literal: The literal.
+    :param negative: Whether an odd number of unary minus stands before a number literal.
+    :return: The string in single quotes, a quote inside doubled; an integer as its value, a decimal as written
+        without leading zeros, either without a sign if it is zero; None for a number that DuckDB reads as a DOUBLE,
+        e.g. ``1e2``, whose name DuckDB writes in another form.
+    """
+    if literal.is_string:
+        return "'" + literal.this.replace("'", "''") + "'"
+    value: _ConstantValue = _literal(literal)
+    if isinstance(value, float):
+        return None
+    number: int | Decimal = cast(int | Decimal, value)
+    signed: int | Decimal = -number if negative else number
+    if isinstance(signed, Decimal):
+        return format(abs(signed) if signed == 0 else signed, "f")
+    return str(signed)
+
+
+def _duckdb_identifier(name: str) -> str:
+    """A part of a column name as DuckDB writes it in the name of an output: in double quotes if it is a keyword.
+
+    :param name: The part as written, e.g. ``l_quantity`` or ``YEAR``.
+    :return: The part, e.g. ``l_quantity`` or ``"YEAR"``.
+    """
+    if name.lower() in _duckdb_keywords():
+        return '"' + name.replace('"', '""') + '"'
+    return name
+
+
+@functools.cache
+def _duckdb_keywords() -> frozenset[str]:
+    """The keywords of DuckDB's grammar, which DuckDB writes in double quotes in the name of an output.
+
+    They come from DuckDB's own list, ``duckdb_keywords()``, so that they match DuckDB's version.
+
+    :return: The keywords, in lower case, e.g. ``name``, ``year`` and ``select``.
+    """
+    connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+    try:
+        rows: list[tuple[Any, ...]] = connection.execute(
+            "SELECT keyword_name FROM duckdb_keywords()"
+        ).fetchall()
+    finally:
+        connection.close()
+    return frozenset(str(row[0]).lower() for row in rows)
 
 
 def _group_keys(select: exp.Select, relations: _Relations) -> list[QualifiedColumn]:

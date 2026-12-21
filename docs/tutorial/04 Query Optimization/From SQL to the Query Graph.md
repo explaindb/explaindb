@@ -23,7 +23,12 @@ this takes four steps:
    arithmetic, such as `c.id + 1 = o.customer_id`) — a join predicate.
 
 The **outputs** of the `SELECT` list are columns, constants or arithmetic over them, e.g. `o.total * 2 AS doubled`.
-An output that is no column needs a name with `AS`: DuckDB would call it `(o.total * 2)`, which is no valid name here.
+An output without a name shows DuckDB's name for it in the result, e.g. `(o.total * 2)` or `sum(l_quantity)` (TPC-H
+Q18): DuckDB writes the expression with lower-case function names, `count_star()` for `count(*)`, every `+ - * /` in
+parentheses and every column as written, in double quotes if it is a keyword such as `name`. Inside the graph, such an
+output gets an internal name, e.g. `_col_5`, that no clause of the query can read, just as no clause can read DuckDB's
+name. Only for columns, constants, arithmetic and aggregates is DuckDB's name derived; any other output without a name
+(e.g. a `CASE`, a date or a number with an exponent such as `1e2`) needs a name with `AS`.
 
 A **`CASE`** chooses a value per row: `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ELSE d END` gives the value of the first
 true condition, else `d`, or NULL (`None`) without `ELSE`; `CASE x WHEN 1 THEN …` tests `x = 1`. It may stand
@@ -190,8 +195,9 @@ and the like, `DISTINCT` inside an aggregate other than `count`, window function
 outside a conjunct of the `WHERE` of the query and with a subquery of several tables, grouping, order or limit, a
 derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`,
 inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`,
-functions other than `CASE`, the aggregates and `extract` of the year, and computed outputs without a name (also
-`count(*)` without `AS`, also inside a derived table unless a column alias names it). A correlated derived table, a correlated subquery, `NOT` over a
+functions other than `CASE`, the aggregates and `extract` of the year, computed outputs without a name other than
+columns, constants, arithmetic and aggregates (or with a unary plus or a number such as `.5`, which DuckDB shows in
+its name), and computed outputs without a name inside a derived table unless a column alias names them. A correlated derived table, a correlated subquery, `NOT` over a
 comparison with a subquery (which is NULL without a row), a join of a computed number of a derived table (which may
 be a `float`) with a DECIMAL, a join on a column of a derived table that may be NULL (e.g. a column of the right
 table of a LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no
@@ -236,7 +242,7 @@ of the outer query; of the `SELECT` list they keep columns and arithmetic over c
 `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
 printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
 dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
-Q1, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q15, Q16, Q19 and Q21 translate as they are, with their
+Q1, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q15, Q16, Q18, Q19 and Q21 translate as they are, with their
 grouping, `ORDER BY` and `LIMIT`; in Q4 and Q21, `EXISTS` and `NOT EXISTS` become semi and anti edges, in Q21 with the
 residual `l2.l_suppkey <> l1.l_suppkey`; in Q15, both references to its common table expression become derived tables.
 To see the constants, load TPC-H and run the tests' helpers yourself:

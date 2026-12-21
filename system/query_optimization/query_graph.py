@@ -568,17 +568,27 @@ class OutputColumn:
     #: the value it shows, e.g. ``QualifiedColumn('o', 'total')``, ``Mul(QualifiedColumn('o', 'total'), 2)`` or
     #: ``AggregateCall('sum', QualifiedColumn('o', 'total'))``:
     value: Value
+    #: DuckDB's name of an output written without a name, e.g. ``sum(l_quantity)``, which the result shows instead of
+    #: ``name``; None for an output with a name. The plan and the sort keys read only ``name``:
+    label: str | None = None
 
     def __post_init__(self) -> None:
-        """Checks the name and the value.
+        """Checks the name, the label and the value.
 
-        :raises ValueError: If the name does not match ``[a-z_][a-z0-9_]*``.
+        :raises ValueError: If the name does not match ``[a-z_][a-z0-9_]*``, or the label is empty.
         :raises TypeError: If the value is no :class:`Value` (e.g. a predicate), or reads a plain :class:`Column`.
         """
         check_name("output column", self.name)
+        if self.label == "":
+            raise ValueError("the label of an output is None or a name, not empty")
         if not isinstance(self.value, Value):
             raise TypeError(f"an output shows a Value, not {self.value!r}")
         _qualified_columns(self.value)
+
+    @property
+    def column_name(self) -> str:
+        """The name of the column in the result, as DuckDB shows it: the label if there is one, else the name."""
+        return self.name if self.label is None else self.label
 
 
 class QueryGraph:
@@ -1360,6 +1370,9 @@ class QueryGraph:
               customer DESC
             limit: 10
 
+        An output written without a name shows DuckDB's name after its internal one, e.g.
+        ``sum(l.l_quantity) AS _col_5 (shown as sum(l_quantity))``.
+
         A derived table shows its columns and, indented below ``subquery:``, the graph of its query, e.g.::
 
             nodes:
@@ -1407,7 +1420,11 @@ class QueryGraph:
             lines.append("having:")
             lines.extend(f"  {conjunct}" for conjunct in self.having)
         lines.append("outputs:")
-        lines.extend(f"  {output.value} AS {output.name}" for output in self.outputs)
+        lines.extend(
+            f"  {output.value} AS {output.name}"
+            + ("" if output.label is None else f" (shown as {output.label})")
+            for output in self.outputs
+        )
         if self.order_by:
             lines.append("order by:")
             lines.extend(

@@ -294,6 +294,52 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
                 self.assertEqual(compiled, expected)
                 self.assertGreater(len(expected), 0)
 
+    def test_outputs_without_a_name_have_the_names_and_rows_of_duckdb(self) -> None:
+        """Computed outputs without a name show DuckDB's column names and give DuckDB's rows in DuckDB's order,
+        interpreted and compiled; internally they have the names ``_col_<position>``.
+        """
+        for sql in (
+            # arithmetic, unary minus over a column and folded into a literal, a string, a decimal and upper case
+            # as written:
+            "SELECT o.id, o.total * 2, (O.TOTAL + 1) * -(o.id), -(-1.50), 'it''s', 007 + O.Id FROM orders o "
+            "WHERE o.total < 2",
+            "SELECT n.id + 1, upper_name FROM (SELECT n.name AS upper_name, n.id FROM nation n) n",
+            # aggregates, count(*) and count(DISTINCT …), an aggregate over a keyword column (name), a group key in
+            # arithmetic, ORDER BY by number and by expression:
+            "SELECT c.nation_id, count(*), sum(o.total), count(DISTINCT o.customer_id), max(c.name), "
+            "c.nation_id * 10 FROM customer c, orders o WHERE c.id = o.customer_id GROUP BY c.nation_id "
+            "ORDER BY 3 DESC, count(*)",
+            # an aggregate over all rows, divided:
+            "SELECT sum(o.total) / count(*), min(o.order_date) FROM orders o",
+        ):
+            with self.subTest(sql=sql):
+                # the names of the outputs are DuckDB's, the internal names _col_<position>:
+                names: list[str] = [
+                    column[0]
+                    for column in self.connection.execute(sql).description or []
+                ]
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertEqual(
+                    [output.column_name for output in graph.outputs], names
+                )
+                for position, output in enumerate(graph.outputs):
+                    if output.label is not None:
+                        self.assertEqual(output.name, f"_col_{position}")
+
+                # so are the rows and their order, interpreted and compiled:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows, expected, sort_positions(graph), graph.limit, 0.0
+                        )
+                self.assertGreater(len(expected), 0)
+
     def test_join_predicates_and_keys_select_the_rows_of_duckdb(self) -> None:
         """Join predicates, a negation and keys that repeat a column select the rows DuckDB selects, interpreted and
         compiled.
@@ -2164,31 +2210,6 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                     self.assertSameRowsAsDuckDBInBothModes(self.texts[number])
                 )
                 self.assertGreater(len(expected), 0)
-
-    def test_q18_with_its_output_named_returns_the_rows_of_duckdb_in_both_modes(
-        self,
-    ) -> None:
-        """Q18 and VARIANTS variants of it, with a name for its unnamed output ``sum(…)``, return DuckDB's rows in
-        DuckDB's order, interpreted and compiled: its IN subquery with GROUP BY and HAVING is translated, its unnamed
-        output not yet."""
-        # the text with AS after the unnamed sum, which is the last output:
-        text: str = self.texts[18]
-        named: str = re.sub(
-            r"(sum\(l_quantity\))(\s+FROM)", r"\1 AS s\2", text, count=1
-        )
-        self.assertNotEqual(named, text)
-
-        # the query has rows, and so does one of its variants:
-        self.assertGreater(len(self.assertSameRowsAsDuckDBInBothModes(named)), 0)
-        with_rows: int = 0
-        for index in range(self.VARIANTS):
-            with self.subTest(variant=index):
-                sql: str = parameter_variant(
-                    named, self.duckdb_connection, seed=1800 + index
-                )
-                if not is_empty(self.assertSameRowsAsDuckDBInBothModes(sql)):
-                    with_rows += 1
-        self.assertGreater(with_rows, 0)
 
     def test_parameter_variants_return_the_rows_of_duckdb_in_order_in_both_modes(
         self,

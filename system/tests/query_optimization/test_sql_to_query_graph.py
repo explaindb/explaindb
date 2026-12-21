@@ -30,6 +30,7 @@ import math
 import re
 import textwrap
 import unittest
+from unittest import mock
 from decimal import Decimal
 from typing import Any, cast
 
@@ -42,6 +43,7 @@ from system.catalog.schema import Column, PrimaryKey, TableSchema
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.catalog.types import DATE, INT, VARCHAR, decimal as decimal_type
 from system.datasets.tpch import tpch_schemas
+from system.query_optimization import sql_to_query_graph as sql_to_query_graph_module
 from system.query_optimization.query_graph import (
     DerivedTableNode,
     JoinEdge,
@@ -1169,6 +1171,173 @@ class ArithmeticOverColumnsTest(ShopTestCase):
                     with self.assertRaises(UnsupportedSQLError) as raised:
                         self.translate(query)
                     self.assertEqual(raised.exception.construct, "date arithmetic")
+
+
+class UnnamedOutputTest(ShopTestCase):
+    """A computed output of the query without a name gets an internal name and DuckDB's name as its label."""
+
+    def duckdb_names(self, sql: str) -> list[str]:
+        """The column names of DuckDB's result of a query over the empty shop tables.
+
+        :param sql: The query.
+        :return: The names, in order.
+        """
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        try:
+            for statement in ArithmeticOverColumnsTest.DUCKDB_TABLES:
+                connection.execute(statement)
+            return [column[0] for column in connection.execute(sql).description or []]
+        finally:
+            connection.close()
+
+    def test_outputs_without_a_name_show_the_names_of_duckdb(self) -> None:
+        """The column names of the result are DuckDB's: columns as written, keywords in quotes, a unary minus folded
+        into a number, ``count_star()``, every operator in parentheses."""
+        for sql in (
+            "SELECT sum(o.total), count(*), count(), count(DISTINCT o.id), avg(o.id), min(o.id), max(o.id) "
+            "FROM orders o",
+            "SELECT o.total * 2, (o.total * 2) + 1, o.total * (2 + 1), O.Total - -1, -o.id, -(-o.id), -(1), "
+            "- -1, -(0), -0.50, -(0.0), 007, 1.10, 'it''s' FROM orders o",
+            "SELECT SUM(N.ID) / COUNT(*), max(name), max(n.name), max(NAME), n.id FROM nation n GROUP BY n.id",
+        ):
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    [output.column_name for output in graph.outputs],
+                    self.duckdb_names(sql),
+                )
+
+    def test_the_internal_name_is_written_nowhere_in_the_query(self) -> None:
+        """The internal name is ``_col_<position>``, with ``_`` appended while the query or its tables use it."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id AS _col_1, o.total * 2, o.total + 1 FROM orders o ORDER BY 2 DESC, o.total + 1"
+        )
+        self.assertEqual(
+            [(output.name, output.label) for output in graph.outputs],
+            [
+                ("_col_1", None),
+                ("_col_1_", "(o.total * 2)"),
+                ("_col_2", "(o.total + 1)"),
+            ],
+        )
+        # ORDER BY reads both outputs, by number and by expression:
+        self.assertEqual(
+            [(key.attribute, key.descending) for key in graph.order_by],
+            [("_col_1_", True), ("_col_2", False)],
+        )
+        # the graph shows both names:
+        self.assertIn("o.total * 2 AS _col_1_ (shown as (o.total * 2))", str(graph))
+
+    def test_no_clause_reads_the_internal_name_as_in_duckdb(self) -> None:
+        """A reference to ``_col_0`` is an unknown column, as DuckDB has no column of that name either."""
+        for sql in (
+            "SELECT sum(o.total) FROM orders o ORDER BY _col_0",
+            "SELECT o.id + 1 FROM orders o GROUP BY _col_0",
+            "SELECT o.id + 1 FROM orders o WHERE _col_0 > 1",
+        ):
+            with self.subTest(sql=sql):
+                # DuckDB rejects the query, and so does the translation:
+                with self.assertRaises(duckdb.BinderException):
+                    self.duckdb_names(sql)
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+
+    def test_select_lists_of_other_forms_are_named_as_in_duckdb(self) -> None:
+        """A comma at the end of the SELECT list and FROM before SELECT, which DuckDB accepts, give DuckDB's names;
+        a unary plus or a number like .5 after the SELECT list does not matter."""
+        for sql in (
+            "SELECT o.id + 1, FROM orders o",
+            "FROM orders o SELECT o.id + 1, o.total ORDER BY 1, 2",
+            "FROM orders o SELECT o.id * 2 WHERE o.total > .5 AND o.id > +1",
+            "FROM orders o SELECT o.id, o.total ORDER BY o.id, o.total",
+        ):
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    [output.column_name for output in graph.outputs],
+                    self.duckdb_names(sql),
+                )
+
+        # the FROM of IS DISTINCT FROM does not end the SELECT list, the query is refused for IS DISTINCT FROM:
+        with self.assertRaises(UnsupportedSQLError) as raised:
+            self.translate(
+                "SELECT o.id IS DISTINCT FROM 1 AS x, o.id + 1 FROM orders o"
+            )
+        self.assertIn("IS DISTINCT FROM", raised.exception.construct)
+
+    def test_a_keyword_after_a_point_or_as_does_not_end_the_select_list(self) -> None:
+        """A column such as ``t.offset`` and a name such as ``AS limit`` do not end the SELECT list, so a later unary
+        plus or number like .5 is seen: the outputs get DuckDB's names or are refused as without them.
+        """
+        derived: str = (
+            '(SELECT o.id, o.id AS "offset", o.id AS "limit", o.id AS "where" FROM orders o) t'
+        )
+        for sql in (
+            f"SELECT t.offset, t.id + 1 FROM {derived}",
+            f"SELECT t.where + 1, t.limit * 2 FROM {derived}",
+            "SELECT o.id AS limit, o.id + 1 FROM orders o",
+        ):
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    [output.column_name for output in graph.outputs],
+                    self.duckdb_names(sql),
+                )
+
+        # a unary plus or .5 after such a keyword is seen, so the output is refused, as DuckDB's name shows it:
+        for sql in (
+            f"SELECT t.offset + +1 FROM {derived}",
+            f"SELECT t.limit * .5 FROM {derived}",
+            f"SELECT t.offset, +t.id FROM {derived}",
+            "SELECT o.id AS limit, +o.id FROM orders o",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertIn("unary plus", str(raised.exception))
+
+    def test_outputs_without_a_name_are_refused_if_the_tokens_split_otherwise(
+        self,
+    ) -> None:
+        """If the tokens of the SQL text are split into other items than sqlglot's, every output without a name is
+        refused, also a column, as any of them may hold a unary plus; outputs named with AS and * are translated.
+        """
+        # one item from the tokens, two outputs from sqlglot:
+        with mock.patch.object(
+            sql_to_query_graph_module,
+            "_select_items_with_hidden_tokens",
+            return_value=[False],
+        ):
+            for sql in (
+                "SELECT o.id, o.total FROM orders o",
+                "SELECT o.id AS x, o.total + 1 FROM orders o",
+            ):
+                with self.subTest(sql=sql):
+                    with self.assertRaises(UnsupportedSQLError) as raised:
+                        self.translate(sql)
+                    self.assertIn("not told apart", str(raised.exception))
+
+            # outputs named with AS are translated:
+            graph: QueryGraph = self.translate(
+                "SELECT o.id AS x, o.total + 1 AS y FROM orders o"
+            )
+            self.assertEqual(
+                [output.column_name for output in graph.outputs], ["x", "y"]
+            )
+
+    def test_an_output_with_a_name_has_no_label(self) -> None:
+        """An output named with AS or a column keeps its name as the column name of the result."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id, o.total * 2 AS doubled FROM orders o"
+        )
+        self.assertEqual(
+            [
+                (output.name, output.label, output.column_name)
+                for output in graph.outputs
+            ],
+            [("id", None, "id"), ("doubled", None, "doubled")],
+        )
 
 
 class CaseTest(ShopTestCase):
@@ -3150,15 +3319,23 @@ class RefusalTest(ShopTestCase):
             "SELECT o.id FROM orders o WHERE o.order_date = TRY_CAST('2024-01-01' AS DATE)",
             "the function TRY_CAST",
         ),
-        # a computed output needs a name, as DuckDB's name, e.g. (id + 1), is no valid name here:
-        ("SELECT id + 1 FROM nation", "a computed output without a name"),
-        ("SELECT 'x' FROM nation", "a computed output without a name"),
-        ("SELECT -(n.id) FROM nation n", "a computed output without a name"),
-        ("SELECT count(*) FROM nation", "a computed output without a name"),
+        # a computed output without a name whose name DuckDB writes in a form not derived here, or with a unary plus
+        # or a number like .5, which DuckDB's name shows and sqlglot's tree does not:
         (
-            "SELECT n.name, sum(n.id) FROM nation n GROUP BY n.name",
+            "SELECT CASE WHEN id > 1 THEN 1 ELSE 0 END FROM nation",
             "a computed output without a name",
         ),
+        ("SELECT DATE '2024-01-01' FROM nation", "a computed output without a name"),
+        ("SELECT id * 1e2 FROM nation", "a computed output without a name"),
+        (
+            "SELECT (SELECT max(n.id) FROM nation n) FROM nation",
+            "a computed output without a name",
+        ),
+        ("SELECT +id + 1 FROM nation", "a computed output without a name"),
+        ("SELECT ALL +id + 1 FROM nation", "a computed output without a name"),
+        ("SELECT +n.id FROM nation n", "a computed output without a name"),
+        ("SELECT (+n.id), n.name FROM nation n", "a computed output without a name"),
+        ("SELECT id * .5 FROM nation", "a computed output without a name"),
         ("SELECT * AS x FROM nation", "* with a name"),
         ("SELECT n.* AS x FROM nation n", "* with a name"),
         ("SELECT (*) AS x FROM nation", "* with a name"),
@@ -5488,7 +5665,6 @@ class TpchTest(unittest.TestCase):
     EXPECTED: dict[int, str] = {
         **{number: "subquery" for number in (20,)},
         22: "EXISTS outside a conjunct of WHERE",
-        18: "a computed output without a name",
     }
 
     #: the construct each query is refused for after the lookup of its tables, which shows a column of the outer
@@ -5515,6 +5691,7 @@ class TpchTest(unittest.TestCase):
         14,
         15,
         16,
+        18,
         19,
         21,
     )
@@ -5595,10 +5772,11 @@ class TpchTest(unittest.TestCase):
                 graph: QueryGraph = sql_to_query_graph(sql, self.store, None, "tpch")
                 self.assertTrue(graph.is_connected())
 
-                # the outputs have DuckDB's names, in its order:
+                # the outputs have DuckDB's column names, in its order, e.g. sum(l_quantity) for an output without a
+                # name:
                 description: Any = self.duckdb_connection.execute(sql).description
                 self.assertEqual(
-                    [output.name for output in graph.outputs],
+                    [output.column_name for output in graph.outputs],
                     [column[0] for column in description],
                 )
 
