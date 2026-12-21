@@ -513,4 +513,12 @@ the sections `group by:` and the aggregates in the outputs; with `o.total` as a 
 In the tests, `EvaluationTest` checks that the filters, edges and join predicates of a graph select exactly the rows
 that DuckDB selects with the original condition — a good place to try a rewrite of your own.
 
+You can also type queries in the SQL shell. It loads TPC-H with `--tpch`; `EXPLAIN` before a query prints its graph
+as above and its plan as JSON instead of its rows:
+
+```text
+uv run python -m system.shell --tpch 0.01
+explaindb> EXPLAIN SELECT n_name FROM nation, region WHERE n_regionkey = r_regionkey AND r_name = 'ASIA';
+```
+
 To run the graph, turn it into a plan: [From the Query Graph to a Plan](<From the Query Graph to a Plan.md>).

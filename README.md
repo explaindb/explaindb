@@ -77,6 +77,11 @@ as TPC-H does, and `uv run python -m system.benchmarks.tpch` times them interpre
 the translation and the plans. This workload is derived from the TPC-H Benchmark and is not comparable to published
 TPC-H Benchmark results, as this implementation does not comply with all requirements of the TPC-H Benchmark.
 
+**SQL shell**: [`shell.py`](system/shell.py) is a small shell modelled on the DuckDB CLI: type a query and see its
+rows, or `EXPLAIN` it to see its query graph and plan. `.engine` runs the plans interpreted or compiled, `.bloom` turns
+the semi-join reduction by Bloom filters on or off, and `.help` lists all commands. With `--tpch SF` it loads TPC-H
+at that scale factor; `-c` runs statements without the interactive prompt (see [Running the Tests](#running-the-tests)).
+
 An AI-generated port of the store core to Rust, in progress, lives in [`generated/rust/`](generated/rust): a language
 model generates it from the Python code (change the Python, then regenerate), with the Python names where Rust's
 naming rules allow and Rust versions of the Python tests of the ported parts; see
@@ -371,6 +376,12 @@ uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-benchmark) for its options and for comparing two runs.
+
+The SQL shell starts with TPC-H at scale factor 0.01 like this (`.quit` or Ctrl-D leaves it):
+
+```sh
+uv run python -m system.shell --tpch 0.01
+```
 
 ## API Documentation
 
