@@ -93,10 +93,19 @@ cheaper, with NULL, while `WHERE o.total > 1` would drop it. So such a conjunct 
 `ON` condition may read only `r` and the tables before it up to the last comma, and it needs an equality of a column of
 `r` and a column of the left side. NULL then flows on: `count(o.id)` does not count it (`count(*)` does), `sum`,
 `avg`, `min` and `max` skip it and are NULL over NULL only, arithmetic over NULL is NULL, a comparison with NULL keeps
-no row, NULL forms a group of its own, and `ORDER BY` puts it last in both directions. Refused are `RIGHT JOIN` and
-`FULL JOIN`, a conjunct of `ON` that does not read `r` or compares the two sides other than by an equality of two
-columns, a `WHERE` conjunct that reads `r` (DuckDB applies it after the join), and `NOT` in `HAVING` over a value that
-may be NULL.
+no row, NULL forms a group of its own, and `ORDER BY` puts it last in both directions. Refused are a conjunct of `ON`
+that does not read `r` or compares the two sides other than by an equality of two columns, a `WHERE` conjunct that
+reads `r` (DuckDB applies it after the join), and `NOT` in `HAVING` over a value that may be NULL.
+
+`a RIGHT [OUTER] JOIN r ON condition` is `r LEFT JOIN a ON condition` with the tables swapped: it keeps every row of
+`r`, and `a` is the nullable relation. The graph shows the outer edge from `r` to `a`, `r - a (left outer)`, though
+`a` comes first in `FROM`; a conjunct of `ON` over `a` only filters `a`, a `WHERE` conjunct over `r` filters `r`. The
+columns of `SELECT *` keep the order of `FROM`, as in DuckDB. `a FULL [OUTER] JOIN r ON condition` keeps the rows of
+both tables, each without a partner with NULL for the columns of the other; the graph shows a **full outer edge**
+`a - r (full outer)`, and both tables are nullable. Its `ON` holds only equalities of a column of each side: a
+conjunct over one side, e.g. `r.v > 2`, does not filter `r` in DuckDB, as the rows of `r` it does not hold are kept
+without a partner. A `RIGHT` or `FULL JOIN` must follow the first table of its `FROM` item; after another join its left
+side would be the result of several tables.
 
 A table in `FROM` may be followed by `SEMI JOIN` and `ANTI JOIN`, as in DuckDB:
 
@@ -172,6 +181,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
   subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
   LEFT JOIN [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for
+  RIGHT and FULL JOIN
+  [`docs/changes/sql-right-full-outer-join/DECISION.md`](../../changes/sql-right-full-outer-join/DECISION.md), for
   SEMI JOIN and ANTI JOIN
   [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md), for IN subqueries
   and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md), for
@@ -185,8 +196,8 @@ a table created in that transaction is visible, one of another uncommitted trans
 tables written without one (`orders` means `shop.orders` with `namespace="shop"`).
 
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
-`construct` names the reason: explicit joins other than `LEFT JOIN … ON`, `SEMI JOIN … ON` and `ANTI JOIN … ON`
-(`JOIN … ON`, `RIGHT JOIN`, `USING`, …), a `SEMI JOIN` or `ANTI JOIN` after a `LEFT JOIN`, `GROUP BY ALL`, `ROLLUP`
+`construct` names the reason: explicit joins other than `LEFT`, `RIGHT` or `FULL JOIN … ON`, `SEMI JOIN … ON`, `ANTI
+JOIN … ON` (`JOIN … ON`, `USING`, …), a `SEMI JOIN` or `ANTI JOIN` after an outer join, `GROUP BY ALL`, `ROLLUP`
 and the like, `DISTINCT` inside an aggregate other than `count`, window functions, `ORDER BY ALL`, `NULLS FIRST`,
 `ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`,
 `WITH RECURSIVE`, `WITH` inside a subquery,

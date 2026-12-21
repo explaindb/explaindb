@@ -58,6 +58,7 @@ from system.query_processing.operators import (
     GroupBy,
     Aggregate,
     LeftOuterJ,
+    FullOuterJ,
 )
 
 Faker.seed(42)
@@ -814,6 +815,204 @@ class OperatorTest(unittest.TestCase):
         self.assertListEqual(
             output.getvalue().splitlines(),
             ["Collect", "  LeftOuterJ on `x=y`", "    Scan(a.pkl)", "    Scan(b.pkl)"],
+        )
+
+    def test_full_outer_join_keeps_the_tuples_without_a_match_of_both_sides(
+        self,
+    ) -> None:
+        """A full outer join pushes what a left outer join pushes and, after the left input, every right tuple without
+        a partner once, with ``None`` for every left column; on either side an input may be empty. Both modes give the
+        same rows."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "c": [{"c_id": 1, "c_name": "Ada"}, {"c_id": 2, "c_name": "Bob"}],
+            "o": [
+                {"o_id": 10, "o_c": 1},
+                {"o_id": 11, "o_c": 1},
+                {"o_id": 12, "o_c": 9},
+                {"o_id": 13, "o_c": 9},
+            ],
+            "empty": [],
+        }
+
+        def make_plan(directory: str, left: str = "c", right: str = "o") -> Collect:
+            """Build ``left`` FULL OUTER JOIN ``right`` ON c_id = o_c over the relations in ``directory``."""
+            return Collect(
+                FullOuterJ(
+                    Scan(os.path.join(directory, f"{left}.pkl")),
+                    Scan(os.path.join(directory, f"{right}.pkl")),
+                    "c_id",
+                    "o_c",
+                    ["c_id", "c_name"],
+                    ["o_id", "o_c"],
+                )
+            )
+
+        # Ada has two orders, Bob none; the two orders of customer 9 have no partner; one empty input pads the other:
+        cases: list[tuple[str, str, list[tuple[Any, ...]]]] = [
+            (
+                "c",
+                "o",
+                [
+                    (1, "Ada", 10, 1),
+                    (1, "Ada", 11, 1),
+                    (2, "Bob", None, None),
+                    (None, None, 12, 9),
+                    (None, None, 13, 9),
+                ],
+            ),
+            ("c", "empty", [(1, "Ada", None, None), (2, "Bob", None, None)]),
+            (
+                "empty",
+                "o",
+                [
+                    (None, None, 10, 1),
+                    (None, None, 11, 1),
+                    (None, None, 12, 9),
+                    (None, None, 13, 9),
+                ],
+            ),
+            ("empty", "empty", []),
+        ]
+        for left, right, expected in cases:
+            with self.subTest(left=left, right=right):
+                interpreted, compiled = self._run_both(
+                    lambda directory, l=left, r=right: make_plan(directory, l, r),
+                    relations,
+                )
+                for mode, result in (
+                    ("interpreted", interpreted),
+                    ("compiled", compiled),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertCountEqual(result, expected)
+
+    def test_full_outer_join_matches_no_none_key_and_keeps_both_tuples(self) -> None:
+        """``None`` in a key matches nothing, not even ``None``: a left tuple with ``None`` in its key is pushed with
+        ``None`` for the right columns, a right tuple with ``None`` in its key once with ``None`` for the left columns.
+        NaN matches NaN."""
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [
+                {"ax": None, "ay": 1},
+                {"ax": 1, "ay": 1},
+                {"ax": math.nan, "ay": 2},
+            ],
+            "r": [
+                {"rx": None, "ry": 1},
+                {"rx": 1, "ry": None},
+                {"rx": 1, "ry": 1},
+                {"rx": math.nan, "ry": 2},
+            ],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build a FULL OUTER JOIN r on the key (ax, ay) = (rx, ry)."""
+            return Collect(
+                FullOuterJ(
+                    Scan(os.path.join(directory, "a.pkl")),
+                    Scan(os.path.join(directory, "r.pkl")),
+                    ("ax", "ay"),
+                    ("rx", "ry"),
+                    ["ax", "ay"],
+                    ["rx", "ry"],
+                )
+            )
+
+        # (1, 1) and (NaN, 2) match; each tuple with None comes once, padded, also (None, 1) on both sides:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertEqual(len(result), 5)
+                self.assertIn((None, 1, None, None), result)
+                self.assertIn((None, None, None, 1), result)
+                self.assertIn((None, None, 1, None), result)
+                self.assertIn((1, 1, 1, 1), result)
+                # NaN is unequal to itself, so its row is checked by its parts:
+                (nan_row,) = [row for row in result if row[1] == 2]
+                self.assertTrue(math.isnan(nan_row[0]) and math.isnan(nan_row[2]))
+                self.assertEqual(nan_row[3], 2)
+
+    def test_full_outer_join_nested_in_a_left_outer_join_names_its_variables_apart(
+        self,
+    ) -> None:
+        """A full outer join as the left input of a left outer join: the padded right tuples of the inner join probe
+        the outer one, too, and each join has variables of its own in the generated code.
+        """
+        relations: dict[str, list[dict[str, Any]]] = {
+            "a": [{"a_id": 1}, {"a_id": 2}],
+            "r": [{"r_a": 1, "r_k": 5}, {"r_a": 3, "r_k": 6}],
+            "s": [{"s_k": 6, "s_v": "x"}],
+        }
+
+        def make_plan(directory: str) -> Collect:
+            """Build (a FULL OUTER JOIN r ON a_id = r_a) LEFT OUTER JOIN s ON r_k = s_k."""
+            return Collect(
+                LeftOuterJ(
+                    FullOuterJ(
+                        Scan(os.path.join(directory, "a.pkl")),
+                        Scan(os.path.join(directory, "r.pkl")),
+                        "a_id",
+                        "r_a",
+                        ["a_id"],
+                        ["r_a", "r_k"],
+                    ),
+                    Scan(os.path.join(directory, "s.pkl")),
+                    "r_k",
+                    "s_k",
+                    ["s_k", "s_v"],
+                )
+            )
+
+        # only the unmatched r tuple (3, 6), padded on the left, finds a partner in s:
+        interpreted, compiled = self._run_both(make_plan, relations)
+        expected: list[tuple[Any, ...]] = [
+            (1, 1, 5, None, None),
+            (2, None, None, None, None),
+            (None, 3, 6, 6, "x"),
+        ]
+        for mode, result in (("interpreted", interpreted), ("compiled", compiled)):
+            with self.subTest(mode=mode):
+                self.assertCountEqual(result, expected)
+
+        # the outer join draws number 1, the full outer join number 2, whose final loop pads with its left padding:
+        code: str = make_plan("data").compile()
+        self.assertIn("unmatched_2 = dict(ht_2)", code)
+        self.assertIn(
+            "unmatched_2.pop(arithmetic.key_value(probe_2['a_id']), None)", code
+        )
+        self.assertIn("left_padding_2 = {'a_id': None}", code)
+        self.assertIn("for tup2 in rest_2:", code)
+        self.assertNotIn("rest_1", code)
+
+    def test_full_outer_join_checks_its_attributes_and_dumps_its_condition(
+        self,
+    ) -> None:
+        """The key columns of each side must be attributes of that side, the attributes of the two sides are distinct,
+        the left attributes are a list or tuple of distinct strs, and ``dump`` prints the condition.
+        """
+        # a left key column that is no left attribute, a repeated left attribute, an attribute of both sides:
+        for left_attributes in (["z"], ["x", "x"], ["x", "y"]):
+            with self.subTest(left_attributes=left_attributes):
+                with self.assertRaises(ValueError):
+                    FullOuterJ(
+                        Scan("a.pkl"), Scan("b.pkl"), "x", "y", left_attributes, ["y"]
+                    )
+
+        # left attributes as a str, which is a sequence of its characters, or with a name that is no str:
+        wrong: Any
+        for wrong in ("xz", ["x", 1]):
+            with self.subTest(left_attributes=wrong):
+                with self.assertRaises(TypeError):
+                    FullOuterJ(Scan("a.pkl"), Scan("b.pkl"), "x", "y", wrong, ["y"])
+
+        # capture what dump prints:
+        output: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            Collect(
+                FullOuterJ(Scan("a.pkl"), Scan("b.pkl"), "x", "y", ["x"], ["y"])
+            ).dump()
+        self.assertListEqual(
+            output.getvalue().splitlines(),
+            ["Collect", "  FullOuterJ on `x=y`", "    Scan(a.pkl)", "    Scan(b.pkl)"],
         )
 
     def test_semi_and_anti_join_on_keys_of_one_and_of_two_columns(self) -> None:

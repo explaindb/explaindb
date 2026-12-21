@@ -44,6 +44,7 @@ from system.query_processing.operators import (
     AntiJ,
     Collect,
     Filter,
+    FullOuterJ,
     GroupBy,
     LeftOuterJ,
     Limit,
@@ -233,6 +234,7 @@ _COMPILABLE: tuple[type[Operator], ...] = (
     GroupBy,
     SHJ,
     LeftOuterJ,
+    FullOuterJ,
     SemiJ,
     AntiJ,
 )
@@ -311,6 +313,15 @@ def _rebuild(
             operator.right_attrs,
             operator.right_attributes,
         )
+    if type(operator) is FullOuterJ:  # pylint: disable=unidiomatic-typecheck
+        return FullOuterJ(
+            children[0],
+            children[1],
+            operator.left_attrs,
+            operator.right_attrs,
+            operator.left_attributes,
+            operator.right_attributes,
+        )
     if type(operator) is SemiJ:  # pylint: disable=unidiomatic-typecheck
         return SemiJ(
             children[0],
@@ -343,7 +354,8 @@ def run_compiled_plan(
 
     :param plan: The plan to run, with a :class:`Collect` at its root; below it, it may hold :class:`TableScan`,
         :class:`Scan`, :class:`Filter`, :class:`Project`, :class:`Map`, :class:`Sort`, :class:`Limit`,
-        :class:`GroupBy`, :class:`SHJ`, :class:`SemiJ`, :class:`AntiJ` and :class:`LeftOuterJ`.
+        :class:`GroupBy`, :class:`SHJ`, :class:`SemiJ`, :class:`AntiJ`, :class:`LeftOuterJ` and
+        :class:`FullOuterJ`.
     :param store: The store holding the tables of the table scans.
     :param TA_id: The id of the open transaction that the rows are read in.
     :param folder: An existing folder for the pickles of the rows, e.g. a temporary directory.

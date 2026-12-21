@@ -1584,6 +1584,291 @@ class ShopLeftJoinSimplePlanTest(ShopDuckDBTestCase):
         )
 
 
+class ShopRightFullJoinSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with RIGHT and FULL JOIN return the rows of DuckDB, with NULL (``None``), in both modes.
+
+    Over the sample rows, ``customer c FULL JOIN orders o ON c.id = o.id`` leaves customer 6 and orders 7 and 8 without
+    a partner, ``nation n RIGHT JOIN customer c ON n.id = c.id`` customers 4 to 6.
+    """
+
+    #: the queries over nation n, customer c and orders o that are compared, each with the tolerance of its floats:
+    QUERIES: list[tuple[str, float]] = [
+        # every customer, with its nation of equal id or with NULL; SELECT * lists the columns of n first:
+        (
+            "SELECT * FROM (SELECT n.id AS nid, n.name AS nname FROM nation n) x RIGHT JOIN customer c "
+            "ON x.nid = c.id",
+            0.0,
+        ),
+        (
+            "SELECT n.name, c.id, c.name AS cname FROM nation n RIGHT OUTER JOIN customer c ON n.id = c.id",
+            0.0,
+        ),
+        # a conjunct of ON over the nullable n filters n; WHERE over the kept c filters c:
+        (
+            "SELECT n.id, c.id AS cid FROM nation n RIGHT JOIN customer c ON n.id = c.id AND n.name <> 'SPAIN' "
+            "WHERE c.id > 1",
+            0.0,
+        ),
+        # a table after a comma, joined to the kept table by WHERE, and a LEFT JOIN out of the nullable table:
+        (
+            "SELECT x.name, n.id, c.id AS cid FROM nation x, nation n RIGHT JOIN customer c ON n.id = c.id "
+            "WHERE x.id = c.nation_id AND x.name <> 'ITALY'",
+            0.0,
+        ),
+        (
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n RIGHT JOIN customer c ON n.id = c.id "
+            "LEFT JOIN orders o ON n.id = o.customer_id",
+            0.0,
+        ),
+        # a SEMI JOIN reduces the nullable table before the RIGHT JOIN; IN and EXISTS reduce the kept table:
+        (
+            "SELECT c.id, o.id AS oid FROM customer c SEMI JOIN nation n ON c.nation_id = n.id AND n.id < 3 "
+            "RIGHT JOIN orders o ON c.id = o.id",
+            0.0,
+        ),
+        (
+            "SELECT c.id, o.id AS oid FROM customer c RIGHT JOIN orders o ON c.id = o.customer_id "
+            "WHERE o.id IN (SELECT n.id FROM nation n) AND EXISTS (SELECT 1 FROM nation x WHERE x.id = o.customer_id)",
+            0.0,
+        ),
+        # rows without a partner on both sides of a FULL JOIN:
+        (
+            "SELECT c.id, c.name, o.id AS oid, o.total FROM customer c FULL OUTER JOIN orders o ON c.id = o.id",
+            0.0,
+        ),
+        (
+            "SELECT * FROM customer c FULL JOIN (SELECT o.id AS oid, o.total AS t FROM orders o) x ON c.id = x.oid",
+            0.0,
+        ),
+        # a key of two columns, which only some rows match:
+        (
+            "SELECT c.id, o.id AS oid FROM customer c FULL JOIN orders o "
+            "ON c.id = o.id AND c.nation_id = o.customer_id",
+            0.0,
+        ),
+        # a LEFT JOIN after a FULL JOIN, whose key reads columns that either side may pad with NULL:
+        (
+            "SELECT c.id, o.id AS oid, n.name FROM customer c FULL JOIN orders o ON c.id = o.id "
+            "LEFT JOIN nation n ON o.customer_id = n.id AND c.nation_id = n.id",
+            0.0,
+        ),
+        # an ANTI JOIN before a FULL JOIN, and a derived table with NULL in its key column:
+        (
+            "SELECT c.id, o.id AS oid FROM customer c ANTI JOIN nation n ON c.nation_id = n.id AND n.id < 3 "
+            "FULL JOIN orders o ON c.id = o.id",
+            0.0,
+        ),
+        (
+            "SELECT t.cid, o.id AS oid FROM (SELECT c.id AS cid, o2.id AS x FROM customer c "
+            "LEFT JOIN orders o2 ON c.id = o2.customer_id) t FULL JOIN orders o ON t.x = o.id",
+            0.0,
+        ),
+        # a derived table with NULL in its key as the right (build) side of a FULL JOIN, a FULL JOIN in a derived
+        # table, and a right side without any row:
+        (
+            "SELECT o.id, t.cid FROM orders o FULL JOIN (SELECT c.id AS cid, o2.id AS x FROM customer c "
+            "LEFT JOIN orders o2 ON c.id = o2.customer_id) t ON o.id = t.x",
+            0.0,
+        ),
+        (
+            "SELECT count(*) AS k, count(t.oid) AS ko, max(t.cid) AS m FROM (SELECT c.id AS cid, o.id AS oid "
+            "FROM customer c FULL JOIN orders o ON c.id = o.id) t",
+            0.0,
+        ),
+        (
+            "SELECT count(*) AS k, count(x.oid) AS ko, sum(x.oid) AS s FROM customer c FULL JOIN "
+            "(SELECT o.id AS oid FROM orders o WHERE o.total > 1000) x ON c.id = x.oid",
+            0.0,
+        ),
+        # two RIGHT JOINs in two FROM items, joined on their kept tables, and a LEFT JOIN out of the left table of a
+        # FULL JOIN:
+        (
+            "SELECT n.id, c.id AS cid, x.id AS xid, o.id AS oid FROM nation n RIGHT JOIN customer c ON n.id = c.id, "
+            "nation x RIGHT JOIN orders o ON x.id = o.id WHERE c.id = o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT c.id, o.id AS oid, n.name FROM customer c FULL JOIN orders o ON c.id = o.id "
+            "LEFT JOIN nation n ON c.nation_id = n.id",
+            0.0,
+        ),
+        # aggregates and groups over NULL:
+        (
+            "SELECT c.nation_id, count(*) AS k, count(o.id) AS ko, sum(o.total) AS s, min(o.order_date) AS f "
+            "FROM customer c FULL JOIN orders o ON c.id = o.id GROUP BY c.nation_id",
+            0.0,
+        ),
+        (
+            "SELECT n.name, count(c.id) AS k, count(*) AS r FROM nation n RIGHT JOIN customer c "
+            "ON n.id = c.nation_id AND n.name LIKE '%A%' GROUP BY n.name ORDER BY n.name DESC",
+            0.0,
+        ),
+        (
+            "SELECT count(c.id) AS kc, count(o.id) AS ko, avg(o.total) AS a FROM customer c FULL JOIN orders o "
+            "ON c.id = o.id",
+            REL_TOL,
+        ),
+        # NULL comes last, sorting descending and ascending, also before a LIMIT:
+        (
+            "SELECT c.id, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id ORDER BY c.id DESC, oid "
+            "LIMIT 7",
+            0.0,
+        ),
+        (
+            "SELECT c.id, o.id AS oid FROM customer c RIGHT JOIN orders o ON c.id = o.id ORDER BY c.id, oid DESC",
+            0.0,
+        ),
+    ]
+
+    def test_right_and_full_joins_return_the_rows_of_duckdb_in_both_modes(
+        self,
+    ) -> None:
+        """For every query, the simple plan returns DuckDB's rows, in DuckDB's order as far as it is determined,
+        interpreted and compiled; some rows hold NULL."""
+        nulls: int = 0
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows, with and without the LIMIT:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                unlimited: list[tuple[Any, ...]] = self.connection.execute(
+                    without_limit(sql)
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertGreater(len(expected), 0)
+                nulls += sum(value is None for row in expected for value in row)
+
+                # the rows of both modes:
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows,
+                            expected,
+                            sort_positions(graph),
+                            graph.limit,
+                            rel_tol,
+                            unlimited,
+                        )
+        # the queries do produce NULLs:
+        self.assertGreater(nulls, 0)
+
+    def test_right_join_starts_with_the_right_table_and_is_a_left_outer_join(
+        self,
+    ) -> None:
+        """``n RIGHT JOIN c`` is planned as ``c LEFT JOIN n``: the scan of c probes, the filtered scan of n builds."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT n.id, c.id AS cid FROM nation n RIGHT JOIN customer c ON n.id = c.id AND n.name <> 'SPAIN'"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `n.id, c.id`",
+                "    LeftOuterJ on `c.id=n.id`",
+                "      TableScan(shop.customer AS c)",
+                "      Filter on `n.name <> 'SPAIN'`",
+                "        TableScan(shop.nation AS n)",
+            ],
+        )
+
+    def test_full_join_is_a_full_outer_join_over_the_first_table(self) -> None:
+        """``c FULL JOIN o`` is a full outer join with the scan of c as its left input; a LEFT JOIN follows above it."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT c.id, o.id AS oid, n.name FROM customer c FULL JOIN orders o ON c.id = o.id "
+            "LEFT JOIN nation n ON o.customer_id = n.id"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `c.id, o.id, n.name`",
+                "    LeftOuterJ on `o.customer_id=n.id`",
+                "      FullOuterJ on `c.id=o.id`",
+                "        TableScan(shop.customer AS c)",
+                "        TableScan(shop.orders AS o)",
+                "      TableScan(shop.nation AS n)",
+            ],
+        )
+
+    def test_plans_whose_outer_joins_cannot_be_ordered_are_refused(self) -> None:
+        """A full outer edge whose left end is not all that is joined before, and a graph in which every relation waits
+        for another, have no simple plan."""
+        # x joins c by a left outer edge before the full outer edge c - o:
+        nodes: tuple[RelationNode, ...] = (
+            RelationNode("x", "x", NATION),
+            RelationNode("c", "c", CUSTOMER),
+            RelationNode("o", "o", ORDERS),
+        )
+        full: JoinEdge = JoinEdge(
+            "c",
+            "o",
+            ((QualifiedColumn("c", "id"), QualifiedColumn("o", "id")),),
+            full_outer=True,
+        )
+        graph: QueryGraph = QueryGraph.of_query(
+            nodes,
+            (
+                JoinEdge(
+                    "x",
+                    "c",
+                    ((QualifiedColumn("x", "id"), QualifiedColumn("c", "nation_id")),),
+                    left_outer=True,
+                ),
+                full,
+            ),
+            (),
+            (OutputColumn("id", QualifiedColumn("x", "id")),),
+        )
+        with self.assertRaises(ValueError) as caught:
+            simple_plan(graph, self.store, self.TA_id)
+        self.assertIn("must join it to c alone, not to c, x", str(caught.exception))
+
+        # x, c and o wait for each other in a cycle of left outer edges:
+        graph = QueryGraph.of_query(
+            nodes,
+            (
+                JoinEdge(
+                    "x",
+                    "c",
+                    ((QualifiedColumn("x", "id"), QualifiedColumn("c", "nation_id")),),
+                    left_outer=True,
+                ),
+                JoinEdge(
+                    "c",
+                    "o",
+                    (
+                        (
+                            QualifiedColumn("c", "id"),
+                            QualifiedColumn("o", "customer_id"),
+                        ),
+                    ),
+                    left_outer=True,
+                ),
+                JoinEdge(
+                    "o",
+                    "x",
+                    ((QualifiedColumn("o", "id"), QualifiedColumn("x", "id")),),
+                    left_outer=True,
+                ),
+            ),
+            (),
+            (OutputColumn("id", QualifiedColumn("c", "id")),),
+        )
+        with self.assertRaises(ValueError) as caught:
+            simple_plan(graph, self.store, self.TA_id)
+        self.assertIn("no relation to start with", str(caught.exception))
+
+
 class ShopSemiAntiJoinSimplePlanTest(ShopDuckDBTestCase):
     """Simple plans of queries with SEMI JOIN and ANTI JOIN return the rows of DuckDB, interpreted and compiled."""
 

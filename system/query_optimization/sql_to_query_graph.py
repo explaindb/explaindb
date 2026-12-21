@@ -485,13 +485,14 @@ def sql_to_query_graph(
     minus) over them; an output without a name with AS gets DuckDB's name. GROUP BY lists columns, also by their number
     or output name; HAVING is a condition over group keys and aggregates, translated into conjuncts as WHERE is.
     ORDER BY lists outputs, ASC or DESC, by their number, their name or an expression equal to their value (see
-    :func:`_sort_keys`); LIMIT is an integer. A table of FROM may be joined by ``LEFT [OUTER] JOIN r ON condition``,
-    whose condition becomes outer edges and filters of ``r`` (see :func:`_left_joins`). Every conjunct of the condition that reads one relation becomes a
-    filter of its node, an equality of two columns of two relations a join edge, any other conjunct over two relations
-    (also one with arithmetic) a join predicate. ``BETWEEN`` becomes two comparisons, ``IN (list)`` an OR of
-    equalities, and arithmetic on numbers is folded into a constant with DuckDB's types. Conjuncts common to
-    all branches of an OR are pulled out of it. A scalar subquery ``(SELECT one value FROM …)`` in an output, WHERE or
-    HAVING that reads no column of the outer query is translated the same way into a graph of its own, see
+    :func:`_sort_keys`); LIMIT is an integer. A table of FROM may be joined by ``LEFT|RIGHT|FULL [OUTER] JOIN r ON
+    condition``, whose condition becomes outer edges and filters (see :func:`_outer_joins`). Every conjunct of the
+    condition that reads one relation becomes a filter of its node, an equality of two columns of two relations a join
+    edge, any other conjunct over two relations (also one with arithmetic) a join predicate. ``BETWEEN`` becomes two
+    comparisons, ``IN (list)`` an OR of equalities, and arithmetic on numbers is folded into a constant with DuckDB's
+    types. Conjuncts common to all branches of an OR are pulled out of it. A scalar subquery ``(SELECT one value FROM
+    …)`` in an output, WHERE or HAVING that reads no column of the outer query is translated the same way into a graph
+    of its own, see
     :attr:`QueryGraph.subqueries`.
 
     A table of FROM may be followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, as in DuckDB:
@@ -806,8 +807,8 @@ def _translate_select(
     if prepared.unnamed_output:
         tree.expressions[0].set("alias", exp.to_identifier("value"))
 
-    # the ON conditions of the LEFT JOINs: the outer edges and the filters of their right tables:
-    outer_edges, on_filters = _left_joins(tree, relations)
+    # the ON conditions of the outer joins: the outer edges and the filters of their nullable tables:
+    outer_edges, on_filters = _outer_joins(tree, relations)
 
     # translate the condition and sort its conjuncts into filters, edges and join predicates:
     where: exp.Expr | None = tree.args.get("where")
@@ -833,12 +834,16 @@ def _translate_select(
         edge, filters = _exists_parts(exists, relations)
         semi_edges.append(edge)
         joined_filters.extend(filters)
-    # WHERE reads the right table of a LEFT JOIN after the join, where its columns may be NULL:
-    nullable: set[RelationName] = {edge.right for edge in outer_edges}
-    for edge in semi_edges:
+    # WHERE reads a nullable table of an outer join after the join, where its columns may be NULL, so EXISTS over such
+    # a table is refused (IN is refused in _semi_joins_of_in_subqueries); an explicit SEMI or ANTI JOIN, whose left
+    # side is a table before any outer join of its FROM item, applies before the outer join:
+    nullable: set[RelationName] = set().union(
+        *(edge.nullable_ends for edge in outer_edges)
+    )
+    for edge in semi_edges[len(semi_joins) :]:
         if edge.left in nullable:
             raise UnsupportedSQLError(
-                f"a {edge.kind} join of {edge.left}, the right table of a LEFT JOIN",
+                f"a {edge.kind} join of {edge.left}, a nullable table of an outer join",
                 "DuckDB applies WHERE after the join, where the columns of that table may be NULL",
             )
     residuals: list[Predicate] = [
@@ -884,7 +889,7 @@ def _translate_select(
         graph.nullable_relations,
         _null_columns(relations),
     )
-    # a filter or a residual reads rows before any LEFT JOIN pads them, so only a derived table gives NULL there:
+    # a filter or a residual reads rows before any outer join pads them, so only a derived table gives NULL there:
     _refuse_negated_null(
         [
             *(predicate for node in graph.nodes for predicate in node.filters),
@@ -1456,16 +1461,15 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
 
 
 def _check_join(join: exp.Join) -> None:
-    """Rejects a join that DuckDB rejects and refuses every join but a comma, ``LEFT [OUTER] JOIN … ON``, ``SEMI JOIN
-    … ON`` and ``ANTI JOIN … ON``.
+    """Rejects a join that DuckDB rejects and refuses every join but a comma, ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``,
+    ``SEMI JOIN … ON`` and ``ANTI JOIN … ON``.
 
     :param join: A join of the FROM clause; a table after a comma is a join without any other argument.
     :raises ValueError: For a join that DuckDB's parser rejects: a side with a kind other than OUTER (``LEFT INNER``,
         ``RIGHT SEMI``), OUTER without a side, CROSS or POSITIONAL with a side, a kind or NATURAL, a join without the condition it needs (``a LEFT JOIN r``, ``a INNER
         JOIN r``, ``a SEMI JOIN r``, ``a ASOF JOIN r``), and ``CROSS``, ``NATURAL`` or ``POSITIONAL`` with ON or USING.
-    :raises UnsupportedSQLError: For ``RIGHT [OUTER] JOIN`` and ``FULL [OUTER] JOIN``, a SEMI or ANTI JOIN with
-        USING, a NATURAL one, an ASOF one with ON or USING, and as "explicit JOIN" for
-        every other join, e.g. ``JOIN … ON``, ``CROSS JOIN``, ``USING`` or ``NATURAL``.
+    :raises UnsupportedSQLError: For a SEMI or ANTI JOIN with USING, a NATURAL one, an ASOF one with ON or USING, and
+        as "explicit JOIN" for every other join, e.g. ``JOIN … ON``, ``CROSS JOIN``, ``USING`` or ``NATURAL``.
     """
     arguments: set[str] = set(_set_arguments(join))
     side: str = str(join.args.get("side") or "").upper()
@@ -1492,9 +1496,10 @@ def _check_join(join: exp.Join) -> None:
         raise ValueError(f"a join needs ON or USING: {written}")
     if has_condition and (kind == "CROSS" or method in ("NATURAL", "POSITIONAL")):
         raise ValueError(f"a {method or kind} join has no ON or USING: {written}")
-    # a table after a comma, a LEFT [OUTER] JOIN with ON, and a SEMI or ANTI JOIN with ON:
+    # a table after a comma, a LEFT, RIGHT or FULL [OUTER] JOIN with ON (the grammar check above allows no other kind
+    # with a side), and a SEMI or ANTI JOIN with ON:
     if arguments == {"this"} or (
-        side == "LEFT"
+        side in ("LEFT", "RIGHT", "FULL")
         and "on" in arguments
         and arguments <= {"this", "side", "kind", "on"}
     ):
@@ -1511,15 +1516,10 @@ def _check_join(join: exp.Join) -> None:
         )
     if kind in ("SEMI", "ANTI") and method == "ASOF":
         raise UnsupportedSQLError(f"ASOF {kind} JOIN")
-    if side == "RIGHT" and not method:
-        raise UnsupportedSQLError(
-            "RIGHT JOIN", "write it as a LEFT JOIN with the tables swapped"
-        )
-    if side == "FULL" and not method:
-        raise UnsupportedSQLError("FULL JOIN")
     raise UnsupportedSQLError(
         "explicit JOIN",
-        "list the tables in FROM and join them in WHERE, or write LEFT JOIN, SEMI JOIN or ANTI JOIN … ON",
+        "list the tables in FROM and join them in WHERE, or write LEFT, RIGHT or FULL JOIN, SEMI JOIN or ANTI JOIN "
+        "… ON",
     )
 
 
@@ -2283,22 +2283,23 @@ def _detach_semi_joins(select: exp.Select) -> list[_SemiJoin]:
 
     :param select: The SELECT statement, whose relations are looked up; changed in place.
     :return: The joins, in the order of FROM.
-    :raises UnsupportedSQLError: For a SEMI or ANTI JOIN whose left side is a LEFT JOIN, which DuckDB accepts.
+    :raises UnsupportedSQLError: For a SEMI or ANTI JOIN whose left side is a LEFT, RIGHT or FULL JOIN, which DuckDB
+        accepts.
     """
     semi_joins: list[_SemiJoin] = []
     outer: exp.Table = select.args["from_"].this
-    # whether the FROM item so far holds a LEFT JOIN:
-    after_left_join: bool = False
+    # the side of the outer join just before, if the FROM item so far holds one:
+    outer_side: str = ""
     for join in list(select.args.get("joins") or []):
         if not _is_semi_or_anti(join):
-            after_left_join = bool(join.args.get("side"))
+            outer_side = str(join.args.get("side") or "").upper()
             outer = join.this
             continue
         kind: JoinKind = "semi" if join.args["kind"].upper() == "SEMI" else "anti"
         semi_join: _SemiJoin = _SemiJoin(kind, outer.copy(), join.this, join.args["on"])
-        if after_left_join:
+        if outer_side:
             raise UnsupportedSQLError(
-                f"{semi_join.words} after a LEFT JOIN",
+                f"{semi_join.words} after a {outer_side} JOIN",
                 "write the SEMI or ANTI JOIN directly after the table whose rows it keeps",
             )
         semi_joins.append(semi_join)
@@ -2516,19 +2517,15 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
     :raises ValueError: For a subquery whose ``*`` stands for more than one column.
     :raises UnsupportedSQLError: For a correlated subquery, which reads a column of the query, a left side that is
         no column after sqlglot has put in the value of an output name, e.g. ``z`` of ``SELECT a + 1 AS z``, or a left
-        side of the right table of a LEFT JOIN.
+        side of a nullable table of an outer join.
     """
     tables: dict[str, exp.Table] = {
         table.alias_or_name: table
         for table in [select.args["from_"].this]
         + [join.this for join in select.args.get("joins") or []]
     }
-    # the right tables of the LEFT JOINs, whose columns WHERE reads after the join, where they may be NULL:
-    nullable: set[str] = {
-        join.this.alias_or_name
-        for join in select.args.get("joins") or []
-        if join.args.get("side")
-    }
+    # the nullable tables of the outer joins, whose columns WHERE reads after the join, where they may be NULL:
+    nullable: set[str] = _nullable_aliases(select)
     semi_joins: list[_SemiJoin] = []
     for in_subquery in _in_subqueries(select):
         subquery: exp.Select = in_subquery.select
@@ -2550,7 +2547,7 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
             )
         if operand.table in nullable:
             raise UnsupportedSQLError(
-                f"{_sql(in_subquery.node)} over the right table of a LEFT JOIN",
+                f"{_sql(in_subquery.node)} over a nullable table of an outer join",
                 "DuckDB applies it after the join, where the columns of that table may be NULL",
             )
         output: exp.Expr = _unwrap(subquery.expressions[0].unalias())
@@ -2568,6 +2565,31 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
         )
         in_subquery.conjunct.replace(exp.true())
     return semi_joins
+
+
+def _nullable_aliases(select: exp.Select) -> set[str]:
+    """The aliases of the tables that an outer join of FROM pads with NULL.
+
+    :param select: The SELECT statement, whose SEMI and ANTI JOINs are detached.
+    :return: The right table of every LEFT JOIN, the tables of the FROM item before every RIGHT JOIN, and both of
+        those of every FULL JOIN.
+    """
+    nullable: set[str] = set()
+    # the aliases of the tables of the current FROM item:
+    item: list[str] = [select.args["from_"].this.alias_or_name]
+    for join in select.args.get("joins") or []:
+        alias: str = join.this.alias_or_name
+        side: str = str(join.args.get("side") or "").upper()
+        if not side:
+            # a table after a comma starts a new FROM item:
+            item = [alias]
+            continue
+        if side in ("LEFT", "FULL"):
+            nullable.add(alias)
+        if side in ("RIGHT", "FULL"):
+            nullable.update(item)
+        item.append(alias)
+    return nullable
 
 
 def _detach_exists(select: exp.Select) -> list[_Exists]:
@@ -3052,16 +3074,16 @@ def _refuse_negated_null(
 ) -> None:
     """Refuses NOT over a value that may be NULL, in a filter, a join predicate, HAVING or an output.
 
-    A value may be ``None`` (NULL): a column of a relation of a LEFT JOIN (a nullable relation), a column of a derived
-    table that may be NULL, and ``sum``, ``avg``, ``min`` or ``max`` over no value other than NULL, i.e. without GROUP
-    BY (no row) or over an argument that may be NULL; ``count`` never is. A comparison with ``None`` is false (see
+    A value may be ``None`` (NULL): a column of a relation that an outer join pads (a nullable relation), a column of a
+    derived table that may be NULL, and ``sum``, ``avg``, ``min`` or ``max`` over no value other than NULL, i.e. without
+    GROUP BY (no row) or over an argument that may be NULL; ``count`` never is. A comparison with ``None`` is false (see
     :func:`~system.query_processing.arithmetic.compare`), so NOT of it would be true and keep the row, while in DuckDB
     it is NULL and keeps no row; in a condition of a CASE in an output, NOT of it would choose the branch, which
     DuckDB does not.
 
     :param expressions: The filters, the join predicates, the conjuncts of HAVING and the values of the outputs.
     :param grouped: Whether the query has GROUP BY.
-    :param nullable: The nullable relations, the right tables of the LEFT JOINs.
+    :param nullable: The nullable relations, see :attr:`QueryGraph.nullable_relations`.
     :param null_columns: The columns of derived tables that may be NULL, see :func:`_null_columns`.
     :raises UnsupportedSQLError: For such a NOT, e.g. in ``HAVING NOT (sum(o.total) > 1)`` without GROUP BY.
     """
@@ -3235,24 +3257,38 @@ def _column(column: exp.Column, relations: _Relations) -> QualifiedColumn:
     return QualifiedColumn(relations.names[column.table], column.name)
 
 
-def _left_joins(
+def _outer_joins(
     select: exp.Select, relations: _Relations
 ) -> tuple[list[JoinEdge], dict[RelationName, list[Predicate]]]:
-    """Translates the ON condition of every LEFT JOIN into outer edges and filters of its right table.
+    """Translates the ON condition of every LEFT, RIGHT and FULL JOIN into outer edges and filters of its nullable
+    table.
 
-    A FROM item is a table with the LEFT JOINs that follow it up to the next comma, e.g. ``a LEFT JOIN r ON …`` in
-    ``FROM a LEFT JOIN r ON …, b``. As in DuckDB, the ON condition of ``LEFT JOIN r`` may read only ``r`` and the tables
-    of its FROM item before ``r``. The condition is translated as WHERE is (see :func:`_conjuncts_of_where`); a
-    conjunct that reads only ``r`` becomes a filter of ``r``, which applies before the join, and an equality of a
-    column of ``r`` and a column of the FROM item a column pair of the outer edge between their tables.
+    A FROM item is a table with the outer joins that follow it up to the next comma, e.g. ``a LEFT JOIN r ON …`` in
+    ``FROM a LEFT JOIN r ON …, b``. As in DuckDB, the ON condition of a join of ``r`` may read only ``r`` and the
+    tables of its FROM item before ``r``. The condition is translated as WHERE is (see :func:`_conjuncts_of_where`) and
+    its conjuncts are sorted:
+
+    - ``LEFT JOIN r``: ``r`` is nullable; a conjunct that reads only ``r`` becomes a filter of ``r``, which applies
+      before the join, and an equality of a column of ``r`` and a column of the FROM item a column pair of the outer
+      edge from that column's table to ``r``.
+    - ``a RIGHT JOIN r`` is ``r LEFT JOIN a``: ``a`` is nullable, a conjunct over ``a`` only is its filter, and the
+      equalities form the outer edge ``r - a``, which goes from a later to an earlier node.
+    - ``a FULL JOIN r``: both are nullable; the equalities form the full outer edge ``a - r``, and a conjunct over one
+      side only is refused, as DuckDB keeps the rows it does not hold, without a match.
+
+    A RIGHT or FULL JOIN must follow the first table of its FROM item: after another join, its left side would be the
+    result of several tables, which no edge between two tables can pad with NULL.
 
     :param select: The qualified SELECT statement.
     :param relations: The relations of the query.
-    :return: The outer edges, in the order of the query, and the filters of every right table of a LEFT JOIN.
+    :return: The outer edges, in the order of the query, and the filters of every nullable table of a LEFT or RIGHT
+        JOIN.
     :raises ValueError: For an ON condition that reads a table outside its FROM item, or a literal of the wrong type.
-    :raises UnsupportedSQLError: For a conjunct of ON that does not read ``r``, reads no column, or reads ``r`` and the
-        FROM item without being an equality of two columns, for an ON condition without such an equality, and for
-        an equality that may compare a DOUBLE with a DECIMAL (see :func:`_refuse_inexact_join_key`).
+    :raises UnsupportedSQLError: For a RIGHT or FULL JOIN after another join of its FROM item, a conjunct of ON that
+        reads no column, only the kept table, only one side of a FULL JOIN, or both sides without being an equality of
+        two columns, for an ON
+        condition without such an equality, and for an equality that may compare a DOUBLE with a DECIMAL (see
+        :func:`_refuse_inexact_join_key`).
     """
     edges: list[JoinEdge] = []
     filters: dict[RelationName, list[Predicate]] = {}
@@ -3260,7 +3296,8 @@ def _left_joins(
     item: list[str] = [select.args["from_"].this.alias_or_name]
     for join in select.args.get("joins") or []:
         alias: str = join.this.alias_or_name
-        if not join.args.get("side"):
+        side: str = str(join.args.get("side") or "").upper()
+        if not side:
             # a table after a comma starts a new FROM item:
             item = [alias]
             continue
@@ -3269,24 +3306,47 @@ def _left_joins(
         for column in on.find_all(exp.Column):
             if column.table != alias and column.table not in item:
                 raise ValueError(
-                    f"the ON condition of LEFT JOIN {alias} reads {_sql(column)}: it can read only "
+                    f"the ON condition of {side} JOIN {alias} reads {_sql(column)}: it can read only "
                     f"{', '.join(item + [alias])}, the tables of its FROM item up to the next comma"
                 )
+        if side != "LEFT" and len(item) > 1:
+            raise UnsupportedSQLError(
+                f"{side} JOIN {alias} after another join of its FROM item",
+                f"write the {side} JOIN directly after the first table of the FROM item",
+            )
         right: RelationName = relations.names[alias]
+        # the tables padded with NULL; a conjunct over one of them only is its filter (not for FULL):
+        nullable: set[RelationName] = {
+            "LEFT": {right},
+            "RIGHT": {relations.names[item[0]]},
+            "FULL": {relations.names[item[0]], right},
+        }[side]
         pairs: dict[RelationName, list[tuple[QualifiedColumn, QualifiedColumn]]] = {}
-        filters[right] = []
+        for name in nullable:
+            filters.setdefault(name, [])
         for conjunct in _conjuncts_of_where(on, relations):
             names: frozenset[RelationName] = relations_of(conjunct)
             if not names:
                 raise UnsupportedSQLError(f"the condition {conjunct} without a column")
+            if len(names) == 1:
+                (name,) = names
+                if side != "FULL" and name in nullable:
+                    filters[name].append(conjunct)
+                    continue
+                raise UnsupportedSQLError(
+                    f"the condition {conjunct} of ON, which does not read "
+                    + (
+                        alias
+                        if side == "LEFT"
+                        else "both sides" if side == "FULL" else item[0]
+                    ),
+                    "DuckDB keeps a row that it does not hold, without a match",
+                )
             if right not in names:
                 raise UnsupportedSQLError(
                     f"the condition {conjunct} of ON, which does not read {alias}",
                     "DuckDB keeps a row that it does not hold, without a match",
                 )
-            if names == {right}:
-                filters[right].append(conjunct)
-                continue
             pair: tuple[QualifiedColumn, QualifiedColumn] | None = _column_pair(
                 conjunct, relations
             )
@@ -3295,18 +3355,33 @@ def _left_joins(
                     f"the condition {conjunct} of ON",
                     "a condition of ON over both sides must be an equality of two columns",
                 )
-            # NULL in a key matches nothing in the left outer join, so only an inexact key is refused:
+            # NULL in a key matches nothing in an outer join, so only an inexact key is refused:
             _refuse_inexact_join_key(pair, relations)
             pairs.setdefault(pair[0].relation, []).append(pair)
         if not pairs:
             raise UnsupportedSQLError(
-                f"LEFT JOIN {alias} without an equality of columns in ON",
+                f"{side} JOIN {alias} without an equality of columns in ON",
                 "the join hashes on the columns of such an equality",
             )
-        edges.extend(
-            JoinEdge(left, right, tuple(column_pairs), left_outer=True)
-            for left, column_pairs in pairs.items()
-        )
+        for left, column_pairs in pairs.items():
+            if side == "LEFT":
+                edges.append(
+                    JoinEdge(left, right, tuple(column_pairs), left_outer=True)
+                )
+            elif side == "RIGHT":
+                # a RIGHT JOIN r is a LEFT JOIN from r to a, each pair as (column of r, column of a):
+                edges.append(
+                    JoinEdge(
+                        right,
+                        left,
+                        tuple((b, a) for a, b in column_pairs),
+                        left_outer=True,
+                    )
+                )
+            else:
+                edges.append(
+                    JoinEdge(left, right, tuple(column_pairs), full_outer=True)
+                )
         item.append(alias)
     return edges, filters
 
@@ -4672,8 +4747,8 @@ def _build_graph(
     """Sorts the conjuncts of WHERE by the relations they read and builds the graph.
 
     One relation: a filter of its node; two relations and an equality of two columns: a column pair of the edge of
-    the two; two relations otherwise: a join predicate. The outer edges of the LEFT JOINs come first, and the filters
-    of ON are filters of the right table of their LEFT JOIN.
+    the two; two relations otherwise: a join predicate. The outer edges come first, and the filters of ON are filters
+    of the nullable table of their LEFT or RIGHT JOIN.
 
     :param conjuncts: The conjuncts of the condition, without repetitions, and those of ON that read only the joined
         table of a SEMI or ANTI JOIN.
@@ -4684,18 +4759,20 @@ def _build_graph(
     :param order_by: The sort keys.
     :param limit: The number of rows of LIMIT, or None.
     :param subqueries: The graphs of the scalar subqueries.
-    :param outer_edges: The outer edges of the LEFT JOINs.
-    :param on_filters: The filters of ON of every right table of a LEFT JOIN.
+    :param outer_edges: The outer edges of the LEFT, RIGHT and FULL JOINs.
+    :param on_filters: The filters of ON of every nullable table of a LEFT or RIGHT JOIN.
     :param semi_edges: The edges of the SEMI and ANTI JOINs, in the order of FROM; they follow the inner edges.
     :return: The query graph.
-    :raises UnsupportedSQLError: For a conjunct that reads no column, three or more relations or the right table of a
-        LEFT JOIN.
+    :raises UnsupportedSQLError: For a conjunct that reads no column, three or more relations or a nullable table of
+        an outer join.
     :raises ValueError: If the query groups its rows and a column outside an aggregate is no group key.
     """
     filters: dict[RelationName, list[Predicate]] = {
         name: list(on_filters.get(name, [])) for name in relations.schemas
     }
-    nullable: set[RelationName] = {edge.right for edge in outer_edges}
+    nullable: set[RelationName] = set().union(
+        *(edge.nullable_ends for edge in outer_edges)
+    )
     edges: dict[
         tuple[RelationName, RelationName],
         list[tuple[QualifiedColumn, QualifiedColumn]],
@@ -4714,7 +4791,7 @@ def _build_graph(
             )
         if nullable.intersection(names):
             raise UnsupportedSQLError(
-                f"the condition {conjunct} of WHERE over the right table of a LEFT JOIN",
+                f"the condition {conjunct} of WHERE over a nullable table of an outer join",
                 "DuckDB applies it after the join, where the columns of that table may be NULL",
             )
         if len(names) == 1:

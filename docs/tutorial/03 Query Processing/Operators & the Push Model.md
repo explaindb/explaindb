@@ -70,6 +70,31 @@ Collect
 [(1, 'Ada', 10, 1), (2, 'Bob', None, None)]
 ```
 
+A full outer join (`FullOuterJ`) is SQL's `FULL OUTER JOIN`: it pushes what `LeftOuterJ` pushes and, once its left
+input is done, every right tuple that no left tuple matched, with `None` for every column of the left input. It
+remembers which keys were found in a copy of the hash table, from which each probe removes the key it finds; the
+right tuples left in the copy have no partner. So it takes the names of the columns of both inputs:
+
+```python
+from system.query_processing.operators import Collect, FullOuterJ, Relation
+
+customer = Relation("customer", [{"c_id": 1, "c_name": "Ada"}, {"c_id": 2, "c_name": "Bob"}])
+orders = Relation("orders", [{"o_id": 10, "o_c_id": 1}, {"o_id": 11, "o_c_id": 9}])
+plan = Collect(FullOuterJ(customer, orders, "c_id", "o_c_id", ["c_id", "c_name"], ["o_id", "o_c_id"]))
+plan.dump()
+plan.interpret_open()
+print(plan.result)
+plan.interpret_close()
+```
+
+```
+Collect
+  FullOuterJ on `c_id=o_c_id`
+    Relation(customer)
+    Relation(orders)
+[(1, 'Ada', 10, 1), (2, 'Bob', None, None), (None, None, 11, 9)]
+```
+
 A limit (`Limit`) pushes only the first `n` tuples it receives, like SQL's `LIMIT`; above a sort these are the first
 rows in the sorted order. It does not stop its child: in the push model the child drives the loop and the limit only
 reacts to each tuple, so the child still produces every tuple, and the limit drops all after the first `n`.

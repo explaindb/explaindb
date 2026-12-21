@@ -16,14 +16,17 @@ with a fixed order already runs every select-project-join query whose relations 
    keeps the rows of `o` by key instead and tests the residuals on each row of `c` merged with each row of `o` of
    equal key, until one passes. Its condition reads only `c` and `o`, so it may reduce `c` before any join; `o` takes
    no part in the join order.
-2. **Join in a fixed order.** The first relation of `FROM` is the **probe side** of all joins. In each step, the first
+2. **Join in a fixed order.** The first relation of `FROM` that waits for no other relation (see below) is the
+   **probe side** of all joins. In each step, the first
    relation (in `FROM` order) with a join edge to the relations joined so far is joined next: its filtered scan
    **builds** a hash table, and the rows of the plan so far **probe** it.
    A relation `r` of a `LEFT JOIN` waits until every relation its `ON` condition reads is joined. Its join is a
    `LeftOuterJ`: the plan so far is its left input, whose rows are all kept, and the filtered scan of `r` its right
    input, which builds the hash table; a row of the left input without a match is passed on once, with `None` for
    every column of `r`. The filters of `r` come from its `ON` condition and sit above its scan, so they filter `r`
-   before the join.
+   before the join. `a RIGHT JOIN r` is `r LEFT JOIN a`: `r` is joined first, and `a` waits for it. `a FULL JOIN r`
+   is a `FullOuterJ` directly above the scan of `a`, which also passes on every row of `r` without a match, once its
+   left input is done, with `None` for every column of `a`.
 3. **Join keys.** The key of a join is every equality between the new relation and the relations joined so far. If
    the new relation is equal to two of them (a cycle in the graph), the key has two columns and checks both at once.
 4. **Join predicates.** A join predicate such as `n1.name <> n2.name` becomes a `Filter` directly above the join that
@@ -83,6 +86,8 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
   tables [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
   subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
   `LEFT JOIN` [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for
+  `RIGHT` and `FULL JOIN`
+  [`docs/changes/sql-right-full-outer-join/DECISION.md`](../../changes/sql-right-full-outer-join/DECISION.md), for
   semi and anti joins [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md),
   for their residuals [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md).
 

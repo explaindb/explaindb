@@ -1002,6 +1002,163 @@ class LeftOuterJ(Operator):
         self.children[1].dump(indent + 2)
 
 
+class FullOuterJ(LeftOuterJ):
+    """
+    Full outer join operator: SQL's ``FULL OUTER JOIN``, a :class:`LeftOuterJ` that also keeps every right tuple
+    without a match, with ``None`` (NULL) for every column of the left input.
+
+    It builds the hash table from the RIGHT child and probes it with the LEFT child, as :class:`LeftOuterJ` does, and
+    pushes the same tuples. A right tuple matches if a left tuple has an equal key; as all right tuples of one key
+    match together, the operator keeps a copy of the hash table from which a probe removes the key it finds. Once the
+    LEFT child is done, it pushes every right tuple still in that copy, and every right tuple with ``None`` in a key
+    column (which matches nothing), merged with ``left_attributes`` all set to ``None``.
+
+    ``__init__`` takes the arguments of :class:`LeftOuterJ` and ``left_attributes``.
+    """
+
+    def __init__(
+        self,
+        left_child: Operator,
+        right_child: Operator,
+        left_attr: JoinKey,
+        right_attr: JoinKey,
+        left_attributes: list[str] | tuple[str, ...],
+        right_attributes: list[str] | tuple[str, ...],
+    ):
+        """Create a full outer join over a left (probe) and right (build) child, both kept.
+
+        :param left_child: Probe-side child operator, whose columns are ``None`` for a right tuple without a match.
+        :param right_child: Build-side child operator, whose columns are ``None`` for a left tuple without a match.
+        :param left_attr: Join key on the probe (left) side: a column name, or a list or tuple of column names.
+        :param right_attr: Join key on the build (right) side, with as many columns as ``left_attr``.
+        :param left_attributes: All column names of the tuples of the left child, the key columns included.
+        :param right_attributes: All column names of the tuples of the right child, the key columns included.
+        :raises TypeError: As :class:`LeftOuterJ`, also for ``left_attributes``.
+        :raises ValueError: As :class:`LeftOuterJ`, also if a left attribute repeats, is a right attribute, or a
+            column of the left key is not one of ``left_attributes``.
+        """
+        super().__init__(
+            left_child, right_child, left_attr, right_attr, right_attributes
+        )
+        # a str is a sequence of its characters, so only a list or a tuple of exact strs passes:
+        if not isinstance(left_attributes, (list, tuple)) or any(
+            type(name) is not str  # pylint: disable=unidiomatic-typecheck
+            for name in left_attributes
+        ):
+            raise TypeError(
+                f"the left attributes must be a list or tuple of column names, not {left_attributes!r}"
+            )
+        self.left_attributes: tuple[str, ...] = tuple(left_attributes)
+        if len(set(self.left_attributes)) != len(self.left_attributes):
+            raise ValueError(f"a left attribute occurs twice: {self.left_attributes}")
+        if set(self.left_attributes) & set(self.right_attributes):
+            raise ValueError(
+                f"the left attributes {self.left_attributes} and the right attributes {self.right_attributes} overlap"
+            )
+        for name in self.left_attrs:
+            if name not in self.left_attributes:
+                raise ValueError(
+                    f"the left join key column {name} is not one of the left attributes {self.left_attributes}"
+                )
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Builds the hash table from the RIGHT child, probes it with the LEFT child, then pushes the right tuples
+        without a match.
+        """
+        # create fresh hash table, the right tuples that cannot match, and the paddings of both sides:
+        self.ht: dict[Any, list[dict]] = {}
+        self.unkeyed: list[dict] = []
+        self.padding: dict[str, None] = dict.fromkeys(self.right_attributes)
+        left_padding: dict[str, None] = dict.fromkeys(self.left_attributes)
+        # open RIGHT child as build operator
+        self.is_build_phase = True
+        self.children[1].interpret_open()
+        # the keys that no left tuple has found yet:
+        self.unmatched: dict[Any, list[dict]] = dict(self.ht)
+        # open LEFT child as probe operator
+        self.is_build_phase = False
+        self.children[0].interpret_open()
+        # the operator pushes to its parent, so it cannot be the root of the QEP:
+        assert self.parent is not None
+        # the right tuples without a match, padded on the left:
+        for tuples in self.unmatched.values():
+            self.unkeyed.extend(tuples)
+        for tup in self.unkeyed:
+            self.parent.interpret_next(left_padding | tup)
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        As :meth:`LeftOuterJ.interpret_next`; in the build phase a right tuple with ``None`` in its key is kept apart,
+        in the probe phase the key of the left tuple is no longer unmatched.
+        """
+        if self.is_build_phase:
+            # None in a key matches nothing, so such a tuple is kept apart for the end:
+            if not _key_without_none(tup, self.right_attrs):
+                self.unkeyed.append(tup)
+                return
+        else:
+            self.unmatched.pop(join_key(tup, self.left_attrs), None)
+        super().interpret_next(tup)
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits the code of :meth:`LeftOuterJ.compile`, in which the build loop puts a right tuple with ``None`` in its
+        key into ``rest_1`` and the probe loop removes the key it finds from ``unmatched_1``, a copy of the hash table
+        made after the build loop; then a loop that adds the lists left in ``unmatched_1`` to ``rest_1``, and a loop
+        over ``rest_1`` that merges each right tuple with ``left_padding_1`` and emits the parent's code a second time.
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # draw the number before compiling the children, so the joins are numbered from the root down:
+        number: int = _variable_numbers.next()
+        ht: str = f"ht_{number}"
+        rest: str = f"rest_{number}"
+        unmatched: str = f"unmatched_{number}"
+        padding: str = f"padding_{number}"
+        left_padding: str = f"left_padding_{number}"
+        probe: str = f"probe_{number}"
+        build: str = f"build_{number}"
+        return (
+            f"{ht} = dict()\n"
+            f"{rest} = list()\n"
+            + self.children[1].compile(
+                f"if {_key_without_none_code('tup', self.right_attrs)}:\n"
+                f"    {ht}.setdefault({join_key_code('tup', self.right_attrs)}, list()).append(tup)\n"
+                f"else:\n"
+                f"    {rest}.append(tup)"
+            )
+            + "\n"
+            + f"{unmatched} = dict({ht})\n"
+            + f"{padding} = {dict.fromkeys(self.right_attributes)!r}\n"
+            + self.children[0].compile(
+                f"{probe} = tup\n"
+                f"{unmatched}.pop({join_key_code(probe, self.left_attrs)}, None)\n"
+                f"for tup2 in {ht}.get({join_key_code(probe, self.left_attrs)}, [{padding}]):\n"
+                f"    tup = {probe} | tup2\n    {self.indent_emit_(emit)}"
+            )
+            + "\n"
+            + f"for {build} in {unmatched}.values():\n"
+            + f"    {rest}.extend({build})\n"
+            + f"{left_padding} = {dict.fromkeys(self.left_attributes)!r}\n"
+            + f"for tup2 in {rest}:\n"
+            + f"    tup = {left_padding} | tup2\n"
+            + f"    {self.indent_emit_(emit)}"
+        )
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        print(
+            self.indent_(indent)
+            + f"FullOuterJ on `{join_key_text(self.left_attrs, self.right_attrs)}`"
+        )
+        self.children[0].dump(indent + 2)
+        self.children[1].dump(indent + 2)
+
+
 class Project(Operator):
     """
     Projection operator to keep only the given attributes of each tuple, in the given order.

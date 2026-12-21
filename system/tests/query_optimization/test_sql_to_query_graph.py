@@ -3132,6 +3132,84 @@ class LeftJoinTest(ShopTestCase):
                 self.assertIsInstance(conjunct, Not)
 
 
+class RightFullJoinTest(ShopTestCase):
+    """``RIGHT`` and ``FULL [OUTER] JOIN … ON`` become outer edges: RIGHT as a LEFT JOIN with the tables swapped, FULL
+    as a full outer edge whose ends are both nullable."""
+
+    def test_right_join_is_a_left_outer_edge_from_the_right_table(self) -> None:
+        """``n RIGHT JOIN c`` gives the outer edge ``c - n``, from the kept table c to the nullable n; a conjunct of ON
+        over n only is a filter of n, a conjunct of WHERE over c a filter of c; OUTER is optional.
+        """
+        for join in ("RIGHT JOIN", "RIGHT OUTER JOIN"):
+            with self.subTest(join=join):
+                graph: QueryGraph = self.translate(
+                    f"SELECT n.name, c.id FROM nation n {join} customer c "
+                    "ON n.id = c.nation_id AND n.name <> 'SPAIN' WHERE c.id > 2"
+                )
+                self.assertEqual(
+                    str(graph),
+                    textwrap.dedent("""\
+                        nodes:
+                          0 n: shop.nation AS n
+                            filter: n.name <> 'SPAIN'
+                          1 c: shop.customer AS c
+                            filter: c.id > 2
+                        edges:
+                          c - n (left outer): c.nation_id = n.id
+                        join predicates:
+                          (none)
+                        outputs:
+                          n.name AS name
+                          c.id AS id"""),
+                )
+                self.assertEqual(graph.nullable_relations, frozenset({"n"}))
+
+    def test_full_join_is_a_full_outer_edge(self) -> None:
+        """``c FULL JOIN o`` gives the full outer edge ``c - o``, here with two pairs; both tables are nullable, and a
+        LEFT JOIN after it may read either."""
+        for join in ("FULL JOIN", "FULL OUTER JOIN"):
+            with self.subTest(join=join):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.id, o.id AS oid, n.name FROM customer c {join} orders o "
+                    "ON c.id = o.id AND o.customer_id = c.nation_id LEFT JOIN nation n ON o.customer_id = n.id"
+                )
+                self.assertEqual(
+                    [
+                        (e.left, e.right, e.left_outer, e.full_outer, str(e))
+                        for e in graph.edges
+                    ],
+                    [
+                        (
+                            "c",
+                            "o",
+                            False,
+                            True,
+                            "c.id = o.id AND c.nation_id = o.customer_id",
+                        ),
+                        ("o", "n", True, False, "o.customer_id = n.id"),
+                    ],
+                )
+                self.assertEqual(graph.nullable_relations, frozenset({"c", "o", "n"}))
+                self.assertIn("  c - o (full outer): ", str(graph))
+
+    def test_semi_join_before_a_right_join_reduces_the_nullable_table(self) -> None:
+        """A SEMI JOIN of the left table of a RIGHT JOIN is a semi edge out of that nullable table, and an IN over the
+        kept table of a RIGHT JOIN is a semi edge out of the kept table."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id, o.id AS oid FROM customer c SEMI JOIN nation n ON c.nation_id = n.id "
+            "RIGHT JOIN orders o ON c.id = o.id WHERE o.customer_id IN (SELECT x.id FROM nation x)"
+        )
+        self.assertEqual(
+            [(e.left, e.right, e.kind, e.left_outer) for e in graph.edges],
+            [
+                ("o", "c", "inner", True),
+                ("c", "n", "semi", False),
+                ("o", "x", "semi", False),
+            ],
+        )
+        self.assertEqual(graph.nullable_relations, frozenset({"c"}))
+
+
 class DeepConditionTest(ShopTestCase):
     """Long chains of AND and OR are translated; other deep nesting is refused instead of crashing."""
 
@@ -3203,14 +3281,6 @@ class RefusalTest(ShopTestCase):
         (
             "SELECT n.id FROM nation n ASOF LEFT JOIN customer c ON n.id >= c.id",
             "explicit JOIN",
-        ),
-        (
-            "SELECT n.id FROM nation n RIGHT JOIN customer c ON n.id = c.nation_id",
-            "RIGHT JOIN",
-        ),
-        (
-            "SELECT n.id FROM nation n FULL OUTER JOIN customer c ON n.id = c.nation_id",
-            "FULL JOIN",
         ),
         (
             "SELECT n.id FROM nation n LEFT JOIN customer c ON n.id = c.nation_id SEMI JOIN orders o ON n.id = o.id",
@@ -3605,15 +3675,107 @@ class RefusalTest(ShopTestCase):
             "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND 1 = 1",
             "the condition 1 = 1 without a column",
         ),
+        # RIGHT and FULL JOIN after another join of their FROM item, whose left side is the result of several tables:
+        (
+            "SELECT n.id FROM nation n LEFT JOIN customer c ON n.id = c.id RIGHT JOIN orders o ON c.id = o.id",
+            "RIGHT JOIN o after another join of its FROM item",
+        ),
+        (
+            "SELECT n.id FROM nation n RIGHT JOIN customer c ON n.id = c.id FULL JOIN orders o ON c.id = o.id",
+            "FULL JOIN o after another join of its FROM item",
+        ),
+        # a conjunct of ON over the kept table of a RIGHT JOIN, or over one side of a FULL JOIN:
+        (
+            "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id AND o.total > 2",
+            "the condition o.total > 2 of ON, which does not read c",
+        ),
+        (
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id AND o.total > 2",
+            "the condition o.total > 2 of ON, which does not read both sides",
+        ),
+        (
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id AND c.id > 2",
+            "the condition c.id > 2 of ON, which does not read both sides",
+        ),
+        (
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id < o.id",
+            "the condition c.id < o.id of ON",
+        ),
+        (
+            "SELECT c.id FROM customer c RIGHT JOIN orders o ON TRUE",
+            "RIGHT JOIN o without an equality of columns in ON",
+        ),
+        # WHERE, IN, EXISTS and NOT over the nullable tables of RIGHT and FULL JOIN:
+        (
+            "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id WHERE c.id > 2",
+            "the condition c.id > 2 of WHERE over a nullable table of an outer join",
+        ),
+        (
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id WHERE o.id > 2",
+            "the condition o.id > 2 of WHERE over a nullable table of an outer join",
+        ),
+        (
+            "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id WHERE c.id IN (SELECT n.id FROM nation n)",
+            "c.id IN (SELECT n.id AS id FROM shop.nation AS n) over a nullable table of an outer join",
+        ),
+        (
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id "
+            "WHERE EXISTS (SELECT 1 FROM nation n WHERE n.id = o.customer_id)",
+            "a semi join of o, a nullable table of an outer join",
+        ),
+        (
+            "SELECT c.id, count(*) AS k FROM customer c FULL JOIN orders o ON c.id = o.id GROUP BY c.id "
+            "HAVING NOT (c.id > 2)",
+            "NOT over a value that may be NULL",
+        ),
+        (
+            "SELECT n.id FROM nation n RIGHT JOIN customer c ON n.id = c.id SEMI JOIN orders o ON c.id = o.id",
+            "a SEMI JOIN after a RIGHT JOIN",
+        ),
+        (
+            "SELECT n.id FROM nation n FULL JOIN customer c ON n.id = c.id SEMI JOIN orders o ON c.id = o.id",
+            "a SEMI JOIN after a FULL JOIN",
+        ),
+        (
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id WHERE c.id > 2",
+            "the condition c.id > 2 of WHERE over a nullable table of an outer join",
+        ),
+        (
+            "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id "
+            "WHERE NOT EXISTS (SELECT 1 FROM nation n WHERE n.id = c.nation_id)",
+            "a anti join of c, a nullable table of an outer join",
+        ),
+        (
+            "SELECT c.id FROM customer c FULL JOIN orders o ON TRUE",
+            "FULL JOIN o without an equality of columns in ON",
+        ),
+        # a column of a derived table over a FULL JOIN may be NULL:
+        (
+            "SELECT t.cid FROM (SELECT c.id AS cid, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id) t "
+            "WHERE NOT (t.oid > 2)",
+            "NOT over a value that may be NULL",
+        ),
+        (
+            "SELECT n.id FROM nation n ASOF RIGHT JOIN customer c ON n.id >= c.id",
+            "explicit JOIN",
+        ),
+        (
+            "SELECT n.id FROM nation n NATURAL RIGHT JOIN customer c",
+            "explicit JOIN",
+        ),
+        (
+            "SELECT n.id FROM nation n FULL JOIN customer c USING (id)",
+            "explicit JOIN",
+        ),
         # WHERE over the right table of a LEFT JOIN, which DuckDB applies after the join:
         (
             "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.total > 1",
-            "the condition o.total > 1 of WHERE over the right table of a LEFT JOIN",
+            "the condition o.total > 1 of WHERE over a nullable table of an outer join",
         ),
         (
             "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id, nation n "
             "WHERE n.id = o.id",
-            "the condition n.id = o.id of WHERE over the right table of a LEFT JOIN",
+            "the condition n.id = o.id of WHERE over a nullable table of an outer join",
         ),
         # date arithmetic over a column, which DuckDB accepts:
         (
@@ -4643,7 +4805,7 @@ class InSubqueryTest(ShopTestCase):
             (
                 "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
                 "WHERE o.id IN (SELECT n.id FROM nation n)",
-                "o.id IN (SELECT n.id AS id FROM shop.nation AS n) over the right table of a LEFT JOIN",
+                "o.id IN (SELECT n.id AS id FROM shop.nation AS n) over a nullable table of an outer join",
             ),
             (
                 "SELECT t.x FROM (SELECT o.customer_id AS x FROM nation n LEFT JOIN orders o ON n.id = o.id) t "
@@ -4933,7 +5095,7 @@ class ExistsTest(ShopTestCase):
             (
                 "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
                 "WHERE EXISTS (SELECT * FROM nation n WHERE n.id = o.id)",
-                "a semi join of o, the right table of a LEFT JOIN",
+                "a semi join of o, a nullable table of an outer join",
             ),
             # NOT in a residual over a column of a derived table that may be NULL:
             (
@@ -5112,6 +5274,16 @@ class InvalidSQLTest(ShopTestCase):
         (
             "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = n.id, nation n",
             "the ON condition of LEFT JOIN o reads n.id: it can read only c, o",
+        ),
+        # also for a RIGHT or FULL JOIN, before it is refused after another join of its FROM item:
+        (
+            "SELECT x.id FROM nation x, nation n LEFT JOIN customer c ON n.id = c.id "
+            "RIGHT JOIN orders o ON x.id = o.id",
+            "the ON condition of RIGHT JOIN o reads x.id: it can read only n, c, o",
+        ),
+        (
+            "SELECT x.id FROM nation x, customer c FULL JOIN orders o ON x.id = o.id",
+            "the ON condition of FULL JOIN o reads x.id: it can read only c, o",
         ),
         # a table outside the FROM item inside a part of ON that the translation would drop:
         (

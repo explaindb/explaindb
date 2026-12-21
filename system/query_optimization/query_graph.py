@@ -419,10 +419,14 @@ class JoinEdge:
     l2.l_suppkey``: a row of ``left`` matches a row of ``right`` if the columns of every pair are equal and every
     residual is true.
     An edge of a LEFT OUTER JOIN (``left_outer``) holds the equalities of the ON condition of ``left LEFT JOIN
-    right``: a row of ``left`` without a match is kept, with NULL for the columns of ``right``.
+    right``: a row of ``left`` without a match is kept, with NULL for the columns of ``right``. ``r RIGHT JOIN a`` is
+    the same as ``a LEFT JOIN r``, so its edge is ``a - r`` with ``left_outer``; ``left`` may then come after ``right``
+    in the nodes. An edge of a FULL OUTER JOIN (``full_outer``) holds the equalities of ``left FULL JOIN right``: a row
+    of either side without a match is kept, with NULL for the columns of the other.
     """
 
-    #: the name of the first relation; it comes before ``right`` in the nodes of the graph:
+    #: the name of the first relation; it comes before ``right`` in the nodes of the graph, unless the edge is
+    #: ``left_outer``:
     left: RelationName
     #: the name of the second relation:
     right: RelationName
@@ -434,6 +438,21 @@ class JoinEdge:
     residuals: tuple[Predicate, ...] = ()
     #: whether the edge joins ``right`` to ``left`` by a LEFT OUTER JOIN, so ``right`` is a nullable relation:
     left_outer: bool = False
+    #: whether the edge joins ``left`` and ``right`` by a FULL OUTER JOIN, so both are nullable relations:
+    full_outer: bool = False
+
+    @property
+    def is_outer(self) -> bool:
+        """Whether the edge is the edge of an outer join, ``left_outer`` or ``full_outer``."""
+        return self.left_outer or self.full_outer
+
+    @property
+    def nullable_ends(self) -> frozenset[RelationName]:
+        """The ends whose columns the join pads with NULL: ``right`` of a ``left_outer`` edge, both ends of a
+        ``full_outer`` edge, none of any other edge."""
+        if self.full_outer:
+            return frozenset((self.left, self.right))
+        return frozenset((self.right,)) if self.left_outer else frozenset()
 
     def __post_init__(self) -> None:
         """Checks that the edge joins two different relations on at least one pair of their columns.
@@ -441,10 +460,10 @@ class JoinEdge:
         :raises ValueError: If an end does not match ``[a-z_][a-z0-9_]*``, both ends are the same relation, there is
             no pair, a pair has not two columns, a pair repeats, a pair is not (column of ``left``, column of
             ``right``), the kind is none of ``"inner"``, ``"semi"`` and ``"anti"``, a semi or anti edge is
-            ``left_outer``, an inner edge has a residual, or a residual reads no column or a relation other than
-            ``left`` and ``right``.
-        :raises TypeError: If a column of a pair is no :class:`QualifiedColumn`, ``left_outer`` is no bool, or a
-            residual is no :class:`Predicate`.
+            ``left_outer`` or ``full_outer``, an edge is both, an inner edge has a residual, or a residual reads no
+            column or a relation other than ``left`` and ``right``.
+        :raises TypeError: If a column of a pair is no :class:`QualifiedColumn`, ``left_outer`` or ``full_outer`` is
+            no bool, or a residual is no :class:`Predicate`.
         """
         if self.kind not in get_args(JoinKind.__value__):
             raise ValueError(
@@ -479,11 +498,19 @@ class JoinEdge:
                 f"the edge {self.left} - {self.right} has a column pair twice"
             )
         # `type(...) is bool`, so that e.g. 1 or "yes" cannot stand for true:
-        if type(self.left_outer) is not bool:  # pylint: disable=unidiomatic-typecheck
-            raise TypeError(f"left_outer is a bool, not {self.left_outer!r}")
-        if self.left_outer and self.kind != "inner":
+        for flag, value in (
+            ("left_outer", self.left_outer),
+            ("full_outer", self.full_outer),
+        ):
+            if type(value) is not bool:  # pylint: disable=unidiomatic-typecheck
+                raise TypeError(f"{flag} is a bool, not {value!r}")
+        if self.is_outer and self.kind != "inner":
             raise ValueError(
-                f"the {self.kind} edge {self.left} - {self.right} cannot be a LEFT OUTER JOIN"
+                f"the {self.kind} edge {self.left} - {self.right} cannot be an outer join"
+            )
+        if self.left_outer and self.full_outer:
+            raise ValueError(
+                f"the edge {self.left} - {self.right} is either a LEFT or a FULL OUTER JOIN, not both"
             )
         for left_column, right_column in self.column_pairs:
             if (left_column.relation, right_column.relation) != (self.left, self.right):
@@ -712,10 +739,11 @@ class QueryGraph:
 
     @property
     def nullable_relations(self) -> frozenset[RelationName]:
-        """The relations joined by a LEFT OUTER JOIN: the right ends of the outer edges, whose columns may be NULL.
+        """The relations whose columns may be NULL: the right ends of the ``left_outer`` edges (the right table of a
+        LEFT JOIN, the left table of a RIGHT JOIN) and both ends of the ``full_outer`` edges.
 
-        The filters of such a relation are the conjuncts of its ON condition that read only it; they apply before the
-        join. Empty without an outer edge.
+        The filters of the right end of a ``left_outer`` edge are the conjuncts of its ON condition that read only it;
+        they apply before the join. Empty without an outer edge.
         """
         return self._nullable_relations
 
@@ -786,7 +814,7 @@ class QueryGraph:
 
         :param nodes: The relations; the position of a node is its relation id.
         :param edges: The equalities between two relations, at most one edge per pair; an outer edge joins its right
-            end by a LEFT OUTER JOIN.
+            end by a LEFT OUTER JOIN, or both ends by a FULL OUTER JOIN.
         :param join_predicates: The other predicates between two relations.
         :param outputs: The columns of the result, in order; they may hold aggregate calls.
         :param group_by: The group keys of GROUP BY.
@@ -797,7 +825,8 @@ class QueryGraph:
         :return: The graph; a pair that an edge and a join predicate (or several join predicates) connect is joined
             once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
-            predicate names an unknown relation or has ``right`` before ``left`` in node order, two edges join the
+            predicate names an unknown relation or has ``right`` before ``left`` in node order (allowed for a
+            ``left_outer`` edge), two edges join the
             same pair, a column is not in the schema of its relation, an inner edge or a join predicate reads a
             nullable relation (see :attr:`nullable_relations`), a filter, join predicate or residual holds an
             aggregate, a group key repeats, two different aggregates have the same text, in an aggregated query or one
@@ -863,7 +892,11 @@ class QueryGraph:
                 f"{[(edge.left, edge.right) for edge in graph.edges]}"
             )
         for join in (*graph.edges, *graph.join_predicates):
-            if graph.relation_id(join.left) > graph.relation_id(join.right):
+            # the edge of a RIGHT JOIN goes from the kept relation, which comes later in FROM:
+            if isinstance(join, JoinEdge) and join.left_outer:
+                graph.relation_id(join.left)
+                graph.relation_id(join.right)
+            elif graph.relation_id(join.left) > graph.relation_id(join.right):
                 raise ValueError(f"{join.left} comes after {join.right} in the nodes")
         for edge in graph.edges:
             for pair in edge.column_pairs:
@@ -979,26 +1012,37 @@ class QueryGraph:
         )
 
     def _set_nullable_relations(self) -> None:
-        """Sets the nullable relations, the right ends of the outer edges, and checks how they are joined.
+        """Sets the nullable relations, the ends that the outer edges pad with NULL, and checks how they are joined.
 
-        A nullable relation is joined only by outer edges into it from earlier nodes, its ON condition, and by outer
-        edges out of it to later nullable relations. An inner edge or a join predicate over it would be a condition
-        of WHERE, which reads the row after the outer join, where its columns may be NULL.
+        A nullable relation is joined only by outer edges: the edges of its ON condition, and outer edges out of it to
+        later nullable relations. An inner edge or a join predicate over it would be a condition of WHERE, which
+        reads the row after the outer join, where its columns may be NULL. A semi or anti edge out of it reduces its
+        rows before any join, e.g. ``a SEMI JOIN s ON … RIGHT JOIN r ON …``; a semi or anti edge into it would make it
+        a joined relation, which the plan does not join by its outer edges.
 
-        :raises ValueError: If an inner edge or a join predicate reads a nullable relation.
+        :raises ValueError: If an inner edge or a join predicate reads a nullable relation, or a semi or anti edge
+            joins one.
         """
-        nullable: frozenset[RelationName] = frozenset(
-            edge.right for edge in self.edges if edge.left_outer
+        nullable: frozenset[RelationName] = frozenset().union(
+            *(edge.nullable_ends for edge in self.edges)
         )
         for edge in self.edges:
-            if not edge.left_outer and {edge.left, edge.right} & nullable:
+            if (
+                edge.kind == "inner"
+                and not edge.is_outer
+                and {edge.left, edge.right} & nullable
+            ):
                 raise ValueError(
-                    f"the {edge.kind} edge {edge.left} - {edge.right} reads a relation of a LEFT OUTER JOIN"
+                    f"the {edge.kind} edge {edge.left} - {edge.right} reads a relation of an outer join"
+                )
+            if edge.kind != "inner" and edge.right in nullable:
+                raise ValueError(
+                    f"the {edge.kind} edge {edge.left} - {edge.right} joins a relation of an outer join"
                 )
         for join in self.join_predicates:
             if {join.left, join.right} & nullable:
                 raise ValueError(
-                    f"the join predicate {join.predicate} reads a relation of a LEFT OUTER JOIN"
+                    f"the join predicate {join.predicate} reads a relation of an outer join"
                 )
         self._nullable_relations = nullable
 
@@ -1351,8 +1395,8 @@ class QueryGraph:
 
         The graph of a query shows one line per node, filter, edge, join predicate and output, and, only if set, per
         group key, conjunct of HAVING and sort key, the limit, and the text of each scalar subquery, indented. An inner
-        edge is written ``a - b``, an outer edge ``a - b (left outer)``, a semi edge ``a ⋉ b`` and an anti edge
-        ``a ▷ b``, e.g.::
+        edge is written ``a - b``, an outer edge ``a - b (left outer)`` or ``a - b (full outer)``, a semi edge ``a ⋉
+        b`` and an anti edge ``a ▷ b``, e.g.::
 
             nodes:
               0 n1: shop.nation AS n1
@@ -1400,7 +1444,7 @@ class QueryGraph:
             lines.extend(f"    filter: {predicate}" for predicate in node.filters)
         lines.append("edges:")
         lines.extend(
-            f"  {edge.left} {_EDGE_SYMBOLS[edge.kind]} {edge.right}{' (left outer)' if edge.left_outer else ''}: "
+            f"  {edge.left} {_EDGE_SYMBOLS[edge.kind]} {edge.right}{_outer_mark(edge)}: "
             f"{edge}"
             for edge in self.edges
         )
@@ -1454,6 +1498,17 @@ class QueryGraph:
         if len(lines) == 2:
             lines.append("  (none)")
         return "\n".join(lines)
+
+
+def _outer_mark(edge: JoinEdge) -> str:
+    """The mark of an outer edge in :meth:`QueryGraph.__str__`.
+
+    :param edge: The edge.
+    :return: `` (left outer)``, `` (full outer)``, or the empty string for any other edge.
+    """
+    if edge.full_outer:
+        return " (full outer)"
+    return " (left outer)" if edge.left_outer else ""
 
 
 def _crosses(

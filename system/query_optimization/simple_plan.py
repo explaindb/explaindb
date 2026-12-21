@@ -46,6 +46,7 @@ from system.query_processing.operators import (
     AntiJ,
     Collect,
     Filter,
+    FullOuterJ,
     GroupBy,
     LeftOuterJ,
     Limit,
@@ -120,7 +121,8 @@ def with_subquery_values(
 def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     """The right-deep plan of a query graph, joined in a fixed order without costs.
 
-    The first relation of FROM is scanned and its rows probe one hash join after the other. Each step joins the first
+    The first relation of FROM that waits for no other relation (that is no right end of an outer edge) is scanned and
+    its rows probe one hash join after the other. Each step joins the first
     relation, in the order of the nodes, that has an edge to the relations joined so far: its filtered scan is the
     build side (the left child of :class:`SHJ`), the plan so far the probe side (the right child). So every hash table
     holds one filtered base relation, and no intermediate result is stored. The key of a join has one column pair per
@@ -131,6 +133,12 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     outer edges are joined, by a :class:`LeftOuterJ` with the plan so far as its left (probe) child and its filtered
     scan as its right (build) child: a row of the plan so far without a match is kept, with ``None`` for the columns of
     the relation. Its filters, the conjuncts of its ON condition that read only it, sit above its scan, below the join.
+    ``a RIGHT JOIN r`` is ``r LEFT JOIN a`` (an outer edge ``r - a``), so ``a`` waits for ``r`` and the plan starts with
+    ``r`` if ``a`` is the first relation of FROM.
+
+    The right table ``r`` of ``a FULL JOIN r`` is joined directly after ``a``, the first relation, by a
+    :class:`FullOuterJ` with the plan so far as its left (probe) child and the filtered scan of ``r`` as its right
+    (build) child: rows of either side without a match are kept, with ``None`` for the columns of the other side.
 
     A semi or anti edge (``a SEMI JOIN b ON …``) is a :class:`SemiJ` or :class:`AntiJ` directly above the filtered scan
     of its relation ``a``, with the filtered scan of the joined relation ``b`` as build side and the residuals of the
@@ -161,10 +169,11 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the scans read in.
     :return: The root of the plan, not yet opened.
-    :raises ValueError: If the graph has no relations or no outputs (a graph of numbered relations), a relation has no
-        edge to the others, also in the query of a derived table (a cross product is not supported, and a join
-        predicate gives no key to hash on), or the graph has scalar subqueries, whose values must be bound first, see
-        :func:`with_subquery_values`.
+    :raises ValueError: If the graph has no relations or no outputs (a graph of numbered relations), every relation
+        is the right end of an outer edge, the right end of a full outer edge would be joined to more than its left
+        end, a relation has no edge to the others, also in the query of a derived table (a cross product is not
+        supported, and a join predicate gives no key to hash on), or the graph has scalar subqueries, whose values
+        must be bound first, see :func:`with_subquery_values`.
     """
     if not graph.nodes or not graph.outputs:
         raise ValueError(
@@ -185,16 +194,25 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the scans read in.
     :return: The topmost operator, whose rows hold the attributes of all outputs (see :func:`attribute_of`).
-    :raises ValueError: If a relation has no edge to the others, see :func:`simple_plan`.
+    :raises ValueError: If a relation has no edge to the others or the outer joins cannot be ordered, see
+        :func:`simple_plan`.
     """
-    # the first relation is the probe side of all joins:
-    first: Node = graph.nodes[0]
-    plan: Operator = _filtered_scan(first, graph, store, TA_id)
-    joined: set[str] = {first.name}
     # the joined relations of semi and anti edges are build sides of their edges only:
     remaining: list[Node] = [
-        node for node in graph.nodes[1:] if node.name not in graph.joined_relations
+        node for node in graph.nodes if node.name not in graph.joined_relations
     ]
+    # the first relation that is no right end of an outer edge, e.g. r of `a RIGHT JOIN r`, is the probe side of all
+    # joins:
+    first: Node | None = next(
+        (node for node in remaining if not _outer_partners(graph, node.name)), None
+    )
+    if first is None:
+        raise ValueError(
+            "every relation is the right end of an outer edge: no relation to start with"
+        )
+    plan: Operator = _filtered_scan(first, graph, store, TA_id)
+    joined: set[str] = {first.name}
+    remaining.remove(first)
 
     # join the first remaining relation with an edge to those joined so far, until none remains; a relation of a
     # LEFT JOIN waits for all relations its ON condition reads:
@@ -211,22 +229,29 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
                 f"{', '.join(sorted(joined))}: a cross product is not supported"
             )
         build_key, probe_key = _join_key(edges, node.name)
-        if node.name in graph.nullable_relations:
-            # the columns of a table, or of a derived table, which are None for a left row without a match:
-            names: list[str] = (
-                list(node.columns)
-                if isinstance(node, DerivedTableNode)
-                else [column.name for column in node.schema.columns]
+        full: JoinEdge | None = next((edge for edge in edges if edge.full_outer), None)
+        if full is not None:
+            # (x ⋈ a) FULL JOIN r is not x ⋈ (a FULL JOIN r), so a must be all that is joined so far:
+            if len(edges) != 1 or joined != {full.left}:
+                raise ValueError(
+                    f"the FULL OUTER JOIN of {node.name} must join it to {full.left} alone, not to "
+                    f"{', '.join(sorted(joined))}"
+                )
+            plan = FullOuterJ(
+                plan,
+                _filtered_scan(node, graph, store, TA_id),
+                probe_key,
+                build_key,
+                _columns_of(graph.node(full.left)),
+                _columns_of(node),
             )
-            columns: list[str] = [
-                QualifiedColumn(node.name, column).name for column in names
-            ]
+        elif node.name in graph.nullable_relations:
             plan = LeftOuterJ(
                 plan,
                 _filtered_scan(node, graph, store, TA_id),
                 probe_key,
                 build_key,
-                columns,
+                _columns_of(node),
             )
         else:
             plan = SHJ(
@@ -344,13 +369,28 @@ def _argument_name(argument: Value, taken: set[str]) -> str:
 
 
 def _outer_partners(graph: QueryGraph, name: str) -> set[str]:
-    """The relations that the ON condition of a relation of a LEFT JOIN reads, which must be joined before it.
+    """The relations that the ON condition of a relation of an outer join reads, which must be joined before it.
 
     :param graph: The query graph.
     :param name: The name of a relation.
-    :return: The left ends of the outer edges into the relation; empty for a relation that is not nullable.
+    :return: The left ends of the outer edges whose right end is the relation: the kept tables of a LEFT or RIGHT
+        JOIN, the left table of a FULL JOIN; empty if no outer edge ends at the relation.
     """
-    return {edge.left for edge in graph.edges if edge.left_outer and edge.right == name}
+    return {edge.left for edge in graph.edges if edge.is_outer and edge.right == name}
+
+
+def _columns_of(node: Node) -> list[str]:
+    """The qualified names of the columns of a relation, which an outer join pads with ``None``.
+
+    :param node: The node of a table or of a derived table.
+    :return: E.g. ``['o.id', 'o.customer_id', …]``, in the order of the schema or of the derived table.
+    """
+    names: list[str] = (
+        list(node.columns)
+        if isinstance(node, DerivedTableNode)
+        else [column.name for column in node.schema.columns]
+    )
+    return [QualifiedColumn(node.name, column).name for column in names]
 
 
 def _filtered_scan(
