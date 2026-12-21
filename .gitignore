@@ -1,5 +1,6 @@
 .DS_Store
 .coverage
+.coverage.*
 
 .ipynb_checkpoints
 */.ipynb_checkpoints/*

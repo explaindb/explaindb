@@ -624,11 +624,20 @@ semgrep_sast:
     - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
   interruptible: true
 
+# The unit tests, spread over several parallel jobs to cut the wall-clock time
+# (see docs/changes/parallel-py-test). Every test module still runs, in exactly
+# one job: .ci/assign_tests.py finds the modules that `unittest discover
+# system/tests/` would run and packs them onto the jobs by their measured run
+# time (.ci/test_weights.tsv, LPT bin-packing as for the notebooks). Each job
+# measures coverage on its own share (-p: a data file of its own,
+# .coverage.<host>.<pid>.<random>) and hands it to py_test_coverage, which
+# combines the files and reports the total.
 py_test:
   stage: test
   extends: .not_in_scheduled_pipelines
   tags:
     - test
+  parallel: 2
   script:
     # Skip when the merge request only changes Markdown (see detect-docs-only).
     - if [ "$DOCS_ONLY" = "true" ]; then echo "Only Markdown changed; skipping."; exit 0; fi
@@ -636,8 +645,37 @@ py_test:
     - uv sync --frozen
     # Show the resolved dependency versions
     - uv pip freeze
-    # Run all unit tests with coverage
-    - uv run coverage run -m unittest discover system/tests/
+    # This job's share of the test modules (GitLab sets CI_NODE_INDEX, 1..N, and
+    # CI_NODE_TOTAL, N); the packing of all jobs is logged. A line of its own, so
+    # that a failure of the script fails the job; the file is in the job's own
+    # checkout, so that jobs on the same host cannot read each other's share.
+    - uv run python .ci/assign_tests.py > test_modules.txt
+    # Run this share of the unit tests with coverage
+    - uv run coverage run -p -m unittest $(cat test_modules.txt)
+  interruptible: true
+  artifacts:
+    paths:
+      - .coverage.*
+    expire_in: 1 day
+
+# Combines the coverage data of the parallel py_test jobs into the total that
+# GitLab shows, and the HTML report. `needs` lets it start as soon as all
+# py_test jobs have passed, without waiting for the rest of the stage test; it
+# must name detect-docs-only too, as a job with `needs` receives the dotenv
+# report (DOCS_ONLY) only from the jobs it names.
+py_test_coverage:
+  stage: test
+  extends: .not_in_scheduled_pipelines
+  tags:
+    - test
+  needs:
+    - detect-docs-only
+    - py_test
+  script:
+    # Skip when the merge request only changes Markdown (see detect-docs-only).
+    - if [ "$DOCS_ONLY" = "true" ]; then echo "Only Markdown changed; skipping."; exit 0; fi
+    - uv sync --frozen
+    - uv run coverage combine
     # Print the summary so GitLab can read the total (see `coverage:` below).
     - uv run coverage report
     - uv run coverage html

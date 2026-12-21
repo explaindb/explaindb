@@ -5,6 +5,10 @@ source =
     system
 omit =
     */system/tests/*
+# Record the files relative to the repository root, so that the data files of
+# the parallel py_test jobs, each checked out in a folder of its own, can be
+# combined (coverage combine) into one report.
+relative_files = True
 
 [report]
 exclude_also =

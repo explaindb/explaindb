@@ -589,6 +589,43 @@ def job_stages(config: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def jobs_skipping_the_checks(config: dict[str, Any]) -> list[str]:
+    """Returns the jobs of the stages test and deploy that could start before the stage check has passed.
+
+    A job without ``needs`` waits for every job of the earlier stages, the checks among them. A job of the stage test
+    with ``needs`` starts as soon as the jobs it names have passed; it waits for the checks only if it names a job of
+    test without ``needs`` of its own, as py_test_coverage names py_test, and not as ``optional``, which GitLab skips
+    when that job is not in the pipeline. GitLab accepts a needed job as a plain name or as a dict whose ``job`` is
+    the name. A job of deploy with ``needs`` is reported, as it would not wait for the rest of the stage test; so is a
+    job with ``dependencies``.
+    """
+    stages: dict[str, str] = job_stages(config)
+    later: list[str] = [
+        name for name, stage in stages.items() if stage in ("test", "deploy")
+    ]
+    waiting: set[str] = {
+        name for name in later if stages[name] == "test" and "needs" not in config[name]
+    }
+
+    def waits_for_a_test_job(job: dict[str, Any]) -> bool:
+        """Tells whether ``job`` needs, not as optional, one of the jobs in ``waiting``."""
+        return any(
+            (needed.get("job") if isinstance(needed, dict) else needed) in waiting
+            and not (isinstance(needed, dict) and needed.get("optional", False))
+            for needed in job["needs"]
+        )
+
+    return [
+        name
+        for name in later
+        if "dependencies" in config[name]
+        or (
+            "needs" in config[name]
+            and (stages[name] == "deploy" or not waits_for_a_test_job(config[name]))
+        )
+    ]
+
+
 class StageTest(unittest.TestCase):
     """Checks that the quick static checks run in their own stage, before every test job."""
 
@@ -616,21 +653,52 @@ class StageTest(unittest.TestCase):
             self.assertEqual("test", stages[name], name)
 
     def test_no_later_job_skips_the_checks(self) -> None:
-        """No job after the stage check has ``needs`` or ``dependencies``, which would let it start before the
-        checks pass."""
-        config: dict[str, Any] = load_ci_config()
-        later: list[str] = [
-            name
-            for name, stage in job_stages(config).items()
-            if stage in ("test", "deploy")
-        ]
+        """No job after the stage check can start before the checks pass, see :func:`jobs_skipping_the_checks`."""
+        self.assertEqual([], jobs_skipping_the_checks(load_ci_config()))
+
+    def test_job_skipping_the_checks_is_found(self) -> None:
+        """A test job that needs no job, only jobs of earlier stages, only a job that itself has ``needs``, or a
+        waiting test job only as optional, a deploy job with ``needs``, and a job with ``dependencies`` are found; a
+        test job that needs a waiting test job is not.
+
+        Would fail if ``needs`` were accepted without a waiting test job among the needed ones, if the dict form of a
+        needed job were not read, if an optional one counted, or if ``needs`` in deploy or ``dependencies`` were
+        accepted.
+        """
+        # the checks and a test job that waits for them:
+        config: dict[str, Any] = {
+            "stages": ["prepare", "check", "test", "deploy"],
+            "detect": {"stage": "prepare"},
+            "formatting": {"stage": "check"},
+            "tests": {"stage": "test"},
+        }
+
+        # later jobs that wait for the checks through a needed job, and later jobs that do not:
+        config |= {
+            "needs_waiting_job": {"stage": "test", "needs": ["detect", "tests"]},
+            "needs_waiting_job_as_dict": {"stage": "test", "needs": [{"job": "tests"}]},
+            "needs_nothing": {"stage": "test", "needs": []},
+            "needs_earlier_stage_only": {"stage": "test", "needs": ["detect"]},
+            "needs_job_with_needs": {"stage": "test", "needs": ["needs_nothing"]},
+            "needs_waiting_job_optional": {
+                "stage": "test",
+                "needs": [{"job": "tests", "optional": True}],
+            },
+            "deploy_with_needs": {"stage": "deploy", "needs": ["tests"]},
+            "has_dependencies": {"stage": "test", "dependencies": ["tests"]},
+        }
+
+        # exactly the later jobs that do not wait for the checks and the whole stage test are found:
         self.assertEqual(
-            [],
             [
-                name
-                for name in later
-                if "needs" in config[name] or "dependencies" in config[name]
+                "needs_nothing",
+                "needs_earlier_stage_only",
+                "needs_job_with_needs",
+                "needs_waiting_job_optional",
+                "deploy_with_needs",
+                "has_dependencies",
             ],
+            jobs_skipping_the_checks(config),
         )
 
 
