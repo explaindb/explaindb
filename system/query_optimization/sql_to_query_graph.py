@@ -36,7 +36,8 @@ named by their name, their number or their value; LIMIT takes an integer. ``extr
 :class:`~system.query_processing.expressions.ExtractYear`. A scalar subquery ``(SELECT one value FROM …)`` in the
 SELECT list, WHERE or HAVING that reads no column of the outer query gets a graph of its own and becomes a
 :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs it before the outer
-query. ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of FROM may be
+query. ``[INNER] JOIN … ON`` and ``CROSS JOIN`` are translated as a comma with the ON condition in WHERE.
+``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of FROM may be
 followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which become semi and anti edges of the
 graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE. A conjunct ``EXISTS (SELECT … FROM t WHERE condition)`` of
 WHERE, whose condition correlates ``t`` with one table of the query by an equality of columns, becomes a semi edge,
@@ -486,7 +487,9 @@ def sql_to_query_graph(
     or output name; HAVING is a condition over group keys and aggregates, translated into conjuncts as WHERE is.
     ORDER BY lists outputs, ASC or DESC, by their number, their name or an expression equal to their value (see
     :func:`_sort_keys`); LIMIT is an integer. A table of FROM may be joined by ``LEFT|RIGHT|FULL [OUTER] JOIN r ON
-    condition``, whose condition becomes outer edges and filters (see :func:`_outer_joins`). Every conjunct of the
+    condition``, whose condition becomes outer edges and filters (see :func:`_outer_joins`), and by ``[INNER] JOIN r ON
+    condition`` and ``CROSS JOIN r``, which are ``, r`` with the condition in WHERE (see
+    :func:`_inner_join_conditions`). Every conjunct of the
     condition that reads one relation becomes a filter of its node, an equality of two columns of two relations a join
     edge, any other conjunct over two relations (also one with arithmetic) a join predicate. ``BETWEEN`` becomes two
     comparisons, ``IN (list)`` an OR of equalities, and arithmetic on numbers is folded into a constant with DuckDB's
@@ -532,8 +535,9 @@ def sql_to_query_graph(
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
         literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, an
         integer too large for a ``float`` in a computation with a ``float``, an aggregate in WHERE, ON or GROUP BY or
-        inside another aggregate, a join without the condition it needs (``a LEFT JOIN r``), an ON condition that reads
-        a table outside its FROM item, ``count`` with two arguments, a GROUP BY or ORDER BY number out of range, a literal in ORDER
+        inside another aggregate, a join without the condition it needs (``a LEFT JOIN r``, ``a JOIN r``), an ON
+        condition of an outer join that reads a table outside its FROM item, one of an inner join that reads a later
+        table, ``count`` with two arguments, a GROUP BY or ORDER BY number out of range, a literal in ORDER
         BY that is no integer, a LIMIT that DuckDB rejects (negative or beyond a BIGINT, also after rounding, a column,
         an aggregate), in a query that groups its rows a column (also of ORDER BY) that is neither a group key nor
         inside an aggregate, or a subquery of more than one column.
@@ -811,10 +815,19 @@ def _translate_select(
     # the ON conditions of the outer joins: the outer edges and the filters of their nullable tables:
     outer_edges, on_filters = _outer_joins(tree, relations)
 
-    # translate the condition and sort its conjuncts into filters, edges and join predicates:
+    # translate the ON conditions of the inner joins and the condition of WHERE, in this order, as one condition, and
+    # sort its conjuncts into filters, edges and join predicates:
     where: exp.Expr | None = tree.args.get("where")
-    conjuncts: list[Predicate] = (
-        [] if where is None else _conjuncts_of_where(where.this, relations)
+    conditions: list[exp.Expr] = _inner_join_conditions(tree)
+    if where is not None:
+        conditions.append(where.this)
+    conjuncts: list[Predicate] = _without_repetitions(
+        [
+            conjunct
+            for condition in conditions
+            for conjunct in _conjuncts_of_where(condition, relations)
+        ],
+        relations,
     )
     # translate each ON into the edge of its join and the filters of its joined table:
     semi_edges: list[JoinEdge] = []
@@ -929,7 +942,8 @@ def _parse(sql: str) -> exp.Expr:
     :param sql: The SQL text.
     :return: The tree of the statement.
     :raises ValueError: If the text does not parse, holds no or several statements, is no query (e.g. INSERT), a
-        SELECT has no columns, ``*`` stands inside an expression, or it has ``WITH TIES`` or ``FETCH … PERCENT``.
+        SELECT has no columns, ``*`` stands inside an expression, a join has neither ON nor USING nor CROSS
+        (``a JOIN b``), or it has ``WITH TIES`` or ``FETCH … PERCENT``.
     """
     try:
         statements: list[exp.Expr] = [
@@ -960,6 +974,20 @@ def _parse(sql: str) -> exp.Expr:
             and options.args.get("percent")
         ):
             raise ValueError("DuckDB has no FETCH … PERCENT: write LIMIT … PERCENT")
+    # sqlglot reads a JOIN without ON or USING (a JOIN b) as a CROSS JOIN, which DuckDB refuses; the words CROSS JOIN
+    # tell them apart (an unquoted name cross is a token CROSS, too, but no JOIN follows it):
+    tokens: list[TokenType] = [
+        token.token_type for token in sqlglot.tokenize(sql, read="duckdb")
+    ]
+    crosses: int = sum(
+        first == TokenType.CROSS and second == TokenType.JOIN
+        for first, second in zip(tokens, tokens[1:])
+    )
+    if crosses < sum(
+        str(join.args.get("kind") or "").upper() == "CROSS"
+        for join in statements[0].find_all(exp.Join)
+    ):
+        raise ValueError("a join needs ON or USING: write JOIN … ON or CROSS JOIN")
     # DuckDB refuses * inside an expression, e.g. (o.*) + 1, but accepts (o.*) as an entry of the SELECT list:
     for star in statements[0].find_all(exp.Star):
         around: exp.Expr | None = _expression_around_star(star)
@@ -1085,9 +1113,9 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH inside a
     subquery (:func:`_inline_common_table_expressions` has taken the one at the start of the statement out), set
-    operations, explicit JOIN other than ``LEFT [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see
-    :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT
-    inside an aggregate other than ``count``, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST,
+    operations, explicit JOIN other than ``[INNER] JOIN … ON``, ``CROSS JOIN``, ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``,
+    ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS,
+    ``GROUP BY ()``, window functions, DISTINCT inside an aggregate other than ``count``, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST,
     FETCH, LIMIT … PERCENT; DISTINCT; LATERAL; subqueries other than derived tables (a SELECT in parentheses with a
     name in FROM), scalar subqueries (see :func:`_is_scalar_subquery`), ``x [NOT] IN (SELECT …)`` as a conjunct of
     WHERE of the query, of a derived table or of a scalar subquery, and EXISTS; then the forms of such an IN that are
@@ -1444,15 +1472,16 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
 
 
 def _check_join(join: exp.Join) -> None:
-    """Rejects a join that DuckDB rejects and refuses every join but a comma, ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``,
-    ``SEMI JOIN … ON`` and ``ANTI JOIN … ON``.
+    """Rejects a join that DuckDB rejects and refuses every join but a comma, ``[INNER] JOIN … ON``, ``CROSS JOIN``,
+    ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and ``ANTI JOIN … ON``.
 
     :param join: A join of the FROM clause; a table after a comma is a join without any other argument.
     :raises ValueError: For a join that DuckDB's parser rejects: a side with a kind other than OUTER (``LEFT INNER``,
         ``RIGHT SEMI``), OUTER without a side, CROSS or POSITIONAL with a side, a kind or NATURAL, a join without the condition it needs (``a LEFT JOIN r``, ``a INNER
         JOIN r``, ``a SEMI JOIN r``, ``a ASOF JOIN r``), and ``CROSS``, ``NATURAL`` or ``POSITIONAL`` with ON or USING.
-    :raises UnsupportedSQLError: For a SEMI or ANTI JOIN with USING, a NATURAL one, an ASOF one with ON or USING, and
-        as "explicit JOIN" for every other join, e.g. ``JOIN … ON``, ``CROSS JOIN``, ``USING`` or ``NATURAL``.
+    :raises UnsupportedSQLError: For a join with USING and a NATURAL one, whose columns DuckDB merges in ``SELECT *``,
+        an ASOF SEMI or ANTI JOIN, and as "explicit JOIN" for every other join, e.g. ``ASOF LEFT JOIN`` or
+        ``POSITIONAL JOIN``.
     """
     arguments: set[str] = set(_set_arguments(join))
     side: str = str(join.args.get("side") or "").upper()
@@ -1479,15 +1508,16 @@ def _check_join(join: exp.Join) -> None:
         raise ValueError(f"a join needs ON or USING: {written}")
     if has_condition and (kind == "CROSS" or method in ("NATURAL", "POSITIONAL")):
         raise ValueError(f"a {method or kind} join has no ON or USING: {written}")
-    # a table after a comma, a LEFT, RIGHT or FULL [OUTER] JOIN with ON (the grammar check above allows no other kind
-    # with a side), and a SEMI or ANTI JOIN with ON:
-    if arguments == {"this"} or (
-        side in ("LEFT", "RIGHT", "FULL")
+    # a table after a comma, a CROSS JOIN, an [INNER] JOIN with ON, a LEFT, RIGHT or FULL [OUTER] JOIN with ON (the
+    # grammar check above allows no other kind with a side), and a SEMI or ANTI JOIN with ON:
+    if arguments == {"this"} or (kind == "CROSS" and arguments == {"this", "kind"}):
+        return
+    if (
+        not method
         and "on" in arguments
         and arguments <= {"this", "side", "kind", "on"}
+        and (side in ("LEFT", "RIGHT", "FULL") or kind in ("", "INNER", "SEMI", "ANTI"))
     ):
-        return
-    if kind in ("SEMI", "ANTI") and arguments == {"this", "kind", "on"}:
         return
     if kind in ("SEMI", "ANTI") and "using" in arguments and not method:
         raise UnsupportedSQLError(
@@ -1499,10 +1529,18 @@ def _check_join(join: exp.Join) -> None:
         )
     if kind in ("SEMI", "ANTI") and method == "ASOF":
         raise UnsupportedSQLError(f"ASOF {kind} JOIN")
+    # DuckDB merges the columns of USING and of NATURAL into one in SELECT *:
+    if "using" in arguments and not method:
+        raise UnsupportedSQLError(
+            "JOIN … USING", "write ON with an equality per column"
+        )
+    if method == "NATURAL":
+        raise UnsupportedSQLError(
+            "NATURAL JOIN", "write ON with an equality per column"
+        )
     raise UnsupportedSQLError(
         "explicit JOIN",
-        "list the tables in FROM and join them in WHERE, or write LEFT, RIGHT or FULL JOIN, SEMI JOIN or ANTI JOIN "
-        "… ON",
+        "write [INNER] JOIN, LEFT, RIGHT or FULL JOIN, SEMI JOIN or ANTI JOIN … ON, or CROSS JOIN",
     )
 
 
@@ -2079,6 +2117,18 @@ def _check_structure(select: exp.Select) -> None:
         ):
             _check_derived_table(source.this)
             continue
+        # sqlglot reads (a JOIN b ON …) as a table in parentheses that holds the joins:
+        if isinstance(source.this, exp.Subquery) and source.this.find(exp.Join):
+            raise UnsupportedSQLError(
+                "joins in parentheses",
+                f"{_sql(source.this)}: write the joins without parentheses",
+            )
+        # sqlglot reads a JOIN b JOIN c ON … ON …, a join of b and c that DuckDB nests, as a table b with joins:
+        if isinstance(source.this, exp.Table) and source.this.args.get("joins"):
+            raise UnsupportedSQLError(
+                "nested joins",
+                f"{_sql(source.this)}: write the ON of each JOIN directly after it",
+            )
         if not isinstance(source.this, exp.Table) or not isinstance(
             source.this.this, exp.Identifier
         ):
@@ -2293,32 +2343,52 @@ def _detach_semi_joins(select: exp.Select) -> list[_SemiJoin]:
     """Takes every SEMI and ANTI JOIN out of the FROM clause, so that the query no longer sees its table.
 
     The left side of such a join is the relation before it in its FROM item, i.e. the last relation before it that
-    is no relation of a SEMI or ANTI JOIN: a comma binds less tightly than a join, and an inner JOIN is refused.
+    is no relation of a SEMI or ANTI JOIN: a comma binds less tightly than a join, and a SEMI or ANTI JOIN after any
+    other join is refused.
 
     :param select: The SELECT statement, whose relations are looked up; changed in place.
     :return: The joins, in the order of FROM.
-    :raises UnsupportedSQLError: For a SEMI or ANTI JOIN whose left side is a LEFT, RIGHT or FULL JOIN, which DuckDB
-        accepts.
+    :raises UnsupportedSQLError: For a SEMI or ANTI JOIN whose left side is a LEFT, RIGHT, FULL, inner or CROSS JOIN,
+        which DuckDB accepts.
     """
     semi_joins: list[_SemiJoin] = []
     outer: exp.Table = select.args["from_"].this
-    # the side of the outer join just before, if the FROM item so far holds one:
-    outer_side: str = ""
+    # the words of the join just before, if the FROM item so far holds one, e.g. "a LEFT JOIN" or "an inner JOIN":
+    previous: str = ""
     for join in list(select.args.get("joins") or []):
         if not _is_semi_or_anti(join):
-            outer_side = str(join.args.get("side") or "").upper()
+            side: str = str(join.args.get("side") or "").upper()
+            kind_word: str = str(join.args.get("kind") or "").upper()
+            previous = (
+                ""
+                if _is_comma(join)
+                else (
+                    f"a {side} JOIN"
+                    if side
+                    else "a CROSS JOIN" if kind_word == "CROSS" else "an inner JOIN"
+                )
+            )
             outer = join.this
             continue
         kind: JoinKind = "semi" if join.args["kind"].upper() == "SEMI" else "anti"
         semi_join: _SemiJoin = _SemiJoin(kind, outer.copy(), join.this, join.args["on"])
-        if outer_side:
+        if previous:
             raise UnsupportedSQLError(
-                f"{semi_join.words} after a {outer_side} JOIN",
+                f"{semi_join.words} after {previous}",
                 "write the SEMI or ANTI JOIN directly after the table whose rows it keeps",
             )
         semi_joins.append(semi_join)
         join.pop()
     return semi_joins
+
+
+def _is_comma(join: exp.Join) -> bool:
+    """Whether a join of FROM is a table after a comma, which starts a new FROM item.
+
+    :param join: The join, checked by :func:`_check_join`.
+    :return: True for ``, t``; False for every explicit JOIN, also ``CROSS JOIN t``.
+    """
+    return _set_arguments(join) == ["this"]
 
 
 def _is_semi_or_anti(join: exp.Join) -> bool:
@@ -2594,7 +2664,7 @@ def _nullable_aliases(select: exp.Select) -> set[str]:
     for join in select.args.get("joins") or []:
         alias: str = join.this.alias_or_name
         side: str = str(join.args.get("side") or "").upper()
-        if not side:
+        if _is_comma(join):
             # a table after a comma starts a new FROM item:
             item = [alias]
             continue
@@ -3322,9 +3392,9 @@ def _outer_joins(
     """Translates the ON condition of every LEFT, RIGHT and FULL JOIN into outer edges and filters of its nullable
     table.
 
-    A FROM item is a table with the outer joins that follow it up to the next comma, e.g. ``a LEFT JOIN r ON …`` in
-    ``FROM a LEFT JOIN r ON …, b``. As in DuckDB, the ON condition of a join of ``r`` may read only ``r`` and the
-    tables of its FROM item before ``r``. The condition is translated as WHERE is (see :func:`_conjuncts_of_where`) and
+    A FROM item is a table with the joins that follow it up to the next comma, e.g. ``a LEFT JOIN r ON …`` in
+    ``FROM a LEFT JOIN r ON …, b``; an inner or CROSS JOIN is part of it, its ON is translated as WHERE. As in
+    DuckDB, the ON condition of a join of ``r`` may read only ``r`` and the tables of its FROM item before ``r``. The condition is translated as WHERE is (see :func:`_conjuncts_of_where`) and
     its conjuncts are sorted:
 
     - ``LEFT JOIN r``: ``r`` is nullable; a conjunct that reads only ``r`` becomes a filter of ``r``, which applies
@@ -3356,9 +3426,13 @@ def _outer_joins(
     for join in select.args.get("joins") or []:
         alias: str = join.this.alias_or_name
         side: str = str(join.args.get("side") or "").upper()
-        if not side:
+        if _is_comma(join):
             # a table after a comma starts a new FROM item:
             item = [alias]
+            continue
+        if not side:
+            # an inner or CROSS JOIN belongs to the FROM item, its ON to WHERE (see _inner_join_conditions):
+            item.append(alias)
             continue
         on: exp.Expr = join.args["on"]
         # the tables are checked on the condition as written, so that dropping TRUE or factoring cannot hide one:
@@ -3443,6 +3517,43 @@ def _outer_joins(
                 )
         item.append(alias)
     return edges, filters
+
+
+def _inner_join_conditions(select: exp.Select) -> list[exp.Expr]:
+    """The ON conditions of the inner joins of FROM, which are conditions of WHERE: ``FROM a JOIN b ON c`` is
+    ``FROM a, b WHERE c``.
+
+    As in DuckDB, the ON of ``JOIN t`` may read ``t`` and every table before it in FROM, also one before a comma.
+
+    :param select: The qualified SELECT statement, whose SEMI and ANTI JOINs are detached.
+    :return: The ON conditions, in the order of FROM.
+    :raises ValueError: For an ON condition that reads a later table.
+    :raises UnsupportedSQLError: For an ON condition that reads a nullable table of an outer join before it.
+    """
+    conditions: list[exp.Expr] = []
+    nullable: set[str] = _nullable_aliases(select)
+    # the aliases of the tables before the join and of its own table:
+    seen: list[str] = [select.args["from_"].this.alias_or_name]
+    for join in select.args.get("joins") or []:
+        alias: str = join.this.alias_or_name
+        seen.append(alias)
+        if join.args.get("side") or join.args.get("on") is None:
+            continue
+        # the tables are checked on the condition as written, so that dropping TRUE or factoring cannot hide one:
+        for column in join.args["on"].find_all(exp.Column):
+            if column.table not in seen:
+                raise ValueError(
+                    f"the ON condition of JOIN {alias} reads {_sql(column)}: it can read only "
+                    f"{', '.join(seen)}, the tables up to its own"
+                )
+            if column.table in nullable:
+                raise UnsupportedSQLError(
+                    f"the ON condition of JOIN {alias} over a nullable table of an outer join",
+                    f"{_sql(column)}: DuckDB applies it after the outer join, where the columns of {column.table} "
+                    "may be NULL",
+                )
+        conditions.append(join.args["on"])
+    return conditions
 
 
 # the translation of the condition:

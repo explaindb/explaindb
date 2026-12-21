@@ -85,6 +85,13 @@ column; one without a row gives NULL, and one with more than one row is an error
 `WHERE`, `HAVING` and the `SELECT` list, not inside a derived table; a **correlated** subquery, which reads a
 column of the outer query, is refused.
 
+`a [INNER] JOIN r ON condition` is `a, r` with the condition in `WHERE`: both have the same graph, so the same plans
+and rows. Its `ON` may read `r` and every table before it, also one before a comma, as in DuckDB. `a CROSS JOIN r` is
+`a, r`. Unlike a comma, an inner join belongs to the `FROM` item of the table before it, so the `ON` of a later
+`LEFT JOIN` may read both tables. Refused are `USING` and `NATURAL` (DuckDB merges their columns in `SELECT *`), joins
+in parentheses, an inner `ON` that reads a nullable table of an earlier outer join (DuckDB applies it after that join,
+as it does `WHERE`), and a `SEMI JOIN` or `ANTI JOIN` directly after an inner join.
+
 `a LEFT [OUTER] JOIN r ON condition` keeps every row of the left side, also one without a partner in `r`: that row
 gets **NULL** (`None`) for every column of `r`. The graph shows the equalities of the `ON` condition as an **outer
 edge**, marked `(left outer)`, and `r` as a **nullable relation**. A conjunct of `ON` that reads only `r` filters `r`
@@ -194,15 +201,18 @@ enumeration algorithms can use.
   IN subqueries with a computed output or several tables
   [`docs/changes/sql-in-subquery-grouped-general/DECISION.md`](../../changes/sql-in-subquery-grouped-general/DECISION.md),
   for EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
-  WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md).
+  WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for inner joins
+  [`docs/changes/sql-inner-join-on/DECISION.md`](../../changes/sql-inner-join-on/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
 tables written without one (`orders` means `shop.orders` with `namespace="shop"`).
 
 What cannot be translated yet is refused **before** any table is looked up, with an `UnsupportedSQLError` whose
-`construct` names the reason: explicit joins other than `LEFT`, `RIGHT` or `FULL JOIN … ON`, `SEMI JOIN … ON`, `ANTI
-JOIN … ON` (`JOIN … ON`, `USING`, …), a `SEMI JOIN` or `ANTI JOIN` after an outer join, `GROUP BY ALL`, `ROLLUP`
+`construct` names the reason: explicit joins other than `[INNER] JOIN … ON`, `CROSS JOIN`, `LEFT`, `RIGHT` or
+`FULL JOIN … ON`, `SEMI JOIN … ON`, `ANTI JOIN … ON` (`USING`, `NATURAL`, `ASOF`, …), joins in parentheses or
+nested (`a JOIN b JOIN c ON … ON …`), a
+`SEMI JOIN` or `ANTI JOIN` after another join of its `FROM` item, `GROUP BY ALL`, `ROLLUP`
 and the like, `DISTINCT` inside an aggregate other than `count`, window functions, `ORDER BY ALL`, `NULLS FIRST`,
 `ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`,
 `WITH RECURSIVE`, `WITH` inside a subquery,

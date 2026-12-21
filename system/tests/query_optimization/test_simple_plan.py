@@ -1870,6 +1870,145 @@ class ShopRightFullJoinSimplePlanTest(ShopDuckDBTestCase):
         self.assertIn("no relation to start with", str(caught.exception))
 
 
+class ShopInnerJoinSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with ``[INNER] JOIN … ON`` and ``CROSS JOIN`` return the rows of DuckDB, interpreted
+    and compiled."""
+
+    #: the queries over nation n, customer c and orders o that are compared, each with the tolerance of its floats:
+    QUERIES: list[tuple[str, float]] = [
+        # an equality, a one-table conjunct and WHERE; SELECT * lists the columns in the order of FROM:
+        (
+            "SELECT * FROM customer c JOIN (SELECT o.id AS oid, o.customer_id AS cust, o.total AS t FROM orders o) x "
+            "ON c.id = x.cust AND x.t > 1 WHERE c.nation_id < 3",
+            0.0,
+        ),
+        # a comparison other than = in ON, as a join predicate:
+        (
+            "SELECT c.id, o.id AS oid FROM customer c INNER JOIN orders o "
+            "ON c.id = o.customer_id AND c.nation_id < o.id",
+            0.0,
+        ),
+        # three tables, and ON reading a table before a comma:
+        (
+            "SELECT n.name, c.name AS cname, o.id FROM nation n JOIN customer c ON n.id = c.nation_id "
+            "JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT n.name, c.name AS cname, o.id FROM nation n, customer c JOIN orders o "
+            "ON n.id = o.customer_id AND c.id = o.id",
+            0.0,
+        ),
+        # a CROSS JOIN, joined by WHERE (the plan runs no cross product):
+        (
+            "SELECT n.name, c.name AS cname FROM nation n CROSS JOIN customer c WHERE n.id = c.nation_id",
+            0.0,
+        ),
+        # a LEFT JOIN after an inner join, whose ON reads both tables of the inner join:
+        (
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n JOIN customer c ON n.id = c.nation_id "
+            "LEFT JOIN orders o ON c.id = o.customer_id AND n.id = o.id",
+            0.0,
+        ),
+        (
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n JOIN customer c ON n.id = c.nation_id "
+            "LEFT JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        # an inner join after a LEFT and a RIGHT JOIN, over their kept tables:
+        (
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n LEFT JOIN customer c ON n.id = c.id "
+            "JOIN orders o ON n.id = o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n RIGHT JOIN customer c ON n.id = c.id "
+            "JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        # a SEMI JOIN before an inner join, inner joins inside a derived table and an IN subquery:
+        (
+            "SELECT c.id, n.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id "
+            "JOIN nation n ON c.nation_id = n.id",
+            0.0,
+        ),
+        (
+            "SELECT x.name, x.oid FROM (SELECT c.name, o.id AS oid FROM customer c JOIN orders o "
+            "ON c.id = o.customer_id) x WHERE x.oid > 2",
+            0.0,
+        ),
+        (
+            "SELECT n.name FROM nation n WHERE n.id IN (SELECT c.nation_id FROM customer c JOIN orders o "
+            "ON c.id = o.customer_id AND o.total > 5)",
+            0.0,
+        ),
+        # a scalar subquery in ON, aggregates, groups and ORDER BY:
+        (
+            "SELECT c.id, o.id AS oid FROM customer c JOIN orders o "
+            "ON c.id = o.customer_id AND o.total > (SELECT avg(x.total) FROM orders x)",
+            0.0,
+        ),
+        (
+            "SELECT n.name, count(*) AS k, sum(o.total) AS s FROM nation n JOIN customer c ON n.id = c.nation_id "
+            "JOIN orders o ON c.id = o.customer_id GROUP BY n.name ORDER BY s DESC",
+            REL_TOL,
+        ),
+    ]
+
+    def test_inner_joins_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, in DuckDB's order as far as it is determined,
+        interpreted and compiled."""
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertGreater(len(expected), 0)
+
+                # the rows of both modes:
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows,
+                            expected,
+                            sort_positions(graph),
+                            graph.limit,
+                            rel_tol,
+                            expected,
+                        )
+
+    def test_plan_of_an_inner_join_is_the_plan_of_the_comma_form(self) -> None:
+        """``c JOIN o ON …`` is planned exactly as ``c, o WHERE …``."""
+        # the plan of the explicit join:
+        explicit: str = dump_of(
+            simple_plan(
+                self.graph_of(
+                    "SELECT c.name, o.id FROM customer c JOIN orders o ON c.id = o.customer_id AND o.total > 1"
+                ),
+                self.store,
+                self.TA_id,
+            )
+        )
+        # the plan of the comma form:
+        comma: str = dump_of(
+            simple_plan(
+                self.graph_of(
+                    "SELECT c.name, o.id FROM customer c, orders o WHERE c.id = o.customer_id AND o.total > 1"
+                ),
+                self.store,
+                self.TA_id,
+            )
+        )
+        # both are the same hash join:
+        self.assertEqual(explicit, comma)
+        self.assertIn("SHJ", explicit)
+
+
 class ShopSemiAntiJoinSimplePlanTest(ShopDuckDBTestCase):
     """Simple plans of queries with SEMI JOIN and ANTI JOIN return the rows of DuckDB, interpreted and compiled."""
 

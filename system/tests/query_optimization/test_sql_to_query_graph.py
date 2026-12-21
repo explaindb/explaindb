@@ -2292,7 +2292,7 @@ class CommonTableExpressionTest(ShopTestCase):
             ),
             (
                 "WITH r AS (SELECT n.id FROM nation n) SELECT * FROM (r JOIN customer c USING (id))",
-                "explicit JOIN",
+                "JOIN … USING",
             ),
             # DuckDB reads the query where it is read, so it may read a table around the reference (correlated):
             (
@@ -3219,6 +3219,267 @@ class RightFullJoinTest(ShopTestCase):
         self.assertEqual(graph.nullable_relations, frozenset({"c"}))
 
 
+class InnerJoinTest(ShopTestCase):
+    """``[INNER] JOIN … ON`` and ``CROSS JOIN`` give the graph of the comma form, with the ON conditions first in
+    WHERE."""
+
+    #: pairs of a query with explicit inner joins and the same query with commas and WHERE:
+    SAME_GRAPHS: list[tuple[str, str]] = [
+        # an equality, a one-table conjunct and WHERE:
+        (
+            "SELECT c.name, o.id FROM customer c JOIN orders o ON c.id = o.customer_id AND o.total > 5 "
+            "WHERE c.id > 1",
+            "SELECT c.name, o.id FROM customer c, orders o WHERE c.id = o.customer_id AND o.total > 5 AND c.id > 1",
+        ),
+        # INNER is optional; a comparison other than = becomes a join predicate:
+        (
+            "SELECT c.id, o.id AS oid FROM customer c INNER JOIN orders o ON c.id < o.customer_id",
+            "SELECT c.id, o.id AS oid FROM customer c, orders o WHERE c.id < o.customer_id",
+        ),
+        # three tables, ON reading every table before it, a conjunct repeated in WHERE:
+        (
+            "SELECT n.name, o.id FROM nation n JOIN customer c ON n.id = c.nation_id "
+            "JOIN orders o ON c.id = o.customer_id AND n.id < o.id WHERE c.id = o.customer_id",
+            "SELECT n.name, o.id FROM nation n, customer c, orders o "
+            "WHERE n.id = c.nation_id AND c.id = o.customer_id AND n.id < o.id",
+        ),
+        # ON may read a table before a comma, as in DuckDB:
+        (
+            "SELECT n.id FROM nation n, customer c JOIN orders o ON n.id = o.id",
+            "SELECT n.id FROM nation n, customer c, orders o WHERE n.id = o.id",
+        ),
+        # CROSS JOIN and ON TRUE are a cross product:
+        (
+            "SELECT n.id, c.id AS cid FROM nation n CROSS JOIN customer c WHERE n.id = c.nation_id",
+            "SELECT n.id, c.id AS cid FROM nation n, customer c WHERE n.id = c.nation_id",
+        ),
+        (
+            "SELECT n.id, c.id AS cid FROM nation n JOIN customer c ON TRUE",
+            "SELECT n.id, c.id AS cid FROM nation n, customer c",
+        ),
+        # an OR with a common conjunct is factored as in WHERE:
+        (
+            "SELECT c.id FROM customer c JOIN orders o "
+            "ON (c.id = o.customer_id AND o.total > 5) OR (c.id = o.customer_id AND c.nation_id = 1)",
+            "SELECT c.id FROM customer c, orders o "
+            "WHERE (c.id = o.customer_id AND o.total > 5) OR (c.id = o.customer_id AND c.nation_id = 1)",
+        ),
+        # a SEMI JOIN before an inner join, and one after a comma that follows an inner join:
+        (
+            "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id JOIN nation n ON c.nation_id = n.id",
+            "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id, nation n WHERE c.nation_id = n.id",
+        ),
+        (
+            "SELECT c.id FROM nation n JOIN customer c ON n.id = c.nation_id, orders o SEMI JOIN nation x ON o.id = x.id",
+            "SELECT c.id FROM nation n, customer c, orders o SEMI JOIN nation x ON o.id = x.id WHERE n.id = c.nation_id",
+        ),
+        # outer joins next to inner joins:
+        (
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n JOIN customer c ON n.id = c.nation_id "
+            "LEFT JOIN orders o ON n.id = o.customer_id",
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n LEFT JOIN orders o ON n.id = o.customer_id, "
+            "customer c WHERE n.id = c.nation_id",
+        ),
+        (
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n RIGHT JOIN customer c ON n.id = c.id "
+            "JOIN orders o ON c.id = o.customer_id",
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n RIGHT JOIN customer c ON n.id = c.id, orders o "
+            "WHERE c.id = o.customer_id",
+        ),
+    ]
+
+    def test_inner_joins_have_the_graph_of_the_comma_form(self) -> None:
+        """Each query with explicit inner joins has the same edges, join predicates, outputs and filters as its comma
+        form; the nodes keep the order of FROM, which some comma forms change."""
+        for explicit, comma in self.SAME_GRAPHS:
+            with self.subTest(sql=explicit):
+                graph: QueryGraph = self.translate(explicit)
+                expected: QueryGraph = self.translate(comma)
+                # the same edges, join predicates and outputs:
+                self.assertEqual(
+                    [(e.left, e.right, e.kind, str(e)) for e in graph.edges],
+                    [(e.left, e.right, e.kind, str(e)) for e in expected.edges],
+                )
+                self.assertEqual(graph.join_predicates, expected.join_predicates)
+                self.assertEqual(graph.outputs, expected.outputs)
+                # the same filters of every node, and the same nullable relations:
+                self.assertEqual(
+                    {node.name: node.filters for node in graph.nodes},
+                    {node.name: node.filters for node in expected.nodes},
+                )
+                self.assertEqual(graph.nullable_relations, expected.nullable_relations)
+
+    def test_inner_join_graph(self) -> None:
+        """``c JOIN o ON …`` gives an inner edge, filters of either side and a join predicate, as the comma form."""
+        # the equality is an edge, o.total > 5 a filter of o and the comparison a join predicate:
+        graph: QueryGraph = self.translate(
+            "SELECT c.name, o.id FROM customer c JOIN orders o "
+            "ON c.id = o.customer_id AND o.total > 5 AND c.nation_id < o.id WHERE c.id > 1"
+        )
+        self.assertEqual(
+            str(graph),
+            textwrap.dedent("""\
+                nodes:
+                  0 c: shop.customer AS c
+                    filter: c.id > 1
+                  1 o: shop.orders AS o
+                    filter: o.total > 5
+                edges:
+                  c - o: c.id = o.customer_id
+                join predicates:
+                  c - o: c.nation_id < o.id
+                outputs:
+                  c.name AS name
+                  o.id AS id"""),
+        )
+
+    def test_left_join_after_an_inner_join_reads_its_from_item(self) -> None:
+        """An inner join belongs to the FROM item of the table before it, so the ON of a later LEFT JOIN may read
+        both of their tables: two outer edges lead into its table."""
+        graph: QueryGraph = self.translate(
+            "SELECT n.id, c.id AS cid, o.id AS oid FROM nation n JOIN customer c ON n.id = c.nation_id "
+            "LEFT JOIN orders o ON c.id = o.customer_id AND n.id = o.id"
+        )
+        # the outer edges from c and from n come first, then the inner edge of the JOIN; only o is nullable:
+        self.assertEqual(
+            [(e.left, e.right, e.left_outer, str(e)) for e in graph.edges],
+            [
+                ("c", "o", True, "c.id = o.customer_id"),
+                ("n", "o", True, "n.id = o.id"),
+                ("n", "c", False, "n.id = c.nation_id"),
+            ],
+        )
+        self.assertEqual(graph.nullable_relations, frozenset({"o"}))
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """USING and NATURAL, joins in parentheses, an ON over a nullable table, a RIGHT or FULL JOIN after an inner
+        join and a subquery other than a scalar one in ON are refused."""
+        cases: list[tuple[str, str]] = [
+            # DuckDB merges the columns of USING and NATURAL in SELECT *:
+            ("SELECT * FROM nation n JOIN customer c USING (id)", "JOIN … USING"),
+            ("SELECT * FROM nation n INNER JOIN customer c USING (id)", "JOIN … USING"),
+            ("SELECT * FROM nation n NATURAL JOIN customer c", "NATURAL JOIN"),
+            # joins in parentheses, on either side:
+            (
+                "SELECT n.id FROM nation n JOIN (customer c JOIN orders o ON c.id = o.customer_id) ON n.id = c.id",
+                "joins in parentheses",
+            ),
+            (
+                "SELECT n.id FROM (nation n JOIN customer c ON n.id = c.id) JOIN orders o ON c.id = o.customer_id",
+                "joins in parentheses",
+            ),
+            # DuckDB applies the ON after the outer join, where the padded columns are NULL:
+            (
+                "SELECT n.id FROM nation n LEFT JOIN customer c ON n.id = c.id JOIN orders o ON c.id = o.id",
+                "the ON condition of JOIN o over a nullable table of an outer join",
+            ),
+            (
+                "SELECT n.id FROM nation n RIGHT JOIN customer c ON n.id = c.id JOIN orders o ON o.id = 1 "
+                "AND n.name = 'SPAIN'",
+                "the ON condition of JOIN o over a nullable table of an outer join",
+            ),
+            (
+                "SELECT n.id FROM nation n LEFT JOIN customer c ON n.id = c.id, orders o JOIN nation x ON c.id = x.id",
+                "the ON condition of JOIN x over a nullable table of an outer join",
+            ),
+            # the left side of a RIGHT or FULL JOIN after an inner join is the result of two tables:
+            (
+                "SELECT n.id FROM nation n JOIN customer c ON n.id = c.id RIGHT JOIN orders o ON c.id = o.id",
+                "RIGHT JOIN o after another join of its FROM item",
+            ),
+            (
+                "SELECT n.id FROM nation n CROSS JOIN customer c FULL JOIN orders o ON c.id = o.id",
+                "FULL JOIN o after another join of its FROM item",
+            ),
+            # a JOIN whose ON follows a later join, which DuckDB nests:
+            (
+                "SELECT n.id FROM nation n JOIN customer c JOIN orders o ON c.id = o.customer_id ON n.id = c.nation_id",
+                "nested joins",
+            ),
+            (
+                "SELECT n.id FROM nation n JOIN customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "ON n.id = c.nation_id",
+                "nested joins",
+            ),
+            # only a conjunct of WHERE may be an IN subquery or EXISTS:
+            (
+                "SELECT n.id FROM nation n JOIN customer c ON n.id = c.id AND c.id IN (SELECT o.id FROM orders o)",
+                "subquery",
+            ),
+            (
+                "SELECT n.id FROM nation n JOIN customer c ON n.id = c.id AND EXISTS "
+                "(SELECT 1 FROM orders o WHERE o.id = c.id)",
+                "EXISTS outside a conjunct of WHERE",
+            ),
+            # a scalar subquery in ON is translated, but not a correlated one:
+            (
+                "SELECT n.id FROM nation n JOIN customer c "
+                "ON n.id = c.id AND c.id > (SELECT min(o.id) FROM orders o WHERE o.customer_id = c.id)",
+                "a correlated subquery",
+            ),
+        ]
+        for sql, construct in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as caught:
+                    self.translate(sql)
+                self.assertEqual(caught.exception.construct, construct)
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """A JOIN without ON, a CROSS JOIN with ON, an ON that reads a later table, the table of a SEMI JOIN or an
+        output name, and an aggregate in ON are rejected, as DuckDB does."""
+        cases: list[tuple[str, str]] = [
+            ("SELECT n.id FROM nation n JOIN customer c", "a join needs ON or USING"),
+            (
+                "SELECT n.id FROM nation n JOIN customer c WHERE n.id = c.id",
+                "a join needs ON or USING",
+            ),
+            # an unquoted name cross is no CROSS JOIN:
+            (
+                "SELECT 1 AS cross FROM nation n JOIN customer c",
+                "a join needs ON or USING",
+            ),
+            (
+                "SELECT n.id FROM nation n INNER JOIN customer c",
+                "a join needs ON or USING",
+            ),
+            (
+                "SELECT n.id FROM nation n CROSS JOIN customer c ON n.id = c.id",
+                "has no ON or USING",
+            ),
+            (
+                "SELECT n.id FROM nation n JOIN customer c ON n.id = o.id JOIN orders o ON c.id = o.id",
+                "the ON condition of JOIN c reads o.id",
+            ),
+            (
+                "SELECT n.id FROM nation n SEMI JOIN orders o ON n.id = o.id JOIN customer c ON c.id = o.id",
+                "Column 'id' could not be resolved",
+            ),
+            (
+                "SELECT n.id AS q FROM nation n JOIN customer c ON q = c.id",
+                "Column 'q' could not be resolved",
+            ),
+            (
+                "SELECT n.id FROM nation n JOIN customer c ON count(*) > 1",
+                "WHERE cannot contain aggregates",
+            ),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as caught:
+                    self.translate(sql)
+                self.assertNotIsInstance(caught.exception, UnsupportedSQLError)
+                self.assertIn(message, str(caught.exception))
+
+    def test_a_cross_join_of_a_with_query_read_twice_stands_for_both_copies(
+        self,
+    ) -> None:
+        """The words CROSS JOIN in a WITH query that the query reads twice stand for both copies of the join."""
+        graph: QueryGraph = self.translate(
+            "WITH r AS (SELECT n.id FROM nation n CROSS JOIN customer c) SELECT x.id FROM r x, r y WHERE x.id = y.id"
+        )
+        self.assertEqual([node.name for node in graph.nodes], ["x", "y"])
+
+
 class DeepConditionTest(ShopTestCase):
     """Long chains of AND and OR are translated; other deep nesting is refused instead of crashing."""
 
@@ -3277,16 +3538,10 @@ class RefusalTest(ShopTestCase):
             "SELECT id FROM nation INTERSECT SELECT id FROM customer",
             "a set operation (UNION, INTERSECT, EXCEPT)",
         ),
-        ("SELECT n.id FROM nation n JOIN customer c ON n.id = c.id", "explicit JOIN"),
-        (
-            "SELECT n.id FROM nation n INNER JOIN customer c ON n.id = c.id",
-            "explicit JOIN",
-        ),
-        ("SELECT n.id FROM nation n JOIN customer c USING (id)", "explicit JOIN"),
-        ("SELECT n.id FROM nation n LEFT JOIN customer c USING (id)", "explicit JOIN"),
-        ("SELECT n.id FROM nation n CROSS JOIN customer c", "explicit JOIN"),
-        ("SELECT n.id FROM nation n NATURAL JOIN customer c", "explicit JOIN"),
-        ("SELECT n.id FROM nation n NATURAL LEFT JOIN customer c", "explicit JOIN"),
+        ("SELECT n.id FROM nation n JOIN customer c USING (id)", "JOIN … USING"),
+        ("SELECT n.id FROM nation n LEFT JOIN customer c USING (id)", "JOIN … USING"),
+        ("SELECT n.id FROM nation n NATURAL JOIN customer c", "NATURAL JOIN"),
+        ("SELECT n.id FROM nation n NATURAL LEFT JOIN customer c", "NATURAL JOIN"),
         (
             "SELECT n.id FROM nation n ASOF LEFT JOIN customer c ON n.id >= c.id",
             "explicit JOIN",
@@ -3782,11 +4037,11 @@ class RefusalTest(ShopTestCase):
         ),
         (
             "SELECT n.id FROM nation n NATURAL RIGHT JOIN customer c",
-            "explicit JOIN",
+            "NATURAL JOIN",
         ),
         (
             "SELECT n.id FROM nation n FULL JOIN customer c USING (id)",
-            "explicit JOIN",
+            "JOIN … USING",
         ),
         # WHERE over the right table of a LEFT JOIN, which DuckDB applies after the join:
         (
@@ -4307,10 +4562,14 @@ class SemiAntiJoinTest(ShopTestCase):
                 "SELECT c.name FROM customer c ASOF ANTI JOIN orders o USING (id)",
                 "ASOF ANTI JOIN",
             ),
-            # an inner JOIN stays refused, also next to a SEMI JOIN:
+            # the left side of a SEMI or ANTI JOIN after an inner or CROSS JOIN is the result of that join:
             (
-                "SELECT c.name FROM customer c SEMI JOIN orders o ON c.id = o.customer_id JOIN nation n ON c.nation_id = n.id",
-                "explicit JOIN",
+                "SELECT c.name FROM customer c JOIN nation n ON c.nation_id = n.id SEMI JOIN orders o ON c.id = o.customer_id",
+                "a SEMI JOIN after an inner JOIN",
+            ),
+            (
+                "SELECT c.name FROM customer c CROSS JOIN nation n ANTI JOIN orders o ON c.id = o.customer_id",
+                "an ANTI JOIN after a CROSS JOIN",
             ),
             # an ON without an equality of a column of each table gives no hash key:
             (

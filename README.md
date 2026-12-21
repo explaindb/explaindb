@@ -66,12 +66,12 @@ A small DBMS written for reading, not for speed. Interfaces in
 - **Query optimization** ([`query_optimization/`](system/query_optimization)): join graphs (chain,
   star, cycle, clique), cardinality estimation, the C_out cost function, plan tables and the
   dynamic-programming join-order enumeration algorithms DPsize, DPsub and DPccp. A translator from SQL (Structured
-  Query Language, parsed with [sqlglot](https://github.com/tobymao/sqlglot)) to a query graph covers joins, `LEFT`,
-  `RIGHT` and `FULL OUTER JOIN`, `SEMI` and `ANTI JOIN`, `GROUP BY`, aggregates and `HAVING`, `ORDER BY` and `LIMIT`,
-  `CASE`, derived tables, `WITH`, uncorrelated scalar and `IN` subqueries, and `EXISTS` subqueries correlated by an
-  equality with one table of the query; `IN` and `EXISTS` become semi and anti joins. What it does not translate yet
-  it refuses with `UnsupportedSQLError`. A simple plan runs the graph with the joins in the order of `FROM`,
-  interpreted or compiled to Python code; the tests compare its rows with DuckDB's.
+  Query Language, parsed with [sqlglot](https://github.com/tobymao/sqlglot)) to a query graph covers joins (also
+  `JOIN … ON`), `LEFT`, `RIGHT` and `FULL OUTER JOIN`, `SEMI` and `ANTI JOIN`, `GROUP BY`, aggregates and `HAVING`,
+  `ORDER BY` and `LIMIT`, `CASE`, derived tables, `WITH`, uncorrelated scalar and `IN` subqueries, and `EXISTS`
+  subqueries correlated by an equality with one table of the query; `IN` and `EXISTS` become semi and anti joins.
+  What it does not translate yet it refuses with `UnsupportedSQLError`. A simple plan runs the graph with the joins
+  in the order of `FROM`, interpreted or compiled to Python code; the tests compare its rows with DuckDB's.
 
 [`DBMS.py`](system/DBMS.py) ties these parts together: it manages stores, prepared queries and query
 optimization. Unit tests for all of this live in [`system/tests/`](system/tests).
