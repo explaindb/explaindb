@@ -30,3 +30,6 @@ docs/api/modules.rst
 
 # data written at run time (log and store of the database system):
 /data/
+
+# results of the TPC-H benchmark (python -m system.benchmarks.tpch), which hold no TPC-H data:
+/benchmarks/tpch/

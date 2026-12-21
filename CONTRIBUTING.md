@@ -634,6 +634,29 @@ locally:
 EXPLAINDB_NIGHTLY=1 uv run python -m unittest -v system.tests.stores.test_mvcc_serializability.NightlySerializabilityTest
 ```
 
+## TPC-H benchmark
+
+`system/benchmarks/tpch.py` times every TPC-H query that ExplainDB runs in full: its simple plan interpreted and
+compiled, and DuckDB on the same data with one thread. It is the yardstick for optimizer steps: run it before and
+after a change and compare.
+
+```sh
+uv run python -m system.benchmarks.tpch                    # scale factors 0.01 and 0.1, about 15 minutes
+uv run python -m system.benchmarks.tpch --scale-factors 0.01 --queries 3 5 --repetitions 1
+uv run python -m system.benchmarks.tpch --compare benchmarks/tpch/<earlier run>.json
+```
+
+Each scale factor runs in its own process. Every mode is timed from the query text to the rows; the compiled mode
+includes writing the rows of the table scans to files and generating the code. The table on the standard output
+shows the median of each query and mode, the load time and the peak memory of the process (DuckDB's copy of the
+data included); `--compare` adds the ratio of the earlier median to the new one (above 1: faster now) and warns if
+the machine or the repetitions differ. The results go to `benchmarks/tpch/`, which git ignores, or to `--output`;
+they hold times and row counts only, as no TPC-H texts, data or answers belong in the repository. CI runs only a
+short smoke test (`system/tests/benchmarks/test_tpch_benchmark.py`).
+
+This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this
+implementation does not comply with all requirements of the TPC-H Benchmark.
+
 ## API documentation
 
 An HTML API reference is generated from the source docstrings with

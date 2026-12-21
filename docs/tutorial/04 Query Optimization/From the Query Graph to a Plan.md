@@ -200,3 +200,19 @@ Collect
 ```
 
 `per` comes second in `FROM`, so the counts build the hash table and `nation` probes it.
+
+## Measure it
+
+How long do the plans of the TPC-H queries take, interpreted and compiled, and how far are they from DuckDB on the
+same data? Time all queries that run in full at scale factor 0.01, once each:
+
+```sh
+uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1
+```
+
+At 0.01 most queries take about half a second interpreted, DuckDB a few milliseconds. The plans join in the order of
+`FROM` and filter only the scans; the optimizer steps to come should close part of that gap. See the section
+"TPC-H benchmark" of [`CONTRIBUTING.md`](../../../CONTRIBUTING.md) for comparing two runs.
+
+This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this
+implementation does not comply with all requirements of the TPC-H Benchmark.
