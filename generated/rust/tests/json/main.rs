@@ -272,3 +272,21 @@ fn test_written_documents_read_back() {
     let text: String = dump_json(&document).unwrap();
     assert_eq!(parse_json(&text), Ok(document));
 }
+
+/// `Json::python_repr` writes a value as Python's `repr` writes what `json.loads` gives for it.
+#[test]
+fn test_python_repr_writes_as_python() {
+    // each case: the JSON text and Python's repr of its value:
+    let cases: [(&str, &str); 7] = [
+        ("null", "None"),
+        ("[true, false]", "[True, False]"),
+        ("-0.0", "-0.0"),
+        ("1e16", "1e+16"),
+        (r#"{"a": {"b": [1, 2.5]}}"#, "{'a': {'b': [1, 2.5]}}"),
+        (r#""it's""#, "\"it's\""),
+        (r#""both ' and \"""#, "'both \\' and \"'"),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(parse_json(text).unwrap().python_repr(), expected, "{text}");
+    }
+}

@@ -389,7 +389,7 @@ impl Parser<'_> {
 
 impl Json {
     /// The value as Python's `repr` writes the value that `json.loads` gives for it, for messages: e.g. `None`,
-    /// `True`, `15`, `15.0`, `'INT'`, `['INT']` or `{'kind': 1}`.
+    /// `True`, `15`, `15.0`, `'INT'`, `['INT']` or `{'kind': 1}`; a string as [`python_repr`] writes it.
     pub fn python_repr(&self) -> String {
         match self {
             Json::Null => "None".to_string(),

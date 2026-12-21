@@ -131,8 +131,8 @@ impl ColumnType {
     ///
     /// # Errors
     ///
-    /// Unless `1 <= precision` and `0 <= scale <= precision`, with Python's message; also for a precision beyond
-    /// 32 bits, which Python accepts.
+    /// Unless `1 <= precision` and `0 <= scale <= precision`, with Python's message; also, with a message of its own,
+    /// for a precision beyond 32 bits, which Python accepts.
     pub fn try_decimal(precision: i128, scale: i128) -> Result<ColumnType, RecordError> {
         match (u32::try_from(precision), u32::try_from(scale)) {
             (Ok(p), Ok(s)) if 1 <= p && s <= p => Ok(ColumnType {
@@ -140,9 +140,14 @@ impl ColumnType {
                 precision: Some(p),
                 scale: Some(s),
             }),
-            _ => Err(RecordError {
+            _ if precision < 1 || scale < 0 || scale > precision => Err(RecordError {
                 message: format!(
                     "DECIMAL({precision},{scale}) needs 1 <= precision and 0 <= scale <= precision"
+                ),
+            }),
+            _ => Err(RecordError {
+                message: format!(
+                    "DECIMAL({precision},{scale}) has a precision beyond the 32 bits of the Rust port"
                 ),
             }),
         }

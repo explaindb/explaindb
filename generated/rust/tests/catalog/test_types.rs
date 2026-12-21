@@ -268,6 +268,9 @@ fn test_decimal_out_of_range() {
             "{precision} {scale}"
         );
     }
+    // a precision beyond 32 bits, which Python accepts, is refused with a message of its own:
+    let error = ColumnType::try_decimal(1 << 32, 0).unwrap_err();
+    assert!(error.message.contains("beyond the 32 bits"));
 }
 
 /// DECIMAL(1,0) and DECIMAL(1,1), the smallest types, are valid.
