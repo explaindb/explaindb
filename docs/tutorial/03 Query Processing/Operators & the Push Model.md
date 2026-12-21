@@ -181,6 +181,31 @@ it with each batch of its right input and pushes the joined rows in batches of a
 [Vectorized Execution](<Vectorized Execution.md>) explains batches in detail, including the scan and filter on numpy
 columns.
 
+## Plans as JSON
+
+A plan can leave Python as text, e.g. to be run by another engine. `plan_to_json` writes one JSON object per operator
+and per expression, tagged with its class name; a join names its children by their role:
+
+```python
+from system.query_processing.plan_json import dump_json, parse_json, plan_from_json, plan_to_json
+
+text = dump_json(plan_to_json(plan))  # {"op":"Collect","child":{"op":"Project",...}}
+same = plan_from_json(parse_json(text), store, TA_id)
+```
+
+```text
+{"op": "SHJ", "build": {"op": "TableScan", "namespace": "shop", "table": "orders", "relation": "o"},
+ "probe": {...}, "build_key": ["o.customer_id"], "probe_key": ["c.id"]}
+{"op": "Gt", "left": {"op": "QualifiedColumn", "relation": "o", "column": "total"},
+ "right": {"op": "Constant", "value": {"decimal": "1.50"}}}
+```
+
+Values are tagged texts (`{"int": "1"}`, `{"decimal": "1.50"}`, `{"float": "1.0"}`), so `1`, `1.0` and `1.50` keep
+their types and scales. The reader refuses every part the writer does not write and names its path, e.g.
+`plan.child.child.predicate.right: …`. A query document also holds the plans of the scalar subqueries;
+`run_query_json` runs them first and puts their values into the plan. Hash joins with a Bloom filter are not part of
+the format yet.
+
 ## In this repo
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
@@ -195,7 +220,10 @@ columns.
   are in [`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py)
   and [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py); the
   Bloom filters of hash joins (`BloomJoinFilter`, `InJoinFilter`, `bloom_key`) are in
-  [`system/query_processing/join_filters.py`](../../../system/query_processing/join_filters.py).
+  [`system/query_processing/join_filters.py`](../../../system/query_processing/join_filters.py); plans as JSON
+  (`plan_to_json`, `plan_from_json`, `run_query_json`) are in
+  [`system/query_processing/plan_json.py`](../../../system/query_processing/plan_json.py), see
+  [`docs/changes/plan-json/DECISION.md`](../../changes/plan-json/DECISION.md).
 - **Interfaces:**
   [`system/interfaces/query_processing/operators.py`](../../../system/interfaces/query_processing/operators.py),
   [`system/interfaces/query_processing/query_processing.py`](../../../system/interfaces/query_processing/query_processing.py).
@@ -206,7 +234,8 @@ columns.
   [`system/tests/query_processing/test_query_processing.py`](../../../system/tests/query_processing/test_query_processing.py),
   [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py),
   [`system/tests/query_processing/test_join_filters.py`](../../../system/tests/query_processing/test_join_filters.py),
-  [`system/tests/query_processing/test_limit.py`](../../../system/tests/query_processing/test_limit.py).
+  [`system/tests/query_processing/test_limit.py`](../../../system/tests/query_processing/test_limit.py),
+  [`system/tests/query_processing/test_plan_json.py`](../../../system/tests/query_processing/test_plan_json.py).
 
 ## The idea in one picture
 
