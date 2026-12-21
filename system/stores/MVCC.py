@@ -874,6 +874,182 @@ class TransactionalKeyValueStore(VersionedKeyValueStore, ACIDStore):
         pp = pprint.PrettyPrinter(depth=3)
         pp.pprint(self.TD)
 
+    def consistency_check(self) -> None:
+        """Checks that the state of the store is consistent.
+
+        Raises ``AssertionError`` if one of the following invariants does not hold; the message then starts with the
+        name of the invariant:
+
+        - Inv1 (versions ordered): every version of every object, committed or work in progress, is an update or
+          delete version, and the committed versions are in strictly ascending order of their start timestamps;
+        - Inv2 (versions committed): every start timestamp of a committed version lies below the counter; every
+          committed transaction in the transaction dictionary left a committed version with its commit timestamp in
+          each object of its write set; and every committed version that is not older than the oldest transaction in
+          the dictionary carries the commit timestamp of a committed transaction in it that holds the object in its
+          write set (older versions come from the load phase or from recovery);
+        - Inv3 (one writer): every work-in-progress version belongs to a running transaction (one in the transaction
+          dictionary that has not committed) whose write set holds the object, and every object in the write set of
+          a running transaction holds that transaction's work-in-progress version;
+        - Inv4 (trace): the trace of committed transactions holds every committed transaction of the transaction
+          dictionary exactly once, in strictly ascending order of their commit timestamps (no two transactions share
+          one), and nothing else; every commit timestamp is greater than the id of its transaction;
+        - Inv5 (trace position): every transaction in the transaction dictionary remembers the position in the trace
+          of the last transaction that committed before it began, or -1 if none did;
+        - Inv6 (one counter): transaction ids and commit timestamps come from the same counter, so they all lie below
+          it; that no transaction id is a commit timestamp needs no check of its own, as Inv4 and Inv5 imply it;
+        - Inv7 (first updater wins, only under snapshot isolation): a work-in-progress version is newer than every
+          committed version of its object;
+        - Inv8 (object ids): every object id is a str.
+
+        The invariants hold between two operations. Recovery replays committed versions without their transactions,
+        so the transaction dictionary and the trace may know fewer transactions than the versions show. An error or
+        interrupt in the middle of an operation may break an invariant. Only a store with a log stops then, and only
+        in a commit or load that wrote something: when its log record cannot be written or forced to disk, or when
+        the error or interrupt hits while its versions are installed (see the class docstring). The check costs time
+        proportional to the size of the store, so the operations do not call it; tests do. It consists of ``assert``
+        statements, so it does nothing when Python runs with ``-O``.
+        """
+        # Inv8 first, as the objects are visited in the order of their ids below:
+        assert all(
+            isinstance(object_id, str) for object_id in self.key_value_store
+        ), "Inv8 (object ids): an object id is no str"
+
+        # the committed transactions in the dictionary by commit timestamp (a set, as two transactions sharing one
+        # commit timestamp are Inv4's to report):
+        writers_by_commit_timestamp: dict[int, set[int]] = {}
+        for writer_id, writer_entry in self.TD.items():
+            if writer_entry.committed_timestamp is not None:
+                writers_by_commit_timestamp.setdefault(
+                    writer_entry.committed_timestamp, set()
+                ).add(writer_id)
+        # versions of the load phase (start timestamp 0) and of recovery are older than every transaction in the
+        # dictionary:
+        oldest_TA_id: int = min(self.TD, default=self.TA_id)
+
+        # Inv1, Inv2 (first part), Inv3 (first part) and Inv7, per object:
+        object_id: str
+        for object_id in sorted(self.key_value_store):
+            entry: VersionedKeyValueStore.KVStoreEntry = self.key_value_store[object_id]
+            for version in entry.committed:
+                assert isinstance(
+                    version,
+                    (
+                        VersionedKeyValueStore.UpdateEntry,
+                        VersionedKeyValueStore.DeleteEntry,
+                    ),
+                ), f"Inv1 (versions ordered): object {object_id} has a committed version of another type"
+                assert (
+                    0 <= version.start_validity < self.TA_id
+                ), f"Inv2 (versions committed): object {object_id} has a version from the future or before 0"
+                if version.start_validity >= oldest_TA_id:
+                    assert any(
+                        object_id in self.TD[writer_id].write_set
+                        for writer_id in writers_by_commit_timestamp.get(
+                            version.start_validity, set()
+                        )
+                    ), f"Inv2 (versions committed): object {object_id} has a version of no committed writer"
+            assert all(
+                older.start_validity < newer.start_validity
+                for older, newer in zip(entry.committed, entry.committed[1:])
+            ), f"Inv1 (versions ordered): the committed versions of object {object_id} are not ordered"
+            if entry.wip is not None:
+                assert isinstance(
+                    entry.wip,
+                    (
+                        VersionedKeyValueStore.UpdateEntry,
+                        VersionedKeyValueStore.DeleteEntry,
+                    ),
+                ), f"Inv1 (versions ordered): object {object_id} has a work-in-progress version of another type"
+                # the start timestamp of a work-in-progress version is the id of the transaction that wrote it:
+                writer: int = entry.wip.start_validity
+                assert (
+                    writer in self.TD
+                    and self.TD[writer].committed_timestamp is None
+                    and object_id in self.TD[writer].write_set
+                ), f"Inv3 (one writer): object {object_id} has a work-in-progress version of no running writer"
+                # Inv7, under snapshot isolation only (under serializable, a blind write may follow a newer commit);
+                # the newest committed version is the last one (Inv1):
+                if self.isolation_level == "snapshot isolation" and entry.committed:
+                    assert (
+                        entry.committed[-1].start_validity < writer
+                    ), f"Inv7 (first updater wins): object {object_id} committed after its writer {writer} began"
+
+        # Inv2 (second part) and Inv3 (second part), per transaction:
+        TA_id: int
+        for TA_id in sorted(self.TD):
+            TD_entry: TransactionalKeyValueStore.TDEntry = self.TD[TA_id]
+            # a committed transaction breaks Inv2 if a written object lacks its version, a running one Inv3:
+            invariant: str = (
+                "Inv2 (versions committed)"
+                if TD_entry.committed_timestamp is not None
+                else "Inv3 (one writer)"
+            )
+            for object_id in sorted(TD_entry.write_set):
+                # a written object has an entry, committed or not:
+                assert (
+                    object_id in self.key_value_store
+                ), f"{invariant}: transaction {TA_id} wrote object {object_id}, which has no entry"
+                if TD_entry.committed_timestamp is not None:
+                    assert any(
+                        version.start_validity == TD_entry.committed_timestamp
+                        for version in self.key_value_store[object_id].committed
+                    ), f"Inv2 (versions committed): transaction {TA_id} committed no version of object {object_id}"
+                else:
+                    wip: VersionedKeyValueStore.VersionEntry | None = (
+                        self.key_value_store[object_id].wip
+                    )
+                    assert (
+                        wip is not None and wip.start_validity == TA_id
+                    ), f"Inv3 (one writer): running transaction {TA_id} has no work-in-progress version of {object_id}"
+
+        # Inv4: the trace holds the committed transactions, once each, in commit order:
+        trace: list[int] = self.committed_transactions_trace
+        committed: set[int] = {
+            TA_id
+            for TA_id, TD_entry in self.TD.items()
+            if TD_entry.committed_timestamp is not None
+        }
+        assert (
+            len(set(trace)) == len(trace) and set(trace) == committed
+        ), "Inv4 (trace): the trace does not hold exactly the committed transactions, once each"
+        # the commit timestamps in the order of the trace (every transaction in it has one, see above):
+        commit_timestamps: list[int] = [
+            cast(int, self.TD[TA_id].committed_timestamp) for TA_id in trace
+        ]
+        assert all(
+            earlier < later
+            for earlier, later in zip(commit_timestamps, commit_timestamps[1:])
+        ), "Inv4 (trace): the trace is not in strict commit order"
+        assert all(
+            self.TD[TA_id].committed_timestamp is None
+            or cast(int, self.TD[TA_id].committed_timestamp) > TA_id
+            for TA_id in self.TD
+        ), "Inv4 (trace): a transaction committed before it began"
+
+        # Inv5: the position in the trace remembered at the begin of every transaction; the transaction at that
+        # position committed before the begin, the next one after it (-1 means: none before, so the first is after):
+        for TA_id in sorted(self.TD):
+            position: int = self.TD[TA_id].last_committed_TA_index_in_TA_trace
+            assert (
+                -1 <= position < len(trace)
+            ), f"Inv5 (trace position): transaction {TA_id} points outside the trace"
+            if position >= 0:
+                assert (
+                    commit_timestamps[position] < TA_id
+                ), f"Inv5 (trace position): transaction {TA_id} points to a transaction that committed after it began"
+            if position + 1 < len(trace):
+                assert (
+                    commit_timestamps[position + 1] > TA_id
+                ), f"Inv5 (trace position): transaction {TA_id} misses a transaction that committed before it began"
+
+        # Inv6: one counter for transaction ids and commit timestamps:
+        assert all(
+            0 < TA_id < self.TA_id for TA_id in self.TD
+        ), "Inv6 (one counter): a transaction id lies outside the counter's range"
+        assert all(
+            commit_timestamp < self.TA_id for commit_timestamp in commit_timestamps
+        ), "Inv6 (one counter): a commit timestamp lies at or above the counter"
+
     def _get_next_TA_id(self) -> int:
         """Returns the next value of the counter for transaction ids and commit timestamps, and advances the counter."""
         next_TA_id: int = self.TA_id

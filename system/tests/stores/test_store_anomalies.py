@@ -166,6 +166,10 @@ class StoreTestAnomalies(AbstractUnitTest):
         read a==4243 -> sees "4242"=(4243, 4243)
         """
 
+        # the test puts versions into the store by hand, with timestamps the counter never handed out, so the store
+        # is not checked at the end of the test (see AbstractUnitTest):
+        self.check_stores_at_end = False
+
         tkvs = TransactionalKeyValueStore()
         tkvs.bulkload(iter(self._create_fake_data()))
 
@@ -225,6 +229,10 @@ class StoreTestAnomalies(AbstractUnitTest):
         """A snapshot read returns the newest committed version that began before the reader; a committed list out of
         order raises an error."""
 
+        # the test puts versions into the store by hand, with timestamps the counter never handed out, so the store
+        # is not checked at the end of the test (see AbstractUnitTest):
+        self.check_stores_at_end = False
+
         tkvs = TransactionalKeyValueStore()
 
         object_id: str = "4242"
@@ -268,6 +276,10 @@ class StoreTestAnomalies(AbstractUnitTest):
         written at 0 up to and including timestamp 5, None from 6 up to and including 8, and the re-inserted value
         after 8; a version is visible only to timestamps strictly greater than its start.
         """
+
+        # the test puts versions into the store by hand, with timestamps the counter never handed out, so the store
+        # is not checked at the end of the test (see AbstractUnitTest):
+        self.check_stores_at_end = False
 
         tkvs = TransactionalKeyValueStore()
 
@@ -913,6 +925,11 @@ class StoreTestAnomalies(AbstractUnitTest):
         This covers an object whose only committed version starts at or after the reader's timestamp, and an object
         with an empty committed list.
         """
+
+        # the test puts versions into the store by hand, with timestamps the counter never handed out, so the store
+        # is not checked at the end of the test (see AbstractUnitTest):
+        self.check_stores_at_end = False
+
         tkvs: TransactionalKeyValueStore = TransactionalKeyValueStore()
 
         # (a) the only committed version became valid at timestamp 5:
