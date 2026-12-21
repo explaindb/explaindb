@@ -203,8 +203,9 @@ same = plan_from_json(parse_json(text), store, TA_id)
 Values are tagged texts (`{"int": "1"}`, `{"decimal": "1.50"}`, `{"float": "1.0"}`), so `1`, `1.0` and `1.50` keep
 their types and scales. The reader refuses every part the writer does not write and names its path, e.g.
 `plan.child.child.predicate.right: …`. A query document also holds the plans of the scalar subqueries;
-`run_query_json` runs them first and puts their values into the plan. Hash joins with a Bloom filter are not part of
-the format yet.
+`run_query_json` runs them first and puts their values into the plan; `query_to_json` of
+[`simple_plan.py`](../../../system/query_optimization/simple_plan.py) writes the document of a query graph. Hash
+joins with a Bloom filter are not part of the format yet.
 
 ## In this repo
 

@@ -64,7 +64,12 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
 
 - **Implementation:**
   [`system/query_optimization/simple_plan.py`](../../../system/query_optimization/simple_plan.py)
-  (`run_simple_plan` runs a graph and returns its rows; `simple_plan` returns the plan itself).
+  (`run_simple_plan` runs a graph and returns its rows; `simple_plan` returns the plan itself; `query_to_json`
+  writes the plan of a graph and of its scalar subqueries as a query document for another engine, see
+  [Operators & the Push Model](<../03 Query Processing/Operators & the Push Model.md>), and
+  [`system/datasets/row_file.py`](../../../system/datasets/row_file.py) writes the rows of its tables as text in the
+  order of a table scan; design:
+  [`docs/changes/plan-json-query-rows/DECISION.md`](../../changes/plan-json-query-rows/DECISION.md)).
 - **Tests:**
   [`system/tests/query_optimization/test_simple_plan.py`](../../../system/tests/query_optimization/test_simple_plan.py)
   compare every result with DuckDB, on a small shop and on the select-project-join parts of the TPC-H queries at

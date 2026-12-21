@@ -24,26 +24,32 @@ refuses everything the writer does not write."""
 
 import copy
 import datetime
+import io
 import math
 import re
 import tempfile
 import unittest
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 import duckdb
 
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.catalog.types import DATE, INT, VARCHAR, decimal
+from system.datasets.row_file import load_rows, read_rows, write_rows
 from system.datasets.tpch import load_tpch
 from system.query_optimization.query_graph import QueryGraph, ScalarSubquery
 from system.query_optimization.simple_plan import (
     attribute_of,
+    query_to_json,
     run_simple_plan,
     simple_plan,
     with_subquery_values,
 )
-from system.query_optimization.sql_to_query_graph import sql_to_query_graph
+from system.query_optimization.sql_to_query_graph import (
+    UnsupportedSQLError,
+    sql_to_query_graph,
+)
 from system.query_processing.expressions import (
     Add,
     AggregateCall,
@@ -1312,6 +1318,336 @@ class QueryDocumentTest(test_simple_plan.ShopDuckDBTestCase):
             plan_from_json(document["query"]["plan"], self.store, self.TA_id)
 
 
+def bound_placeholders(data: Any, values: list[Any]) -> Any:
+    """The JSON of a plan in which every ``ScalarSubquery`` placeholder is the JSON of its value's constant.
+
+    :param data: The JSON of a plan or of a part of it.
+    :param values: The value of subquery ``n`` at position ``n - 1``.
+    :return: A copy with the placeholders replaced; ``None`` becomes ``Null``.
+    """
+    if isinstance(data, dict):
+        if data.get("op") == "ScalarSubquery":
+            value: Any = values[data["number"] - 1]
+            return expression_to_json(Null() if value is None else Constant(value))
+        return {key: bound_placeholders(part, values) for key, part in data.items()}
+    if isinstance(data, list):
+        return [bound_placeholders(part, values) for part in data]
+    return data
+
+
+class QueryToJsonTest(test_simple_plan.ShopDuckDBTestCase):
+    """The document of every shop query gives the rows of run_simple_plan, through the text of the document."""
+
+    def test_every_shop_query_gives_the_rows_of_run_simple_plan(self) -> None:
+        """The rows of the document read back are those of run_simple_plan, in the same order, with the same
+        types."""
+        for sql in shop_queries():
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.graph_of(sql)
+                document: Any = parse_json(
+                    dump_json(query_to_json(graph, self.store, self.TA_id))
+                )
+                self.assertEqual(
+                    typed_rows(run_query_json(document, self.store, self.TA_id)),
+                    typed_rows(run_simple_plan(graph, self.store, self.TA_id)),
+                )
+
+    def test_a_plan_with_placeholders_is_the_plan_after_binding(self) -> None:
+        """For every shop query with subqueries, the plan of the document with the values of its subqueries in place
+        of the placeholders dumps like the plan of the bound graph."""
+        with_subqueries: int = 0
+        for sql in shop_queries():
+            graph: QueryGraph = self.graph_of(sql)
+            if not graph.subqueries:
+                continue
+            with self.subTest(sql=sql):
+                with_subqueries += 1
+                # the values of the subqueries, as with_subquery_values computes them:
+                values: list[Any] = []
+                for subquery in graph.subqueries:
+                    rows = run_simple_plan(subquery, self.store, self.TA_id)
+                    values.append(rows[0][0] if rows else None)
+
+                # the plan of the document, bound, and the plan of the bound graph:
+                plan: Any = query_to_json(graph, self.store, self.TA_id)["query"][
+                    "plan"
+                ]
+                bound: Collect = plan_from_json(
+                    bound_placeholders(plan, values), self.store, self.TA_id
+                )
+                self.assertEqual(
+                    dump_of(bound),
+                    dump_of(bound_plan(graph, self.store, self.TA_id)),
+                )
+        self.assertGreater(with_subqueries, 10)
+
+    def test_no_sql_puts_a_subquery_into_an_aggregate_argument(self) -> None:
+        """The translation refuses a subquery inside an aggregate, so no document needs one there; the writer refuses
+        one too, see ExpressionJsonTest."""
+        with self.assertRaises(UnsupportedSQLError):
+            self.graph_of(
+                "SELECT sum(o.total * (SELECT max(n.id) FROM nation n)) AS s FROM orders o"
+            )
+
+
+class Golden(NamedTuple):
+    """A shop query with its document and its rows, as text: the Rust port reads the same texts."""
+
+    #: the query over the shop tables:
+    sql: str
+    #: the text of its query document, as query_to_json and dump_json write it:
+    document: str
+    #: the text of its rows: one JSON array of values of value_to_json per row:
+    rows: str
+
+
+class ShopGoldenTest(test_simple_plan.ShopDuckDBTestCase):
+    """Fixed texts of a row file, of query documents and of their rows, which the Rust port checks too.
+
+    Together the documents hold every kind of join, a grouping with a sum and an average of DECIMAL values, CASE,
+    LIKE, a sort with NULL and NaN, a limit and a scalar subquery. A change of the writers shows here first.
+    """
+
+    #: the row file of the shop tables with the sample rows of EvaluationTest.ROWS:
+    ROW_FILE: str = (
+        '{"format":"explaindb-rows","version":1,"namespace":"shop","table":"nation","rows":3,"col'
+        'umns":[{"name":"id","type":{"kind":"INT"}},{"name":"name","type":{"kind":"VARCHAR"}}]}\n'
+        "shop/nation/1/\t1\tSPAIN\n"
+        "shop/nation/2/\t2\tPORTUGAL\n"
+        "shop/nation/3/\t3\tITALY\n"
+        '{"format":"explaindb-rows","version":1,"namespace":"shop","table":"customer","rows":6,"c'
+        'olumns":[{"name":"id","type":{"kind":"INT"}},{"name":"name","type":{"kind":"VARCHAR"}},{'
+        '"name":"nation_id","type":{"kind":"INT"}}]}\n'
+        "shop/customer/1/\t1\tAda\t1\n"
+        "shop/customer/2/\t2\tBob\t2\n"
+        "shop/customer/3/\t3\tCy\t1\n"
+        "shop/customer/4/\t4\tDee\t3\n"
+        "shop/customer/5/\t5\tO'Neil\t2\n"
+        "shop/customer/6/\t6\tA\\\\B\t3\n"
+        '{"format":"explaindb-rows","version":1,"namespace":"shop","table":"orders","rows":7,"col'
+        'umns":[{"name":"id","type":{"kind":"INT"}},{"name":"customer_id","type":{"kind":"INT"}},'
+        '{"name":"order_date","type":{"kind":"DATE"}},{"name":"total","type":{"kind":"DECIMAL","p'
+        'recision":15,"scale":2}}]}\n'
+        "shop/orders/1/\t1\t1\t2023-12-31\t1.49\n"
+        "shop/orders/2/\t2\t1\t2024-01-01\t1.50\n"
+        "shop/orders/3/\t3\t2\t2024-06-01\t10.00\n"
+        "shop/orders/4/\t4\t3\t2024-12-31\t0.25\n"
+        "shop/orders/5/\t5\t4\t2025-01-01\t99.99\n"
+        "shop/orders/7/\t7\t2\t2024-03-15\t5.00\n"
+        "shop/orders/8/\t8\t4\t2024-02-01\t0.10\n"
+        '{"format":"explaindb-rows-end"}\n'
+    )
+
+    #: the golden queries: the SQL, its document and its rows, as text:
+    GOLDENS: list[Golden] = [
+        Golden(
+            (
+                "SELECT n.name, sum(o.total) AS s, avg(o.total) AS a, count(*) AS c FROM nation n, custom"
+                "er c, orders o WHERE n.id = c.nation_id AND c.id = o.customer_id AND (c.name LIKE '%e%' "
+                "OR c.name LIKE 'B%') GROUP BY n.name ORDER BY s DESC LIMIT 2"
+            ),
+            (
+                '{"format":"explaindb-plan","version":1,"query":{"subqueries":[],"plan":{"op":"Collect","'
+                'child":{"op":"Project","child":{"op":"Limit","child":{"op":"Sort","child":{"op":"GroupBy'
+                '","child":{"op":"SHJ","build":{"op":"TableScan","namespace":"shop","table":"orders","rel'
+                'ation":"o"},"probe":{"op":"SHJ","build":{"op":"Filter","child":{"op":"TableScan","namesp'
+                'ace":"shop","table":"customer","relation":"c"},"predicate":{"op":"Or","parts":[{"op":"Li'
+                'ke","operand":{"op":"QualifiedColumn","relation":"c","column":"name"},"pattern":"%e%"},{'
+                '"op":"Like","operand":{"op":"QualifiedColumn","relation":"c","column":"name"},"pattern":'
+                '"B%"}]}},"probe":{"op":"TableScan","namespace":"shop","table":"nation","relation":"n"},"'
+                'build_key":["c.nation_id"],"probe_key":["n.id"]},"build_key":["o.customer_id"],"probe_ke'
+                'y":["c.id"]},"group_attributes":["n.name"],"aggregates":[{"function":"sum","attribute":"'
+                'o.total","name":"sum(o.total)","distinct":false},{"function":"avg","attribute":"o.total"'
+                ',"name":"avg(o.total)","distinct":false},{"function":"count","attribute":null,"name":"co'
+                'unt(*)","distinct":false}]},"keys":[{"attribute":"sum(o.total)","descending":true}]},"co'
+                'unt":2},"attributes":["n.name","sum(o.total)","avg(o.total)","count(*)"]}},"outputs":[0,'
+                "1,2,3]}}"
+            ),
+            (
+                '[[{"str":"ITALY"},{"decimal":"100.09"},{"float":"50.045"},{"int":"2"}],[{"str":"PORTUGAL'
+                '"},{"decimal":"15.00"},{"float":"7.5"},{"int":"2"}]]'
+            ),
+        ),
+        Golden(
+            (
+                "SELECT c.name, o.id, CASE WHEN o.total > 5 THEN 'big' ELSE 'small' END AS size FROM cust"
+                "omer c LEFT JOIN orders o ON c.id = o.customer_id ORDER BY o.id, c.name"
+            ),
+            (
+                '{"format":"explaindb-plan","version":1,"query":{"subqueries":[],"plan":{"op":"Collect","'
+                'child":{"op":"Project","child":{"op":"Sort","child":{"op":"Map","child":{"op":"LeftOuter'
+                'J","probe":{"op":"TableScan","namespace":"shop","table":"customer","relation":"c"},"buil'
+                'd":{"op":"TableScan","namespace":"shop","table":"orders","relation":"o"},"probe_key":["c'
+                '.id"],"build_key":["o.customer_id"],"right_attributes":["o.id","o.customer_id","o.order_'
+                'date","o.total"]},"computations":[["size",{"op":"Case","branches":[[{"op":"Gt","left":{"'
+                'op":"QualifiedColumn","relation":"o","column":"total"},"right":{"op":"Constant","value":'
+                '{"int":"5"}}},{"op":"Constant","value":{"str":"big"}}]],"default":{"op":"Constant","valu'
+                'e":{"str":"small"}}}]]},"keys":[{"attribute":"o.id","descending":false},{"attribute":"c.'
+                'name","descending":false}]},"attributes":["c.name","o.id","size"]}},"outputs":[0,1,2]}}'
+            ),
+            (
+                '[[{"str":"Ada"},{"int":"1"},{"str":"small"}],[{"str":"Ada"},{"int":"2"},{"str":"small"}]'
+                ',[{"str":"Bob"},{"int":"3"},{"str":"big"}],[{"str":"Cy"},{"int":"4"},{"str":"small"}],[{'
+                '"str":"Dee"},{"int":"5"},{"str":"big"}],[{"str":"Bob"},{"int":"7"},{"str":"small"}],[{"s'
+                'tr":"Dee"},{"int":"8"},{"str":"small"}],[{"str":"A\\\\B"},null,{"str":"small"}],[{"str":"O'
+                '\'Neil"},null,{"str":"small"}]]'
+            ),
+        ),
+        Golden(
+            (
+                "SELECT o.id, c.name FROM orders o FULL JOIN customer c ON o.id = c.id ORDER BY o.id, c.n"
+                "ame"
+            ),
+            (
+                '{"format":"explaindb-plan","version":1,"query":{"subqueries":[],"plan":{"op":"Collect","'
+                'child":{"op":"Project","child":{"op":"Sort","child":{"op":"FullOuterJ","probe":{"op":"Ta'
+                'bleScan","namespace":"shop","table":"orders","relation":"o"},"build":{"op":"TableScan","'
+                'namespace":"shop","table":"customer","relation":"c"},"probe_key":["o.id"],"build_key":["'
+                'c.id"],"left_attributes":["o.id","o.customer_id","o.order_date","o.total"],"right_attrib'
+                'utes":["c.id","c.name","c.nation_id"]},"keys":[{"attribute":"o.id","descending":false},{'
+                '"attribute":"c.name","descending":false}]},"attributes":["o.id","c.name"]}},"outputs":[0'
+                ",1]}}"
+            ),
+            (
+                '[[{"int":"1"},{"str":"Ada"}],[{"int":"2"},{"str":"Bob"}],[{"int":"3"},{"str":"Cy"}],[{"i'
+                'nt":"4"},{"str":"Dee"}],[{"int":"5"},{"str":"O\'Neil"}],[{"int":"7"},null],[{"int":"8"},n'
+                'ull],[null,{"str":"A\\\\B"}]]'
+            ),
+        ),
+        Golden(
+            (
+                "SELECT c.name, (SELECT max(o2.total) FROM orders o2) - c.id AS d FROM customer c WHERE E"
+                "XISTS (SELECT * FROM orders o WHERE o.customer_id = c.id) AND NOT EXISTS (SELECT * FROM "
+                "nation n WHERE n.id = c.nation_id AND n.name = 'ITALY') ORDER BY d"
+            ),
+            (
+                '{"format":"explaindb-plan","version":1,"query":{"subqueries":[{"subqueries":[],"plan":{"'
+                'op":"Collect","child":{"op":"Project","child":{"op":"GroupBy","child":{"op":"TableScan",'
+                '"namespace":"shop","table":"orders","relation":"o2"},"group_attributes":[],"aggregates":'
+                '[{"function":"max","attribute":"o2.total","name":"max(o2.total)","distinct":false}]},"at'
+                'tributes":["max(o2.total)"]}},"outputs":[0]}],"plan":{"op":"Collect","child":{"op":"Proj'
+                'ect","child":{"op":"Sort","child":{"op":"Map","child":{"op":"AntiJ","probe":{"op":"SemiJ'
+                '","probe":{"op":"TableScan","namespace":"shop","table":"customer","relation":"c"},"build'
+                '":{"op":"TableScan","namespace":"shop","table":"orders","relation":"o"},"probe_key":["c.'
+                'id"],"build_key":["o.customer_id"],"residual":null},"build":{"op":"Filter","child":{"op"'
+                ':"TableScan","namespace":"shop","table":"nation","relation":"n"},"predicate":{"op":"Eq",'
+                '"left":{"op":"QualifiedColumn","relation":"n","column":"name"},"right":{"op":"Constant",'
+                '"value":{"str":"ITALY"}}}},"probe_key":["c.nation_id"],"build_key":["n.id"],"residual":n'
+                'ull},"computations":[["d",{"op":"Sub","left":{"op":"ScalarSubquery","number":1},"right":'
+                '{"op":"QualifiedColumn","relation":"c","column":"id"}}]]},"keys":[{"attribute":"d","desc'
+                'ending":false}]},"attributes":["c.name","d"]}},"outputs":[0,1]}}'
+            ),
+            (
+                '[[{"str":"Cy"},{"decimal":"96.99"}],[{"str":"Bob"},{"decimal":"97.99"}],[{"str":"Ada"},{'
+                '"decimal":"98.99"}]]'
+            ),
+        ),
+        Golden(
+            (
+                "SELECT o.id, CASE WHEN o.id > 3 THEN (o.id - 5) / (o.id - 5) END AS q FROM orders o ORDE"
+                "R BY q, o.id"
+            ),
+            (
+                '{"format":"explaindb-plan","version":1,"query":{"subqueries":[],"plan":{"op":"Collect","'
+                'child":{"op":"Project","child":{"op":"Sort","child":{"op":"Map","child":{"op":"TableScan'
+                '","namespace":"shop","table":"orders","relation":"o"},"computations":[["q",{"op":"Case",'
+                '"branches":[[{"op":"Gt","left":{"op":"QualifiedColumn","relation":"o","column":"id"},"ri'
+                'ght":{"op":"Constant","value":{"int":"3"}}},{"op":"Div","left":{"op":"Sub","left":{"op":'
+                '"QualifiedColumn","relation":"o","column":"id"},"right":{"op":"Constant","value":{"int":'
+                '"5"}}},"right":{"op":"Sub","left":{"op":"QualifiedColumn","relation":"o","column":"id"},'
+                '"right":{"op":"Constant","value":{"int":"5"}}}}]],"default":null}]]},"keys":[{"attribute'
+                '":"q","descending":false},{"attribute":"o.id","descending":false}]},"attributes":["o.id"'
+                ',"q"]}},"outputs":[0,1]}}'
+            ),
+            (
+                '[[{"int":"4"},{"float":"1.0"}],[{"int":"7"},{"float":"1.0"}],[{"int":"8"},{"float":"1.0"'
+                '}],[{"int":"5"},{"float":"nan"}],[{"int":"1"},null],[{"int":"2"},null],[{"int":"3"},null'
+                "]]"
+            ),
+        ),
+    ]
+
+    def test_the_row_file_of_the_shop_is_its_golden_text(self) -> None:
+        """write_rows writes the sample rows of the shop as the golden text."""
+        out: io.StringIO = io.StringIO(newline="\n")
+        write_rows(
+            self.store, self.TA_id, "shop", ["nation", "customer", "orders"], out
+        )
+        self.assertEqual(out.getvalue(), self.ROW_FILE)
+
+    def test_query_to_json_writes_the_golden_documents(self) -> None:
+        """Each query gives its golden document."""
+        for golden in self.GOLDENS:
+            with self.subTest(sql=golden.sql):
+                graph: QueryGraph = self.graph_of(golden.sql)
+                self.assertEqual(
+                    dump_json(query_to_json(graph, self.store, self.TA_id)),
+                    golden.document,
+                )
+
+    def test_the_golden_documents_give_the_golden_rows_over_the_golden_row_file(
+        self,
+    ) -> None:
+        """Each document, run over a store loaded from the golden row file, gives its golden rows, which are the rows
+        of run_simple_plan."""
+        # a store with the rows of the golden row file:
+        store: IndexedTransactionalKeyValueStore = IndexedTransactionalKeyValueStore()
+        load_rows(read_rows(io.StringIO(self.ROW_FILE, newline="\n")), store)
+        TA_id: int = store.begin_transaction()
+
+        for golden in self.GOLDENS:
+            with self.subTest(sql=golden.sql):
+                rows: list[tuple[Any, ...]] = run_query_json(
+                    parse_json(golden.document), store, TA_id
+                )
+                self.assertEqual(
+                    dump_json(
+                        [[value_to_json(value) for value in row] for row in rows]
+                    ),
+                    golden.rows,
+                )
+                # the golden rows are those of run_simple_plan over the shop:
+                self.assertEqual(
+                    typed_rows(rows),
+                    typed_rows(
+                        run_simple_plan(
+                            self.graph_of(golden.sql), self.store, self.TA_id
+                        )
+                    ),
+                )
+
+    def test_the_documents_hold_what_the_goldens_promise(self) -> None:
+        """Between them, the golden documents hold every join, a grouping, CASE, LIKE, a sort, a limit and a
+        subquery, and the rows hold NULL and NaN."""
+        tags: set[str] = set().union(
+            *(operator_tags(parse_json(golden.document)) for golden in self.GOLDENS)
+        )
+        self.assertLessEqual(
+            {
+                "SHJ",
+                "SemiJ",
+                "AntiJ",
+                "LeftOuterJ",
+                "FullOuterJ",
+                "GroupBy",
+                "Case",
+                "Like",
+                "Sort",
+                "Limit",
+            },
+            tags,
+        )
+        self.assertTrue(
+            any(
+                parse_json(golden.document)["query"]["subqueries"]
+                for golden in self.GOLDENS
+            )
+        )
+        rows: str = "".join(golden.rows for golden in self.GOLDENS)
+        self.assertIn("null", rows)
+        self.assertIn('{"float":"nan"}', rows)
+
+
 class TpchPlanJsonTest(unittest.TestCase):
     """The plans of the TPC-H queries that run in full are written and read back with the same rows.
 
@@ -1371,6 +1707,29 @@ class TpchPlanJsonTest(unittest.TestCase):
                         ),
                         "the rows differ",
                     )
+
+    def test_full_queries_give_the_rows_of_run_simple_plan_through_their_documents(
+        self,
+    ) -> None:
+        """For each of TpchTest.FULL_QUERIES, the text of its document gives the rows of run_simple_plan in the same
+        order with the same types; a failure shows no rows."""
+        for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
+            with self.subTest(query=number):
+                graph: QueryGraph = sql_to_query_graph(
+                    self.texts[number], self.store, self.TA_id, "tpch"
+                )
+                document: Any = parse_json(
+                    dump_json(query_to_json(graph, self.store, self.TA_id))
+                )
+                expected: list[Any] = typed_rows(
+                    run_simple_plan(graph, self.store, self.TA_id)
+                )
+                self.assertTrue(
+                    typed_rows(run_query_json(document, self.store, self.TA_id))
+                    == expected,
+                    "the rows differ",
+                )
+                self.assertTrue(expected)
 
 
 if __name__ == "__main__":

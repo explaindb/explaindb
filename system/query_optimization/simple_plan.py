@@ -57,6 +57,7 @@ from system.query_processing.operators import (
     SortKey,
     TableScan,
 )
+from system.query_processing.plan_json import query_body, query_document
 
 
 def run_simple_plan(
@@ -82,12 +83,55 @@ def run_simple_plan(
     root: Collect = simple_plan(graph, store, TA_id)
     root.interpret_open()
     root.interpret_close()
-    # the position of every output in the rows of the plan, which hold each column once:
-    columns: list[str] = _projected_columns(graph)
-    positions: list[int] = [
-        columns.index(attribute_of(output)) for output in graph.outputs
-    ]
+    positions: list[int] = _output_positions(graph)
     return [tuple(row[position] for position in positions) for row in root.result]
+
+
+def query_to_json(
+    graph: QueryGraph, store: ReadableStore, TA_id: int
+) -> dict[str, Any]:
+    """The query document of a query graph: its simple plan, the plans of its scalar subqueries and the positions of
+    its outputs, see :mod:`~system.query_processing.plan_json`.
+
+    The subqueries do not run: the plan refers to subquery ``n`` by a ``ScalarSubquery`` placeholder, which
+    :func:`~system.query_processing.plan_json.run_query_json` replaces by the value of the subquery before the plan
+    runs. Planning never looks at the values of subqueries, so the plan has the shape it has after
+    :func:`with_subquery_values`. The document gives the rows of :func:`run_simple_plan`, in the same order.
+
+    :param graph: A query graph of :meth:`QueryGraph.of_query`, e.g. of :func:`sql_to_query_graph`.
+    :param store: The store holding the tables of the graph; the plan is built, not run.
+    :param TA_id: The id of the open transaction that the scans would read in.
+    :return: The document, ``{"format": "explaindb-plan", "version": 1, "query": {...}}``.
+    :raises ValueError: As :func:`simple_plan` and :func:`~system.query_processing.plan_json.plan_to_json`, e.g. for
+        a scalar subquery in the argument of an aggregate.
+    """
+    return query_document(_query_body(graph, store, TA_id))
+
+
+def _query_body(graph: QueryGraph, store: ReadableStore, TA_id: int) -> dict[str, Any]:
+    """The body of a query document for a query graph and, in it, for each of its scalar subqueries.
+
+    :param graph: The query graph.
+    :param store: The store holding its tables.
+    :param TA_id: The id of the open transaction.
+    :return: The body, see :func:`~system.query_processing.plan_json.query_body`.
+    """
+    subqueries: list[dict[str, Any]] = [
+        _query_body(subquery, store, TA_id) for subquery in graph.subqueries
+    ]
+    plan: Collect = simple_plan(graph, store, TA_id, unbound_subqueries=True)
+    return query_body(plan, _output_positions(graph), subqueries)
+
+
+def _output_positions(graph: QueryGraph) -> list[int]:
+    """The position of every output of a graph in the rows its plan collects, which hold each attribute once.
+
+    :param graph: The query graph.
+    :return: One position per output, in SELECT order; an output that shows the same column as an earlier one has
+        its position.
+    """
+    columns: list[str] = _projected_columns(graph)
+    return [columns.index(attribute_of(output)) for output in graph.outputs]
 
 
 def with_subquery_values(
@@ -118,7 +162,13 @@ def with_subquery_values(
     return graph.bind_subqueries(values)
 
 
-def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
+def simple_plan(
+    graph: QueryGraph,
+    store: ReadableStore,
+    TA_id: int,
+    *,
+    unbound_subqueries: bool = False,
+) -> Collect:
     """The right-deep plan of a query graph, joined in a fixed order without costs.
 
     The first relation of FROM that waits for no other relation (that is no right end of an outer edge) is scanned and
@@ -168,18 +218,20 @@ def simple_plan(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Collect:
     :param graph: A query graph of :meth:`QueryGraph.of_query`.
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the scans read in.
+    :param unbound_subqueries: Whether the graph may hold scalar subqueries whose values are not bound; the plan
+        then holds their placeholders and cannot run by itself, see :func:`query_to_json`.
     :return: The root of the plan, not yet opened.
     :raises ValueError: If the graph has no relations or no outputs (a graph of numbered relations), every relation
         is the right end of an outer edge, the right end of a full outer edge would be joined to more than its left
         end, a relation has no edge to the others, also in the query of a derived table (a cross product is not
         supported, and a join predicate gives no key to hash on), or the graph has scalar subqueries, whose values
-        must be bound first, see :func:`with_subquery_values`.
+        must be bound first, see :func:`with_subquery_values`, unless ``unbound_subqueries`` is set.
     """
     if not graph.nodes or not graph.outputs:
         raise ValueError(
             "a simple plan needs a query graph of a query, with relations and outputs"
         )
-    if graph.subqueries:
+    if graph.subqueries and not unbound_subqueries:
         raise ValueError(
             "the scalar subqueries run before the plan of their query: bind their values first, see "
             "with_subquery_values"
