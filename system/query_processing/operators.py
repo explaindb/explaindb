@@ -330,9 +330,25 @@ class TableScan(Operator):
     def compile(self, emit: str | None = None) -> str:
         """See :meth:`Operator.compile`.
 
-        Not supported: the generated code has no handle to the store.
+        Emits a loop over the rows that ``store.read_objects`` returns for the prefix of the table, the call the
+        interpreter makes; with ``relation`` each row is first rebuilt with the keys ``relation.column``. The code
+        holds neither the store nor rows: it reads the names ``store`` and ``TA_id``, which the program that runs it
+        binds, see :func:`~system.query_processing.compiled.run_compiled_plan`. The prefix and the relation are
+        written with ``repr``, and both are checked names.
         """
-        raise NotImplementedError
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        loop: str = (
+            f"for _, tup in store.read_objects(TA_id, prefix={self.prefix!r}):\n    "
+        )
+        if self.relation is None:
+            return loop + self.indent_emit_(emit)
+        # key every column by the relation, in the order of the stored row, as interpret_open does:
+        return (
+            loop
+            + f"tup = {{{self.relation + '.'!r} + name: value for name, value in tup.items()}}\n    "
+            + self.indent_emit_(emit)
+        )
 
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
@@ -1693,7 +1709,7 @@ class Sort(Operator):
         assert emit is not None
         # draw the number before compiling the child, so the operators are numbered from the root down:
         buffer: str = f"buffer_{_variable_numbers.next()}"
-        # the sort key reads only its own parameter, as the generated code runs with separate globals and locals;
+        # the sort key reads only its own parameter, as the generated code may run with separate globals and locals;
         # its first element puts None last, see interpret_open:
         sorts: str = "".join(
             f"{buffer}.sort(key=lambda t: (t[{key.attribute!r}] is {'not ' if key.descending else ''}None, "

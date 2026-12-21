@@ -44,6 +44,7 @@ from system.query_processing.expressions import (
     QualifiedColumn,
     Value,
 )
+from system.query_processing.compiled import run_compiled_plan
 from system.query_processing.join_filters import BloomJoinFilter, InJoinFilter
 from system.query_processing.operators import (
     SHJ,
@@ -74,6 +75,7 @@ def run_simple_plan(
     TA_id: int,
     *,
     semi_join_reduction: bool = False,
+    compiled: bool = False,
 ) -> list[tuple[Any, ...]]:
     """Runs the simple plan of a query graph and returns the rows of the query.
 
@@ -87,6 +89,8 @@ def run_simple_plan(
     :param TA_id: The id of the open transaction that the plan reads in.
     :param semi_join_reduction: Whether the plans of the query and of its subqueries reduce the relations of acyclic
         queries by Bloom filters of their hash joins, see :func:`simple_plan`.
+    :param compiled: Whether the plans of the query and of its subqueries run compiled into Python code, see
+        :func:`~system.query_processing.compiled.run_compiled_plan`, instead of interpreted.
     :return: One tuple per row of the result, with one value per output of the graph, in SELECT order; an output
         that shows the same column as an earlier one repeats its value.
     :raises ValueError: As :func:`simple_plan` and :func:`with_subquery_values`.
@@ -94,16 +98,25 @@ def run_simple_plan(
     graph = with_subquery_values(
         graph,
         lambda subquery: run_simple_plan(
-            subquery, store, TA_id, semi_join_reduction=semi_join_reduction
+            subquery,
+            store,
+            TA_id,
+            semi_join_reduction=semi_join_reduction,
+            compiled=compiled,
         ),
     )
     root: Collect = simple_plan(
         graph, store, TA_id, semi_join_reduction=semi_join_reduction
     )
-    root.interpret_open()
-    root.interpret_close()
+    rows: list[tuple[Any, ...]]
+    if compiled:
+        rows = run_compiled_plan(root, store, TA_id)
+    else:
+        root.interpret_open()
+        root.interpret_close()
+        rows = root.result
     positions: list[int] = _output_positions(graph)
-    return [tuple(row[position] for position in positions) for row in root.result]
+    return [tuple(row[position] for position in positions) for row in rows]
 
 
 def query_to_json(

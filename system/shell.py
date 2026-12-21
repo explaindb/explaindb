@@ -410,17 +410,13 @@ class Shell:
         :param TA_id: The open transaction.
         :return: The rows.
         """
-        if self.engine == "compiled":
-            # imported on first use, so the shell starts without the test modules; it moves into system/ later:
-            # pylint: disable-next=import-outside-toplevel
-            from system.tests.query_optimization.test_simple_plan import (
-                query_rows_compiled,
-            )
-
-            return query_rows_compiled(
-                graph, self.store, TA_id, semi_join_reduction=self.bloom
-            )
-        return run_simple_plan(graph, self.store, TA_id, semi_join_reduction=self.bloom)
+        return run_simple_plan(
+            graph,
+            self.store,
+            TA_id,
+            semi_join_reduction=self.bloom,
+            compiled=self.engine == "compiled",
+        )
 
     def _explain(self, graph: QueryGraph, TA_id: int) -> None:
         """Writes the query graph as text and the query document of its simple plan as indented JSON.

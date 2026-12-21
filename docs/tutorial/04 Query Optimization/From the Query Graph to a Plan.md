@@ -158,7 +158,8 @@ all dimension tables of a star join at the scan of the fact table; here the same
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which
 the engine has no operator for. A join predicate alone gives no key to hash on, so it does not count as a link. The
-plan runs interpreted; it is not compiled, as the generated code has no handle to the store.
+plan runs interpreted, or compiled into Python code with `run_simple_plan(..., compiled=True)`, see [Code
+Generation](<../03 Query Processing/Code Generation.md>).
 
 ## Try it
 

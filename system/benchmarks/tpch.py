@@ -58,7 +58,6 @@ from system.datasets.tpch import generate_tpch, load_tpch
 from system.query_optimization.simple_plan import run_simple_plan
 from system.query_optimization.sql_to_query_graph import sql_to_query_graph
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
-from system.tests.query_optimization.test_simple_plan import query_rows_compiled
 from system.tests.query_optimization.test_sql_to_query_graph import (
     TpchTest,
     tpch_texts,
@@ -78,9 +77,9 @@ ENGINES: dict[str, Engine] = {
     "interpreted": lambda text, store, TA_id: run_simple_plan(
         sql_to_query_graph(text, store, TA_id, "tpch"), store, TA_id
     ),
-    # end to end: writes the rows of the table scans to files, generates the code and runs it:
-    "compiled": lambda text, store, TA_id: query_rows_compiled(
-        sql_to_query_graph(text, store, TA_id, "tpch"), store, TA_id
+    # end to end: generates the code of the plan and runs it on the store:
+    "compiled": lambda text, store, TA_id: run_simple_plan(
+        sql_to_query_graph(text, store, TA_id, "tpch"), store, TA_id, compiled=True
     ),
     # the same plans with the semi-join reduction by Bloom filters of the hash joins, see simple_plan:
     "interpreted+bloom": lambda text, store, TA_id: run_simple_plan(
@@ -89,11 +88,12 @@ ENGINES: dict[str, Engine] = {
         TA_id,
         semi_join_reduction=True,
     ),
-    "compiled+bloom": lambda text, store, TA_id: query_rows_compiled(
+    "compiled+bloom": lambda text, store, TA_id: run_simple_plan(
         sql_to_query_graph(text, store, TA_id, "tpch"),
         store,
         TA_id,
         semi_join_reduction=True,
+        compiled=True,
     ),
 }
 # the modes in the order of the table: ExplainDB's engines, then DuckDB on the same data:
@@ -139,7 +139,7 @@ class ScaleFactorRun:
     scale_factor: float
     # the seconds to load TPC-H into the store with load_tpch (dbgen in DuckDB included):
     load_seconds: float
-    # the peak resident memory of the whole process (store, DuckDB, the files of compiled runs), in bytes:
+    # the peak resident memory of the whole process (store, DuckDB), in bytes:
     peak_memory_bytes: int
     timings: list[Timing]
 
@@ -449,8 +449,8 @@ def format_table(
             )
         lines.append("")
     lines.append(
-        "Medians from the query text to the rows; compiled includes writing the rows of the table scans to files "
-        "and generating the code. Peak memory is that of the whole process, DuckDB's copy of the data included."
+        "Medians from the query text to the rows; compiled includes generating the code of the plan. "
+        "Peak memory is that of the whole process, DuckDB's copy of the data included."
     )
     lines.append(DISCLAIMER)
     return "\n".join(lines)

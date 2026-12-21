@@ -603,11 +603,6 @@ class TableScanTest(unittest.TestCase):
         self.assertIsNone(self.store.store.TD[self.TA_id].committed_timestamp)
         self.store.commit_transaction(self.TA_id)
 
-    def test_compile_of_table_scan_is_not_supported(self) -> None:
-        """Compiling a plan over a TableScan raises NotImplementedError, as the generated code has no store."""
-        with self.assertRaises(NotImplementedError):
-            Collect(TableScan(self.store, "shop", "orders", self.TA_id)).compile()
-
 
 class TableScanBoundariesTest(unittest.TestCase):
     """Empty and missing tables, similar table names, batch boundaries and values of all column types."""

@@ -42,6 +42,7 @@ from system.indexes.bit_sequences import BitListBitSequence
 from system.indexes.bloom_filters import BloomFilter
 from system.interfaces.query_processing.operators import Operator
 from system.query_processing import arithmetic
+from system.query_processing.compiled import run_compiled_plan
 from system.query_processing.join_filters import (
     BloomJoinFilter,
     InJoinFilter,
@@ -60,7 +61,6 @@ from system.tests.query_processing.plan_descriptions import (
     Row,
     interpret,
     run_code,
-    run_compiled_plan,
     store_relations,
     typed_rows,
 )
@@ -760,8 +760,12 @@ class HashJoinWithBloomFilterTest(unittest.TestCase):
             "      Relation(orders)\n",
         )
 
-    def test_run_compiled_plan_keeps_the_slot(self) -> None:
-        """The test helper ``run_compiled_plan`` copies the join with its slot, so the copied filter still checks it."""
+    def test_join_with_a_bloom_filter_over_table_scans_runs_compiled(self) -> None:
+        """A join with a Bloom filter over table scans gives the rows of the interpreter compiled, in either order.
+
+        The plan is compiled as it is: compiling it twice gives the same code, and it can be interpreted before and
+        after.
+        """
         store = small_store()
         TA_id: int = store.begin_transaction()
         slot: BloomJoinFilter = BloomJoinFilter("customer")
@@ -772,12 +776,22 @@ class HashJoinWithBloomFilterTest(unittest.TestCase):
             "o_c_id",
             slot,
         )
-        # both modes give the same five orders with their customers:
-        compiled: list[Row] = run_compiled_plan(plan, store, TA_id, self.folder)
+        # interpreted first, then compiled, then interpreted again: the same five orders with their customers:
+        interpreted: list[Row] = interpret(plan)
+        compiled: list[Row] = run_compiled_plan(plan, store, TA_id)
         self.assertEqual(
-            Counter(typed_rows(compiled)), Counter(typed_rows(interpret(plan)))
+            Counter(typed_rows(compiled)), Counter(typed_rows(interpreted))
+        )
+        self.assertEqual(
+            Counter(typed_rows(interpret(plan))), Counter(typed_rows(interpreted))
         )
         self.assertEqual(len(compiled), 5)
+
+        # the code checks the filter that the join builds, and the same plan always gives the same code:
+        code: str = plan.compile()
+        self.assertIn("bloom_1 = join_filters.bloom_of(ht_1, ", code)
+        self.assertIn("bloom_1.contains_key(", code)
+        self.assertEqual(plan.compile(), code)
 
 
 if __name__ == "__main__":

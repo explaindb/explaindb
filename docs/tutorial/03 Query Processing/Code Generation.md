@@ -17,8 +17,12 @@ modern compiling query engines (the "produce/consume" model).
   compare it to the interpreted pipeline.
 - **Implementation:** the `compile(...)`/emit methods on the operators in
   [`system/query_processing/operators.py`](../../../system/query_processing/operators.py); the predicates in
-  [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py).
+  [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py); `run_compiled_plan`,
+  which compiles a plan over the tables of a store and runs the code, in
+  [`system/query_processing/compiled.py`](../../../system/query_processing/compiled.py).
 - **Tests:**
+  [`system/tests/query_processing/test_run_compiled_plan.py`](../../../system/tests/query_processing/test_run_compiled_plan.py)
+  — plans over table scans of a store give the rows of the interpreter compiled, in the snapshot of their transaction;
   [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py) —
   a differential test that asserts the interpreted and the compiled query return the same result;
   [`system/tests/query_processing/test_execution_modes.py`](../../../system/tests/query_processing/test_execution_modes.py)
@@ -35,6 +39,32 @@ generate:   emit one specialized loop nest for this exact query:
                     if pred(tup): ht[k] = …     ← predicates & join inlined,
                                                   straight-line, no per-tuple dispatch
 ```
+
+## Reading the tables of a store
+
+A `TableScan` reads the rows of a table in an open transaction of the store. Its code is a loop over the same call
+the interpreter makes, `store.read_objects`, with the prefix of the table; with a relation name it first keys each
+row by that name. For `SHJ(TableScan(store, "shop", "customer", t, relation="c"), TableScan(store, "shop",
+"orders", t, relation="o"), "c.c_id", "o.o_c_id")` below a `Collect`:
+
+```python
+ht_1 = dict()
+for _, tup in store.read_objects(TA_id, prefix='shop/customer/'):
+    tup = {'c.' + name: value for name, value in tup.items()}
+    ht_1.setdefault(arithmetic.key_value(tup['c.c_id']), list()).append(tup)
+for _, tup in store.read_objects(TA_id, prefix='shop/orders/'):
+    tup = {'o.' + name: value for name, value in tup.items()}
+    probe_1 = tup
+    for tup2 in ht_1.get(arithmetic.key_value(probe_1['o.o_c_id']), list()):
+        tup = probe_1 | tup2
+        result.append(tuple(tup.values()))
+```
+
+The code holds no rows and no store: `store` and `TA_id` are names the program finds bound when it runs.
+`run_compiled_plan(plan, store, TA_id)` compiles the plan, binds the two names and runs the code, so the compiled
+plan reads the rows the interpreter would read, in the snapshot of the same transaction. `run_simple_plan(...,
+compiled=True)` runs the plan of a query graph this way, and so do the SQL shell's `.engine compiled` and the TPC-H
+benchmark.
 
 A filter's predicate is an **expression tree**, not a string of code: `Lt(Column("price"), 10)` stands for
 `price < 10`, and `And`, `Or`, `Not`, `IsNull`, `Like` and the comparisons `Eq`, `Ne`, `Lt`, `Lte`, `Gt`, `Gte`

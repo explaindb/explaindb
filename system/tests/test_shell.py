@@ -198,28 +198,22 @@ class StatementTest(ShopShellTestCase):
                     self.assertEqual(self.err.getvalue(), "")
 
     def test_engine_and_bloom_reach_the_runner(self) -> None:
-        """``.engine`` chooses the runner, ``.bloom`` its ``semi_join_reduction``."""
-        with (
-            mock.patch.object(
-                shell, "run_simple_plan", wraps=run_simple_plan
-            ) as interpreted,
-            mock.patch.object(
-                test_simple_plan,
-                "query_rows_compiled",
-                wraps=test_simple_plan.query_rows_compiled,
-            ) as compiled,
-        ):
+        """``.engine`` chooses ``compiled`` of the runner, ``.bloom`` its ``semi_join_reduction``."""
+        with mock.patch.object(
+            shell, "run_simple_plan", wraps=run_simple_plan
+        ) as runner:
             # interpreted with the reduction:
             self.shell.run_text(".bloom on\nSELECT n.name FROM nation n;")
-            self.assertTrue(interpreted.call_args.kwargs["semi_join_reduction"])
-            compiled.assert_not_called()
+            self.assertTrue(runner.call_args.kwargs["semi_join_reduction"])
+            self.assertFalse(runner.call_args.kwargs["compiled"])
 
             # compiled without it:
             self.shell.run_text(
                 ".bloom off\n.engine compiled\nSELECT n.name FROM nation n;"
             )
-            self.assertFalse(compiled.call_args.kwargs["semi_join_reduction"])
-            self.assertEqual(interpreted.call_count, 1)
+            self.assertFalse(runner.call_args.kwargs["semi_join_reduction"])
+            self.assertTrue(runner.call_args.kwargs["compiled"])
+            self.assertEqual(runner.call_count, 2)
 
     def test_errors_go_to_the_error_stream_and_the_session_goes_on(self) -> None:
         """Unsupported SQL, an unknown table, a parse error and INSERT are errors; the next statement still runs."""

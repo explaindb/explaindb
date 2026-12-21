@@ -27,7 +27,6 @@ import datetime
 import io
 import math
 import re
-import tempfile
 import unittest
 from decimal import Decimal
 from typing import Any, NamedTuple
@@ -50,6 +49,7 @@ from system.query_optimization.sql_to_query_graph import (
     UnsupportedSQLError,
     sql_to_query_graph,
 )
+from system.query_processing.compiled import run_compiled_plan
 from system.query_processing.expressions import (
     Add,
     AggregateCall,
@@ -124,10 +124,7 @@ from system.tests.datasets.test_tpch import generate_tpch_or_skip
 
 # the test classes of these modules are used through the modules, so that unittest does not run them here, too:
 from system.tests.query_optimization import test_simple_plan, test_sql_to_query_graph
-from system.tests.query_processing.plan_descriptions import (
-    run_compiled_plan,
-    typed_rows,
-)
+from system.tests.query_processing.plan_descriptions import typed_rows
 from system.tests.query_processing.test_run_compiled_plan import dump_of
 
 
@@ -716,15 +713,10 @@ class ShopPlanJsonTest(test_simple_plan.ShopDuckDBTestCase):
                 # the same rows, interpreted and compiled:
                 expected: list[Any] = typed_rows(interpreted(plan))
                 self.assertEqual(typed_rows(interpreted(back)), expected)
-                with tempfile.TemporaryDirectory() as folder:
-                    self.assertEqual(
-                        typed_rows(
-                            run_compiled_plan(back, self.store, self.TA_id, folder)
-                        ),
-                        typed_rows(
-                            run_compiled_plan(plan, self.store, self.TA_id, folder)
-                        ),
-                    )
+                self.assertEqual(
+                    typed_rows(run_compiled_plan(back, self.store, self.TA_id)),
+                    typed_rows(run_compiled_plan(plan, self.store, self.TA_id)),
+                )
 
     def test_the_shop_plans_use_every_operator_of_the_format(self) -> None:
         """Between them, the shop plans hold every operator the format knows."""
@@ -1138,11 +1130,10 @@ class SetOperationPlanJsonTest(test_simple_plan.ShopDuckDBTestCase):
         expected: list[Any] = interpreted(plan)
         self.assertCountEqual(expected, [(1,), (2,), (3,), (4,), (5,), (6,)])
         self.assertEqual(typed_rows(interpreted(back)), typed_rows(expected))
-        with tempfile.TemporaryDirectory() as folder:
-            self.assertEqual(
-                typed_rows(run_compiled_plan(back, self.store, self.TA_id, folder)),
-                typed_rows(expected),
-            )
+        self.assertEqual(
+            typed_rows(run_compiled_plan(back, self.store, self.TA_id)),
+            typed_rows(expected),
+        )
 
     def test_the_json_of_set_operations(self) -> None:
         """A union names its children left and right; a difference and an intersection name them by role, probe and
@@ -1877,17 +1868,14 @@ class TpchPlanJsonTest(unittest.TestCase):
                     typed_rows(interpreted(back)) == expected, "the rows differ"
                 )
                 self.assertTrue(expected)
-                with tempfile.TemporaryDirectory() as folder:
-                    compiled: list[Any] = typed_rows(
-                        run_compiled_plan(back, self.store, self.TA_id, folder)
-                    )
-                    self.assertTrue(
-                        compiled
-                        == typed_rows(
-                            run_compiled_plan(plan, self.store, self.TA_id, folder)
-                        ),
-                        "the rows differ",
-                    )
+                compiled: list[Any] = typed_rows(
+                    run_compiled_plan(back, self.store, self.TA_id)
+                )
+                self.assertTrue(
+                    compiled
+                    == typed_rows(run_compiled_plan(plan, self.store, self.TA_id)),
+                    "the rows differ",
+                )
 
     def test_full_queries_give_the_rows_of_run_simple_plan_through_their_documents(
         self,

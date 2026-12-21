@@ -20,7 +20,7 @@
 # Test modules use self-documenting method/class names, so pylint's naming and
 # docstring checks are relaxed here.
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
-"""Tests for the test helper ``run_compiled_plan``, which runs plans with table scans compiled."""
+"""Tests for ``run_compiled_plan``, which runs plans compiled, and for the code that a table scan generates."""
 
 import contextlib
 import io
@@ -34,6 +34,7 @@ from typing import Any
 
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.interfaces.query_processing.operators import Operator
+from system.query_processing.compiled import run_compiled_plan
 from system.query_processing.expressions import Column, Constant, Gt, Mul
 from system.query_processing.operators import (
     SHJ,
@@ -42,7 +43,9 @@ from system.query_processing.operators import (
     Collect,
     Count,
     Filter,
+    FullOuterJ,
     GroupBy,
+    LeftOuterJ,
     Limit,
     Map,
     Project,
@@ -57,7 +60,6 @@ from system.stores.keys import object_id
 from system.tests.query_processing.plan_descriptions import (
     Row,
     interpret,
-    run_compiled_plan,
     typed_rows,
 )
 from system.tests.query_processing.test_table_scan import small_store
@@ -94,7 +96,7 @@ class RunCompiledPlanTest(unittest.TestCase):
     folder: str
 
     def setUp(self) -> None:
-        """Opens a transaction on the small shop store and creates a folder for the pickles."""
+        """Opens a transaction on the small shop store and creates a folder for the pickle of a file scan."""
         self.store = small_store()
         self.TA_id = self.store.begin_transaction()
         temporary: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory()
@@ -116,9 +118,7 @@ class RunCompiledPlanTest(unittest.TestCase):
         :param plan: The plan, with table scans.
         :return: The rows of the compiled run.
         """
-        compiled: list[Row] = run_compiled_plan(
-            plan, self.store, self.TA_id, self.folder
-        )
+        compiled: list[Row] = run_compiled_plan(plan, self.store, self.TA_id)
         self.assertEqual(typed_rows(compiled), typed_rows(interpret(plan)))
         return compiled
 
@@ -265,7 +265,7 @@ class RunCompiledPlanTest(unittest.TestCase):
         ]
         dump: str = dump_of(plan)
 
-        run_compiled_plan(plan, self.store, self.TA_id, self.folder)
+        run_compiled_plan(plan, self.store, self.TA_id)
 
         # the same objects, linked the same way, with the same dump:
         after: list[tuple[Operator, Any, list[Operator]]] = [
@@ -286,8 +286,8 @@ class RunCompiledPlanTest(unittest.TestCase):
         # the scans still read the store, so the plan can still be interpreted:
         self.assertEqual(len(interpret(plan)), 4)
 
-    def test_one_file_per_table_scan(self) -> None:
-        """A self-join reads two pickles, one per table scan, each keyed by the relation name of its scan."""
+    def test_self_join(self) -> None:
+        """A self-join of one table under two relation names keys the rows of each scan by its own name."""
         plan: Collect = Collect(
             Project(
                 SHJ(
@@ -303,29 +303,6 @@ class RunCompiledPlanTest(unittest.TestCase):
             Counter(self.assertSameRows(plan)),
             Counter([("Ada", "Ada"), ("Bob", "Bob"), ("Cy", "Cy")]),
         )
-        self.assertEqual(sorted(os.listdir(self.folder)), ["scan_1.pkl", "scan_2.pkl"])
-
-    def test_unknown_operator_is_refused(self) -> None:
-        """An operator the helper does not know, e.g. a relation in memory or a sink inside the plan, is a TypeError."""
-        for plan in (
-            Collect(Relation("r", [{"a": 1}])),
-            Collect(Count(self.scan("customer"))),
-        ):
-            with self.subTest(plan=type(plan.children[0]).__name__):
-                with self.assertRaisesRegex(TypeError, "does not know the operator"):
-                    run_compiled_plan(plan, self.store, self.TA_id, self.folder)
-
-    def test_subclass_of_a_known_operator_is_refused(self) -> None:
-        """A subclass of a known operator, which may behave differently, is a TypeError, too."""
-
-        class OwnFilter(Filter):
-            """A filter of the test's own, which the helper does not know."""
-
-        plan: Collect = Collect(
-            OwnFilter(self.scan("orders"), Gt(Column("o_total"), Decimal("5")))
-        )
-        with self.assertRaisesRegex(TypeError, "does not know the operator OwnFilter"):
-            run_compiled_plan(plan, self.store, self.TA_id, self.folder)
 
     def test_root_must_be_collect(self) -> None:
         """A plan without a Collect at its root is a TypeError."""
@@ -334,7 +311,6 @@ class RunCompiledPlanTest(unittest.TestCase):
                 Count(self.scan("customer")),  # type: ignore[arg-type]
                 self.store,
                 self.TA_id,
-                self.folder,
             )
 
     def test_semi_and_anti_joins(self) -> None:
@@ -361,45 +337,195 @@ class RunCompiledPlanTest(unittest.TestCase):
                 )
                 self.assertEqual(Counter(self.assertSameRows(plan)), Counter(names))
 
-    def test_refused_plan_scans_no_table(self) -> None:
-        """A plan that cannot run compiled is refused before any table is scanned, so no pickle is written."""
-        for case, plan in (
+    def test_limit_over_a_table_scan_and_over_a_join(self) -> None:
+        """A limit directly over a table scan and over a join of table scans passes as many rows compiled."""
+        for case, child in (
+            ("scan", self.scan("orders")),
             (
-                "count below a projection",
-                Collect(Project(Count(self.scan("customer")), ["count"])),
+                "join",
+                SHJ(self.scan("customer"), self.scan("orders"), "c_id", "o_c_id"),
             ),
-            # a table scan left of the unknown operator is not scanned either:
+        ):
+            with self.subTest(case=case):
+                plan: Collect = Collect(Project(Limit(child, 2), ["o_id"]))
+                compiled: list[Row] = run_compiled_plan(plan, self.store, self.TA_id)
+                # the store returns the rows in one order, so both modes pass the same two rows:
+                self.assertEqual(len(compiled), 2)
+                self.assertEqual(typed_rows(compiled), typed_rows(interpret(plan)))
+
+    def test_table_without_rows(self) -> None:
+        """A scan of a table without rows, or of a table that does not exist, gives no rows compiled either."""
+        # delete every customer in the open transaction:
+        for c_id in (1, 2, 3):
+            self.store.delete_object(object_id("shop", "customer", (c_id,)), self.TA_id)
+        for table in ("customer", "missing"):
+            with self.subTest(table=table):
+                self.assertEqual(
+                    self.assertSameRows(Collect(self.scan(table))),
+                    [],
+                )
+
+    def test_generated_code_of_a_table_scan(self) -> None:
+        """A table scan compiles into a loop over ``store.read_objects`` in ``TA_id``, without rows and paths.
+
+        With a relation name, the loop first keys each row by it; on the probe side of a join, the code of the join
+        is indented into the loop.
+        """
+        # a scan without a relation name pushes the stored rows:
+        self.assertEqual(
+            Collect(self.scan("customer")).compile(),
+            "import pickle\n"
+            "\n"
+            "result = list()\n"
+            "for _, tup in store.read_objects(TA_id, prefix='shop/customer/'):\n"
+            "    result.append(tuple(tup.values()))",
+        )
+
+        # with relation names, each loop rebuilds the row with qualified keys; the probe loop holds the join:
+        code: str = Collect(
+            SHJ(
+                self.scan("customer", "c"),
+                self.scan("orders", "o"),
+                "c.c_id",
+                "o.o_c_id",
+            )
+        ).compile()
+        self.assertEqual(
+            code,
+            "import pickle\n"
+            "from system.query_processing import arithmetic\n"
+            "\n"
+            "result = list()\n"
+            "ht_1 = dict()\n"
+            "for _, tup in store.read_objects(TA_id, prefix='shop/customer/'):\n"
+            "    tup = {'c.' + name: value for name, value in tup.items()}\n"
+            "    ht_1.setdefault(arithmetic.key_value(tup['c.c_id']), list()).append(tup)\n"
+            "for _, tup in store.read_objects(TA_id, prefix='shop/orders/'):\n"
+            "    tup = {'o.' + name: value for name, value in tup.items()}\n"
+            "    probe_1 = tup\n"
+            "    for tup2 in ht_1.get(arithmetic.key_value(probe_1['o.o_c_id']), list()):\n"
+            "        tup = probe_1 | tup2\n"
+            "        result.append(tuple(tup.values()))",
+        )
+        # no row value and no file reaches the code:
+        self.assertNotIn("Ada", code)
+        self.assertNotIn("open(", code)
+
+    def test_concurrent_uncommitted_writes_are_not_seen(self) -> None:
+        """A compiled run sees the snapshot of its transaction, as the interpreter does.
+
+        ``T1`` is the transaction of the test, ``T2`` a concurrent one:
+
+        ```text
+        T1                                  T2
+        begin
+                                            begin
+                                            insert customer 4 Dee
+                                            delete customer 2 Bob
+        run compiled -> Ada, Bob, Cy
+                                            commit
+        run compiled -> Ada, Bob, Cy
+        commit
+        ```
+        """
+        plan: Collect = Collect(Project(self.scan("customer"), ["c_name"]))
+        # T2 inserts one customer and deletes another, and does not commit yet:
+        T2: int = self.store.begin_transaction()
+        self.store.insert_object(
+            object_id("shop", "customer", (4,)), {"c_id": 4, "c_name": "Dee"}, T2
+        )
+        self.store.delete_object(object_id("shop", "customer", (2,)), T2)
+
+        # T1 sees neither write, compiled as interpreted:
+        before: list[Row] = self.assertSameRows(plan)
+        self.assertEqual(Counter(before), Counter([("Ada",), ("Bob",), ("Cy",)]))
+
+        # T2 commits; both modes in T1 still give the same rows, those of its snapshot:
+        self.store.commit_transaction(T2)
+        after: list[Row] = self.assertSameRows(plan)
+        self.assertEqual(Counter(after), Counter(before))
+
+        # T1 is still open and commits, and a new transaction sees the writes of T2, compiled, too:
+        self.store.commit_transaction(self.TA_id)
+        T3: int = self.store.begin_transaction()
+        rows: list[Row] = run_compiled_plan(
+            Collect(Project(TableScan(self.store, "shop", "customer", T3), ["c_name"])),
+            self.store,
+            T3,
+        )
+        self.assertEqual(Counter(rows), Counter([("Ada",), ("Cy",), ("Dee",)]))
+
+    def test_table_scan_of_another_transaction_or_store_is_refused(self) -> None:
+        """A table scan that reads another transaction or another store than the compiled run is a ValueError."""
+        other_store: SchemaCheckingStore = small_store()
+        for case, scan in (
             (
-                "count right of a join",
-                Collect(
-                    SHJ(
-                        self.scan("customer"),
-                        Count(self.scan("orders")),
-                        "c_id",
-                        "count",
-                    )
+                "transaction",
+                TableScan(self.store, "shop", "orders", self.store.begin_transaction()),
+            ),
+            (
+                "store",
+                TableScan(
+                    other_store, "shop", "orders", other_store.begin_transaction()
                 ),
             ),
         ):
             with self.subTest(case=case):
+                plan: Collect = Collect(
+                    SHJ(self.scan("customer"), scan, "c_id", "o_c_id")
+                )
                 with self.assertRaisesRegex(
-                    TypeError, "does not know the operator Count"
+                    ValueError, "table scan of shop.orders reads another store"
                 ):
-                    run_compiled_plan(plan, self.store, self.TA_id, self.folder)
-                self.assertEqual(os.listdir(self.folder), [])
+                    run_compiled_plan(plan, self.store, self.TA_id)
 
-    def test_outer_refused_operator_is_named(self) -> None:
-        """Of two operators that cannot run compiled, one inside the other, the error names the outer one."""
-        # a Count above a Collect: the Count is reported:
-        outer_count: Collect = Collect(Count(Collect(self.scan("customer"))))
-        with self.assertRaisesRegex(TypeError, "does not know the operator Count"):
-            run_compiled_plan(outer_count, self.store, self.TA_id, self.folder)
+    def test_sink_below_the_root_is_refused(self) -> None:
+        """A sink inside the plan, e.g. a Count or a Collect below the Collect, is a TypeError that names it."""
+        for inner in (Count(self.scan("customer")), Collect(self.scan("customer"))):
+            name: str = type(inner).__name__
+            with self.subTest(sink=name):
+                with self.assertRaisesRegex(TypeError, f"not a {name} below it"):
+                    run_compiled_plan(
+                        Collect(Project(inner, ["c_id"])), self.store, self.TA_id
+                    )
 
-        # a Collect above a Count: the Collect is reported:
-        outer_collect: Collect = Collect(Collect(Count(self.scan("customer"))))
-        with self.assertRaisesRegex(TypeError, "does not know the operator Collect"):
-            run_compiled_plan(outer_collect, self.store, self.TA_id, self.folder)
-        self.assertEqual(os.listdir(self.folder), [])
+    def test_outer_joins_over_qualified_table_scans(self) -> None:
+        """A left and a full outer join over table scans with relation names give the rows of the interpreter."""
+        # delete the only order of Bob, so that both joins pad Bob with None:
+        self.store.delete_object(object_id("shop", "orders", (13,)), self.TA_id)
+        for case, join in (
+            (
+                "left",
+                LeftOuterJ(
+                    self.scan("customer", "c"),
+                    self.scan("orders", "o"),
+                    "c.c_id",
+                    "o.o_c_id",
+                    ["o.o_id", "o.o_c_id", "o.o_total"],
+                ),
+            ),
+            (
+                "full",
+                FullOuterJ(
+                    self.scan("customer", "c"),
+                    self.scan("orders", "o"),
+                    "c.c_id",
+                    "o.o_c_id",
+                    ["c.c_id", "c.c_name"],
+                    ["o.o_id", "o.o_c_id", "o.o_total"],
+                ),
+            ),
+        ):
+            with self.subTest(join=case):
+                plan: Collect = Collect(Project(join, ["c.c_name", "o.o_id"]))
+                self.assertIn(("Bob", None), self.assertSameRows(plan))
+
+    def test_operator_that_does_not_compile(self) -> None:
+        """An operator without code generation, e.g. a relation in memory, raises NotImplementedError."""
+        with self.assertRaises(NotImplementedError):
+            run_compiled_plan(
+                Collect(Relation("r", [{"a": 1}])), self.store, self.TA_id
+            )
 
 
 class TypedRowsTest(unittest.TestCase):

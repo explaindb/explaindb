@@ -29,13 +29,13 @@ import os
 import random
 import re
 import sys
-import tempfile
 import time
 import traceback
 import unittest
 from collections import Counter
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 import duckdb
 import sqlglot
@@ -49,8 +49,8 @@ from system.query_optimization.query_graph import (
     QueryGraph,
     RelationNode,
 )
+from system.query_optimization import simple_plan as simple_plan_module
 from system.query_optimization.simple_plan import (
-    attribute_of,
     query_to_json,
     run_simple_plan,
     simple_plan,
@@ -86,10 +86,7 @@ from system.tests.query_optimization.test_sql_to_query_graph import (
     tpch_texts,
 )
 from system.tests.query_optimization.tpch_variants import parameter_variant
-from system.tests.query_processing.plan_descriptions import (
-    run_compiled_plan,
-    typed_rows,
-)
+from system.tests.query_processing.plan_descriptions import typed_rows
 from system.tests.query_processing.test_run_compiled_plan import dump_of
 
 
@@ -100,9 +97,7 @@ def query_rows_compiled(
     *,
     semi_join_reduction: bool = False,
 ) -> list[tuple[Any, ...]]:
-    """The rows of a query graph like :func:`run_simple_plan`, but with the simple plan run compiled.
-
-    The scalar subqueries run first, compiled, too.
+    """The rows of :func:`run_simple_plan` with the plans run compiled, the scalar subqueries included.
 
     :param graph: The query graph.
     :param store: The store holding its tables.
@@ -110,23 +105,13 @@ def query_rows_compiled(
     :param semi_join_reduction: Whether the plans reduce their relations by Bloom filters, see :func:`simple_plan`.
     :return: One tuple per row, with one value per output of the graph, in SELECT order.
     """
-    graph = with_subquery_values(
+    return run_simple_plan(
         graph,
-        lambda subquery: query_rows_compiled(
-            subquery, store, TA_id, semi_join_reduction=semi_join_reduction
-        ),
+        store,
+        TA_id,
+        semi_join_reduction=semi_join_reduction,
+        compiled=True,
     )
-    root: Collect = simple_plan(
-        graph, store, TA_id, semi_join_reduction=semi_join_reduction
-    )
-    with tempfile.TemporaryDirectory() as folder:
-        rows: list[tuple[Any, ...]] = run_compiled_plan(root, store, TA_id, folder)
-    # the plan holds each output column once, in the order of its projection:
-    columns: list[str] = cast(Project, root.children[0]).attributes
-    positions: list[int] = [
-        columns.index(attribute_of(output)) for output in graph.outputs
-    ]
-    return [tuple(row[position] for position in positions) for row in rows]
 
 
 class ShopDuckDBTestCase(DuckDBRowsTestCase):
@@ -284,6 +269,23 @@ class ShopSimplePlanTest(ShopDuckDBTestCase):
                     )
                 )
                 self.assertEqual(actual, expected)
+
+    def test_literals_that_look_like_code_stay_values_compiled(self) -> None:
+        """String literals with quotes, backslashes, newlines and Python code are values in the compiled plan, too."""
+        # each literal is an output, a comparison constant and a LIKE pattern; '' is one quote in SQL:
+        for literal in ("x'); import os #", "a\\b", "line\nbreak", '"""', "{tup}"):
+            sql_literal: str = "'" + literal.replace("'", "''") + "'"
+            sql: str = (
+                f"SELECT c.name AS c_name, {sql_literal} AS label FROM customer c "
+                f"WHERE c.name <> {sql_literal} AND c.name NOT LIKE {sql_literal}"
+            )
+            with self.subTest(literal=literal):
+                expected, interpreted, compiled = self.rows_of_both(sql)
+                self.assertEqual(interpreted, expected)
+                self.assertEqual(compiled, expected)
+                # every row carries the literal unchanged:
+                self.assertTrue(expected)
+                self.assertEqual({row[1][1] for row in compiled}, {literal})
 
     def test_columns_in_parentheses_have_the_names_and_rows_of_duckdb(self) -> None:
         """An unnamed column in one or two pairs of parentheses has DuckDB's name and rows, interpreted and
@@ -1287,6 +1289,28 @@ class ShopScalarSubquerySimplePlanTest(ShopDuckDBTestCase):
             run_simple_plan(graph, self.store, self.TA_id)
         with self.assertRaisesRegex(ValueError, "More than one row"):
             query_rows_compiled(graph, self.store, self.TA_id)
+
+    def test_compiled_runs_every_plan_of_nested_subqueries_compiled(self) -> None:
+        """With ``compiled=True`` the plan of the query and that of each subquery, nested or not, run compiled."""
+        sql: str = (
+            "SELECT o.id FROM orders o WHERE o.total > "
+            "(SELECT avg(o2.total) FROM orders o2 WHERE o2.total < (SELECT max(o3.total) FROM orders o3))"
+        )
+        graph: QueryGraph = self.graph_of(sql)
+        with mock.patch.object(
+            simple_plan_module,
+            "run_compiled_plan",
+            wraps=simple_plan_module.run_compiled_plan,
+        ) as compiled:
+            rows: list[tuple[Any, ...]] = run_simple_plan(
+                graph, self.store, self.TA_id, compiled=True
+            )
+        # one compiled run per plan: the query, its subquery and the subquery of that:
+        self.assertEqual(compiled.call_count, 3)
+        self.assertEqual(
+            Counter(typed_rows(rows)),
+            Counter(typed_rows(self.connection.execute(sql).fetchall())),
+        )
 
     def test_the_value_of_a_subquery_is_a_constant_of_the_plan(self) -> None:
         """The subquery runs before the plan of its query is built: the plan filters with the value as a constant,
@@ -4921,8 +4945,7 @@ class NightlyTpchTest(TpchDuckDBTestCase):
     at scale factor 0.1 (nightly), each without and with the semi-join reduction.
 
     A query with its own constants runs interpreted and compiled, its variants interpreted only: a compiled run takes
-    about twice as long, mostly to write the rows of the table scans to files, and the merge-request tests run the
-    variants compiled at scale factor 0.01. So the job stays at about 23 minutes locally (see
+    longer, and the merge-request tests run the variants compiled at scale factor 0.01. So the job stays short (see
     ``docs/changes/tpch-nightly/DECISION.md``).
 
     The seeds of the variants change from run to run, so every night checks other variants. They derive from one
