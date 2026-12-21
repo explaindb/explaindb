@@ -27,7 +27,7 @@ import os
 import pickle
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, cast, get_args
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 from system.catalog.schema import CATALOG_NAMESPACE, check_name
 from system.interfaces.query_processing.operators import Operator
@@ -35,6 +35,10 @@ from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_processing import arithmetic
 from system.query_processing.expressions import AggregateFunction, Predicate, Value
 from system.stores.keys import table_prefix
+
+if TYPE_CHECKING:
+    # only for the type of SHJ's slot, as join_filters imports this module:
+    from system.query_processing.join_filters import BloomJoinFilter
 
 
 class _VariableNumbers:
@@ -508,6 +512,12 @@ class SHJ(Operator):
 
     ``__init__`` stores both keys as tuples of column names of the same length, the build key in ``left_attrs`` and
     the probe key in ``right_attrs``; a key given as a single name becomes a tuple of one name.
+
+    With a :class:`~system.query_processing.join_filters.BloomJoinFilter`, the join builds a Bloom filter over the
+    keys of its hash table once the build side is done, before the probe side starts. An
+    :class:`~system.query_processing.join_filters.InJoinFilter` in a :class:`Filter` of the probe side checks it and
+    drops rows whose key is not in the hash table, except for a few false positives, which the join drops itself; see
+    there for where such a filter may stand without changing the result.
     """
 
     # the list with the left and the right child operator, never None as __init__ always sets it:
@@ -519,6 +529,7 @@ class SHJ(Operator):
         right_child: Operator,
         left_attr: JoinKey,
         right_attr: JoinKey,
+        join_filter: "BloomJoinFilter | None" = None,
     ):
         """Create a simple-hash join over a left (build) and right (probe) child.
 
@@ -526,6 +537,7 @@ class SHJ(Operator):
         :param right_child: Probe-side child operator.
         :param left_attr: Join key on the build side: a column name, or a list or tuple of column names.
         :param right_attr: Join key on the probe side, with as many columns as ``left_attr``.
+        :param join_filter: The slot this join fills with the Bloom filter of its build keys, or None for no filter.
         :raises TypeError: If a key is no column name or list or tuple of them, or a name is not exactly a str.
         :raises ValueError: If a key has no column, or the two keys have different numbers of columns.
         """
@@ -534,13 +546,16 @@ class SHJ(Operator):
         self.left_attrs: tuple[str, ...]
         self.right_attrs: tuple[str, ...]
         self.left_attrs, self.right_attrs = join_key_columns(left_attr, right_attr)
+        self.join_filter: "BloomJoinFilter | None" = join_filter
         left_child.set_parent(self)
         right_child.set_parent(self)
 
     def interpret_open(self):
         """See :meth:`Operator.interpret_open`.
 
-        Builds the hash table from the left child, then probes it with the right child.
+        Builds the hash table from the left child, then fills the Bloom filter, if any, from its keys, then probes it
+        with the right child. The filter exists only while the probe side runs, so that a check of it anywhere else
+        raises; its counters stay.
         """
         # create fresh hash table
         self.ht = {}
@@ -548,10 +563,17 @@ class SHJ(Operator):
         self.is_build_phase = True
         # open build child operator
         self.children[0].interpret_open()
+        # the keys of the hash table are the join keys of the build side:
+        if self.join_filter is not None:
+            self.join_filter.fill(self.ht.keys())
         # set to probe phase
         self.is_build_phase = False
-        # open probe child operator
-        self.children[1].interpret_open()
+        try:
+            # open probe child operator
+            self.children[1].interpret_open()
+        finally:
+            if self.join_filter is not None:
+                self.join_filter.clear()
 
     def interpret_next(self, tup):
         """See :meth:`Operator.interpret_next`.
@@ -586,7 +608,9 @@ class SHJ(Operator):
         Emits the build loop over the left child followed by the probe loop over
         the right child. The hash table and the probe tuple get names of their own (``ht_1``, ``probe_1``,
         ...), so that a join nested in this one does not overwrite them: the probe tuple stays as it is for
-        every match, and each match is merged into a new ``tup``.
+        every match, and each match is merged into a new ``tup``. With a Bloom filter, the line that builds it
+        (``bloom_1 = ...``) stands between the two loops; the filter has its name only while the probe side is
+        compiled, so that a check of it anywhere else refuses to compile.
         """
         # only a sink at the root of the QEP compiles without code to emit:
         assert emit is not None
@@ -594,22 +618,29 @@ class SHJ(Operator):
         number: int = _variable_numbers.next()
         ht: str = f"ht_{number}"
         probe: str = f"probe_{number}"
-        return (
-            f"{ht} = dict()\n"
-            + self.children[0].compile(
-                f"{ht}.setdefault({join_key_code('tup', self.left_attrs)}, list()).append(tup)"
-            )
-            + "\n"
-            + self.children[1].compile(
+        build: str = self.children[0].compile(
+            f"{ht}.setdefault({join_key_code('tup', self.left_attrs)}, list()).append(tup)"
+        )
+        fill: str = (
+            ""
+            if self.join_filter is None
+            else self.join_filter.compile_fill(ht, number) + "\n"
+        )
+        try:
+            probing: str = self.children[1].compile(
                 f"{probe} = tup\nfor tup2 in {ht}.get({join_key_code(probe, self.right_attrs)}, list()):\n    tup = {probe} | tup2\n    {self.indent_emit_(emit)}"
             )
-        )
+        finally:
+            if self.join_filter is not None:
+                self.join_filter.variable = None
+        return f"{ht} = dict()\n" + build + "\n" + fill + probing
 
     def dump(self, indent: int = 0) -> None:
         """See :meth:`Operator.dump`."""
+        fills: str = "" if self.join_filter is None else f", fills {self.join_filter}"
         print(
             self.indent_(indent)
-            + f"SHJ on `{join_key_text(self.left_attrs, self.right_attrs)}`"
+            + f"SHJ on `{join_key_text(self.left_attrs, self.right_attrs)}`{fills}"
         )
         self.children[0].dump(indent + 2)
         self.children[1].dump(indent + 2)
@@ -1815,6 +1846,10 @@ class GroupBy(Operator):
         self.children[0].dump(indent + 2)
 
 
+#: the import line of the module join_filters in the generated code of a hash join with a Bloom filter:
+JOIN_FILTERS_IMPORT: str = "from system.query_processing import join_filters"
+
+
 def _header(child: Operator) -> str:
     """The first lines of the code a sink generates: ``import pickle`` and the imports the plan's expressions need.
 
@@ -1835,7 +1870,7 @@ def _imports_of(operator: Operator) -> frozenset[str]:
     :return: The import lines of the predicates of all filters, the expressions of all maps and the module
         ``arithmetic`` for every hash join, semi-join, anti-join and left outer join and every grouping of the plan
         with grouping attributes or an aggregate other than count; for a semi-join or anti-join with a residual also
-        the import lines of the residual.
+        the import lines of the residual, for a hash join with a Bloom filter also the module ``join_filters``.
     """
     own: frozenset[str] = frozenset()
     if isinstance(operator, Filter):
@@ -1844,6 +1879,8 @@ def _imports_of(operator: Operator) -> frozenset[str]:
         own = own.union(*(e.imports() for e in operator.computations.values()))
     elif isinstance(operator, _HashSemiJoin) and operator.residual is not None:
         own = operator.residual.imports() | {arithmetic.ARITHMETIC_IMPORT}
+    elif isinstance(operator, SHJ) and operator.join_filter is not None:
+        own = frozenset({arithmetic.ARITHMETIC_IMPORT, JOIN_FILTERS_IMPORT})
     elif isinstance(operator, (SHJ, _HashSemiJoin, LeftOuterJ)) or (
         isinstance(operator, GroupBy)
         and (

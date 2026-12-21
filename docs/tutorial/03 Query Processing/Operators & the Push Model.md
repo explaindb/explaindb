@@ -37,6 +37,48 @@ Collect
 [(1, 8, 4, 1, 8, 3.0)]
 ```
 
+**A Bloom filter built by the hash join.** The probe side of `SHJ` runs only after its hash table is complete. So the
+join can hand the keys of its hash table to its probe side and drop the probe rows without a partner early, before
+they reach the join or the operators below it, e.g. another join's hash table. It does so with a **Bloom filter**
+(Bloom 1970, [`system/indexes/bloom_filters.py`](../../../system/indexes/bloom_filters.py)): a bit array of about 10
+bits per key in which each key sets 7 bits chosen by 7 hash functions. A key whose 7 bits are all set *may* be in
+the hash table; a key with an unset bit is certainly not. The join fills the slot `BloomJoinFilter` once its build
+side is done; a `Filter` with the predicate `InJoinFilter` checks it on the probe side and counts the rows it checks
+and passes:
+
+```python
+from system.query_processing.join_filters import BloomJoinFilter, InJoinFilter
+from system.query_processing.operators import SHJ, Collect, Filter, Relation
+
+customer = Relation("customer", [{"c_id": 1, "c_name": "Ada"}, {"c_id": 3, "c_name": "Cy"}])
+orders = Relation("orders", [{"o_id": 10 + i, "o_c_id": i % 8} for i in range(16)])
+bloom = BloomJoinFilter("customer")
+plan = Collect(SHJ(customer, Filter(orders, InJoinFilter(bloom, "o_c_id")), "c_id", "o_c_id", bloom))
+plan.dump()
+plan.interpret_open()
+print(plan.result)
+print(bloom.checked, bloom.passed)
+plan.interpret_close()
+```
+
+```
+Collect
+  SHJ on `c_id=o_c_id`, fills BLOOM(customer)
+    Relation(customer)
+    Filter on `o_c_id IN BLOOM(customer)`
+      Relation(orders)
+[(11, 1, 1, 'Ada'), (13, 3, 3, 'Cy'), (19, 1, 1, 'Ada'), (21, 3, 3, 'Cy')]
+16 4
+```
+
+The filter never drops a row with a partner, so the result is always that of the join without it. About 0.8 % of the
+keys without a partner pass anyway (*false positives*); the join finds no partner for them and drops them itself.
+The filter must sit in the probe subtree of the join that fills it: the join holds the filter only while its probe
+side runs, so a check anywhere else raises an error. Compiled, the join's code builds the filter between its build
+loop and its probe loop, as `bloom_1 = join_filters.bloom_of(ht_1, 10)`. In this small example a dict lookup would
+do the same, exactly; the filter pays off where the rows it drops would otherwise flow into more joins below, the idea of Yannakakis' semi-join
+reduction for acyclic queries (see [Join Graphs & Problems](<../04 Query Optimization/Join Graphs & Problems.md>)).
+
 Most operators push each tuple on as soon as it arrives: a filter, a projection (`Project`, which keeps only
 some attributes), the probe side of a join. Some operators **block** the stream: they must see all of their
 input before they push the first tuple. A sort (`Sort`) collects every tuple in memory, sorts them, and only then
@@ -151,7 +193,9 @@ columns.
   Generation](<Code Generation.md>)), the clauses with which the key-value store selects objects are in
   [`system/query_processing/predicates.py`](../../../system/query_processing/predicates.py); the vectorized operators
   are in [`system/query_processing/vectorized_operators.py`](../../../system/query_processing/vectorized_operators.py)
-  and [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py).
+  and [`system/query_processing/numpy_operators.py`](../../../system/query_processing/numpy_operators.py); the
+  Bloom filters of hash joins (`BloomJoinFilter`, `InJoinFilter`, `bloom_key`) are in
+  [`system/query_processing/join_filters.py`](../../../system/query_processing/join_filters.py).
 - **Interfaces:**
   [`system/interfaces/query_processing/operators.py`](../../../system/interfaces/query_processing/operators.py),
   [`system/interfaces/query_processing/query_processing.py`](../../../system/interfaces/query_processing/query_processing.py).
@@ -161,6 +205,7 @@ columns.
 - **Tests:**
   [`system/tests/query_processing/test_query_processing.py`](../../../system/tests/query_processing/test_query_processing.py),
   [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py),
+  [`system/tests/query_processing/test_join_filters.py`](../../../system/tests/query_processing/test_join_filters.py),
   [`system/tests/query_processing/test_limit.py`](../../../system/tests/query_processing/test_limit.py).
 
 ## The idea in one picture

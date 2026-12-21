@@ -21,6 +21,7 @@
 """Bloom filter implementation for approximate set-membership tests."""
 
 from system.interfaces.bit_sequence import UncompressedBitSequence
+from collections.abc import Collection
 from typing import Any, Self, Type
 import math
 from abc import ABC, abstractmethod
@@ -186,6 +187,44 @@ class BloomFilter:
         for obj in data_objects:
             key: int = getattr(obj, key_attribute_name)
             self._set_bits_for_key(key)
+
+    @classmethod
+    def from_keys(
+        cls,
+        keys: Collection[int],
+        number_of_available_bits: int,
+        bit_sequence_type: Type[UncompressedBitSequence],
+        hash_iterator_type: Type[HashIterator] = RNGHashIterator,
+        number_of_hash_functions: int | None = None,
+    ) -> Self:
+        """
+        Builds a bloom filter from the keys themselves instead of from objects with a key attribute.
+        :param keys: The keys to insert.
+        :param number_of_available_bits: The number of bits in the bloom filter.
+        :param bit_sequence_type: The type of bit-sequence to use.
+        :param hash_iterator_type: The type of hash iterator to use.
+        :param number_of_hash_functions: The number of hash functions k, at least 1; None takes the optimal number
+            ln(2) * (m / n), rounded up, for m bits and n keys (one key if there is none).
+        :return: The bloom filter holding the keys.
+        :raise ValueError: If the number of hash functions, given or computed, is smaller than 1; it is computed as 0
+            for a filter of 0 bits.
+        """
+        if number_of_hash_functions is None:
+            number_of_hash_functions = int(
+                math.ceil(math.log(2) * (number_of_available_bits / max(1, len(keys))))
+            )
+        # an empty filter of the given size, as the constructor builds it for no objects:
+        bloom_filter: Self = cls(
+            [],
+            number_of_available_bits,
+            "",
+            bit_sequence_type,
+            hash_iterator_type,
+            number_of_hash_functions,
+        )
+        for key in keys:
+            bloom_filter._set_bits_for_key(key)
+        return bloom_filter
 
     def _set_bits_for_key(self, key: int) -> None:
         """

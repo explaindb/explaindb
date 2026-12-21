@@ -269,7 +269,8 @@ def _rebuild(
     """Build a copy of a plan without its sink in which every table scan is a :class:`Scan` over a pickle of its rows.
 
     Every other operator is built anew with the parameters of the old one over the copies of its children, so the
-    old plan is not changed: the constructor of an operator sets the parent of its children.
+    old plan is not changed: the constructor of an operator sets the parent of its children. A hash join keeps the
+    slot of its Bloom filter, as a filter of the copy keeps its predicate, which checks that slot.
 
     :param operator: The root of the plan to copy, below the sink.
     :param store: The store holding the tables of the table scans.
@@ -304,7 +305,14 @@ def _rebuild(
             children[0], list(operator.group_attributes), list(operator.aggregates)
         )
     if type(operator) is SHJ:  # pylint: disable=unidiomatic-typecheck
-        return SHJ(children[0], children[1], operator.left_attrs, operator.right_attrs)
+        # the same slot of the Bloom filter, which the filters of the copy still check:
+        return SHJ(
+            children[0],
+            children[1],
+            operator.left_attrs,
+            operator.right_attrs,
+            operator.join_filter,
+        )
     if type(operator) is LeftOuterJ:  # pylint: disable=unidiomatic-typecheck
         return LeftOuterJ(
             children[0],
