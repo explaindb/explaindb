@@ -22,6 +22,7 @@
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
 """Tests for the SQL shell: splitting statements, the result box, the session, the commands, main and the banner."""
 
+import contextlib
 import dataclasses
 import io
 import json
@@ -36,6 +37,7 @@ from unittest import mock
 from system import shell
 from system.catalog import catalog
 from system.catalog.schema_checking_store import SchemaCheckingStore
+from system.datasets.shop import shop_connection
 from system.query_optimization.simple_plan import run_simple_plan
 from system.shell import Shell, format_box, split_statements
 from system.stores.keys import object_id
@@ -438,6 +440,54 @@ class MainTest(unittest.TestCase):
         status, _, err = self.run_main(["-c", "SELECT n.name FROM nation n"])
         self.assertEqual(status, 1)
         self.assertTrue(err.startswith("Error: "), err)
+
+    def test_shop_loads_the_sample_tables(self) -> None:
+        """``--shop`` loads the sample tables into the namespace ``shop``, which the queries use, and no disclaimer."""
+        # the rows of DuckDB over the same sample tables:
+        query: str = (
+            "SELECT c.name, o.total FROM customer c, orders o WHERE c.id = o.customer_id ORDER BY o.total"
+        )
+        connection = shop_connection()
+        expected: list[tuple[Any, ...]] = connection.execute(query).fetchall()
+        connection.close()
+
+        # the shell lists the three tables and shows the same rows:
+        status, out, err = self.run_main(["--shop", "-c", f".tables\n{query}"])
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            out, "customer\nnation\norders\n" + format_box(["name", "total"], expected)
+        )
+        self.assertEqual(err, "")
+
+    def test_shop_and_tpch_exclude_each_other(self) -> None:
+        """``--shop`` with ``--tpch`` is a usage error."""
+        with contextlib.redirect_stderr(io.StringIO()) as usage:
+            with self.assertRaises(SystemExit) as raised:
+                self.run_main(["--shop", "--tpch", "0.01", "-c", ".tables"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("not allowed with argument", usage.getvalue())
+
+    def test_the_intro_names_the_loaded_data(self) -> None:
+        """Interactive, the lines after the banner name the sample tables, TPC-H or the options that load data."""
+        cases: list[tuple[list[str], str]] = [
+            (["--shop"], "sample tables in shop"),
+            (["--tpch", "0.01"], "TPC-H at scale factor 0.01 in tpch"),
+            ([], "no tables (--tpch SF loads TPC-H, --shop sample tables)"),
+        ]
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                out: FakeTerminal = FakeTerminal()
+                with mock.patch("builtins.input", side_effect=EOFError):
+                    status: int = shell.main(
+                        [*arguments, "--no-banner"],
+                        FakeTerminal(),
+                        out,
+                        io.StringIO(),
+                        load=load_shop,
+                        environ={},
+                    )
+                self.assertEqual(status, 0)
+                self.assertIn(expected, out.getvalue())
 
     def test_an_invalid_scale_factor_is_an_error(self) -> None:
         """A scale factor that the loader refuses ends the shell with status 1 and the loader's message."""

@@ -22,6 +22,18 @@ DBMS implemented in Python (the `system/` package). The lecture that uses this c
 YouTube: [Database Systems 2024/25](https://www.youtube.com/playlist?list=PLC4UZxBVGKteZpmLGukzu2BpNDifaTe9G)
 (Prof. Dr. Jens Dittrich, Big Data Analytics Group, Saarland University).
 
+![A session of the ExplainDB SQL shell: the colourful ExplainDB banner, .tables, a join of three tables with GROUP BY
+and ORDER BY and its result box, EXPLAIN of a join showing its query graph and plan, then the same kind of query with
+the compiled engine and Bloom filters](docs/images/sql-shell.svg)
+
+Try the SQL shell yourself: it runs queries over three small sample tables, shows their rows and, with `EXPLAIN`,
+their query graph and plan (`.quit` or Ctrl-D leaves it; to install uv, see
+[Setting Up the Environment with uv](#setting-up-the-environment-with-uv)):
+
+```sh
+uv run python -m system.shell --shop
+```
+
 ## What's Inside the `system/` Package
 
 A small DBMS written for reading, not for speed. Interfaces in
@@ -79,8 +91,10 @@ TPC-H Benchmark results, as this implementation does not comply with all require
 
 **SQL shell**: [`shell.py`](system/shell.py) is a small shell modelled on the DuckDB CLI: type a query and see its
 rows, or `EXPLAIN` it to see its query graph and plan. `.engine` runs the plans interpreted or compiled, `.bloom` turns
-the semi-join reduction by Bloom filters on or off, and `.help` lists all commands. With `--tpch SF` it loads TPC-H
-at that scale factor; `-c` runs statements without the interactive prompt (see [Running the Tests](#running-the-tests)).
+the semi-join reduction by Bloom filters on or off, and `.help` lists all commands. With `--shop` it loads three small
+sample tables ([`datasets/shop.py`](system/datasets/shop.py)), with `--tpch SF` TPC-H at that scale factor; `-c` runs
+statements without the interactive prompt (see [Running the Tests](#running-the-tests)). The animation at the top is a
+recording of the shell, made by [`tools/record_shell_demo.py`](tools/record_shell_demo.py).
 
 An AI-generated port of the store core to Rust, in progress, lives in [`generated/rust/`](generated/rust): a language
 model generates it from the Python code (change the Python, then regenerate), with the Python names where Rust's
@@ -377,7 +391,8 @@ uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1
 
 See [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-benchmark) for its options and for comparing two runs.
 
-The SQL shell starts with TPC-H at scale factor 0.01 like this (`.quit` or Ctrl-D leaves it):
+The SQL shell starts with TPC-H at scale factor 0.01 like this, or with `--shop` with the sample tables (`.quit` or
+Ctrl-D leaves it):
 
 ```sh
 uv run python -m system.shell --tpch 0.01

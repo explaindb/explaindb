@@ -622,6 +622,24 @@ together, and export the PNG again after changing the avatar SVG.
 links), that the PNG is 512 × 512 and that the README shows the logo above the title with a meaningful alt text; it
 cannot tell whether the PNG still matches its SVG.
 
+## SQL shell recording
+
+The animation at the top of the README, [`docs/images/sql-shell.svg`](docs/images/sql-shell.svg), is a recording of
+the SQL shell with the shop sample tables (`--shop`), never with TPC-H, whose data must not be in the repository
+([`docs/changes/sql-shell-demo`](docs/changes/sql-shell-demo/DECISION.md)). `tools/record_shell_demo.py` runs the real
+shell in a pseudo-terminal of 100 × 30 characters (macOS or Linux), types the session of its `SESSION` key by key
+and writes the screens as an animated SVG, which needs no extra package:
+
+```sh
+uv run python tools/record_shell_demo.py                   # writes docs/images/sql-shell.svg
+```
+
+The film runs on a logical clock (fixed times for each key, output line and pause), so recording again gives the
+same file unless the shell's output changed. Record it again after changing the shell's banner, prompt, intro or
+result format, and look at it in a browser before committing it. `system/tests/repo/test_record_shell_demo.py` tests
+the tool, records a short session twice and checks that the committed film stays self-contained and below 1 MiB; it
+cannot tell whether the film is still up to date.
+
 ## Serializability test of the MVCC store
 
 `system/tests/stores/test_mvcc_serializability.py` runs every schedule of a *schedule space*: a set of

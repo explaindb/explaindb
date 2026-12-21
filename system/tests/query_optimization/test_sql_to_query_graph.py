@@ -41,7 +41,9 @@ from sqlglot import exp
 from system.catalog import catalog
 from system.catalog.schema import Column, PrimaryKey, TableSchema
 from system.catalog.schema_checking_store import SchemaCheckingStore
-from system.catalog.types import DATE, INT, VARCHAR, decimal as decimal_type
+from system.catalog.types import INT, VARCHAR
+from system.datasets import shop
+from system.datasets.shop import CUSTOMER, NATION, ORDERS
 from system.datasets.tpch import tpch_schemas
 from system.query_optimization import sql_to_query_graph as sql_to_query_graph_module
 from system.query_optimization.query_graph import (
@@ -87,32 +89,6 @@ from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.tests.datasets.test_tpch import (
     generate_tpch_or_skip,
     skip_unless_tpch_loads,
-)
-
-#: the schema of shop.nation:
-NATION: TableSchema = TableSchema(
-    "shop", "nation", (Column("id", INT), Column("name", VARCHAR)), PrimaryKey(("id",))
-)
-
-#: the schema of shop.customer:
-CUSTOMER: TableSchema = TableSchema(
-    "shop",
-    "customer",
-    (Column("id", INT), Column("name", VARCHAR), Column("nation_id", INT)),
-    PrimaryKey(("id",)),
-)
-
-#: the schema of shop.orders:
-ORDERS: TableSchema = TableSchema(
-    "shop",
-    "orders",
-    (
-        Column("id", INT),
-        Column("customer_id", INT),
-        Column("order_date", DATE),
-        Column("total", decimal_type(15, 2)),
-    ),
-    PrimaryKey(("id",)),
 )
 
 #: the schema of shop.region, which only some tests create:
@@ -5735,26 +5711,7 @@ class EvaluationTest(ShopTestCase):
     """
 
     #: the sample rows of the shop tables, as SQL values:
-    ROWS: dict[str, list[str]] = {
-        "nation": ["(1, 'SPAIN')", "(2, 'PORTUGAL')", "(3, 'ITALY')"],
-        "customer": [
-            "(1, 'Ada', 1)",
-            "(2, 'Bob', 2)",
-            "(3, 'Cy', 1)",
-            "(4, 'Dee', 3)",
-            "(5, 'O''Neil', 2)",
-            "(6, 'A\\B', 3)",
-        ],
-        "orders": [
-            "(1, 1, DATE '2023-12-31', 1.49)",
-            "(2, 1, DATE '2024-01-01', 1.50)",
-            "(3, 2, DATE '2024-06-01', 10.00)",
-            "(4, 3, DATE '2024-12-31', 0.25)",
-            "(5, 4, DATE '2025-01-01', 99.99)",
-            "(7, 2, DATE '2024-03-15', 5.00)",
-            "(8, 4, DATE '2024-02-01', 0.10)",
-        ],
-    }
+    ROWS: dict[str, list[str]] = shop.ROWS
 
     #: the conditions over nation n, customer c and orders o that are compared:
     CONDITIONS: list[str] = [

@@ -33,6 +33,7 @@ import duckdb
 import sqlglot
 
 from system.catalog.schema_checking_store import SchemaCheckingStore
+from system.datasets.shop import shop_connection
 from system.datasets.tpch import load_tpch
 from system.query_optimization.query_graph import (
     JoinEdge,
@@ -116,7 +117,7 @@ def query_rows_compiled(
 
 
 class ShopDuckDBTestCase(DuckDBRowsTestCase):
-    """The shop tables with the sample rows of :attr:`EvaluationTest.ROWS` in DuckDB and in a store.
+    """The shop tables with the sample rows of :data:`~system.datasets.shop.ROWS` in DuckDB and in a store.
 
     The store gets the rows as DuckDB reads them back, so both sides hold values of the same types.
     """
@@ -128,17 +129,7 @@ class ShopDuckDBTestCase(DuckDBRowsTestCase):
     def setUp(self) -> None:
         """Creates the shop tables with the sample rows in DuckDB and in a store, in an open transaction."""
         # the shop tables with the sample rows in DuckDB:
-        self.connection = duckdb.connect(":memory:")
-        self.connection.execute("CREATE TABLE nation (id INTEGER, name VARCHAR)")
-        self.connection.execute(
-            "CREATE TABLE customer (id INTEGER, name VARCHAR, nation_id INTEGER)"
-        )
-        self.connection.execute(
-            "CREATE TABLE orders (id INTEGER, customer_id INTEGER, order_date DATE, "
-            "total DECIMAL(15, 2))"
-        )
-        for table, rows in test_sql_to_query_graph.EvaluationTest.ROWS.items():
-            self.connection.execute(f"INSERT INTO {table} VALUES {', '.join(rows)}")
+        self.connection = shop_connection()
 
         # the same rows, as DuckDB reads them back, in the store:
         self.store = shop_store()
