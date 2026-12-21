@@ -2281,8 +2281,8 @@ fn test_the_value_of_a_subquery_passes_the_checks_of_the_constructor() {
     );
 }
 
-/// A LIKE whose pattern is a column ending with its escape character is a query error while the plan runs, as
-/// DuckDB's.
+/// A LIKE whose pattern is a column ending with its escape character is a query error while the plan runs, with
+/// Python's message, which is DuckDB's.
 #[test]
 fn test_an_error_of_running_is_a_query_error() {
     let (store, ta_id) = shop();
@@ -2302,10 +2302,13 @@ fn test_an_error_of_running_is_a_query_error() {
         ("plan".to_string(), plan),
         ("outputs".to_string(), json("[0]")),
     ])));
-    assert!(matches!(
+    // the error of running has Python's message:
+    assert_eq!(
         run_refusal(run_query_json(&document, &store, ta_id)),
-        RunError::Query(_)
-    ));
+        RunError::Query(QueryError::new(
+            "Like pattern must not end with escape character!"
+        ))
+    );
 }
 
 /// The checks of the constructors are refusals with Python's messages: a map that computes a column with the empty

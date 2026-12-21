@@ -59,7 +59,7 @@ The port is built in steps (see
 | 6 | radix trie (`RadixTrie`) and Christmas tree (`ChristmasTree`) | done |
 | 7 | layer of a storage hierarchy (`StorageLayer`) with address conversion | done |
 | 8 | bit sequences, bitmap indexes and Bloom filter | in progress: the integer, the list and the WAH bit sequence (`IntegerBitSequence`, `BitListBitSequence`, `WahBitSequence`); the bitmap indexes and the Bloom filter follow |
-| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`), DuckDB's arithmetic (`arithmetic.rs`), the string functions of SQL (`strings.rs`), the expressions of plans with three-valued logic (`expressions.rs`), the interpreted operators (`operators.rs`: relation, table scan, filter, the hash joins, union, difference, intersection, projection, map, sort, limit, grouping, collect) the reader of the row file (`row_file.rs`) and the reader of the plan JSON with the runner of query documents (`plan_json.rs`); the query program follows |
+| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`), DuckDB's arithmetic (`arithmetic.rs`), the string functions of SQL (`strings.rs`), the expressions of plans with three-valued logic (`expressions.rs`), the interpreted operators (`operators.rs`: relation, table scan, filter, the hash joins, union, difference, intersection, projection, map, sort, limit, grouping, collect), the reader of the row file (`row_file.rs`) and the reader of the plan JSON with the runner of query documents (`plan_json.rs`); the query program follows |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -419,10 +419,18 @@ includes the test files of that folder and, where they need them, the shared tes
   message escapes only the control characters, U+00A0 and U+00AD where Python escapes every character that is not
   printable.
 - While `plan_json.rs` only checks a query document, a `ScalarSubquery` stands as `Null` (Rust has no expression of
-  a subquery), so a message about it names `Null()` where Python names `ScalarSubquery(1)`; a message that shows an
-  expression writes its `Debug` text, with Rust's double quotes. The panics of the operators stay panics in `run_query_json`, e.g. a
-  plan that reads a column its rows do not have (Python: `KeyError`) or a map whose new column exists (Python:
-  `ValueError`).
+  a subquery), so a message about it names `Null()` where Python names `ScalarSubquery(1)`. A message that shows an
+  expression writes its `Debug` text, which quotes and escapes a string as Rust does: `"a"`, `"\0"` and
+  `"\u{200b}"` where Python writes `'a'`, `'\x00'` and `'\u200b'`. Names and strings in the other messages are
+  written by `json::python_repr`, which escapes the control characters, U+00A0 and U+00AD only, so any other
+  character that is not printable (e.g. U+200B) stands there as it is, where Python escapes it. The panics of the
+  operators stay panics in `run_query_json`, e.g. a plan that reads a column its rows do not have (Python:
+  `KeyError`) or a map whose new column exists (Python: `ValueError`).
+- `MAX_DEPTH` secures reading a document: each operator and each kind of expression is read by a small function of
+  its own, so a document within the limit is read on the 2 MiB stack of a thread, also in a debug build (about
+  1.4 MiB at most). Running a plan within the limit can need more, as the operators and expressions recurse while
+  they evaluate (about 3 MiB in a debug build for a map with a CASE nested 251 times over 252 semi-joins), so a
+  program that runs documents it does not control runs them in a thread with a larger stack.
 - `strings.rs` matches a LIKE pattern directly (`LikePattern`: its segments between `%`, each found at its earliest
   position) where Python builds a regular expression (`like_regex`), as the crate has no regular expressions; the
   segments are the same. `upper` and `lower` keep the code points whose case pair Unicode added after version 15.0

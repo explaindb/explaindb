@@ -71,6 +71,14 @@ use crate::query_processing::operators::{
 use crate::query_processing::predicates::{Date, Decimal, Scalar, python_float_text};
 use crate::query_processing::strings::{LikePattern, check_escape};
 
+/// The deepest nesting the reader accepts: of queries, operators and expressions in a document, as of arrays and
+/// objects in JSON.
+///
+/// The limit secures reading: each kind of expression and operator is read by a small function of its own, so a
+/// plan within the limit is read on the 2 MiB stack of a thread, also in a debug build (about 1.4 MiB at most). Running
+/// a plan within the limit can still need more: the operators and expressions recurse while they evaluate, e.g. a map
+/// with a CASE nested 251 times over 252 semi-joins needs about 3 MiB in a debug build. A program that runs documents
+/// it does not control runs them in a thread with a larger stack.
 pub use crate::json::MAX_DEPTH;
 
 /// The name of the format, the value of `"format"` in a query document.
@@ -1154,6 +1162,9 @@ fn root(
 
 /// Reads an operator below the root; `depth` is the number of operators around this one.
 ///
+/// Each operator is read by a function of its own, so that the frames on the stack stay small while the reader
+/// descends [`MAX_DEPTH`] levels.
+///
 /// # Errors
 ///
 /// As [`plan_from_json`].
@@ -1164,45 +1175,27 @@ fn operator(
     depth: usize,
 ) -> Result<Rc<dyn Operator>, PlanError> {
     let op: &str = op(data, path, depth)?;
+    let node: OperatorNode<'_> = OperatorNode {
+        data,
+        path,
+        op,
+        reader,
+        depth,
+    };
     match op {
-        "TableScan" => {
-            let fields: &IndexMap<String, Json> =
-                fields(data, path, &["op", "namespace", "table", "relation"])?;
-            let namespace: &str = string(&fields["namespace"], &format!("{path}.namespace"))?;
-            let table: &str = string(&fields["table"], &format!("{path}.table"))?;
-            let relation: Option<&str> = match &fields["relation"] {
-                Json::Null => None,
-                relation => Some(string(relation, &format!("{path}.relation"))?),
-            };
-            built(path, || {
-                // the checks of Python's TableScan:
-                checked_name("namespace", namespace)?;
-                checked_name("table", table)?;
-                if namespace == CATALOG_NAMESPACE {
-                    return Err(format!(
-                        "the namespace {CATALOG_NAMESPACE} holds the catalog, not tables to scan"
-                    ));
-                }
-                if let Some(relation) = relation {
-                    checked_name("relation", relation)?;
-                }
-                let scan: Rc<dyn Operator> = TableScan::new(
-                    Rc::clone(reader.store),
-                    namespace,
-                    table,
-                    reader.ta_id,
-                    relation,
-                );
-                Ok(scan)
-            })
-        }
-        "SHJ" | "SemiJ" | "AntiJ" | "LeftOuterJ" | "FullOuterJ" => {
-            join(data, path, op, reader, depth)
-        }
-        "Filter" | "Project" | "Map" | "Sort" | "Limit" | "GroupBy" => {
-            unary(data, path, op, reader, depth)
-        }
-        "UnionAll" | "ExceptAll" | "IntersectAll" => set_operation(data, path, op, reader, depth),
+        "TableScan" => table_scan(node),
+        "SHJ" => hash_join(node),
+        "SemiJ" | "AntiJ" => semi_join(node),
+        "LeftOuterJ" => left_outer_join(node),
+        "FullOuterJ" => full_outer_join(node),
+        "Filter" => filter(node),
+        "Project" => project(node),
+        "Map" => map(node),
+        "Sort" => sort(node),
+        "Limit" => limit(node),
+        "GroupBy" => group_by(node),
+        "UnionAll" => union_all(node),
+        "ExceptAll" | "IntersectAll" => counting_set_operation(node),
         _ => Err(PlanError::new(format_args!(
             "{path}: unknown operator {}",
             python_repr(op)
@@ -1210,132 +1203,239 @@ fn operator(
     }
 }
 
-/// Reads a set operation: a union, a difference or an intersection; `op` is its tag.
+/// An operator to read: its JSON, its path, its tag, the reader and the depth as for [`operator`].
+#[derive(Clone, Copy)]
+struct OperatorNode<'a> {
+    /// The JSON of the operator.
+    data: &'a Json,
+    /// Where the operator is, for the message.
+    path: &'a str,
+    /// The tag of the operator.
+    op: &'a str,
+    /// The store, the transaction and the scope of subqueries.
+    reader: Reader<'a>,
+    /// The number of queries and operators around this one.
+    depth: usize,
+}
+
+impl OperatorNode<'_> {
+    /// Returns the keys of the operator, which must be exactly `keys`.
+    ///
+    /// # Errors
+    ///
+    /// For other keys.
+    fn fields(&self, keys: &[&str]) -> Result<&IndexMap<String, Json>, PlanError> {
+        fields(self.data, self.path, keys)
+    }
+
+    /// Returns the path of the key `name`.
+    fn at(&self, name: &str) -> String {
+        format!("{}.{name}", self.path)
+    }
+
+    /// Reads the child operator under the key `name`.
+    ///
+    /// # Errors
+    ///
+    /// As [`operator`].
+    fn child(&self, name: &str) -> Result<Rc<dyn Operator>, PlanError> {
+        let Json::Object(pairs) = self.data else {
+            unreachable!("the keys of the operator have been checked");
+        };
+        operator(&pairs[name], &self.at(name), self.reader, self.depth + 1)
+    }
+
+    /// Reads the expression under the key `name`, within the scope of the reader.
+    ///
+    /// # Errors
+    ///
+    /// As [`expression`].
+    fn expression(&self, name: &str) -> Result<AnyExpression, PlanError> {
+        let Json::Object(pairs) = self.data else {
+            unreachable!("the keys of the operator have been checked");
+        };
+        expression(
+            &pairs[name],
+            &self.at(name),
+            self.reader.scope,
+            self.depth + 1,
+        )
+    }
+}
+
+/// Reads a `TableScan`.
 ///
 /// # Errors
 ///
-/// As [`plan_from_json`].
-fn set_operation(
-    data: &Json,
-    path: &str,
-    op: &str,
-    reader: Reader<'_>,
-    depth: usize,
-) -> Result<Rc<dyn Operator>, PlanError> {
-    let child =
-        |fields: &IndexMap<String, Json>, name: &str| -> Result<Rc<dyn Operator>, PlanError> {
-            operator(&fields[name], &format!("{path}.{name}"), reader, depth + 1)
-        };
-    if op == "UnionAll" {
-        let fields: &IndexMap<String, Json> = fields(data, path, &["op", "left", "right"])?;
-        let left: Rc<dyn Operator> = child(fields, "left")?;
-        let right: Rc<dyn Operator> = child(fields, "right")?;
-        let union: Rc<dyn Operator> = UnionAll::new(left, right);
-        return Ok(union);
-    }
-    let fields: &IndexMap<String, Json> =
-        fields(data, path, &["op", "probe", "build", "attributes"])?;
-    let probe: Rc<dyn Operator> = child(fields, "probe")?;
-    let build: Rc<dyn Operator> = child(fields, "build")?;
-    let attributes: Vec<&str> = names(&fields["attributes"], &format!("{path}.attributes"), 1)?;
-    built(path, || {
-        // the check of Python's _CountingSetOperation:
-        if repeats(&attributes) {
+/// As [`plan_from_json`]; a name that does not match `[a-z_][a-z0-9_]*`, or the namespace of the catalog.
+fn table_scan(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let fields: &IndexMap<String, Json> = node.fields(&["op", "namespace", "table", "relation"])?;
+    let namespace: &str = string(&fields["namespace"], &node.at("namespace"))?;
+    let table: &str = string(&fields["table"], &node.at("table"))?;
+    let relation: Option<&str> = match &fields["relation"] {
+        Json::Null => None,
+        relation => Some(string(relation, &node.at("relation"))?),
+    };
+    built(node.path, || {
+        // the checks of Python's TableScan:
+        checked_name("namespace", namespace)?;
+        checked_name("table", table)?;
+        if namespace == CATALOG_NAMESPACE {
             return Err(format!(
-                "the attributes of a set operation repeat: {}",
-                python_list(&attributes)
+                "the namespace {CATALOG_NAMESPACE} holds the catalog, not tables to scan"
             ));
         }
-        let operation: Rc<dyn Operator> = if op == "ExceptAll" {
-            ExceptAll::new(probe, build, &attributes)
-        } else {
-            IntersectAll::new(probe, build, &attributes)
-        };
-        Ok(operation)
+        if let Some(relation) = relation {
+            checked_name("relation", relation)?;
+        }
+        let scan: Rc<dyn Operator> = TableScan::new(
+            Rc::clone(node.reader.store),
+            namespace,
+            table,
+            node.reader.ta_id,
+            relation,
+        );
+        Ok(scan)
     })
 }
 
-/// Reads a join: a hash join, a semi-join, an anti-join or an outer join; `op` is its tag.
+/// Reads the build and the probe side of a join and their keys, checked to have the same length; `extra` are the
+/// keys of the join besides these.
 ///
 /// # Errors
 ///
 /// As [`plan_from_json`].
-fn join(
-    data: &Json,
-    path: &str,
-    op: &str,
-    reader: Reader<'_>,
-    depth: usize,
-) -> Result<Rc<dyn Operator>, PlanError> {
-    let extra: &[&str] = match op {
-        "SHJ" => &[],
-        "SemiJ" | "AntiJ" => &["residual"],
-        "LeftOuterJ" => &["right_attributes"],
-        _ => &["left_attributes", "right_attributes"],
-    };
+fn join_sides<'a>(node: &OperatorNode<'a>, extra: &[&str]) -> Result<JoinSides<'a>, PlanError> {
     let keys: Vec<&str> = ["op", "build", "probe", "build_key", "probe_key"]
         .into_iter()
         .chain(extra.iter().copied())
         .collect();
-    let fields: &IndexMap<String, Json> = fields(data, path, &keys)?;
-    let child = |name: &str| -> Result<Rc<dyn Operator>, PlanError> {
-        operator(&fields[name], &format!("{path}.{name}"), reader, depth + 1)
+    let fields: &'a IndexMap<String, Json> = fields(node.data, node.path, &keys)?;
+    let build: Rc<dyn Operator> = node.child("build")?;
+    let probe: Rc<dyn Operator> = node.child("probe")?;
+    let build_key: Vec<&str> = names(&fields["build_key"], &node.at("build_key"), 1)?;
+    let probe_key: Vec<&str> = names(&fields["probe_key"], &node.at("probe_key"), 1)?;
+    Ok(JoinSides {
+        fields,
+        build,
+        probe,
+        build_key,
+        probe_key,
+    })
+}
+
+/// The parts that every join has: its keys, its two children and their join keys.
+struct JoinSides<'a> {
+    /// The keys of the join, also those beyond the sides.
+    fields: &'a IndexMap<String, Json>,
+    /// The side the join builds its hash table from.
+    build: Rc<dyn Operator>,
+    /// The side the join probes the hash table with.
+    probe: Rc<dyn Operator>,
+    /// The join key of the build side.
+    build_key: Vec<&'a str>,
+    /// The join key of the probe side.
+    probe_key: Vec<&'a str>,
+}
+
+/// Reads a hash join, `SHJ`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; keys of different lengths.
+fn hash_join(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let sides: JoinSides<'_> = join_sides(&node, &[])?;
+    built(node.path, || {
+        same_length(&sides.build_key, &sides.probe_key)?;
+        let join: Rc<dyn Operator> =
+            Shj::new(sides.build, sides.probe, &sides.build_key, &sides.probe_key);
+        Ok(join)
+    })
+}
+
+/// Reads a semi-join or an anti-join, `SemiJ` or `AntiJ`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; keys of different lengths, or a residual that is no predicate.
+fn semi_join(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let sides: JoinSides<'_> = join_sides(&node, &["residual"])?;
+    let residual: Option<AnyExpression> = match &sides.fields["residual"] {
+        Json::Null => None,
+        _ => Some(node.expression("residual")?),
     };
-    let build: Rc<dyn Operator> = child("build")?;
-    let probe: Rc<dyn Operator> = child("probe")?;
-    let build_key: Vec<&str> = names(&fields["build_key"], &format!("{path}.build_key"), 1)?;
-    let probe_key: Vec<&str> = names(&fields["probe_key"], &format!("{path}.probe_key"), 1)?;
-    if op == "SHJ" {
-        return built(path, || {
-            same_length(&build_key, &probe_key)?;
-            let join: Rc<dyn Operator> = Shj::new(build, probe, &build_key, &probe_key);
-            Ok(join)
-        });
-    }
-    if op == "SemiJ" || op == "AntiJ" {
-        let residual: Option<AnyExpression> = match &fields["residual"] {
-            Json::Null => None,
-            residual => Some(expression(
+    built(node.path, || {
+        let residual: Option<Predicate> = residual.map(predicate).transpose()?;
+        same_length(&sides.probe_key, &sides.build_key)?;
+        let join: Rc<dyn Operator> = if node.op == "SemiJ" {
+            SemiJ::new(
+                sides.probe,
+                sides.build,
+                &sides.probe_key,
+                &sides.build_key,
                 residual,
-                &format!("{path}.residual"),
-                reader.scope,
-                depth + 1,
-            )?),
+            )
+        } else {
+            AntiJ::new(
+                sides.probe,
+                sides.build,
+                &sides.probe_key,
+                &sides.build_key,
+                residual,
+            )
         };
-        return built(path, || {
-            let residual: Option<Predicate> = residual.map(predicate).transpose()?;
-            same_length(&probe_key, &build_key)?;
-            let join: Rc<dyn Operator> = if op == "SemiJ" {
-                SemiJ::new(probe, build, &probe_key, &build_key, residual)
-            } else {
-                AntiJ::new(probe, build, &probe_key, &build_key, residual)
-            };
-            Ok(join)
-        });
-    }
+        Ok(join)
+    })
+}
+
+/// Reads a left outer join, `LeftOuterJ`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; keys of different lengths, or right attributes that repeat or miss the build key.
+fn left_outer_join(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let sides: JoinSides<'_> = join_sides(&node, &["right_attributes"])?;
     let right_attributes: Vec<&str> = names(
-        &fields["right_attributes"],
-        &format!("{path}.right_attributes"),
+        &sides.fields["right_attributes"],
+        &node.at("right_attributes"),
         1,
     )?;
-    if op == "LeftOuterJ" {
-        return built(path, || {
-            same_length(&probe_key, &build_key)?;
-            outer_join_attributes("right", &right_attributes, &build_key)?;
-            let join: Rc<dyn Operator> =
-                LeftOuterJ::new(probe, build, &probe_key, &build_key, &right_attributes);
-            Ok(join)
-        });
-    }
+    built(node.path, || {
+        same_length(&sides.probe_key, &sides.build_key)?;
+        outer_join_attributes("right", &right_attributes, &sides.build_key)?;
+        let join: Rc<dyn Operator> = LeftOuterJ::new(
+            sides.probe,
+            sides.build,
+            &sides.probe_key,
+            &sides.build_key,
+            &right_attributes,
+        );
+        Ok(join)
+    })
+}
+
+/// Reads a full outer join, `FullOuterJ`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; keys of different lengths, attributes of a side that repeat or miss its key, or left and
+/// right attributes that overlap.
+fn full_outer_join(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let sides: JoinSides<'_> = join_sides(&node, &["left_attributes", "right_attributes"])?;
+    let right_attributes: Vec<&str> = names(
+        &sides.fields["right_attributes"],
+        &node.at("right_attributes"),
+        1,
+    )?;
     let left_attributes: Vec<&str> = names(
-        &fields["left_attributes"],
-        &format!("{path}.left_attributes"),
+        &sides.fields["left_attributes"],
+        &node.at("left_attributes"),
         1,
     )?;
-    built(path, || {
+    built(node.path, || {
         // the checks of Python's FullOuterJ, after those of its base class LeftOuterJ:
-        same_length(&probe_key, &build_key)?;
-        outer_join_attributes("right", &right_attributes, &build_key)?;
+        same_length(&sides.probe_key, &sides.build_key)?;
+        outer_join_attributes("right", &right_attributes, &sides.build_key)?;
         if repeats(&left_attributes) {
             return Err(format!(
                 "a left attribute occurs twice: {}",
@@ -1352,12 +1452,12 @@ fn join(
                 python_tuple(&right_attributes)
             ));
         }
-        outer_join_attributes("left", &left_attributes, &probe_key)?;
+        outer_join_attributes("left", &left_attributes, &sides.probe_key)?;
         let join: Rc<dyn Operator> = FullOuterJ::new(
-            probe,
-            build,
-            &probe_key,
-            &build_key,
+            sides.probe,
+            sides.build,
+            &sides.probe_key,
+            &sides.build_key,
             &left_attributes,
             &right_attributes,
         );
@@ -1365,122 +1465,168 @@ fn join(
     })
 }
 
-/// Reads an operator with one child: a filter, a projection, a map, a sort, a limit or a grouping; `op` is its tag.
+/// Reads a `Filter`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; a condition that is no predicate.
+fn filter(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    node.fields(&["op", "child", "predicate"])?;
+    let child: Rc<dyn Operator> = node.child("child")?;
+    let condition: AnyExpression = node.expression("predicate")?;
+    built(node.path, || {
+        let filter: Rc<dyn Operator> = Filter::new(child, predicate(condition)?);
+        Ok(filter)
+    })
+}
+
+/// Reads a `Project`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; attributes that repeat.
+fn project(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let fields: &IndexMap<String, Json> = node.fields(&["op", "child", "attributes"])?;
+    let child: Rc<dyn Operator> = node.child("child")?;
+    let attributes_path: String = node.at("attributes");
+    let attributes: Vec<&str> = names(&fields["attributes"], &attributes_path, 1)?;
+    if repeats(&attributes) {
+        return Err(PlanError::new(format_args!(
+            "{attributes_path}: an attribute occurs twice"
+        )));
+    }
+    let project: Rc<dyn Operator> = Project::new(child, &attributes);
+    Ok(project)
+}
+
+/// Reads a `Map`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; see [`computations`], and a column with the empty name.
+fn map(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let fields: &IndexMap<String, Json> = node.fields(&["op", "child", "computations"])?;
+    let child: Rc<dyn Operator> = node.child("child")?;
+    let computations: Vec<(String, Value)> = computations(
+        &fields["computations"],
+        &node.at("computations"),
+        node.reader.scope,
+        node.depth,
+    )?;
+    built(node.path, || {
+        // the check of Python's Map that the reader of the computations leaves:
+        if computations.iter().any(|(name, _)| name.is_empty()) {
+            return Err("a column name must not be empty".to_string());
+        }
+        let map: Rc<dyn Operator> = Map::new(child, computations);
+        Ok(map)
+    })
+}
+
+/// Reads a `Sort`.
 ///
 /// # Errors
 ///
 /// As [`plan_from_json`].
-fn unary(
-    data: &Json,
-    path: &str,
-    op: &str,
-    reader: Reader<'_>,
-    depth: usize,
-) -> Result<Rc<dyn Operator>, PlanError> {
-    let extra: &[&str] = match op {
-        "Filter" => &["predicate"],
-        "Project" => &["attributes"],
-        "Map" => &["computations"],
-        "Sort" => &["keys"],
-        "Limit" => &["count"],
-        _ => &["group_attributes", "aggregates"],
-    };
-    let keys: Vec<&str> = ["op", "child"]
-        .into_iter()
-        .chain(extra.iter().copied())
-        .collect();
-    let fields: &IndexMap<String, Json> = fields(data, path, &keys)?;
-    let child: Rc<dyn Operator> = operator(
-        &fields["child"],
-        &format!("{path}.child"),
-        reader,
-        depth + 1,
-    )?;
-    match op {
-        "Filter" => {
-            let condition: AnyExpression = expression(
-                &fields["predicate"],
-                &format!("{path}.predicate"),
-                reader.scope,
-                depth + 1,
-            )?;
-            built(path, || {
-                let filter: Rc<dyn Operator> = Filter::new(child, predicate(condition)?);
-                Ok(filter)
-            })
+fn sort(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let fields: &IndexMap<String, Json> = node.fields(&["op", "child", "keys"])?;
+    let child: Rc<dyn Operator> = node.child("child")?;
+    let keys_path: String = node.at("keys");
+    let keys: Vec<SortKey> = list(&fields["keys"], &keys_path, 1)?
+        .iter()
+        .enumerate()
+        .map(|(index, key)| sort_key(key, &format!("{keys_path}[{index}]")))
+        .collect::<Result<_, _>>()?;
+    let sort: Rc<dyn Operator> = Sort::new(child, keys);
+    Ok(sort)
+}
+
+/// Reads a `Limit`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`].
+fn limit(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let fields: &IndexMap<String, Json> = node.fields(&["op", "child", "count"])?;
+    let child: Rc<dyn Operator> = node.child("child")?;
+    let count: i128 = field_int(&fields["count"], &node.at("count"))?;
+    let limit: Rc<dyn Operator> = Limit::new(child, count);
+    Ok(limit)
+}
+
+/// Reads a `GroupBy`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; see [`aggregate`], and output names that repeat.
+fn group_by(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let fields: &IndexMap<String, Json> =
+        node.fields(&["op", "child", "group_attributes", "aggregates"])?;
+    let child: Rc<dyn Operator> = node.child("child")?;
+    let group_attributes: Vec<&str> =
+        names(&fields["group_attributes"], &node.at("group_attributes"), 0)?;
+    let aggregates_path: String = node.at("aggregates");
+    let aggregates: Vec<Aggregate> = list(&fields["aggregates"], &aggregates_path, 0)?
+        .iter()
+        .enumerate()
+        .map(|(index, data)| aggregate(data, &format!("{aggregates_path}[{index}]")))
+        .collect::<Result<_, _>>()?;
+    built(node.path, || {
+        // the check of Python's GroupBy:
+        let names: Vec<&str> = group_attributes
+            .iter()
+            .copied()
+            .chain(aggregates.iter().map(Aggregate::name))
+            .collect();
+        if repeats(&names) {
+            return Err(format!(
+                "output attributes must be unique: {}",
+                python_list(&names)
+            ));
         }
-        "Project" => {
-            let attributes_path: String = format!("{path}.attributes");
-            let attributes: Vec<&str> = names(&fields["attributes"], &attributes_path, 1)?;
-            if repeats(&attributes) {
-                return Err(PlanError::new(format_args!(
-                    "{attributes_path}: an attribute occurs twice"
-                )));
-            }
-            let project: Rc<dyn Operator> = Project::new(child, &attributes);
-            Ok(project)
+        let group_by: Rc<dyn Operator> = GroupBy::new(child, &group_attributes, aggregates);
+        Ok(group_by)
+    })
+}
+
+/// Reads a `UnionAll`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`].
+fn union_all(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    node.fields(&["op", "left", "right"])?;
+    let left: Rc<dyn Operator> = node.child("left")?;
+    let right: Rc<dyn Operator> = node.child("right")?;
+    let union: Rc<dyn Operator> = UnionAll::new(left, right);
+    Ok(union)
+}
+
+/// Reads a difference or an intersection, `ExceptAll` or `IntersectAll`.
+///
+/// # Errors
+///
+/// As [`plan_from_json`]; attributes that repeat.
+fn counting_set_operation(node: OperatorNode<'_>) -> Result<Rc<dyn Operator>, PlanError> {
+    let fields: &IndexMap<String, Json> = node.fields(&["op", "probe", "build", "attributes"])?;
+    let probe: Rc<dyn Operator> = node.child("probe")?;
+    let build: Rc<dyn Operator> = node.child("build")?;
+    let attributes: Vec<&str> = names(&fields["attributes"], &node.at("attributes"), 1)?;
+    built(node.path, || {
+        // the check of Python's _CountingSetOperation:
+        if repeats(&attributes) {
+            return Err(format!(
+                "the attributes of a set operation repeat: {}",
+                python_list(&attributes)
+            ));
         }
-        "Map" => {
-            let computations: Vec<(String, Value)> = computations(
-                &fields["computations"],
-                &format!("{path}.computations"),
-                reader.scope,
-                depth,
-            )?;
-            built(path, || {
-                // the check of Python's Map that the reader of the computations leaves:
-                if computations.iter().any(|(name, _)| name.is_empty()) {
-                    return Err("a column name must not be empty".to_string());
-                }
-                let map: Rc<dyn Operator> = Map::new(child, computations);
-                Ok(map)
-            })
-        }
-        "Sort" => {
-            let keys_path: String = format!("{path}.keys");
-            let keys: Vec<SortKey> = list(&fields["keys"], &keys_path, 1)?
-                .iter()
-                .enumerate()
-                .map(|(index, key)| sort_key(key, &format!("{keys_path}[{index}]")))
-                .collect::<Result<_, _>>()?;
-            let sort: Rc<dyn Operator> = Sort::new(child, keys);
-            Ok(sort)
-        }
-        "Limit" => {
-            let count: i128 = field_int(&fields["count"], &format!("{path}.count"))?;
-            let limit: Rc<dyn Operator> = Limit::new(child, count);
-            Ok(limit)
-        }
-        _ => {
-            let group_attributes: Vec<&str> = names(
-                &fields["group_attributes"],
-                &format!("{path}.group_attributes"),
-                0,
-            )?;
-            let aggregates_path: String = format!("{path}.aggregates");
-            let aggregates: Vec<Aggregate> = list(&fields["aggregates"], &aggregates_path, 0)?
-                .iter()
-                .enumerate()
-                .map(|(index, data)| aggregate(data, &format!("{aggregates_path}[{index}]")))
-                .collect::<Result<_, _>>()?;
-            built(path, || {
-                // the check of Python's GroupBy:
-                let names: Vec<&str> = group_attributes
-                    .iter()
-                    .copied()
-                    .chain(aggregates.iter().map(Aggregate::name))
-                    .collect();
-                if repeats(&names) {
-                    return Err(format!(
-                        "output attributes must be unique: {}",
-                        python_list(&names)
-                    ));
-                }
-                let group_by: Rc<dyn Operator> = GroupBy::new(child, &group_attributes, aggregates);
-                Ok(group_by)
-            })
-        }
-    }
+        let operation: Rc<dyn Operator> = if node.op == "ExceptAll" {
+            ExceptAll::new(probe, build, &attributes)
+        } else {
+            IntersectAll::new(probe, build, &attributes)
+        };
+        Ok(operation)
+    })
 }
 
 /// Reads the computations of a map: a list of pairs of a new column's name and its expression, in the order of the
@@ -1586,6 +1732,9 @@ pub fn query_document(body: Json) -> Json {
 /// [`Value::Null`], one with more than one row is an error, and every other value becomes a constant. The plan is then
 /// built with these values in place of its `ScalarSubquery` placeholders, run, and each row gives the values at the
 /// positions of `outputs`.
+///
+/// The depth limit [`MAX_DEPTH`] secures reading the document; running a plan near the limit can need a stack larger
+/// than the 2 MiB of a thread (see [`MAX_DEPTH`]).
 ///
 /// # Errors
 ///
