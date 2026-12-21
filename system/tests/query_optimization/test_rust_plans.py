@@ -67,6 +67,11 @@ RUST_REQUIRED: bool = os.environ.get("EXPLAINDB_RUST") == "1"
 #: the shop tables, in the order of the row file:
 SHOP_TABLES: tuple[str, ...] = ("nation", "customer", "orders")
 
+#: the TPC-H queries whose texts query_to_json may refuse: Q22 has a scalar subquery inside a derived table, which a
+#: query document cannot hold yet (Q22 is in TpchTest.FULL_QUERIES on main, not yet on this branch); any other refusal
+#: fails the test:
+REFUSABLE_TPCH_QUERIES: frozenset[int] = frozenset({22})
+
 #: a DECIMAL of 38 nines, the largest value of DuckDB's DECIMAL(38,0):
 NINES: str = "9" * 38
 
@@ -103,13 +108,15 @@ def strict(value: Any) -> tuple[str, Any]:
 
 def strict_rows(
     rows: list[tuple[Any, ...]] | None,
-) -> list[tuple[tuple[str, Any], ...]]:
+) -> list[tuple[tuple[str, Any], ...]] | None:
     """The rows with every value in the form of :func:`strict`, in their order.
 
-    :param rows: The rows; None counts as no rows.
-    :return: The converted rows.
+    :param rows: The rows, or None for an answer without rows.
+    :return: The converted rows; None for None, so that an answer without rows never equals an empty result.
     """
-    return [tuple(strict(value) for value in row) for row in rows or []]
+    if rows is None:
+        return None
+    return [tuple(strict(value) for value in row) for row in rows]
 
 
 def document(plan: dict[str, Any]) -> dict[str, Any]:
@@ -238,7 +245,7 @@ class ShopRustPlanTest(test_simple_plan.ShopDuckDBTestCase):
         with an error, with Python's message; the next query on the same program gives its rows.
         """
         sql: str = "SELECT n.id, n.name FROM nation n ORDER BY n.id"
-        expected: list[tuple[tuple[str, Any], ...]] = strict_rows(
+        expected: list[tuple[tuple[str, Any], ...]] | None = strict_rows(
             run_simple_plan(self.graph_of(sql), self.store, self.TA_id)
         )
         two_rows: dict[str, Any] = query_to_json(
@@ -293,13 +300,18 @@ class TpchRustPlanTest(test_simple_plan.TpchDuckDBTestCase):
         program with all its tables."""
         path: Path = program()
         super().setUpClass()
-        cls.engine = RustEngine.start(
-            path,
-            cls.store,
-            cls.TA_id,
-            "tpch",
-            [table.name for table in TPCH_TABLES],
-        )
+        try:
+            cls.engine = RustEngine.start(
+                path,
+                cls.store,
+                cls.TA_id,
+                "tpch",
+                [table.name for table in TPCH_TABLES],
+            )
+        except BaseException:
+            # tearDownClass does not run when setUpClass fails:
+            cls.duckdb_connection.close()
+            raise
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -350,9 +362,11 @@ class TpchRustPlanTest(test_simple_plan.TpchDuckDBTestCase):
     ) -> None:
         """For each of TpchTest.FULL_QUERIES and VARIANTS variants of it with other constants, see
         :mod:`tpch_variants`, Rust gives the rows of run_simple_plan in the same order with the same types, floats bit
-        for bit. A query that query_to_json refuses is skipped, counted on stderr; for each query, a line on stderr
-        gives the seconds of Python and Rust for its own constants."""
+        for bit. A query of REFUSABLE_TPCH_QUERIES that query_to_json refuses is skipped, counted on stderr; any other
+        refusal fails, and at least one text must run. For each query, a line on stderr gives the seconds of Python
+        and Rust for its own constants."""
         refused: int = 0
+        compared: int = 0
         for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
             texts: list[str] = [self.texts[number]] + [
                 parameter_variant(
@@ -366,14 +380,23 @@ class TpchRustPlanTest(test_simple_plan.TpchDuckDBTestCase):
                 with self.subTest(query=number, variant=index - 1 if index else None):
                     seconds: tuple[float, float] | None = self.assertSameRowsInRust(sql)
                     if seconds is None:
+                        self.assertIn(
+                            number,
+                            REFUSABLE_TPCH_QUERIES,
+                            "query_to_json refuses a query outside REFUSABLE_TPCH_QUERIES",
+                        )
                         refused += 1
                         self.skipTest("query_to_json refuses the query")
+                    compared += 1
                     if index == 0:
                         print(
                             f"Q{number}: Python {seconds[0]:.4f} s, Rust {seconds[1]:.4f} s",
                             file=sys.stderr,
                         )
         print(f"query_to_json refused {refused} TPC-H texts", file=sys.stderr)
+
+        # the test compared rows, not nothing:
+        self.assertGreater(compared, 0)
 
 
 if __name__ == "__main__":

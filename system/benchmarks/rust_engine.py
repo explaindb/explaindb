@@ -99,7 +99,8 @@ class LoadAnswer:
     tables: int
     #: the number of rows it loaded:
     rows: int
-    #: the seconds it took to read and load them:
+    #: the seconds it took to read and load them, measured in Rust; they include waiting for Python to write the row
+    #: file into the pipe:
     seconds: float
 
 
@@ -186,6 +187,8 @@ class RustEngine:
         self._process: EngineProcess | None = process
         #: the answer to the row file, once :meth:`load` has it:
         self.loaded: LoadAnswer | None = None
+        # whether close has run:
+        self._closed: bool = False
 
     @classmethod
     def start(
@@ -240,9 +243,11 @@ class RustEngine:
         :param namespace: The namespace of the tables, e.g. ``tpch``.
         :param tables: The names of the tables, each once.
         :return: The answer, also kept in :attr:`loaded`.
-        :raises RustEngineError: If the program refuses the row file (with its message), ends or answers anything else.
+        :raises RustEngineError: If the program refuses the row file (with its message), ends or answers anything else,
+            or the engine is closed.
         :raises ValueError: As :func:`~system.datasets.row_file.write_rows`.
         """
+        self._check_open()
         try:
             write_rows(store, TA_id, namespace, tables, self._requests)
             self._requests.flush()
@@ -268,6 +273,8 @@ class RustEngine:
     ) -> QueryAnswer:
         """Runs a query document ``repetitions`` times in the program and returns the answer.
 
+        There is no timeout: the call waits as long as the program takes to answer, see :meth:`_answer`.
+
         :param document: The document, e.g. of :func:`~system.query_optimization.simple_plan.query_to_json`.
         :param repetitions: How often the query runs, each run timed alone, from 1 to 1000.
         :param rows: Whether the answer holds the rows of the last run, or only their number.
@@ -288,8 +295,9 @@ class RustEngine:
         :return: The answer.
         :raises ValueError: If the line holds a line end.
         :raises RustQueryError: If the program answers with an error.
-        :raises RustEngineError: If the program ended or answers anything else.
+        :raises RustEngineError: If the program ended or answers anything else, or the engine is closed.
         """
+        self._check_open()
         if "\n" in line or "\r" in line:
             raise ValueError("a request is one line")
         try:
@@ -317,6 +325,9 @@ class RustEngine:
     def _answer(self) -> dict[str, Any]:
         """Reads one answer line.
 
+        There is no timeout on an answer: a query that runs for long, or a program that hangs without ending, keeps the
+        caller waiting; only a program that ends gives an error at once.
+
         :return: The answer, a JSON object.
         :raises RustEngineError: If the program ended before the end of the line, or the line is no JSON object.
         """
@@ -331,25 +342,36 @@ class RustEngine:
             raise RustEngineError("the program answered no JSON object")
         return data
 
-    def close(self) -> None:
-        """Closes the input of the program, so that it ends, then waits for it; kills it after
-        :data:`CLOSE_SECONDS`.
+    def _check_open(self) -> None:
+        """Checks that the engine is not closed.
 
-        The input is closed before waiting, so a program that waits for more input cannot make the caller wait for
-        ever.
+        :raises RustEngineError: If :meth:`close` has run.
         """
-        try:
-            self._requests.close()
-        except OSError:
-            # the program ended without reading what was written last:
-            pass
+        if self._closed:
+            raise RustEngineError("the engine is closed")
+
+    def close(self) -> None:
+        """Closes the input and the output of the program, so that it ends, then waits for it; kills it after
+        :data:`CLOSE_SECONDS`. Closing twice does nothing more.
+
+        Both streams are closed before waiting: a program that waits for more input, or that is blocked writing an
+        answer nobody reads, ends at once and cannot make the caller wait for ever.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        for stream in (self._requests, self._answers):
+            try:
+                stream.close()
+            except OSError:
+                # the program ended without reading what was written last:
+                pass
         if self._process is not None:
             try:
                 self._process.wait(timeout=CLOSE_SECONDS)
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
-        self._answers.close()
 
     def __enter__(self) -> RustEngine:
         """Returns the engine itself."""

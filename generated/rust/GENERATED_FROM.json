@@ -30,10 +30,10 @@
       "path": "examples/benchmarks/workloads.rs"
     },
     {
-      "sha256": "sha256:6b4cd242d111446a",
+      "sha256": "sha256:ae1ee99ba7afca38",
       "sources": [
         {
-          "sha256": "sha256:47840edee6f8223c",
+          "sha256": "sha256:54cd95c10642f275",
           "path": "system/benchmarks/rust_engine.py"
         }
       ],

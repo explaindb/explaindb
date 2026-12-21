@@ -43,9 +43,11 @@
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::fmt;
 use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use explaindb::datasets::row_file::{RowTable, read_rows};
@@ -60,6 +62,9 @@ use indexmap::IndexMap;
 /// a plan, so a valid document within the depth limit of the reader can need some MiB of stack when it runs, more
 /// than the main thread may have, especially in a build without optimizations.
 const STACK_BYTES: usize = 64 << 20;
+
+/// Whether a query runs, so that the panic hook prints only the place of its panic.
+static IN_REQUEST: AtomicBool = AtomicBool::new(false);
 
 /// The most runs one request may ask for.
 const MAX_REPETITIONS: i128 = 1000;
@@ -190,13 +195,16 @@ fn answer(request: &Request, loaded: &Loaded) -> Json {
     let mut rows: Rows = Vec::new();
     for _ in 0..request.repetitions {
         let started: Instant = Instant::now();
-        // a panic of an operator (Python: a TypeError or a KeyError) ends this request only; the store is only read,
-        // so it stays as it was:
+        // a panic of an operator (Python: a TypeError or a KeyError) ends this request only; the rows of the store
+        // are only read, and each table scan records its read clause in the transaction, once per table, so nothing
+        // grows from request to request:
+        IN_REQUEST.store(true, Ordering::Relaxed);
         let result: std::thread::Result<Result<Rows, RunError>> =
             catch_unwind(AssertUnwindSafe(|| {
                 run_query_json(&request.query, &loaded.store, loaded.ta_id)
             }));
         let elapsed: f64 = started.elapsed().as_secs_f64();
+        IN_REQUEST.store(false, Ordering::Relaxed);
         rows = match result {
             Ok(Ok(rows)) => rows,
             Ok(Err(error)) => return error_answer(error.to_string()),
@@ -271,14 +279,35 @@ fn serve<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> std::io::Result
     }
 }
 
-/// Serves standard input on standard output in a thread with a stack of [`STACK_BYTES`]; a panic prints only its place
-/// on standard error, as the message of a query's panic goes into the answer.
-fn main() {
+/// An error that ends the program with a nonzero exit status; Rust prints `Error: ` and the message.
+struct ProgramError(String);
+
+impl fmt::Debug for ProgramError {
+    /// The message as it is, which `main` prints when it returns the error.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Serves standard input on standard output in a thread with a stack of [`STACK_BYTES`].
+///
+/// A panic of a query prints only its place on standard error, as its message goes into the answer; any other panic,
+/// e.g. while loading the rows, prints its message and place.
+///
+/// # Errors
+///
+/// A panic outside a query, an input that cannot be read, an output that cannot be written, or a thread that cannot
+/// start: the program ends with a nonzero exit status.
+fn main() -> Result<(), ProgramError> {
     std::panic::set_hook(Box::new(|info| {
-        let place: String = info
-            .location()
-            .map_or_else(String::new, |location| format!(" at {location}"));
-        eprintln!("run_queries: a panic{place}");
+        if IN_REQUEST.load(Ordering::Relaxed) {
+            let place: String = info
+                .location()
+                .map_or_else(String::new, |location| format!(" at {location}"));
+            eprintln!("run_queries: a panic of a query{place}");
+        } else {
+            eprintln!("run_queries: {info}");
+        }
     }));
     let server = std::thread::Builder::new()
         .name("run_queries".to_string())
@@ -287,12 +316,17 @@ fn main() {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             serve(&mut stdin.lock(), &mut stdout.lock())
-        });
-    match server.map(|thread| thread.join()) {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(error))) => eprintln!("run_queries: {error}"),
-        Ok(Err(_)) => eprintln!("run_queries: the thread of the requests panicked"),
-        Err(error) => eprintln!("run_queries: the thread of the requests cannot start: {error}"),
+        })
+        .map_err(|error| {
+            ProgramError(format!("the thread of the requests cannot start: {error}"))
+        })?;
+    match server.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(ProgramError(error.to_string())),
+        Err(payload) => Err(ProgramError(format!(
+            "a panic outside a query: {}",
+            panic_message(&*payload)
+        ))),
     }
 }
 

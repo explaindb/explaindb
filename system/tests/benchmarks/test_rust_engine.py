@@ -45,21 +45,22 @@ from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 
 
 class RecordingStream(io.StringIO):
-    """The input of the stand-in program: keeps what the client writes and records when the client closes it."""
+    """A stream of the stand-in program: keeps what the client writes and records when the client closes it."""
 
-    def __init__(self, events: list[str]) -> None:
+    def __init__(self, events: list[str], name: str = "input", text: str = "") -> None:
         """Creates the stream.
 
-        :param events: The list that ``close`` appends ``"closed"`` to.
+        :param events: The list that ``close`` appends ``"<name> closed"`` to.
+        :param name: The name of the stream in the events.
+        :param text: The text the stream starts with, e.g. the answers of the program.
         """
-        super().__init__(newline="\n")
+        super().__init__(text, newline="\n")
         self.events: list[str] = events
-        self.text: str = ""
+        self.name: str = name
 
     def close(self) -> None:
-        """Keeps the text written so far, records the closing and closes."""
-        self.text = self.getvalue()
-        self.events.append("closed")
+        """Records the closing and closes."""
+        self.events.append(f"{self.name} closed")
         super().close()
 
 
@@ -109,7 +110,7 @@ def engine_with(answers: str, events: list[str] | None = None) -> RustEngine:
     recorded: list[str] = [] if events is None else events
     return RustEngine(
         RecordingStream(recorded),
-        io.StringIO(answers, newline="\n"),
+        RecordingStream(recorded, "output", answers),
         FakeProcess(recorded),
     )
 
@@ -253,28 +254,57 @@ class LoadTest(unittest.TestCase):
 
 
 class CloseTest(unittest.TestCase):
-    """The engine closes the input of the program before it waits for it."""
+    """The engine closes the input and the output of the program before it waits for it."""
 
-    def test_close_closes_the_input_before_waiting(self) -> None:
-        """The input is closed first, then the engine waits for the program with a timeout."""
+    def test_close_closes_both_streams_before_waiting(self) -> None:
+        """The input and the output are closed first, then the engine waits for the program with a timeout."""
         events: list[str] = []
         with engine_with("", events):
             pass
-        self.assertEqual(events, ["closed", f"wait {rust_engine.CLOSE_SECONDS}"])
+        self.assertEqual(
+            events,
+            ["input closed", "output closed", f"wait {rust_engine.CLOSE_SECONDS}"],
+        )
 
     def test_a_program_that_does_not_end_is_killed(self) -> None:
         """A program still running after the timeout is killed and waited for."""
         events: list[str] = []
         engine: RustEngine = RustEngine(
             RecordingStream(events),
-            io.StringIO("", newline="\n"),
+            RecordingStream(events, "output"),
             FakeProcess(events, hangs=True),
         )
         engine.close()
         self.assertEqual(
             events,
-            ["closed", f"wait {rust_engine.CLOSE_SECONDS}", "kill", "wait None"],
+            [
+                "input closed",
+                "output closed",
+                f"wait {rust_engine.CLOSE_SECONDS}",
+                "kill",
+                "wait None",
+            ],
         )
+
+    def test_a_closed_engine_raises_rust_engine_error(self) -> None:
+        """After close, run, send and load raise RustEngineError, and a second close does nothing."""
+        events: list[str] = []
+        engine: RustEngine = engine_with(ROWS, events)
+        engine.close()
+
+        # every use of the engine is refused:
+        with self.assertRaisesRegex(RustEngineError, "closed"):
+            engine.run({})
+        with self.assertRaisesRegex(RustEngineError, "closed"):
+            engine.send("{}")
+        with self.assertRaisesRegex(RustEngineError, "closed"):
+            engine.load(
+                SchemaCheckingStore(IndexedTransactionalKeyValueStore()), 1, "shop", []
+            )
+
+        # closing again neither closes nor waits again:
+        engine.close()
+        self.assertEqual(len(events), 3)
 
 
 class BuildTest(unittest.TestCase):
