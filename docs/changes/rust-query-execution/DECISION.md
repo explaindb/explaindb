@@ -69,6 +69,15 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
   needed.
 - **DISTINCT aggregates** fold their values in the order of first sight in Python (MR "DISTINCT aggregates fold their
   values in the order of first sight"), so Rust's insertion order gives the same float sums.
+- **Plan reader** (`src/query_processing/plan_json.rs`): the reading half of `plan_json.py` (`value_from_json`,
+  `type_from_json`, `expression_from_json`, `plan_from_json`, `query_document`, `run_query_json`) and `value_to_json`,
+  which writes the rows back in Python's text; the writers of plans and expressions stay Python only. Malformed JSON
+  and plans that a constructor refuses are a `PlanError` with Python's path-prefixed message; as the constructors
+  panic, the reader runs their checks first (Python: `_built`). `run_query_json` returns `RunError::Plan` or
+  `RunError::Query` (a scalar subquery with more than one row, an operator's `QueryError`), as Python raises a
+  `ValueError` for both. An aggregate call reads the column that the JSON names (`AggregateCall::with_name`, the one
+  change to a lower module) instead of checking it against its text, so Rust does not depend on writing every
+  constant as Python does. While a document is only checked, a subquery stands as `Null`.
 
 ## Consequences
 

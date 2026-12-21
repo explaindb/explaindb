@@ -33,6 +33,7 @@ mod test_expressions;
 mod test_group_by;
 mod test_limit;
 mod test_map;
+mod test_plan_json;
 mod test_query_processing;
 mod test_set_operations;
 mod test_strings;

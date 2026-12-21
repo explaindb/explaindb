@@ -24,5 +24,6 @@
 pub mod arithmetic;
 pub mod expressions;
 pub mod operators;
+pub mod plan_json;
 pub mod predicates;
 pub mod strings;
