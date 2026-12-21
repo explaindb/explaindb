@@ -6426,6 +6426,28 @@ class InSubqueryTest(ShopTestCase):
                 self.assertIn(message, str(raised.exception))
                 self.assertFalse(SemiAntiJoinTest.duckdb_accepts(sql))
 
+    def test_a_correlated_subquery_adds_a_pair_and_a_residual(self) -> None:
+        """A subquery correlated with the table of x puts its condition into the ON: the equality is a second column
+        pair of the semi or anti edge, the other condition a residual."""
+        for keyword, kind in (("IN", "semi"), ("NOT IN", "anti")):
+            with self.subTest(keyword=keyword):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.id FROM customer c WHERE c.nation_id {keyword} (SELECT o.id FROM orders o "
+                    "WHERE o.customer_id = c.id AND o.total > c.nation_id)"
+                )
+                (edge,) = graph.edges
+                self.assertEqual(edge.kind, kind)
+                self.assertEqual(
+                    edge.column_pairs,
+                    (
+                        (col("c", "nation_id"), col("o", "id")),
+                        (col("c", "id"), col("o", "customer_id")),
+                    ),
+                )
+                self.assertEqual(
+                    edge.residuals, (Gt(col("o", "total"), col("c", "nation_id")),)
+                )
+
     def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
         """IN subqueries that DuckDB runs but that give no semi or anti edge here raise UnsupportedSQLError."""
         subquery: str = "(SELECT o.customer_id FROM orders o)"
@@ -6457,17 +6479,39 @@ class InSubqueryTest(ShopTestCase):
                 "SELECT c.id FROM customer c WHERE c.id = ANY (SELECT o.customer_id FROM orders o)",
                 "subquery",
             ),
-            # a correlated subquery, by a qualified or an unqualified name, also in its output:
+            # a subquery correlated with another table than that of the left side, by an equality, by another
+            # condition, and in its output:
             (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = c.nation_id)",
+                "SELECT c.id FROM customer c, nation n WHERE c.nation_id = n.id "
+                "AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = n.id)",
                 "a correlated subquery",
             ),
             (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id = nation_id)",
+                "SELECT c.id FROM customer c, nation n WHERE c.nation_id = n.id "
+                "AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.id < n.id)",
                 "a correlated subquery",
             ),
             (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT c.nation_id FROM orders o)",
+                "SELECT c.id FROM customer c, nation n WHERE c.nation_id = n.id "
+                "AND c.id IN (SELECT n.id FROM orders o)",
+                "a correlated subquery",
+            ),
+            # an output that is a column of the query, which may be NULL in a derived table, on either side of NOT IN
+            # (DuckDB's NOT IN is NULL then, while the anti join would keep the row):
+            (
+                "SELECT d.id FROM (SELECT c.id, CASE WHEN c.id > 2 THEN c.nation_id END AS y FROM customer c) d "
+                "WHERE d.id NOT IN (SELECT d.y FROM orders o WHERE o.customer_id = d.id)",
+                "a correlated subquery",
+            ),
+            (
+                "SELECT d.id FROM (SELECT c.id, CASE WHEN c.id > 2 THEN c.id END AS y FROM customer c) d "
+                "WHERE d.y NOT IN (SELECT d.id FROM orders o WHERE o.customer_id = d.id)",
+                "a correlated subquery",
+            ),
+            # a correlation with the padded table of an outer join:
+            (
+                "SELECT c.id FROM customer c LEFT JOIN orders o ON o.customer_id = c.id "
+                "WHERE c.id IN (SELECT n.id FROM nation n WHERE n.id <= o.id)",
                 "a correlated subquery",
             ),
             # a grouped subquery that reads a column of the query, in WHERE or in HAVING (where DuckDB moves the

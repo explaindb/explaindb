@@ -218,8 +218,11 @@ groups the rows of `t` before the semi join reads them. So is a subquery over se
 output, e.g. `x IN (SELECT max(o.id) FROM orders o GROUP BY o.customer_id)`; an output without a name is the column
 `_col_0` of the derived table. A column of a derived table that may be `NULL` (an aggregate without `GROUP BY`, a
 `CASE` without `ELSE`, a column of the padded side of an outer join) is refused as the key of the semi or anti join.
-A subquery that reads a column of the query (**correlated**) or has `ORDER BY` or `LIMIT` is refused, as is an `IN`
-subquery under `OR`, in `SELECT` or in `HAVING`.
+A subquery that reads a column of the table of `x` (**correlated**), e.g.
+`c.nation_id IN (SELECT o.id FROM orders o WHERE o.customer_id = c.id)`, puts its condition into the same `ON`: the
+equality becomes a second column pair of the edge, any other condition over both tables a residual, as for `EXISTS`
+below. A subquery that reads another table of the query, a correlated one that needs a derived table, or one with
+`ORDER BY` or `LIMIT` is refused, as is an `IN` subquery under `OR`, in `SELECT` or in `HAVING`.
 
 A correlated subquery with `EXISTS` is **unnested** into the same edges, the simple case of Neumann and Kemper,
 "Unnesting Arbitrary Queries" (BTW 2015): a correlated subquery is a join that depends on each row of the query,
@@ -377,7 +380,8 @@ table (which may be a
 LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT
 o.id … ORDER BY o.total`) and a string literal next to a number or date in a `CASE` (DuckDB casts it) are refused after
 the tables are looked up, and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an equality of a column of each
-table. A correlated `IN` subquery, a subquery table with an alias of the query, an output name left of `IN` that stands
+table. A correlated `IN` subquery that reads another table of the query, a subquery table with an alias of the query,
+an output name left of `IN` that stands
 for an expression, and an `EXISTS` whose condition reads no table of the query or several, has no such equality, or
 whose subquery has an aggregate in its `SELECT` list are refused after the lookup, too. The checks run in a fixed order,
 so a query is always refused for the same reason. A `LIKE` with constants on both sides or `NULL` on a side, `ESCAPE

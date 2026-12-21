@@ -595,7 +595,8 @@ def sql_to_query_graph(
 
     A conjunct ``x IN (SELECT y FROM t WHERE condition)`` of WHERE, with a column ``x``, is translated as
     ``SEMI JOIN t ON x = y AND condition`` from the table of ``x``, and ``x NOT IN (…)`` as an ANTI JOIN. The subquery
-    reads no column of the query (it is uncorrelated); its names are resolved in its own tables first, as in DuckDB.
+    may read columns of the table of ``x`` (it is correlated with it), which the ON sees, too; its names are resolved
+    in its own tables first, as in DuckDB.
     A subquery with GROUP BY or HAVING, over several tables or with an output that is no column is the derived table
     ``unnamed_subquery`` that the join reads, see :func:`_read_rows_from_derived_table`. An aggregate over DISTINCT
     values, e.g. ``count(DISTINCT x)`` or ``sum(DISTINCT x)``, aggregates the different values of ``x``.
@@ -1724,8 +1725,8 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         elif not (is_inside_translated and _is_scalar_subquery(select)):
             raise UnsupportedSQLError(
                 "subquery",
-                "only a derived table, (SELECT …) AS t in FROM, a scalar subquery, (SELECT one value FROM …), and an "
-                "uncorrelated x IN (SELECT …) or x NOT IN (SELECT …) as a conjunct of WHERE are translated",
+                "only a derived table, (SELECT …) AS t in FROM, a scalar subquery, (SELECT one value FROM …), and "
+                "x IN (SELECT …) or x NOT IN (SELECT …) as a conjunct of WHERE are translated",
             )
         translated.append(select)
     for in_subquery in in_subqueries:
@@ -2965,7 +2966,8 @@ def _look_up_tables(
                 if any(source is t for t in in_tables) and error.construct == _LATERAL:
                     raise UnsupportedSQLError(
                         "a correlated subquery",
-                        "the IN subquery reads a column of the query",
+                        "the IN subquery reads a column of the query and needs a derived table (GROUP BY, HAVING, "
+                        "several tables or a computed output), which cannot read the query",
                     ) from error
                 raise
             source.replace(
@@ -3402,7 +3404,9 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
     """Turns every ``x IN (SELECT y FROM t WHERE c)`` of WHERE into ``SEMI JOIN t ON x = y AND c``, and every
     ``x NOT IN (…)`` into an ANTI JOIN, and replaces the conjunct by TRUE.
 
-    The left side of the join is the table of ``x``. The anti join is ``NOT IN`` only as long as no column can be
+    The left side of the join is the table of ``x``. A correlated subquery may read columns of that table, too: its
+    condition becomes part of the ON, where an equality of a column of each table is a column pair of the edge and any
+    other condition a residual, as for EXISTS. The anti join is ``NOT IN`` only as long as no column can be
     NULL: in DuckDB, a NULL in the rows of the subquery makes ``x NOT IN (…)`` NULL for every ``x``, so it keeps no row,
     while the anti join keeps the rows without a match.
 
@@ -3410,7 +3414,8 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
         changed in place.
     :return: The joins, in the order of WHERE, each with its ON qualified.
     :raises ValueError: For a subquery whose ``*`` stands for more than one column.
-    :raises UnsupportedSQLError: For a correlated subquery, which reads a column of the query, a left side that is
+    :raises UnsupportedSQLError: For a correlated subquery that reads a column of another table of the query than
+        that of ``x``, a left side that is
         no column after sqlglot has put in the value of an output name, e.g. ``z`` of ``SELECT a + 1 AS z``, or a left
         side of a nullable table of an outer join.
     """
@@ -3429,16 +3434,29 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
                 f"Subquery returns {len(subquery.expressions)} columns - expected 1: {_sql(in_subquery.node)}"
             )
         joined: exp.Table = subquery.args["from_"].this
-        for column in subquery.find_all(exp.Column):
-            if column.table != joined.alias_or_name:
-                raise UnsupportedSQLError(
-                    "a correlated subquery",
-                    f"{_sql(column)} is a column of the query, not of the subquery",
-                )
         operand: exp.Expr = _unwrap(in_subquery.node.this)
         if not isinstance(operand, exp.Column):
             raise UnsupportedSQLError(
                 "an expression on the left of IN (SELECT …)", _sql(operand)
+            )
+        # a correlated subquery may read the table of x, whose columns the ON sees, too:
+        for column in subquery.find_all(exp.Column):
+            if column.table not in (joined.alias_or_name, operand.table):
+                raise UnsupportedSQLError(
+                    "a correlated subquery",
+                    f"{_sql(column)} is a column of the query, but not of {operand.table}, the table of the left side "
+                    "of IN, whose columns are the only ones of the query that a correlated IN subquery may read",
+                )
+        # x = y must be a column pair of the edge, whose check of NULL keys keeps NOT IN apart from the anti join:
+        output_column: exp.Expr = _unwrap(subquery.expressions[0].unalias())
+        if (
+            isinstance(output_column, exp.Column)
+            and output_column.table != joined.alias_or_name
+        ):
+            raise UnsupportedSQLError(
+                "a correlated subquery",
+                f"its output {_sql(output_column)} is a column of the query; the output of a correlated IN subquery "
+                f"is a column of its table {joined.alias_or_name}",
             )
         if operand.table in nullable:
             raise UnsupportedSQLError(

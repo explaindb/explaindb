@@ -117,9 +117,9 @@ What it translates:
   and `HAVING` of the outermost query, and `column [NOT] IN (SELECT …)` as an `AND` part of `WHERE`. Correlated scalar
   subqueries in `WHERE` whose value is computed from aggregates and which read the query only by equalities, e.g.
   `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id = c.id)`: they are unnested into a grouped derived
-  table, following Neumann and Kemper (BTW 2015). Also `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the
-  outermost `WHERE`, linked to one table of the query by an equality of columns. `IN` and `EXISTS` become semi and anti
-  joins.
+  table, following Neumann and Kemper (BTW 2015). An `IN` subquery may also read the table of its left side. Also
+  `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE`, linked to one table of the query
+  by an equality of columns. `IN` and `EXISTS` become semi and anti joins.
 - **Expressions**: comparisons, `AND`, `OR` and `NOT` with SQL's three-valued logic (true, false, unknown),
   `BETWEEN`, `IN (list)`, `LIKE … [ESCAPE …]`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `CASE`, `COALESCE`,
   `NULLIF`; arithmetic `+ - * /` with DuckDB's types; the string functions `substring`, `trim`, `upper`, `lower`,
@@ -127,14 +127,14 @@ What it translates:
   only the year of a date, `extract(year FROM …)`; the aggregates `count`, `sum`, `avg`, `min` and `max`, also over
   `DISTINCT` values.
 
-What it does not translate yet, among others: other correlated scalar subqueries and correlated `IN` subqueries,
-subqueries inside an `IN` subquery or a derived table, `EXISTS` under `OR` or with an aggregate; cross products, joins
-only by `<` or `OR`, and conditions over three or more tables; `JOIN … USING` and `NATURAL JOIN`; `GROUP BY` an
-expression, `ORDER BY` a column that is no output; window functions (`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`;
-`OFFSET` and `NULLS FIRST`; `WITH RECURSIVE`; `SELECT` without `FROM`; date arithmetic (`INTERVAL`), `CAST` to other
-types and further functions such as `abs`. Only queries run: `CREATE`, `INSERT` and other statements are refused. A
-query that cannot run yet ends in an error, mostly an `UnsupportedSQLError` that names the construct and often how to
-write it instead.
+What it does not translate yet, among others: other correlated scalar subqueries, correlated `IN` subqueries that read
+another table of the query or need a derived table, subqueries inside an `IN` subquery or a derived table, `EXISTS`
+under `OR` or with an aggregate; cross products, joins only by `<` or `OR`, and conditions over three or more tables;
+`JOIN … USING` and `NATURAL JOIN`; `GROUP BY` an expression, `ORDER BY` a column that is no output; window functions
+(`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`; `OFFSET` and `NULLS FIRST`; `WITH RECURSIVE`; `SELECT` without `FROM`;
+date arithmetic (`INTERVAL`), `CAST` to other types and further functions such as `abs`. Only queries run: `CREATE`,
+`INSERT` and other statements are refused. A query that cannot run yet ends in an error, mostly an `UnsupportedSQLError`
+that names the construct and often how to write it instead.
 
 ## SQL Shell
 

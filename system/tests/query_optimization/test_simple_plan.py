@@ -2245,6 +2245,64 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
         "LEFT JOIN nation n ON o.id = n.id WHERE o.total > 5)",
     ]
 
+    #: IN subqueries correlated with the table of the left side, compared with and without the semi-join reduction:
+    CORRELATED: list[str] = [
+        # a correlated equality, a column pair of the edge, and a residual over both tables:
+        "SELECT c.id FROM customer c WHERE c.nation_id IN (SELECT o.id FROM orders o WHERE o.customer_id = c.id)",
+        "SELECT c.id FROM customer c WHERE c.nation_id NOT IN (SELECT o.id FROM orders o "
+        "WHERE o.customer_id = c.id)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+        "WHERE o.customer_id = c.id AND o.total > c.nation_id)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
+        "WHERE o.total > c.nation_id)",
+        # a condition over the query's table only, which is no filter in NOT IN, and an OR over both tables:
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o WHERE c.nation_id > 1)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+        "WHERE o.id = c.nation_id OR o.total > 50)",
+        # unqualified names of both tables:
+        "SELECT name FROM customer WHERE id IN (SELECT customer_id FROM orders WHERE total > nation_id)",
+        # next to a second table of the query, a correlated scalar subquery and an EXISTS:
+        "SELECT c.id, n.name FROM customer c, nation n WHERE c.nation_id = n.id "
+        "AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.id > c.nation_id)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > c.id) "
+        "AND c.id < (SELECT max(o2.total) FROM orders o2 WHERE o2.customer_id = c.id) "
+        "AND EXISTS (SELECT * FROM nation n WHERE n.id = c.nation_id)",
+        # next to an outer join, inside a derived table, a WITH query and an unnested scalar subquery, and grouped:
+        "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON o.customer_id = c.id "
+        "WHERE c.nation_id IN (SELECT n.id FROM nation n WHERE n.id < c.id)",
+        "SELECT t.id FROM (SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+        "WHERE o.total > c.nation_id)) t",
+        "WITH k AS (SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
+        "WHERE o.id < c.nation_id)) SELECT k.id FROM k",
+        "SELECT n.id FROM nation n WHERE n.id < (SELECT count(*) FROM customer c WHERE c.nation_id = n.id "
+        "AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > c.nation_id))",
+        "SELECT c.nation_id, count(*) AS k FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+        "WHERE o.total > c.id) GROUP BY c.nation_id",
+    ]
+
+    def test_correlated_plans_return_the_rows_of_duckdb(self) -> None:
+        """For every query of CORRELATED, the simple plan returns DuckDB's multiset of rows, interpreted and compiled,
+        each without and with the semi-join reduction."""
+        for sql in self.CORRELATED:
+            with self.subTest(sql=sql):
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(sql).fetchall())
+                )
+                graph: QueryGraph = self.graph_of(sql)
+                for reduction in (False, True):
+                    for mode, run in (
+                        ("interpreted", run_simple_plan),
+                        ("compiled", query_rows_compiled),
+                    ):
+                        with self.subTest(mode=mode, semi_join_reduction=reduction):
+                            rows: list[tuple[Any, ...]] = run(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            )
+                            self.assertEqual(Counter(typed_rows(rows)), expected)
+
     def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
         """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled."""
         for sql in self.QUERIES:
