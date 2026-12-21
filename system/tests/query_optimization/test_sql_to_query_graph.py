@@ -1825,6 +1825,45 @@ class DerivedTableTest(ShopTestCase):
             [output.value for output in same.outputs], [col("t", "a"), col("t", "b")]
         )
 
+    def test_column_aliases_name_computed_outputs_without_a_name(self) -> None:
+        """A column alias names a computed output of a derived table that has no name of its own, as in TPC-H Q13."""
+        graph: QueryGraph = self.translate(
+            "SELECT t.n, count(*) AS k FROM (SELECT o.customer_id, count(o.id), o.total * 2 AS d FROM orders o "
+            "GROUP BY o.customer_id, o.total) AS t(cid, n) GROUP BY t.n"
+        )
+        # the derived table has the columns of the aliases, then the name of the third output:
+        node: DerivedTableNode = self.derived(graph, "t")
+        self.assertEqual(node.columns, ("cid", "n", "d"))
+        self.assertEqual(
+            [output.value for output in node.query.outputs],
+            [
+                col("o", "customer_id"),
+                AggregateCall("count", col("o", "id")),
+                Mul(col("o", "total"), 2),
+            ],
+        )
+
+        # the outer query reads the count by its alias:
+        self.assertEqual(
+            [(output.name, output.value) for output in graph.outputs],
+            [("n", col("t", "n")), ("k", AggregateCall("count", None))],
+        )
+
+    def test_column_aliases_name_several_computed_outputs_and_those_before_a_star(
+        self,
+    ) -> None:
+        """Column aliases name two computed outputs without a name, and one before a ``*``."""
+        two: QueryGraph = self.translate(
+            "SELECT t.n, t.s FROM (SELECT count(o.id), sum(o.total) FROM orders o) AS t(n, s)"
+        )
+        self.assertEqual(self.derived(two, "t").columns, ("n", "s"))
+
+        # the * after the computed output keeps the names of the columns of orders:
+        before_star: QueryGraph = self.translate(
+            "SELECT t.d FROM (SELECT o.total * 2, o.* FROM orders o) AS t(d)"
+        )
+        self.assertEqual(self.derived(before_star, "t").columns[:2], ("d", "id"))
+
     def test_derived_table_joins_a_table_and_another_derived_table(self) -> None:
         """An equality of a column of a derived table and another column is a join edge, as between tables."""
         graph: QueryGraph = self.translate(
@@ -2938,6 +2977,16 @@ class RefusalTest(ShopTestCase):
         ),
         (
             "SELECT * FROM (SELECT o.total * 2 FROM orders o) t",
+            "a computed output without a name",
+        ),
+        # a column alias names only the columns before the first *, which stands for several columns:
+        (
+            "SELECT * FROM (SELECT o.*, o.total * 2 FROM orders o) t(a, b)",
+            "a computed output without a name",
+        ),
+        # a column alias names only the first column; the second keeps DuckDB's name, (o.total * 2):
+        (
+            "SELECT * FROM (SELECT o.id, o.total * 2 FROM orders o) t(a)",
             "a computed output without a name",
         ),
         (
@@ -5052,7 +5101,6 @@ class TpchTest(unittest.TestCase):
     EXPECTED: dict[int, str] = {
         **{number: "subquery" for number in (20,)},
         22: "EXISTS outside a conjunct of WHERE",
-        13: "a computed output without a name",
         15: "WITH",
         18: "an IN subquery with GROUP BY or HAVING",
     }
@@ -5065,7 +5113,24 @@ class TpchTest(unittest.TestCase):
 
     #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries,
     #: IN subqueries and EXISTS:
-    FULL_QUERIES: tuple[int, ...] = (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 19, 21)
+    FULL_QUERIES: tuple[int, ...] = (
+        1,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        16,
+        19,
+        21,
+    )
 
     #: the queries whose select-project-join part is translated:
     SPJ_QUERIES: tuple[int, ...] = (3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 19, 21)

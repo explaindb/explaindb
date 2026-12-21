@@ -53,7 +53,8 @@ descending. The graph keeps the sort keys, by output name, and the limit. Sortin
 
 A table in `FROM` may be a **derived table**, a query in parentheses with a name: `FROM (SELECT …) AS shipping`. The
 inner query becomes a query graph of its own, and the derived table one node of the outer graph whose columns are the
-outputs of the inner query, in order; **column aliases** such as `AS t(a, b)` rename the first of them, as in DuckDB.
+outputs of the inner query, in order; **column aliases** such as `AS t(a, b)` rename the first of them, as in DuckDB,
+and also name a computed output without a name of its own, e.g. `count(*)` in `(SELECT c.id, count(*) …) AS t(a, b)`.
 The outer query reads these columns like those of a table: `shipping.volume`, `volume` without the name, `*` and
 `shipping.*`; conditions on them become filters, edges and join predicates as for a table. Relation names are unique
 in the whole query, so in `FROM (SELECT t.id FROM nation t) t` the outer `t` keeps its name and the inner one becomes
@@ -174,7 +175,7 @@ outside a conjunct of the `WHERE` of the query and with a subquery of several ta
 derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`,
 inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`,
 functions other than `CASE`, the aggregates and `extract` of the year, and computed outputs without a name (also
-`count(*)` without `AS`, also inside a derived table). A correlated derived table, a correlated subquery, `NOT` over a
+`count(*)` without `AS`, also inside a derived table unless a column alias names it). A correlated derived table, a correlated subquery, `NOT` over a
 comparison with a subquery (which is NULL without a row), a join of a computed number of a derived table (which may
 be a `float`) with a DECIMAL, a join on a column of a derived table that may be NULL (e.g. a column of the right
 table of a LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no
@@ -219,7 +220,7 @@ of the outer query; of the `SELECT` list they keep columns and arithmetic over c
 `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
 printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
 dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
-Q1, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q14, Q16, Q19 and Q21 translate as they are, with their grouping,
+Q1, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q16, Q19 and Q21 translate as they are, with their grouping,
 `ORDER BY` and `LIMIT`; in Q4 and Q21, `EXISTS` and `NOT EXISTS` become semi and anti edges, in Q21 with the residual
 `l2.l_suppkey <> l1.l_suppkey`.
 To see the constants, load TPC-H and run the tests' helpers yourself:
@@ -369,27 +370,42 @@ order by:
   l_linestatus ASC
 ```
 
-**Q13, derived from TPC-H**, counts the customers by their number of orders, also customers without any. Its inner
-block counts the orders of every customer: `customer LEFT OUTER JOIN orders ON c_custkey = o_custkey AND o_comment NOT
-LIKE <constant>`. The `NOT LIKE` reads only `orders`, so it filters the orders before the join; a customer without a
-remaining order keeps one row with NULL, which `count(o_orderkey)` does not count. The graph of this block, with the
-count named `c_count` as Q13 names it by the column aliases of its derived table; Q13 itself is not translated yet,
-as the count has no name of its own:
+**Q13, derived from TPC-H**, counts the customers by their number of orders, also customers without any. Its
+derived table `c_orders` counts the orders of every customer: `customer LEFT OUTER JOIN orders ON c_custkey =
+o_custkey AND o_comment NOT LIKE <constant>`. The `NOT LIKE` reads only `orders`, so it filters the orders before the
+join; a customer without a remaining order keeps one row with NULL, which `count(o_orderkey)` does not count. The
+count has no name of its own; the column aliases `c_orders (c_custkey, c_count)` name it `c_count`, while inside the
+subquery it keeps the name `_col_1` that sqlglot gives it. The outer query groups the customers by `c_count`:
 
 ```text
 nodes:
-  0 customer: tpch.customer AS customer
-  1 orders: tpch.orders AS orders
-    filter: NOT (orders.o_comment LIKE <constant>)
+  0 c_orders: (subquery) AS c_orders(c_custkey, c_count)
+    subquery:
+      nodes:
+        0 customer: tpch.customer AS customer
+        1 orders: tpch.orders AS orders
+          filter: NOT (orders.o_comment LIKE <constant>)
+      edges:
+        customer - orders (left outer): customer.c_custkey = orders.o_custkey
+      join predicates:
+        (none)
+      group by:
+        customer.c_custkey
+      outputs:
+        customer.c_custkey AS c_custkey
+        count(orders.o_orderkey) AS _col_1
 edges:
-  customer - orders (left outer): customer.c_custkey = orders.o_custkey
+  (none)
 join predicates:
   (none)
 group by:
-  customer.c_custkey
+  c_orders.c_count
 outputs:
-  customer.c_custkey AS c_custkey
-  count(orders.o_orderkey) AS c_count
+  c_orders.c_count AS c_count
+  count(*) AS custdist
+order by:
+  custdist DESC
+  c_count DESC
 ```
 
 ## Try it

@@ -918,7 +918,8 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     FROM t WHERE …)`` of the WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a
     derived table; parameters; ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``,
     ``avg``, ``min`` and ``max`` and ``extract`` of the year; in the SELECT list and in that of every derived table,
-    ``*`` with a name and a computed output (no column) without a name.
+    ``*`` with a name and a computed output (no column) without a name, unless a column alias of its derived table
+    names it.
 
     :param tree: The tree of the statement.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
@@ -1026,11 +1027,14 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
 
     # the SELECT list of the query and of every derived table (a scalar subquery's when it is prepared): * and a.*
     # without a name, as they stand for several columns; an output that is no column with a name, as DuckDB's name for
-    # it, e.g. (o.total * 2), is no valid name here, but the single value of a scalar subquery needs no name:
+    # it, e.g. (o.total * 2), is no valid name here, but the single value of a scalar subquery needs no name, nor does
+    # an output of a derived table that a column alias names, e.g. count(*) in (SELECT a, count(*) …) AS t(a, n):
     for select in selects:
         if select is not tree and not _is_derived_table(select):
             continue
-        for expression in select.expressions:
+        # the outputs that a column alias names, counted up to the first *, which stands for an unknown number:
+        aliased: int = _column_alias_count(select) if select is not tree else 0
+        for position, expression in enumerate(select.expressions):
             named: bool = isinstance(expression, exp.Alias)
             value: exp.Expr = _unwrap(expression.this if named else expression)
             is_star: bool = isinstance(value, exp.Star) or (
@@ -1038,9 +1042,12 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
             )
             if named and is_star:
                 raise UnsupportedSQLError("* with a name", _sql(expression))
+            if is_star:
+                aliased = min(aliased, position)
             if (
                 not named
                 and not (is_subquery and select is tree)
+                and position >= aliased
                 and not isinstance(value, (exp.Column, exp.Star))
             ):
                 raise UnsupportedSQLError(
@@ -1162,6 +1169,23 @@ def _is_derived_table(select: exp.Select) -> bool:
     while isinstance(node, exp.Subquery):
         node = node.parent
     return isinstance(node, (exp.From, exp.Join))
+
+
+def _column_alias_count(select: exp.Select) -> int:
+    """The number of column aliases of a derived table, e.g. 2 for ``(SELECT …) AS t(a, b)``.
+
+    :param select: The query of a derived table, see :func:`_is_derived_table`.
+    :return: The number; 0 without column aliases, also for a derived table without a name, which
+        :func:`_check_derived_table` refuses later.
+    """
+    subquery: exp.Expr | None = select.parent
+    # the outermost of several pairs of parentheses carries the name, which _check_derived_table refuses:
+    while isinstance(subquery, exp.Subquery) and isinstance(
+        subquery.parent, exp.Subquery
+    ):
+        subquery = subquery.parent
+    alias: exp.Expr | None = cast(exp.Subquery, subquery).args.get("alias")
+    return 0 if alias is None else len(alias.args.get("columns") or [])
 
 
 def _check_year_unit(extract: exp.Extract) -> None:

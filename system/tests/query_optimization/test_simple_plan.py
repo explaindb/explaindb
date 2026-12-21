@@ -30,8 +30,6 @@ from collections import Counter
 from typing import Any, cast
 
 import duckdb
-import sqlglot
-from sqlglot import exp
 
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.datasets.tpch import load_tpch
@@ -1342,6 +1340,13 @@ class ShopLeftJoinSimplePlanTest(ShopDuckDBTestCase):
             "ORDER BY customers DESC, t.k DESC",
             0.0,
         ),
+        # the same, with the count named only by a column alias of the derived table, as Q13 names it:
+        (
+            "SELECT k, count(*) AS customers FROM (SELECT c.id, count(o.id) FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id GROUP BY c.id) AS t(cid, k) GROUP BY k "
+            "ORDER BY customers DESC, k DESC",
+            0.0,
+        ),
         # a column of a derived table that may be NULL, in a filter, an aggregate, a join key of a LEFT JOIN and a
         # sort key:
         (
@@ -1489,26 +1494,6 @@ class ShopLeftJoinSimplePlanTest(ShopDuckDBTestCase):
                 "      TableScan(shop.orders AS o)",
             ],
         )
-
-
-def q13_inner_block(text: str) -> str:
-    """Derives the inner block of TPC-H Q13 with sqlglot: the derived table of its FROM, each output named after the
-    column alias of the derived table, e.g. ``count(o_orderkey) AS c_count``.
-
-    :param text: The text of Q13.
-    :return: The inner block as SQL.
-    """
-    derived: exp.Expr = sqlglot.parse_one(text, read="duckdb").args["from_"].this
-    select: exp.Expr = derived.this.copy()
-    names: list[str] = [column.name for column in derived.args["alias"].columns]
-    select.set(
-        "expressions",
-        [
-            exp.alias_(expression, name)
-            for expression, name in zip(select.expressions, names, strict=True)
-        ],
-    )
-    return select.sql("duckdb")
 
 
 class ShopSemiAntiJoinSimplePlanTest(ShopDuckDBTestCase):
@@ -2067,42 +2052,6 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                     # "from None" drops the original error, whose message shows the values:
                     raise self.failureException("the rows differ") from None
         return expected
-
-    def test_inner_block_of_q13_returns_the_rows_of_duckdb_in_both_modes(
-        self,
-    ) -> None:
-        """The inner block of Q13, derived from TPC-H (the orders per customer by a LEFT OUTER JOIN), returns DuckDB's
-        rows, interpreted and compiled; grouped by its count, it gives the rows of Q13 itself.
-
-        Q13 names the outputs of the block only by the column aliases of its derived table, which the translator does
-        not accept for a computed output yet, so its outer grouping is done here over the rows of the block.
-        """
-        text: str = self.texts[13]
-        sql: str = q13_inner_block(text)
-        expected: list[tuple[Any, ...]] = self.duckdb_connection.execute(sql).fetchall()
-        graph: QueryGraph = sql_to_query_graph(sql, self.store, self.TA_id, "tpch")
-        # Q13's rows: the number of customers per count of orders:
-        q13: Counter[Any] = Counter(
-            typed_rows(self.duckdb_connection.execute(text).fetchall())
-        )
-        for mode, rows in (
-            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
-            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
-        ):
-            with self.subTest(mode=mode):
-                # compared without printing the rows, which would show TPC-H data:
-                self.assertTrue(
-                    Counter(typed_rows(rows)) == Counter(typed_rows(expected)),
-                    "the rows differ",
-                )
-
-                # customers without an order have the count 0:
-                counts: Counter[int] = Counter(count for _, count in rows)
-                self.assertGreater(counts[0], 0)
-                self.assertTrue(
-                    Counter(typed_rows(list(counts.items()))) == q13,
-                    "the rows of Q13 differ",
-                )
 
     def test_full_queries_return_the_rows_of_duckdb_in_order_in_both_modes(
         self,
