@@ -2456,6 +2456,166 @@ class ShopExistsSimplePlanTest(ShopDuckDBTestCase):
         )
 
 
+class ShopCorrelatedSubquerySimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with correlated scalar subqueries, unnested by
+    :func:`~system.query_optimization.unnesting.unnest_correlated_subqueries`, return the rows of DuckDB, interpreted and
+    compiled, with and without the semi-join reduction."""
+
+    #: the queries over nation n, customer c and orders o that are compared:
+    QUERIES: list[str] = [
+        # correlation by an equality, in either order, with unqualified names and a filter of the subquery:
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = "
+        "c.id)",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o WHERE c.id = "
+        "o.customer_id)",
+        "SELECT name FROM customer WHERE id < (SELECT sum(total) FROM orders WHERE customer_id = customer.id "
+        "AND total > 1)",
+        # the count bug: a count over no row is 0, so customers without orders keep their rows (a LEFT JOIN),
+        # while a sum over no row is NULL:
+        "SELECT c.id FROM customer c WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) = 0",
+        "SELECT c.id FROM customer c WHERE (SELECT count(o.id) FROM orders o WHERE o.customer_id = c.id) < 2",
+        "SELECT c.id FROM customer c WHERE (SELECT count(DISTINCT o.order_date) FROM orders o WHERE "
+        "o.customer_id = c.id) <> 1",
+        "SELECT c.id FROM customer c WHERE c.nation_id < (SELECT count(*) + 1 FROM orders o WHERE "
+        "o.customer_id = c.id)",
+        "SELECT c.id FROM customer c WHERE (SELECT sum(o.total) FROM orders o WHERE o.customer_id = c.id) IS "
+        "NULL",
+        "SELECT c.id FROM customer c WHERE coalesce((SELECT sum(o.total) FROM orders o WHERE o.customer_id = "
+        "c.id), 0) < 2",
+        # NULL over no row under OR, CASE and NOT; a column of the query outside the aggregate, also without
+        # correlation:
+        "SELECT c.id FROM customer c WHERE c.id = 5 OR (SELECT max(o.total) FROM orders o WHERE "
+        "o.customer_id = c.id) > 5",
+        "SELECT c.id FROM customer c WHERE CASE WHEN (SELECT count(*) FROM orders o WHERE o.customer_id = "
+        "c.id) > 1 THEN 'many' ELSE 'few' END = 'few'",
+        "SELECT c.id FROM customer c WHERE NOT (c.id < (SELECT avg(o.total) FROM orders o WHERE "
+        "o.customer_id = c.id))",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT count(*) + c.nation_id FROM orders o WHERE "
+        "o.customer_id = c.id)",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT count(*) + c.nation_id FROM orders o)",
+        # two equalities, arithmetic around both sides, two aggregates:
+        "SELECT c.id FROM customer c WHERE 1 = (SELECT count(*) FROM orders o WHERE o.customer_id = c.id AND "
+        "o.id = c.nation_id)",
+        "SELECT c.id FROM customer c WHERE c.id + 1 > (SELECT min(o.total) * 2 FROM orders o WHERE "
+        "o.customer_id = c.id)",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) - min(o.total) FROM orders o WHERE "
+        "o.customer_id = c.id)",
+        # correlation with the second table of the query, and a subquery over two tables:
+        "SELECT c.id, n.name FROM customer c, nation n WHERE c.nation_id = n.id AND 1 < (SELECT count(*) "
+        "FROM customer c2 WHERE c2.nation_id = n.id)",
+        "SELECT n.name FROM nation n WHERE 2 = (SELECT count(*) FROM customer c, orders o WHERE c.id = "
+        "o.customer_id AND c.nation_id = n.id)",
+        # two levels: the inner subquery correlated with the outermost query, with the middle one, and a count
+        # inside:
+        "SELECT n.id FROM nation n WHERE n.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = "
+        "n.id AND o.total > (SELECT avg(o2.total) FROM orders o2 WHERE o2.customer_id = n.id))",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = "
+        "c.id AND o.total > (SELECT avg(o2.total) FROM orders o2 WHERE o2.customer_id = o.customer_id))",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = "
+        "c.id AND o.total < (SELECT count(*) FROM orders o2 WHERE o2.id = o.id))",
+        # NULL bindings from a LEFT JOIN of the query, also a NULL group of the subquery's LEFT JOIN, which no key
+        # matches:
+        "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON o.customer_id = c.id WHERE c.id <= "
+        "(SELECT count(*) FROM orders o2 WHERE o2.id = o.id)",
+        "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON o.customer_id = c.id WHERE 0 = "
+        "(SELECT count(*) FROM customer c2 LEFT JOIN orders o2 ON o2.customer_id = c2.id WHERE o2.id = o.id)",
+        "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON o.customer_id = c.id WHERE 1 < "
+        "(SELECT max(c2.id) FROM customer c2 LEFT JOIN orders o2 ON o2.customer_id = c2.id WHERE o2.id = "
+        "o.id)",
+        # the query with *, DISTINCT, GROUP BY, ORDER BY and LIMIT, several subqueries, next to EXISTS:
+        "SELECT o.id FROM orders o WHERE o.total >= (SELECT max(o2.total) FROM orders o2 WHERE "
+        "o2.customer_id = o.customer_id)",
+        "SELECT * FROM customer c WHERE 2 = (SELECT count(*) FROM orders o WHERE o.customer_id = c.id)",
+        "SELECT DISTINCT c.nation_id FROM customer c WHERE (SELECT count(*) FROM orders o WHERE "
+        "o.customer_id = c.id) > 0",
+        "SELECT c.nation_id, count(*) AS k FROM customer c WHERE (SELECT count(*) FROM orders o WHERE "
+        "o.customer_id = c.id) < 2 GROUP BY c.nation_id ORDER BY c.nation_id",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = "
+        "c.id) ORDER BY c.id DESC LIMIT 2",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = "
+        "c.id) AND (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) = 2",
+        "SELECT c.id FROM customer c WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) = "
+        "(SELECT count(*) FROM customer c2 WHERE c2.nation_id = c.nation_id)",
+        "SELECT n.id FROM nation n WHERE n.id < (SELECT count(*) FROM customer c WHERE c.nation_id = n.id "
+        "AND c.id > (SELECT count(*) FROM orders o WHERE o.customer_id = c.id))",
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id) AND "
+        "c.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = c.id)",
+        "SELECT c.id FROM customer c, customer d WHERE c.nation_id = d.nation_id AND c.id < d.id AND (SELECT "
+        "count(*) FROM orders o WHERE o.customer_id = c.id) = (SELECT count(*) FROM orders o WHERE "
+        "o.customer_id = d.id)",
+        # GROUP BY a number, which sqlglot's qualify copies into GROUP BY:
+        "SELECT c.nation_id, count(*) AS k FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o "
+        "WHERE o.customer_id = c.id) GROUP BY 1",
+        # two subqueries in one WHERE, an inner join one first, also in one comparison, and two inside a subquery:
+        "SELECT c.id FROM customer c WHERE (SELECT sum(o.total) FROM orders o WHERE o.customer_id = c.id) > 1 "
+        "AND (SELECT avg(o.total) FROM orders o WHERE o.customer_id = c.nation_id) > 1",
+        "SELECT c.id FROM customer c WHERE 0 < (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) "
+        "AND 1 < (SELECT sum(o.total) FROM orders o WHERE o.customer_id = c.id)",
+        "SELECT c.id FROM customer c WHERE (SELECT sum(o.total) FROM orders o WHERE o.customer_id = c.id) "
+        "> (SELECT avg(o.total) FROM orders o WHERE o.customer_id = c.nation_id)",
+        "SELECT c.id FROM customer c WHERE c.id < (SELECT sum(o.total) FROM orders o WHERE o.customer_id = c.id "
+        "AND o.total > (SELECT avg(o2.total) FROM orders o2 WHERE o2.customer_id = o.customer_id) "
+        "AND o.id >= (SELECT min(o3.id) FROM orders o3 WHERE o3.customer_id = o.customer_id))",
+        # a subquery without a row for every customer:
+        "SELECT c.id FROM customer c WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id AND "
+        "o.total > 1000) = 0",
+        "SELECT c.id FROM customer c WHERE c.id <> (SELECT avg(o.total) FROM orders o WHERE o.customer_id = "
+        "c.id AND o.total > 1000)",
+    ]
+
+    def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled, each without
+        and with the semi-join reduction."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(sql).fetchall())
+                )
+                graph: QueryGraph = self.graph_of(sql)
+                for reduction in (False, True):
+                    for mode, rows in (
+                        (
+                            "interpreted",
+                            run_simple_plan(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                        (
+                            "compiled",
+                            query_rows_compiled(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                    ):
+                        with self.subTest(mode=mode, semi_join_reduction=reduction):
+                            self.assertEqual(Counter(typed_rows(rows)), expected)
+
+    def test_the_unnested_text_returns_the_rows_of_the_original_in_duckdb(self) -> None:
+        """For every query, DuckDB returns the same rows for the text that the unnesting writes as for the original:
+        the rewrite is checked on its own, apart from the plans."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                rewritten: str = test_sql_to_query_graph.unnested(sql)
+                self.assertNotEqual(
+                    rewritten, sqlglot.parse_one(sql, read="duckdb").sql("duckdb")
+                )
+
+                # no correlated subquery is left, so a second unnesting changes nothing:
+                self.assertEqual(test_sql_to_query_graph.unnested(rewritten), rewritten)
+
+                # both texts give the same rows in DuckDB:
+                self.assertEqual(
+                    Counter(self.connection.execute(rewritten).fetchall()),
+                    Counter(self.connection.execute(sql).fetchall()),
+                )
+
+
 def without_limit(sql: str) -> str:
     """The text of a query without the LIMIT at its end, so DuckDB returns all the rows that the LIMIT chooses from.
 

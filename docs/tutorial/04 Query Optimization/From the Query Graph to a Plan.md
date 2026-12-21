@@ -125,7 +125,7 @@ all dimension tables of a star join at the scan of the fact table; here the same
 - **Tests:**
   [`system/tests/query_optimization/test_simple_plan.py`](../../../system/tests/query_optimization/test_simple_plan.py)
   compare every result with DuckDB, on a small shop and on the select-project-join parts of the TPC-H queries at
-  scale factor 0.01, whose texts DuckDB provides at run time; 18 of the 22 queries also in full, all but Q2, Q17, Q20
+  scale factor 0.01, whose texts DuckDB provides at run time; 20 of the 22 queries also in full, all but Q20
   and Q22, with their grouping, `ORDER BY`, `LIMIT`, derived tables and subqueries, interpreted and compiled, with and
   without the semi-join reduction. A sorted result is compared in DuckDB's order, as far as the order is determined:
   rows with equal sort keys may come in any order, and under a `LIMIT` any of the rows tied at the cut may be kept.

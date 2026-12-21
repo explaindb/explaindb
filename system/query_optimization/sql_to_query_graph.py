@@ -47,7 +47,9 @@ followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which
 graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE. A conjunct ``EXISTS (SELECT … FROM t WHERE condition)`` of
 WHERE, whose condition correlates ``t`` with one table of the query by an equality of columns, becomes a semi edge,
 ``NOT EXISTS (…)`` an anti edge: the simple case of unnesting by Neumann and Kemper, "Unnesting Arbitrary Queries"
-(BTW 2015).
+(BTW 2015). A correlated scalar subquery in WHERE, correlated by equalities of columns, is unnested before the
+translation into a derived table grouped by its key and joined to the query, see
+:func:`~system.query_optimization.unnesting.unnest_correlated_subqueries`.
 """
 
 from __future__ import annotations
@@ -88,6 +90,12 @@ from system.query_optimization.query_graph import (
     SetOperator,
     columns_outside_aggregates,
     relations_of,
+)
+from system.query_optimization.unnesting import (
+    NOT_UNNESTED,
+    is_comma,
+    nullable_aliases,
+    unnest_correlated_subqueries,
 )
 from system.query_processing import arithmetic, strings
 from system.query_processing.arithmetic import DECIMAL_DIGITS, Number
@@ -571,7 +579,9 @@ def sql_to_query_graph(
     types. Conjuncts common to all branches of an OR are pulled out of it. A scalar subquery ``(SELECT one value FROM
     …)`` in an output, WHERE or HAVING that reads no column of the outer query is translated the same way into a graph
     of its own, see
-    :attr:`QueryGraph.subqueries`.
+    :attr:`QueryGraph.subqueries`. A correlated one in WHERE whose correlation is a conjunction of equalities of a
+    column of the subquery with a column of the query becomes a joined derived table first, see
+    :func:`~system.query_optimization.unnesting.unnest_correlated_subqueries`.
 
     A table of FROM may be followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, as in DuckDB:
     only the ON sees the columns of the joined table ``t``. Its condition is translated as WHERE is; a conjunct that
@@ -661,9 +671,40 @@ def _translate(
     # every set operation becomes the query of a derived table first:
     tree: exp.Expr = _wrap_set_operations(_inline_common_table_expressions(_parse(sql)))
     _refuse_functions_duckdb_lacks(sql)
+    # the checks of the text first, on a copy, so that unnesting never changes which construct is refused; then each
+    # correlated subquery that the rules cover becomes a joined derived table, see unnesting:
+    _prepare(tree.copy(), sql, is_subquery=False)
+    tree = unnest_correlated_subqueries(
+        tree,
+        functools.partial(_catalog_columns, store=store, TA_id=TA_id),
+        namespace,
+    )
     prepared: _Prepared = _prepare(tree, sql, is_subquery=False)
     graph, _ = _translate_prepared(prepared, store, TA_id, namespace, ())
     return _with_labels_of_set_operation(graph, tree)
+
+
+def _catalog_columns(
+    namespace: str, name: str, store: SchemaCheckingStore, TA_id: int | None
+) -> dict[str, str] | None:
+    """The columns of a table of the catalog with their types, for the unnesting of correlated subqueries.
+
+    :param namespace: The namespace of the table.
+    :param name: The name of the table.
+    :param store: The store whose catalog has the tables.
+    :param TA_id: The transaction the table is looked up in.
+    :return: The type of each column by its name; None if the name is invalid or the table does not exist.
+    """
+    try:
+        check_name("namespace", namespace)
+        if namespace == CATALOG_NAMESPACE:
+            return None
+        schema: TableSchema | None = catalog.table(store, namespace, name, TA_id)
+    except ValueError:
+        return None
+    if schema is None:
+        return None
+    return {column.name: str(column.type) for column in schema.columns}
 
 
 def _refuse_functions_duckdb_lacks(sql: str) -> None:
@@ -759,7 +800,10 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
         # output without a name is refused, also a column:
         if len(hidden) != len(named.expressions):
             for expression in named.expressions:
-                if not isinstance(_unwrap(expression), (exp.Alias, exp.Star)):
+                if not isinstance(_unwrap(expression), (exp.Alias, exp.Star)) and not (
+                    isinstance(_unwrap(expression), exp.Column)
+                    and isinstance(_unwrap(expression).this, exp.Star)
+                ):
                     raise UnsupportedSQLError(
                         "an output without a name",
                         f"{_sql(expression)}: name it with AS, its tokens in the SQL text are not told apart",
@@ -2965,7 +3009,7 @@ def _detach_semi_joins(select: exp.Select) -> list[_SemiJoin]:
             kind_word: str = str(join.args.get("kind") or "").upper()
             previous = (
                 ""
-                if _is_comma(join)
+                if is_comma(join)
                 else (
                     f"a {side} JOIN"
                     if side
@@ -2984,15 +3028,6 @@ def _detach_semi_joins(select: exp.Select) -> list[_SemiJoin]:
         semi_joins.append(semi_join)
         join.pop()
     return semi_joins
-
-
-def _is_comma(join: exp.Join) -> bool:
-    """Whether a join of FROM is a table after a comma, which starts a new FROM item.
-
-    :param join: The join, checked by :func:`_check_join`.
-    :return: True for ``, t``; False for every explicit JOIN, also ``CROSS JOIN t``.
-    """
-    return _set_arguments(join) == ["this"]
 
 
 def _is_semi_or_anti(join: exp.Join) -> bool:
@@ -3385,7 +3420,7 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
         + [join.this for join in select.args.get("joins") or []]
     }
     # the nullable tables of the outer joins, whose columns WHERE reads after the join, where they may be NULL:
-    nullable: set[str] = _nullable_aliases(select)
+    nullable: set[str] = nullable_aliases(select)
     semi_joins: list[_SemiJoin] = []
     for in_subquery in _in_subqueries(select):
         subquery: exp.Select = in_subquery.select
@@ -3425,31 +3460,6 @@ def _semi_joins_of_in_subqueries(select: exp.Select) -> list[_SemiJoin]:
         )
         in_subquery.conjunct.replace(exp.true())
     return semi_joins
-
-
-def _nullable_aliases(select: exp.Select) -> set[str]:
-    """The aliases of the tables that an outer join of FROM pads with NULL.
-
-    :param select: The SELECT statement, whose SEMI and ANTI JOINs are detached.
-    :return: The right table of every LEFT JOIN, the tables of the FROM item before every RIGHT JOIN, and both of
-        those of every FULL JOIN.
-    """
-    nullable: set[str] = set()
-    # the aliases of the tables of the current FROM item:
-    item: list[str] = [select.args["from_"].this.alias_or_name]
-    for join in select.args.get("joins") or []:
-        alias: str = join.this.alias_or_name
-        side: str = str(join.args.get("side") or "").upper()
-        if _is_comma(join):
-            # a table after a comma starts a new FROM item:
-            item = [alias]
-            continue
-        if side in ("LEFT", "FULL"):
-            nullable.add(alias)
-        if side in ("RIGHT", "FULL"):
-            nullable.update(item)
-        item.append(alias)
-    return nullable
 
 
 def _detach_exists(select: exp.Select) -> list[_Exists]:
@@ -4023,9 +4033,13 @@ def _correlated(column: exp.Column) -> UnsupportedSQLError:
     :param column: The column.
     :return: The error, to be raised.
     """
+    # the reason why the unnesting left the subquery, see unnesting.unnest_correlated_subqueries:
+    select: exp.Select | None = column.parent_select
+    reason: str | None = None if select is None else select.meta.get(NOT_UNNESTED)
     return UnsupportedSQLError(
         "a correlated subquery",
-        f"{_sql(column)} is a column of a query around the subquery",
+        f"{_sql(column)} is a column of a query around the subquery"
+        + ("" if reason is None else f"; it is not unnested: {reason}"),
     )
 
 
@@ -4179,7 +4193,7 @@ def _outer_joins(
     for join in select.args.get("joins") or []:
         alias: str = join.this.alias_or_name
         side: str = str(join.args.get("side") or "").upper()
-        if _is_comma(join):
+        if is_comma(join):
             # a table after a comma starts a new FROM item:
             item = [alias]
             continue
@@ -4284,7 +4298,7 @@ def _inner_join_conditions(select: exp.Select) -> list[exp.Expr]:
     :raises UnsupportedSQLError: For an ON condition that reads a nullable table of an outer join before it.
     """
     conditions: list[exp.Expr] = []
-    nullable: set[str] = _nullable_aliases(select)
+    nullable: set[str] = nullable_aliases(select)
     # the aliases of the tables before the join and of its own table:
     seen: list[str] = [select.args["from_"].this.alias_or_name]
     for join in select.args.get("joins") or []:

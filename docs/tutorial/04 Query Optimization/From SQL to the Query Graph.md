@@ -139,8 +139,8 @@ the outer graph holds its value as `(subquery 1)`, numbered in the order of the 
 outer one. When the outer query runs, the subquery runs first and its value becomes a constant
 (see [From the Query Graph to a Plan](<From the Query Graph to a Plan.md>)). As in DuckDB, a subquery gives one
 column; one without a row gives NULL, and one with more than one row is an error when it runs. Subqueries stand in
-`WHERE`, `HAVING` and the `SELECT` list, not inside a derived table; a **correlated** subquery, which reads a
-column of the outer query, is refused.
+`WHERE`, `HAVING` and the `SELECT` list, not inside a derived table. A **correlated** subquery, which reads a
+column of the outer query, is unnested in `WHERE` (see below) and refused elsewhere.
 
 `a [INNER] JOIN r ON condition` is `a, r` with the condition in `WHERE`: both have the same graph, so the same plans
 and rows. Its `ON` may read `r` and every table before it, also one before a comma, as in DuckDB. `a CROSS JOIN r` is
@@ -235,8 +235,65 @@ gives the anti edge `c ▷ o: c.id = o.customer_id` and the filter `o.total > 5`
 …` would. Inside the subquery, a name that its table has is that table's column, any other a column of the query. The
 `EXISTS` must be a conjunct of `WHERE` (maybe with `NOT`), its subquery must read one table, and its condition must
 read exactly one table of the query, with an equality of a column of each; the `SELECT` list of the subquery is not
-read. A correlated subquery with an aggregate, e.g. `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id
-= c.id)`, is not unnested and is refused.
+read.
+
+### Correlated scalar subqueries: the dependent join and its unnesting
+
+A correlated scalar subquery runs, read literally, once for every row of the query. Take the customers who never
+spent more than 5 on one order:
+
+```sql
+SELECT c.name FROM customer c
+WHERE (SELECT max(o.total) FROM orders o WHERE o.customer_id = c.id) <= 5
+```
+
+For the row of customer 1, the subquery reads the orders of customer 1; for customer 2, those of customer 2. Neumann
+and Kemper call this a **dependent join** `customer ⟕dep S(c)`: its right side `S` depends on the row `c` of its
+left side, so no hash join can compute it — it is a nested loop that runs `S` for every row. **Unnesting** replaces
+it by an ordinary join. Here the subquery reads the query only through the equality `o.customer_id = c.id`
+(**simple unnesting**). So instead of running `S` for every customer, compute it once for every value of
+`o.customer_id`, grouped by it, and join that table back on the equality:
+
+```sql
+SELECT c.name FROM customer c,
+       (SELECT o.customer_id AS key_1, max(o.total) AS value_1 FROM orders o GROUP BY o.customer_id) AS unnested_1
+WHERE (unnested_1.value_1) <= 5 AND unnested_1.key_1 = c.id
+```
+
+This is SQL without a correlated subquery, so the translation goes on as for any derived table: the graph has the
+edge `c — unnested_1` and the filter on `value_1`. The grouped table holds a row for every customer with orders,
+also those that the query does not need; Neumann and Kemper's general rule restricts it to the needed keys (the
+domain `D` of the outer bindings), which is not implemented yet.
+
+**The count bug.** Over no row, `max` is `NULL`, and `NULL <= 5` drops the row, exactly as the missing group of the
+join does for a customer without orders. `count` is different: over no row it is 0, not `NULL`. In
+
+```sql
+SELECT c.name FROM customer c
+WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) = 0
+```
+
+the customers without orders are the answer, but they have no group. Early unnesting rules lost exactly these rows,
+the **count bug**. So wherever a missing group must still give the subquery's value over no row — a `count`, or
+the subquery under `OR`, `NOT`, `CASE`, `COALESCE` or `IS NULL` — the derived table is joined by a `LEFT JOIN`, and
+each `count` is read through `COALESCE(…, 0)`:
+
+```sql
+SELECT c.name FROM customer c
+     LEFT JOIN (SELECT o.customer_id AS key_1, count(*) AS value_1 FROM orders o GROUP BY o.customer_id) AS unnested_1
+     ON unnested_1.key_1 = c.id
+WHERE (COALESCE(unnested_1.value_1, 0)) = 0
+```
+
+The rewrite is done on the SQL text before the translation
+([`system/query_optimization/unnesting.py`](../../../system/query_optimization/unnesting.py)), innermost subquery
+first, so a subquery inside a subquery works, too. Unnested are scalar subqueries in `WHERE` whose output computes
+with the aggregates `count`, `sum`, `avg`, `min` and `max` and whose conjuncts that read the query are equalities of a
+column of the subquery with a column of the query; a column of the query may also stand in the output outside the
+aggregates, e.g. `count(*) + c.nation_id`. Any other correlated subquery is refused, with the reason: a correlation
+like `o.customer_id < c.id` needs a cross product, a subquery without an aggregate may return several rows (an error
+in SQL that only running it shows), and a correlated subquery in the `SELECT` list or in `HAVING` is not unnested yet.
+TPC-H Q2 and Q17 are unnested this way.
 
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
@@ -259,6 +316,8 @@ enumeration algorithms can use.
   for CASE [`docs/changes/sql-case-when/DECISION.md`](../../changes/sql-case-when/DECISION.md), for derived tables
   [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
   subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
+  correlated subqueries
+  [`docs/changes/sql-correlated-subqueries/DECISION.md`](../../changes/sql-correlated-subqueries/DECISION.md), for
   LEFT JOIN [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for
   RIGHT and FULL JOIN
   [`docs/changes/sql-right-full-outer-join/DECISION.md`](../../changes/sql-right-full-outer-join/DECISION.md), for
@@ -312,7 +371,8 @@ that is always NULL (both of DuckDB's type NULL), date arithmetic with a `CASE` 
 `CASE`, `COALESCE`, `IFNULL`, `NULLIF`, the aggregates, `extract` of the year and the string functions, computed outputs
 without a name other than columns, constants, arithmetic and aggregates (or with a unary plus or a number such as `.5`,
 which DuckDB shows in its name), and computed outputs without a name inside a derived table unless a column alias names
-them. A correlated derived table, a correlated subquery, a join of a computed number of a derived table (which may be a
+them. A correlated derived table, a correlated subquery that is not unnested, a join of a computed number of a derived
+table (which may be a
 `float`) with a DECIMAL, a join on a column of a derived table that may be NULL (e.g. a column of the right table of a
 LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT
 o.id … ORDER BY o.total`) and a string literal next to a number or date in a `CASE` (DuckDB casts it) are refused after
@@ -604,7 +664,8 @@ outputs:
 
 Then change the query: add `ILIKE`, a third relation to the `OR` or a window function such as `sum(o.total) OVER ()`,
 and read the message that refuses it. Add the condition `o.total > (SELECT avg(x.total) FROM orders x)` and find
-`subquery 1:` at the end of the text; write `x.customer_id = c.id` into the subquery, and it is refused as correlated.
+`subquery 1:` at the end of the text; write `x.customer_id = c.id` into the subquery, and it is unnested into the
+derived table `unnested_1`; with `x.customer_id < c.id` it is refused as correlated.
 Or group it: `SELECT n.name, count(*) AS orders, sum(o.total) AS revenue … GROUP BY n.name` shows the sections
 `group by:` and the aggregates in the outputs; with `o.total` as a plain output it is refused, as `o.total` is no
 group key.

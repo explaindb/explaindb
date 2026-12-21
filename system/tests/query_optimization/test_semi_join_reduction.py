@@ -718,9 +718,11 @@ class TpchSemiJoinReductionTest(unittest.TestCase):
     this implementation does not comply with all requirements of the TPC-H Benchmark.
     """
 
-    #: the checks of each query with filters, as (label of the slot, relation checked), its subqueries' included;
-    #: the other queries read one table, are cyclic (Q5), or have no reduced relation below the first join (Q7, Q9):
+    #: the checks of each query with filters, as (label of the slot, relation checked), its subqueries' and derived
+    #: tables' included (Q2's are those of its unnested subquery, as the query itself is cyclic); the other queries read
+    #: one table, are cyclic (Q5), or have no reduced relation below the first join (Q7, Q9):
     PLACEMENTS: dict[int, Counter[tuple[str, str]]] = {
+        2: Counter({("region_1", "nation_1"): 1, ("nation_1", "supplier_1"): 1}),
         3: Counter({("lineitem", "orders"): 1}),
         8: Counter(
             {
@@ -733,6 +735,7 @@ class TpchSemiJoinReductionTest(unittest.TestCase):
         10: Counter({("lineitem", "orders"): 1}),
         11: Counter({("nation", "supplier"): 2}),
         16: Counter({("part", "partsupp"): 1}),
+        17: Counter({("unnested_1", "part"): 1}),
         21: Counter({("orders", "l1"): 1, ("nation", "supplier"): 1}),
     }
 
@@ -856,9 +859,13 @@ class TpchSemiJoinReductionTest(unittest.TestCase):
                         )
 
                     # no row with a partner is dropped, and each check passes between its partners and its rows; the
-                    # recording saw rows with partners, so it did take part:
+                    # recording saw rows with partners, so it did take part, unless the query selects no row (as Q17
+                    # does at this scale factor, where no part has its brand and container):
                     self.assertEqual(counts.lost, 0)
-                    self.assertGreater(sum(counts.partners.values()), 0)
+                    if not test_simple_plan.is_empty(
+                        self.duckdb_connection.execute(sql).fetchall()
+                    ):
+                        self.assertGreater(sum(counts.partners.values()), 0)
                     for plan in plans:
                         for operator in checks_of(plan):
                             check: InJoinFilter = check_of(operator)

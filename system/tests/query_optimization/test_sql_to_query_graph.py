@@ -102,6 +102,7 @@ from system.query_processing.expressions import (
     Value,
     aggregates_in,
 )
+from system.query_optimization.unnesting import unnest_correlated_subqueries
 from system.query_processing.operators import SortKey
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.tests.datasets.test_tpch import (
@@ -4045,13 +4046,14 @@ class ScalarSubqueryTest(ShopTestCase):
                     self.translate(sql)
 
     def test_columns_of_the_outer_query_are_refused(self) -> None:
-        """A column of a query around the subquery, qualified or not, makes it correlated, which is not translated;
-        a name of the subquery's own tables or outputs comes first, as in DuckDB."""
+        """A column of a query around the subquery, qualified or not, makes it correlated, which is refused when
+        :mod:`~system.query_optimization.unnesting` leaves it (here: no equality); a name of the subquery's own tables or
+        outputs comes first, as in DuckDB."""
         # correlated: by the outer alias, by a name only the outer table has, from a subquery inside a subquery:
         for sql in (
             "SELECT o.id FROM orders o WHERE o.total > (SELECT max(x.total) FROM orders x "
-            "WHERE x.customer_id = o.customer_id)",
-            "SELECT o.id FROM orders o WHERE o.id > (SELECT max(n.id) FROM nation n WHERE n.id = customer_id)",
+            "WHERE x.customer_id < o.customer_id)",
+            "SELECT o.id FROM orders o WHERE o.id > (SELECT max(n.id) FROM nation n WHERE n.id < customer_id)",
             "SELECT o.id FROM orders o WHERE o.id > (SELECT max(n.id) FROM nation n "
             "WHERE n.id < (SELECT max(c.id) FROM customer c WHERE c.id = o.id))",
         ):
@@ -4085,6 +4087,192 @@ class ScalarSubqueryTest(ShopTestCase):
                 with self.assertRaises(ValueError) as raised:
                     self.translate(sql)
                 self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+
+
+def shop_columns(namespace: str, name: str) -> dict[str, str] | None:
+    """The columns of a shop table with their types, as :func:`unnest_correlated_subqueries` reads the catalog.
+
+    :param namespace: The namespace, ``shop`` for the shop tables.
+    :param name: The name of the table.
+    :return: The type of each column by its name; None for any other table.
+    """
+    for schema in (NATION, CUSTOMER, ORDERS):
+        if namespace == "shop" and schema.name == name:
+            return {column.name: str(column.type) for column in schema.columns}
+    return None
+
+
+def unnested(sql: str) -> str:
+    """The text of a query over the shop tables after the unnesting of its correlated subqueries.
+
+    :param sql: The query.
+    :return: The query that :func:`unnest_correlated_subqueries` writes, in DuckDB's dialect.
+    """
+    return unnest_correlated_subqueries(
+        sqlglot.parse_one(sql, read="duckdb"), shop_columns, "shop"
+    ).sql("duckdb")
+
+
+class UnnestingTest(ShopTestCase):
+    """Correlated scalar subqueries become joined derived tables, see :mod:`~system.query_optimization.unnesting`;
+    those that the rules leave are refused with the reason."""
+
+    def test_an_equality_becomes_the_key_of_a_grouped_derived_table(self) -> None:
+        """Simple unnesting: the subquery is grouped by its column of the equality and joined on it; a NULL over no
+        row drops the row anyway, so the join is an inner one."""
+        self.assertEqual(
+            unnested(
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o "
+                "WHERE o.customer_id = c.id)"
+            ),
+            "SELECT c.id FROM customer AS c, (SELECT o.customer_id AS key_1, MAX(o.total) AS value_1 FROM orders AS o "
+            "GROUP BY o.customer_id) AS unnested_1 WHERE c.id < (unnested_1.value_1) AND unnested_1.key_1 = c.id",
+        )
+
+    def test_a_count_is_read_through_a_left_join(self) -> None:
+        """A count is 0 over no row, so a customer without orders must keep its row: the derived table is joined by a
+        LEFT JOIN and the count read through COALESCE; ``*`` names the tables, so it does not show the new one.
+        """
+        self.assertEqual(
+            unnested(
+                "SELECT * FROM customer c WHERE (SELECT count(*) + 1 FROM orders o WHERE o.customer_id = c.id) = 1"
+            ),
+            "SELECT c.* FROM customer AS c LEFT JOIN (SELECT o.customer_id AS key_1, COUNT(*) AS value_1 FROM orders "
+            "AS o GROUP BY o.customer_id) AS unnested_1 ON unnested_1.key_1 = c.id "
+            "WHERE (COALESCE(unnested_1.value_1, 0) + 1) = 1",
+        )
+
+    def test_a_column_of_the_query_outside_the_aggregates_moves_out(self) -> None:
+        """A subquery that reads the query only outside its aggregates is uncorrelated once that part moves out."""
+        self.assertEqual(
+            unnested(
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT count(*) + c.nation_id FROM orders o)"
+            ),
+            "SELECT c.id FROM customer AS c WHERE c.id < ((SELECT COUNT(*) FROM orders AS o) + c.nation_id)",
+        )
+
+    def test_new_names_avoid_the_names_of_the_statement(self) -> None:
+        """The derived table and its columns get names that the statement does not use, so no name changes its
+        meaning; two equalities with the same column of the query share one key."""
+        self.assertEqual(
+            unnested(
+                "SELECT key_1 FROM (SELECT c.id AS key_1 FROM customer c) unnested_1, customer c "
+                "WHERE c.id = key_1 AND c.id < (SELECT max(o.total) FROM orders o, orders o2 "
+                "WHERE o.customer_id = c.id AND o2.customer_id = c.id)"
+            ),
+            "SELECT key_1 FROM (SELECT c.id AS key_1 FROM customer AS c) AS unnested_1, customer AS c, "
+            "(SELECT o.customer_id AS key_1_, MAX(o.total) AS value_1 FROM orders AS o, orders AS o2 "
+            "WHERE o.customer_id = o2.customer_id GROUP BY o.customer_id) AS unnested_2 "
+            "WHERE (c.id = key_1 AND c.id < (unnested_2.value_1)) AND unnested_2.key_1_ = c.id",
+        )
+
+    def test_subqueries_that_are_not_unnested_are_refused_with_the_reason(self) -> None:
+        """A correlated subquery that the rules do not cover stays as written and is refused, saying why."""
+        for sql, reason in (
+            # no equality: a cross product:
+            (
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o "
+                "WHERE o.customer_id < c.id)",
+                "is no equality of a column of the subquery with a column of the query",
+            ),
+            # an equality with a computed value of the query:
+            (
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o "
+                "WHERE o.customer_id = c.id + 1)",
+                "is no equality",
+            ),
+            # a column of the query inside an aggregate:
+            (
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT sum(o.total * c.nation_id) FROM orders o "
+                "WHERE o.customer_id = c.id)",
+                "reads a column of the query",
+            ),
+            # no aggregate, so maybe several rows:
+            (
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT o.total FROM orders o WHERE o.id = c.id)",
+                "has no aggregate",
+            ),
+            # GROUP BY and DISTINCT:
+            (
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o "
+                "WHERE o.customer_id = c.id GROUP BY o.customer_id)",
+                "with GROUP BY",
+            ),
+            # a count correlated with two tables of the query needs a LEFT JOIN with an ON over both:
+            (
+                "SELECT c.id FROM customer c, nation n WHERE c.nation_id = n.id AND 0 = (SELECT count(*) "
+                "FROM orders o WHERE o.customer_id = c.id AND o.id = n.id)",
+                "needs a LEFT JOIN",
+            ),
+            # the tables of the subquery are joined only through the query:
+            (
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT max(o.total) FROM orders o, nation n "
+                "WHERE o.customer_id = c.id AND n.id = c.nation_id)",
+                "a cross product",
+            ),
+            # * over several tables next to another output, whose DuckDB name the checks could no longer find:
+            (
+                "SELECT *, c.cid + 1 AS k FROM (SELECT id AS cid, nation_id FROM customer) AS c, "
+                "(SELECT id AS nid FROM nation) AS n WHERE c.nation_id = n.nid "
+                "AND 0 = (SELECT count(*) FROM orders o WHERE o.customer_id = c.cid)",
+                "write the columns instead of *",
+            ),
+            # nation_id belongs to the outermost customer c, which the alias c of the middle query hides:
+            (
+                "SELECT c.id FROM customer c WHERE c.id < (SELECT count(*) FROM orders c WHERE c.total > "
+                "(SELECT avg(o.total) FROM orders o WHERE o.customer_id = nation_id))",
+                "names another table",
+            ),
+            # an output name in WHERE, which sqlglot's qualify cannot resolve:
+            (
+                "SELECT c.id AS x FROM customer c WHERE x > 1 AND c.id < (SELECT max(o.total) FROM orders o "
+                "WHERE o.customer_id = c.id)",
+                "could not be resolved",
+            ),
+            # an uncorrelated subquery inside, which a derived table cannot hold yet:
+            (
+                "SELECT c.id FROM customer c WHERE c.id > (SELECT max(o.id) FROM orders o "
+                "WHERE o.customer_id = c.id AND o.total < (SELECT avg(o3.total) FROM orders o3))",
+                "holds a scalar subquery",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                # the unnesting leaves the text as it is:
+                self.assertEqual(
+                    unnested(sql), sqlglot.parse_one(sql, read="duckdb").sql("duckdb")
+                )
+
+                # the translation refuses it, with the reason:
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, "a correlated subquery")
+                self.assertIn(reason, str(raised.exception))
+
+    def test_correlated_subqueries_outside_where_are_refused(self) -> None:
+        """A correlated subquery in the SELECT list or in HAVING is not unnested yet."""
+        for sql in (
+            "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c",
+            "SELECT c.nation_id FROM customer c GROUP BY c.nation_id "
+            "HAVING count(*) > (SELECT count(*) FROM orders o WHERE o.customer_id = c.nation_id)",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, "a correlated subquery")
+                self.assertIn(
+                    "only a correlated subquery in WHERE", str(raised.exception)
+                )
+
+    def test_an_unknown_table_is_reported_as_before(self) -> None:
+        """A statement with an unknown table is not unnested; the translation reports the table."""
+        sql: str = (
+            "SELECT c.id FROM customer c WHERE c.id < (SELECT max(x.total) FROM nowhere x WHERE x.customer_id = c.id)"
+        )
+        self.assertEqual(
+            unnested(sql), sqlglot.parse_one(sql, read="duckdb").sql("duckdb")
+        )
+        with self.assertRaisesRegex(ValueError, "nowhere does not exist"):
+            self.translate(sql)
 
 
 class LeftJoinTest(ShopTestCase):
@@ -4780,7 +4968,7 @@ class RefusalTest(ShopTestCase):
         ),
         # scalar subqueries in places and forms that are not translated:
         (
-            "SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.id) FROM customer c WHERE c.nation_id = n.id)",
+            "SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.id) FROM customer c WHERE c.nation_id < n.id)",
             "a correlated subquery",
         ),
         # a derived table inside a subquery that reads the outer query, and a subquery inside a derived table:
@@ -7806,16 +7994,11 @@ class TpchTest(unittest.TestCase):
         22: "EXISTS outside a conjunct of WHERE",
     }
 
-    #: the construct each query is refused for after the lookup of its tables, which shows a column of the outer
-    #: query in a subquery:
-    EXPECTED_AFTER_LOOKUP: dict[int, str] = {
-        number: "a correlated subquery" for number in (2, 17)
-    }
-
     #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries,
-    #: IN subqueries and EXISTS:
+    #: IN subqueries, EXISTS and correlated scalar subqueries:
     FULL_QUERIES: tuple[int, ...] = (
         1,
+        2,
         3,
         4,
         5,
@@ -7830,6 +8013,7 @@ class TpchTest(unittest.TestCase):
         14,
         15,
         16,
+        17,
         18,
         19,
         21,
@@ -7879,7 +8063,7 @@ class TpchTest(unittest.TestCase):
         skip_unless_tpch_loads()
         self.assertEqual(sorted(self.texts), list(range(1, 23)))
         self.assertEqual(
-            sorted([*self.EXPECTED, *self.EXPECTED_AFTER_LOOKUP, *self.FULL_QUERIES]),
+            sorted([*self.EXPECTED, *self.FULL_QUERIES]),
             list(range(1, 23)),
         )
 
@@ -7891,15 +8075,6 @@ class TpchTest(unittest.TestCase):
             with self.subTest(query=number):
                 with self.assertRaises(UnsupportedSQLError) as raised:
                     sql_to_query_graph(self.texts[number], store, None, "tpch")
-                self.assertEqual(raised.exception.construct, construct)
-
-    def test_correlated_subqueries_are_refused(self) -> None:
-        """The texts of EXPECTED_AFTER_LOOKUP are refused once the schemas show that a subquery reads a column of the
-        outer query."""
-        for number, construct in sorted(self.EXPECTED_AFTER_LOOKUP.items()):
-            with self.subTest(query=number):
-                with self.assertRaises(UnsupportedSQLError) as raised:
-                    sql_to_query_graph(self.texts[number], self.store, None, "tpch")
                 self.assertEqual(raised.exception.construct, construct)
 
     def test_full_texts_are_translated(self) -> None:
@@ -8013,7 +8188,8 @@ class TpchTest(unittest.TestCase):
 
     def test_join_trees(self) -> None:
         """Every graph of FULL_QUERIES, with the graphs of its derived tables and scalar subqueries, has a join tree from
-        its first relation, except the graph of Q5, whose equalities form a cycle."""
+        its first relation, except the graphs of Q5 and Q2, whose equalities form a cycle: in Q2, the unnested
+        subquery is joined to part by its key and to partsupp by its minimum."""
         for number in self.FULL_QUERIES:
             graph: QueryGraph = sql_to_query_graph(
                 self.texts[number], self.store, None, "tpch"
@@ -8035,7 +8211,7 @@ class TpchTest(unittest.TestCase):
                         if node.name not in inner.joined_relations
                     )
                     tree: JoinTree | None = inner.join_tree(first)
-                    if (number, position) == (5, 0):
+                    if (number, position) in ((5, 0), (2, 0)):
                         self.assertIsNone(tree)
                         continue
 
