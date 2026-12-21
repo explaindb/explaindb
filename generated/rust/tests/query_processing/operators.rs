@@ -20,7 +20,9 @@
 //
 
 //! Rust-only tests of the module `operators`: what the port adds to Python's operators, i.e. a `QueryError` that a
-//! plan returns to its root, the panic of a table scan whose store refuses the read, and plans opened twice.
+//! plan returns to its root, the panic of a table scan whose store refuses the read, and plans opened twice; and what
+//! the port keeps in its own way: the first-seen values of a group (Python: the keys of a dict) and the order of
+//! numbers of different types in a sort (Python: `<`).
 //!
 //! The expected rows and messages are those of Python's interpreter for the same plans
 //! (`system/query_processing/operators.py`).
@@ -31,8 +33,10 @@ use std::rc::Rc;
 use explaindb::Scalar;
 use explaindb::interfaces::query_processing::operators::Operator;
 use explaindb::query_processing::arithmetic::QueryError;
-use explaindb::query_processing::expressions::{Tuple, Value};
-use explaindb::query_processing::operators::{Collect, Map, Relation, Shj, TableScan};
+use explaindb::query_processing::expressions::{AggregateFunction, Tuple, Value};
+use explaindb::query_processing::operators::{
+    Aggregate, Collect, GroupBy, Map, Relation, Shj, Sort, SortKey, TableScan,
+};
 use explaindb::query_processing::predicates::Decimal;
 use explaindb::stores::mvcc::{TransactionalKeyValueStore, TransactionalStore};
 
@@ -156,4 +160,101 @@ fn test_join_plan_opened_twice_gives_the_same_rows() {
         plan.interpret_close();
         assert_eq!(plan.result(), expected);
     }
+}
+
+/// A decimal `coefficient / 10^scale`.
+fn dec(coefficient: i128, scale: u32) -> Scalar {
+    Scalar::Decimal(Decimal::new(coefficient, scale))
+}
+
+/// Values that Python's dict finds equal form one group, which pushes the key as its first tuple has it, e.g. the
+/// decimal `10.00` with its scale; a distinct sum adds the values as first seen, `1.0` and `2` to `3.0`.
+#[test]
+fn test_a_group_keeps_the_values_it_first_saw() {
+    // the key 10 as the decimals 10.00 and 10.0, the integer 10 and the float 10.0; the values 1 three times and 2:
+    let rows: Vec<Tuple> = vec![
+        row(&[("k", dec(1000, 2)), ("v", dec(10, 1))]),
+        row(&[("k", Scalar::Int(10)), ("v", Scalar::Int(1))]),
+        row(&[("k", Scalar::Float(10.0)), ("v", dec(100, 2))]),
+        row(&[("k", dec(100, 1)), ("v", Scalar::Int(2))]),
+    ];
+    let aggregates: Vec<Aggregate> = vec![
+        Aggregate::new(AggregateFunction::Count, None, "n", false),
+        Aggregate::new(AggregateFunction::Sum, Some("v"), "s", true),
+        Aggregate::new(AggregateFunction::Min, Some("v"), "m", false),
+    ];
+    let plan: Rc<Collect> =
+        Collect::new(GroupBy::new(Relation::new("t", rows), &["k"], aggregates));
+    plan.interpret_open().expect("no query error");
+
+    // one group, as Python's interpreter gives it: (Decimal('10.00'), 4, Decimal('3.0'), Decimal('1.0')):
+    let expected: Vec<Scalar> = vec![dec(1000, 2), Scalar::Int(4), dec(30, 1), dec(10, 1)];
+    assert_eq!(plan.result(), vec![expected]);
+}
+
+/// A sort orders numbers of different types by their exact values, as Python's `<`: the float 2^53 before the
+/// integer 2^53 + 1, which it would equal as a float; equal values (`-0.0` and `0`, `1` and `1.00`) keep their order.
+#[test]
+fn test_a_sort_orders_numbers_of_different_types_exactly() {
+    let two_53: i128 = 1 << 53;
+    let values: Vec<Scalar> = vec![
+        Scalar::Int(1),
+        dec(5, 1),
+        Scalar::Float(0.75),
+        Scalar::Int(two_53 + 1),
+        Scalar::Float(two_53 as f64),
+        dec(100, 2),
+        Scalar::Float(-0.0),
+        Scalar::Int(0),
+    ];
+    let rows: Vec<Tuple> = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| row(&[("i", Scalar::Int(i as i128)), ("x", x)]))
+        .collect();
+
+    // the orders of Python's interpreter, ascending and descending:
+    for (descending, order) in [
+        (false, [6, 7, 1, 2, 0, 5, 4, 3]),
+        (true, [3, 4, 0, 5, 2, 1, 6, 7]),
+    ] {
+        let plan: Rc<Collect> = Collect::new(Sort::new(
+            Relation::new("t", rows.clone()),
+            vec![SortKey::new("x", descending)],
+        ));
+        plan.interpret_open().expect("no query error");
+        let positions: Vec<Scalar> = plan
+            .result()
+            .into_iter()
+            .map(|values| values[0].clone())
+            .collect();
+        let expected: Vec<Scalar> = order.iter().map(|i| Scalar::Int(*i)).collect();
+        assert_eq!(positions, expected, "descending {descending}");
+    }
+}
+
+/// A `QueryError` of the final sum of a grouping is returned by `interpret_open` of the root through a sort above
+/// it, with Python's message; the sort pushes nothing.
+#[test]
+fn test_query_error_of_a_grouping_is_returned_through_a_sort() {
+    let six: Scalar = dec(6 * 10i128.pow(37), 0);
+    let rows: Vec<Tuple> = vec![row(&[("v", six.clone())]), row(&[("v", six)])];
+    let grouped: Rc<GroupBy> = GroupBy::new(
+        Relation::new("t", rows),
+        &[],
+        vec![Aggregate::new(
+            AggregateFunction::Sum,
+            Some("v"),
+            "s",
+            false,
+        )],
+    );
+    let plan: Rc<Collect> = Collect::new(Sort::new(grouped, vec![SortKey::new("s", false)]));
+
+    // the error is Python's ValueError, and no row reaches the root:
+    let expected_error: QueryError = QueryError::new(
+        "the sum 120000000000000000000000000000000000000 needs more than 38 digits, as DuckDB's DECIMAL",
+    );
+    assert_eq!(plan.interpret_open(), Err(expected_error));
+    assert!(plan.result().is_empty());
 }

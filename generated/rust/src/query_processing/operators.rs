@@ -19,23 +19,24 @@
 //
 //
 
-//! Concrete query-processing operators of the interpreted push model, part I: in-memory relation, table scan,
-//! filter, simple hash join, semi-join, anti-join, left and full outer join, projection, map and collect (Python:
-//! `system/query_processing/operators.py`).
+//! Concrete query-processing operators of the interpreted push model: in-memory relation, table scan, filter, simple
+//! hash join, semi-join, anti-join, left and full outer join, union, difference and intersection, projection, map,
+//! sort, limit, grouping and collect (Python: `system/query_processing/operators.py`).
 //!
 //! Python's operators also compile a plan into Python code; the Rust port has the interpreter only. Not ported: `Scan`
 //! (a pickle file), `Print`, `Count`, and the slot of a Bloom filter of `SHJ` (`join_filter`), which the plan JSON of
-//! Rust does not take yet. The union, difference and intersection, `Sort`, `Limit` and `GroupBy` follow in part II.
+//! Rust does not take yet.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use crate::interfaces::query_processing::operators::{Operator, indent_};
 use crate::interfaces::query_processing::readable_store::ReadableStore;
 use crate::query_processing::arithmetic::{self, HashKey, QueryError};
-use crate::query_processing::expressions::{Predicate, Tuple, Value};
-use crate::query_processing::predicates::Scalar;
+use crate::query_processing::expressions::{AggregateFunction, Predicate, Tuple, Value};
+use crate::query_processing::predicates::{Operator as ComparisonOperator, Scalar};
 use crate::stores::keys::table_prefix;
 
 /// The namespace that holds the catalog, not tables to scan (Python: `CATALOG_NAMESPACE` of
@@ -1234,6 +1235,322 @@ impl Operator for FullOuterJ {
     }
 }
 
+/// Union operator of SQL's `UNION ALL`: it pushes every tuple of the left child, then every tuple of the right
+/// child, unchanged, so a tuple that both children push comes out twice.
+///
+/// Both children must push tuples with the same attributes in the same order, e.g. each a [`Project`] on the same
+/// names. `UNION` without ALL is a [`GroupBy`] without aggregates on all attributes above this operator, which keeps
+/// each different tuple once.
+pub struct UnionAll {
+    /// The child whose tuples come first.
+    left_child: Rc<dyn Operator>,
+    /// The child whose tuples follow.
+    right_child: Rc<dyn Operator>,
+    /// The operator this operator pushes its tuples to.
+    parent: Parent,
+}
+
+impl UnionAll {
+    /// Creates a union over the left child `left_child`, whose tuples come first, and the right child
+    /// `right_child`, whose tuples follow.
+    pub fn new(left_child: Rc<dyn Operator>, right_child: Rc<dyn Operator>) -> Rc<UnionAll> {
+        let union: Rc<UnionAll> = Rc::new(UnionAll {
+            left_child,
+            right_child,
+            parent: Parent::new(),
+        });
+        adopt(&union, &[&union.left_child, &union.right_child]);
+        union
+    }
+}
+
+impl Operator for UnionAll {
+    /// See [`Operator::set_parent`].
+    fn set_parent(&self, parent: Weak<dyn Operator>) {
+        self.parent.set(parent);
+    }
+
+    /// See [`Operator::interpret_open`].
+    ///
+    /// Opens the left child, then the right child; each pushes its tuples through this operator.
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        self.left_child.interpret_open()?;
+        self.right_child.interpret_open()
+    }
+
+    /// See [`Operator::interpret_next`].
+    ///
+    /// Pushes the tuple, from either child, as it is.
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        self.parent.push(tup)
+    }
+
+    /// See [`Operator::interpret_close`].
+    ///
+    /// Closes both child operators.
+    fn interpret_close(&self) {
+        self.left_child.interpret_close();
+        self.right_child.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        out.push_str(&format!("{}UnionAll\n", indent_(indent)));
+        self.left_child.write_dump(indent + 2, out);
+        self.right_child.write_dump(indent + 2, out);
+    }
+}
+
+/// The operator behind [`ExceptAll`] and [`IntersectAll`] (Python: `_CountingSetOperation`): it counts the tuples of
+/// the right child in a hash table, then lets each tuple of the left child take one count of an equal tuple; see
+/// [`ExceptAll`] for the sides, the counts, NULL and NaN.
+struct CountingSetOperation {
+    /// Probe-side child operator, whose tuples are kept or dropped.
+    left_child: Rc<dyn Operator>,
+    /// Build-side child operator, whose tuples are counted.
+    right_child: Rc<dyn Operator>,
+    /// The attributes of the tuples of both children, which decide whether two tuples are equal.
+    attributes: Vec<String>,
+    /// Whether a left tuple is pushed if it takes a count (intersection) or if it finds none (difference).
+    keeps_matches: bool,
+    /// The name of the operator in its dump.
+    name: &'static str,
+    /// The count of every right tuple, by its key (Python: `counts`).
+    counts: RefCell<HashMap<Vec<HashKey>, u64>>,
+    /// Whether the right child is being read.
+    is_build_phase: Cell<bool>,
+    /// The operator this operator pushes its tuples to.
+    parent: Parent,
+}
+
+impl CountingSetOperation {
+    /// Creates the set operation over a left (probe) and a right (build) child, see [`ExceptAll::new`].
+    ///
+    /// # Panics
+    ///
+    /// If there is no attribute or an attribute repeats (Python: `ValueError`).
+    fn new(
+        left_child: Rc<dyn Operator>,
+        right_child: Rc<dyn Operator>,
+        attributes: &[&str],
+        keeps_matches: bool,
+        name: &'static str,
+    ) -> CountingSetOperation {
+        let names: Vec<String> = attributes.iter().map(|name| name.to_string()).collect();
+        if names.is_empty() {
+            panic!("a set operation compares at least one attribute");
+        }
+        let unique: HashSet<&String> = names.iter().collect();
+        if unique.len() != names.len() {
+            panic!("the attributes of a set operation repeat: {names:?}");
+        }
+        CountingSetOperation {
+            left_child,
+            right_child,
+            attributes: names,
+            keeps_matches,
+            name,
+            counts: RefCell::new(HashMap::new()),
+            is_build_phase: Cell::new(true),
+            parent: Parent::new(),
+        }
+    }
+
+    /// See [`Operator::interpret_open`].
+    ///
+    /// Counts the tuples of the RIGHT child, then probes the counts with the LEFT child.
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        // a fresh hash table of the count of every right tuple, by its key:
+        self.counts.borrow_mut().clear();
+        self.is_build_phase.set(true);
+        self.right_child.interpret_open()?;
+        self.is_build_phase.set(false);
+        self.left_child.interpret_open()
+    }
+
+    /// See [`Operator::interpret_next`].
+    ///
+    /// In the build phase counts the right tuple; in the probe phase lets the left tuple take a count of an equal
+    /// tuple, if one is left, and pushes it if it took one (intersection) or found none (difference).
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        // every NaN has the one key of a NaN:
+        let key: Vec<HashKey> = join_key(tup, &self.attributes);
+        if self.is_build_phase.get() {
+            *self.counts.borrow_mut().entry(key).or_insert(0) += 1;
+            return Ok(());
+        }
+        // take a count if one is left; the counts are released before the parent runs:
+        let matches: bool = match self.counts.borrow_mut().get_mut(&key) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        };
+        if matches == self.keeps_matches {
+            self.parent.push(tup)?;
+        }
+        Ok(())
+    }
+
+    /// See [`Operator::interpret_close`].
+    ///
+    /// Frees the counts and closes both child operators.
+    fn interpret_close(&self) {
+        self.counts.borrow_mut().clear();
+        self.left_child.interpret_close();
+        self.right_child.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        out.push_str(&format!(
+            "{}{} on `{}`\n",
+            indent_(indent),
+            self.name,
+            self.attributes.join(", ")
+        ));
+        self.left_child.write_dump(indent + 2, out);
+        self.right_child.write_dump(indent + 2, out);
+    }
+}
+
+/// Difference operator of SQL's `EXCEPT ALL`: it pushes the tuples of the left child that are left over once every
+/// tuple of the right child has removed one equal left tuple.
+///
+/// A tuple that the left child pushes `l` times and the right child `r` times comes out `max(0, l - r)` times.
+///
+/// Two tuples are equal if they are equal in every attribute of `attributes`; as in SQL's set operations and in
+/// DuckDB, `None` (NULL) equals `None`, and every NaN equals every NaN: the key of a tuple is the [`join_key`] of
+/// these attributes, as the key of a group of [`GroupBy`] is. Both children must push tuples with these attributes,
+/// e.g. each a [`Project`] on the same names.
+///
+/// The right child is the build side, the left child the probe side, as for [`SemiJ`]. A left tuple that finds a
+/// count above zero takes it (the count drops by one) and is a match; it is pushed unchanged if it is a match
+/// (`INTERSECT ALL`) or if it is none (`EXCEPT ALL`). So a tuple that the left child pushes `l` times and the right
+/// child `r` times comes out `min(l, r)` times from an intersection and `max(0, l - r)` times from a difference, as
+/// in SQL. `INTERSECT` and `EXCEPT` without ALL are [`IntersectAll`] and [`ExceptAll`] over a [`GroupBy`] without
+/// aggregates on the left child, which keeps each different left tuple once.
+pub struct ExceptAll(CountingSetOperation);
+
+/// Intersection operator of SQL's `INTERSECT ALL`: it pushes each tuple of the left child that finds an equal tuple
+/// of the right child not taken by an earlier left tuple.
+///
+/// A tuple that the left child pushes `l` times and the right child `r` times comes out `min(l, r)` times; see
+/// [`ExceptAll`] for the sides, the counts, NULL and NaN.
+pub struct IntersectAll(CountingSetOperation);
+
+impl ExceptAll {
+    /// Creates the difference over the left (probe) child `left_child`, whose tuples are kept or dropped, and the
+    /// right (build) child `right_child`, whose tuples are counted; `attributes` are the attributes of the tuples of
+    /// both children, which decide whether two tuples are equal.
+    ///
+    /// Python also refuses an attribute that is not exactly a `str`; in Rust, the type `&str` does.
+    ///
+    /// # Panics
+    ///
+    /// If there is no attribute or an attribute repeats (Python: `ValueError`).
+    pub fn new(
+        left_child: Rc<dyn Operator>,
+        right_child: Rc<dyn Operator>,
+        attributes: &[&str],
+    ) -> Rc<ExceptAll> {
+        let operation: Rc<ExceptAll> = Rc::new(ExceptAll(CountingSetOperation::new(
+            left_child,
+            right_child,
+            attributes,
+            false,
+            "ExceptAll",
+        )));
+        adopt(
+            &operation,
+            &[&operation.0.left_child, &operation.0.right_child],
+        );
+        operation
+    }
+}
+
+impl IntersectAll {
+    /// Creates the intersection over the left (probe) child `left_child` and the right (build) child
+    /// `right_child`, with the arguments of [`ExceptAll::new`].
+    ///
+    /// # Panics
+    ///
+    /// If there is no attribute or an attribute repeats (Python: `ValueError`).
+    pub fn new(
+        left_child: Rc<dyn Operator>,
+        right_child: Rc<dyn Operator>,
+        attributes: &[&str],
+    ) -> Rc<IntersectAll> {
+        let operation: Rc<IntersectAll> = Rc::new(IntersectAll(CountingSetOperation::new(
+            left_child,
+            right_child,
+            attributes,
+            true,
+            "IntersectAll",
+        )));
+        adopt(
+            &operation,
+            &[&operation.0.left_child, &operation.0.right_child],
+        );
+        operation
+    }
+}
+
+impl Operator for ExceptAll {
+    /// See [`Operator::set_parent`].
+    fn set_parent(&self, parent: Weak<dyn Operator>) {
+        self.0.parent.set(parent);
+    }
+
+    /// See [`Operator::interpret_open`], as [`ExceptAll`] describes it.
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        self.0.interpret_open()
+    }
+
+    /// See [`Operator::interpret_next`], as [`ExceptAll`] describes it.
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        self.0.interpret_next(tup)
+    }
+
+    /// See [`Operator::interpret_close`], as [`ExceptAll`] describes it.
+    fn interpret_close(&self) {
+        self.0.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        self.0.write_dump(indent, out);
+    }
+}
+
+impl Operator for IntersectAll {
+    /// See [`Operator::set_parent`].
+    fn set_parent(&self, parent: Weak<dyn Operator>) {
+        self.0.parent.set(parent);
+    }
+
+    /// See [`Operator::interpret_open`], as [`ExceptAll`] describes it.
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        self.0.interpret_open()
+    }
+
+    /// See [`Operator::interpret_next`], as [`ExceptAll`] describes it.
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        self.0.interpret_next(tup)
+    }
+
+    /// See [`Operator::interpret_close`], as [`ExceptAll`] describes it.
+    fn interpret_close(&self) {
+        self.0.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        self.0.write_dump(indent, out);
+    }
+}
+
 /// Projection operator to keep only the given attributes of each tuple, in the given order.
 ///
 /// Like SQL without `DISTINCT`, it keeps duplicates. The order of the attributes is the order of the values in
@@ -1435,6 +1752,645 @@ impl Operator for Map {
             "{}Map computing `{}`\n",
             indent_(indent),
             computations.join(", ")
+        ));
+        self.child.write_dump(indent + 2, out);
+    }
+}
+
+/// One key of a sort: an attribute and its direction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SortKey {
+    /// The attribute to sort by.
+    attribute: String,
+    /// Whether to sort from the largest to the smallest value.
+    descending: bool,
+}
+
+impl SortKey {
+    /// Creates the key that sorts by the attribute `attribute`, from the largest to the smallest value if
+    /// `descending`, else from the smallest to the largest (Python: `SortKey(attribute, descending)`).
+    pub fn new(attribute: &str, descending: bool) -> SortKey {
+        SortKey {
+            attribute: attribute.to_string(),
+            descending,
+        }
+    }
+
+    /// Returns the attribute to sort by.
+    pub fn attribute(&self) -> &str {
+        &self.attribute
+    }
+
+    /// Returns whether the key sorts from the largest to the smallest value.
+    pub fn descending(&self) -> bool {
+        self.descending
+    }
+}
+
+/// Returns whether a value is a float NaN, the only value that differs from itself (Python: `t[a] != t[a]`).
+fn is_nan(value: &Scalar) -> bool {
+    matches!(value, Scalar::Float(number) if number.is_nan())
+}
+
+/// Returns the order of the values `left` and `right` of one key of a sort, in the direction `descending`: the order
+/// of Python's sort by the key `((v is None) != descending, v != v, v)`, reversed if descending.
+///
+/// `None` comes last in both directions; a NaN is larger than every number and equals every NaN; other values are
+/// ordered as Python's `<` orders them, so numbers of different types by their exact values.
+///
+/// # Panics
+///
+/// For values that Python cannot order, e.g. an integer and a string (Python: `TypeError`).
+fn sort_order(left: &Scalar, right: &Scalar, descending: bool) -> Ordering {
+    // None is last, ascending and descending, and only compared with None:
+    match (matches!(left, Scalar::None), matches!(right, Scalar::None)) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    // NaN is larger than every number; two values without NaN compare as Python's `<`:
+    let order: Ordering = match (is_nan(left), is_nan(right)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => left
+            .as_scalar_ref()
+            .order(ComparisonOperator::Lt, right.as_scalar_ref())
+            .unwrap_or(Ordering::Equal),
+    };
+    if descending { order.reverse() } else { order }
+}
+
+/// Sort operator to sort all tuples in memory by the given keys.
+///
+/// The sort is stable: tuples with equal keys keep the order in which the child pushed them. As in DuckDB, `None`
+/// (NULL) comes last, ascending and descending, and a float NaN counts as larger than every number, so it comes
+/// after every number ascending and before every number descending; all NaNs count as equal. Values of different
+/// types in one key, e.g. an integer and a string, panic (Python: `TypeError`). The sort blocks: it pushes the first
+/// tuple only after the child has pushed its last one.
+pub struct Sort {
+    /// The one child operator.
+    child: Rc<dyn Operator>,
+    /// The keys to sort by, the most significant first.
+    keys: Vec<SortKey>,
+    /// The tuples of the child, sorted once the child is done.
+    buffer: RefCell<Vec<Tuple>>,
+    /// The operator this operator pushes its tuples to.
+    parent: Parent,
+}
+
+impl Sort {
+    /// Creates a sort over the single child `child` by the keys `keys`, the most significant first.
+    pub fn new(child: Rc<dyn Operator>, keys: Vec<SortKey>) -> Rc<Sort> {
+        let sort: Rc<Sort> = Rc::new(Sort {
+            child,
+            keys,
+            buffer: RefCell::new(Vec::new()),
+            parent: Parent::new(),
+        });
+        adopt(&sort, &[&sort.child]);
+        sort
+    }
+
+    /// Returns the number of tuples in the buffer: those of the last run until the plan is closed (Python:
+    /// `len(buffer)`).
+    pub fn buffer_len(&self) -> usize {
+        self.buffer.borrow().len()
+    }
+}
+
+impl Operator for Sort {
+    /// See [`Operator::set_parent`].
+    fn set_parent(&self, parent: Weak<dyn Operator>) {
+        self.parent.set(parent);
+    }
+
+    /// See [`Operator::interpret_open`].
+    ///
+    /// Collects all tuples of the child in a buffer, sorts the buffer and pushes its tuples to the parent.
+    ///
+    /// # Panics
+    ///
+    /// Also if a key holds values that Python cannot order, e.g. an integer and a string (Python: `TypeError`).
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        self.buffer.borrow_mut().clear();
+        self.child.interpret_open()?;
+        // the buffer is taken out of its cell, so that no borrow is held while the parent runs:
+        let mut buffer: Vec<Tuple> = std::mem::take(&mut *self.buffer.borrow_mut());
+        // sort by the least significant key first; as the sort is stable, also with a descending key, the later
+        // sorts keep the order of tuples with equal keys:
+        for key in self.keys.iter().rev() {
+            buffer.sort_by(|left, right| {
+                sort_order(
+                    column_value(left, &key.attribute),
+                    column_value(right, &key.attribute),
+                    key.descending,
+                )
+            });
+        }
+        let pushed: Result<(), QueryError> =
+            buffer.iter().try_for_each(|tup| self.parent.push(tup));
+        // the buffer keeps the tuples until the plan is closed, as in Python:
+        *self.buffer.borrow_mut() = buffer;
+        pushed
+    }
+
+    /// See [`Operator::interpret_next`].
+    ///
+    /// Appends the tuple to the buffer; nothing is pushed before the child is done.
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        self.buffer.borrow_mut().push(tup.clone());
+        Ok(())
+    }
+
+    /// See [`Operator::interpret_close`].
+    ///
+    /// Frees the buffer and closes the single child operator.
+    fn interpret_close(&self) {
+        self.buffer.borrow_mut().clear();
+        self.child.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        let keys: Vec<String> = self
+            .keys
+            .iter()
+            .map(|key| {
+                let direction: &str = if key.descending { "DESC" } else { "ASC" };
+                format!("{} {direction}", key.attribute)
+            })
+            .collect();
+        out.push_str(&format!(
+            "{}Sort on `{}`\n",
+            indent_(indent),
+            keys.join(", ")
+        ));
+        self.child.write_dump(indent + 2, out);
+    }
+}
+
+/// Limit operator to push only the first `count` tuples of its child, as SQL's `LIMIT`.
+///
+/// It never reorders: above a [`Sort`] the tuples it pushes are the first ones in the sorted order.
+///
+/// The child is not stopped after `count` tuples: in the push model the child drives the loop and the limit only
+/// reacts to each tuple it is given, so there is no way to tell the child to stop. The child still produces all of
+/// its tuples; the limit counts them and drops every tuple after the first `count`.
+pub struct Limit {
+    /// The one child operator.
+    child: Rc<dyn Operator>,
+    /// The number of tuples to push at most.
+    count: i128,
+    /// The number of tuples pushed so far, reset to 0 by `interpret_open`.
+    pushed: Cell<i128>,
+    /// The operator this operator pushes its tuples to.
+    parent: Parent,
+}
+
+impl Limit {
+    /// Creates a limit over the single child `child` that pushes at most `count` tuples, 0 or more.
+    ///
+    /// Python also refuses a count that is not exactly an `int`, e.g. a `bool`; in Rust, the type `i128` does.
+    ///
+    /// # Panics
+    ///
+    /// If the count is negative (Python: `ValueError`).
+    pub fn new(child: Rc<dyn Operator>, count: i128) -> Rc<Limit> {
+        if count < 0 {
+            panic!("a limit needs a count of 0 or larger, not {count}");
+        }
+        let limit: Rc<Limit> = Rc::new(Limit {
+            child,
+            count,
+            pushed: Cell::new(0),
+            parent: Parent::new(),
+        });
+        adopt(&limit, &[&limit.child]);
+        limit
+    }
+
+    /// Returns the number of tuples to push at most.
+    pub fn count(&self) -> i128 {
+        self.count
+    }
+}
+
+impl Operator for Limit {
+    /// See [`Operator::set_parent`].
+    fn set_parent(&self, parent: Weak<dyn Operator>) {
+        self.parent.set(parent);
+    }
+
+    /// See [`Operator::interpret_open`].
+    ///
+    /// Starts counting at 0 again and opens the single child operator.
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        // start counting at 0 again on every open, so a plan can be opened again:
+        self.pushed.set(0);
+        self.child.interpret_open()
+    }
+
+    /// See [`Operator::interpret_next`].
+    ///
+    /// Pushes the tuple to the parent only if fewer than `count` tuples were pushed so far; drops it otherwise.
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        if self.pushed.get() < self.count {
+            self.pushed.set(self.pushed.get() + 1);
+            self.parent.push(tup)?;
+        }
+        Ok(())
+    }
+
+    /// See [`Operator::interpret_close`].
+    ///
+    /// Closes the single child operator.
+    fn interpret_close(&self) {
+        self.child.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        out.push_str(&format!(
+            "{}Limit to `{}` rows\n",
+            indent_(indent),
+            self.count
+        ));
+        self.child.write_dump(indent + 2, out);
+    }
+}
+
+/// One aggregate of a grouping: a function over an attribute, written to an output attribute.
+///
+/// As in SQL, every function but `count(*)` skips `None` values; an aggregate over no value other than `None` is
+/// `None`, a count is 0. A distinct aggregate, e.g. `count(DISTINCT x)` or `sum(DISTINCT x)`, aggregates the
+/// different values only.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Aggregate {
+    /// The function to compute.
+    function: AggregateFunction,
+    /// The attribute to aggregate, or `None` for `count(*)`, which counts rows.
+    attribute: Option<String>,
+    /// The name of the output attribute.
+    name: String,
+    /// Whether the function aggregates the different values of its attribute only.
+    distinct: bool,
+}
+
+/// The intermediate values of one aggregate for one group (Python: the entries of the dict that
+/// [`Aggregate::state`] gives, named after the aggregate).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggregateState {
+    /// The number of values (of rows for `count(*)`) a `count` has seen (Python: `<name>_count`).
+    Count(u64),
+    /// The value so far of a `sum`, `min`, `max` or `avg`, `None` before the first value (for `avg` the sum so far),
+    /// and the number of values it has seen (Python: `<name>_value` and `<name>_count`).
+    Value(Scalar, u64),
+    /// The different values a distinct aggregate has seen, each by its key, in the order they were first seen, each
+    /// as it was first seen, a NaN as the one NaN (Python: `<name>_seen`, a dict used as an ordered set).
+    Seen(indexmap::IndexMap<HashKey, Scalar>),
+}
+
+impl Aggregate {
+    /// Creates the aggregate that computes the function `function` over the attribute `attribute` (`None` for
+    /// `count(*)`) into the output attribute `name`, over the different values only if `distinct`.
+    ///
+    /// Python also refuses an unknown function; in Rust, the type [`AggregateFunction`] does.
+    ///
+    /// # Panics
+    ///
+    /// If `attribute` is `None` and `function` is not `count`, or if `distinct` is set for `count(*)` (Python:
+    /// `ValueError`).
+    pub fn new(
+        function: AggregateFunction,
+        attribute: Option<&str>,
+        name: &str,
+        distinct: bool,
+    ) -> Aggregate {
+        if attribute.is_none() && function != AggregateFunction::Count {
+            panic!("{function} needs an attribute");
+        }
+        if distinct && attribute.is_none() {
+            panic!("count(*) counts rows, not distinct values");
+        }
+        Aggregate {
+            function,
+            attribute: attribute.map(str::to_string),
+            name: name.to_string(),
+            distinct,
+        }
+    }
+
+    /// Returns the function to compute.
+    pub fn function(&self) -> AggregateFunction {
+        self.function
+    }
+
+    /// Returns the attribute to aggregate, or `None` for `count(*)`.
+    pub fn attribute(&self) -> Option<&str> {
+        self.attribute.as_deref()
+    }
+
+    /// Returns the name of the output attribute.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns whether the function aggregates the different values of its attribute only.
+    pub fn distinct(&self) -> bool {
+        self.distinct
+    }
+
+    /// Returns the initial intermediate values of this aggregate for one group.
+    ///
+    /// Every aggregate counts the values it has seen; all but `count` also keep the value so far, `None` before the
+    /// first value (for `avg` the sum so far). A distinct aggregate keeps the different values seen instead, in the
+    /// order they were first seen, and computes its result from them in that order, see
+    /// [`arithmetic::aggregate_of_distinct`].
+    pub fn state(&self) -> AggregateState {
+        if self.distinct {
+            return AggregateState::Seen(indexmap::IndexMap::new());
+        }
+        if self.function == AggregateFunction::Count {
+            return AggregateState::Count(0);
+        }
+        AggregateState::Value(Scalar::None, 0)
+    }
+
+    /// Adds the value `new` of a tuple, which is `None` for `count(*)` (a row), to the intermediate values `state`
+    /// of this aggregate (Python: the body of the loop of `GroupBy.interpret_next`).
+    ///
+    /// # Errors
+    ///
+    /// As [`arithmetic::add_to_sum`], for `sum` and `avg`.
+    ///
+    /// # Panics
+    ///
+    /// As [`arithmetic::add_to_sum`], [`arithmetic::minimum`] and [`arithmetic::maximum`], e.g. for a value that is
+    /// no number in a `sum` (Python: `TypeError`).
+    fn update(&self, state: &mut AggregateState, new: &Scalar) -> Result<(), QueryError> {
+        match state {
+            // count(*) counts every row:
+            AggregateState::Count(count) if self.attribute.is_none() => *count += 1,
+            // every function but count(*) skips None:
+            _ if matches!(new, Scalar::None) => {}
+            AggregateState::Count(count) => *count += 1,
+            AggregateState::Seen(seen) => {
+                // every NaN is the one NaN, so all NaNs count once, as in DuckDB:
+                seen.entry(arithmetic::key_value(new))
+                    .or_insert_with(|| key_scalar(new));
+            }
+            AggregateState::Value(value, count) => {
+                *count += 1;
+                *value = match self.function {
+                    AggregateFunction::Sum | AggregateFunction::Avg => {
+                        arithmetic::add_to_sum(value, new)?
+                    }
+                    _ if *count == 1 => new.clone(),
+                    AggregateFunction::Min => arithmetic::minimum(value, new),
+                    _ => arithmetic::maximum(value, new),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the result of this aggregate from its intermediate values `state` (Python: the loop over the
+    /// aggregates in `GroupBy.interpret_open`): the count of `count`, the float of `avg` (`None` without a value),
+    /// the sum of `sum` by [`arithmetic::sum_result`], the value of `min` and `max`, and for a distinct aggregate
+    /// [`arithmetic::aggregate_of_distinct`] over the values seen, in the order they were first seen.
+    ///
+    /// # Errors
+    ///
+    /// As [`arithmetic::sum_result`], [`arithmetic::average`] and [`arithmetic::aggregate_of_distinct`].
+    fn result(&self, state: &AggregateState) -> Result<Scalar, QueryError> {
+        Ok(match state {
+            AggregateState::Seen(seen) => {
+                arithmetic::aggregate_of_distinct(self.function.name(), seen.values())?
+            }
+            AggregateState::Count(count) => Scalar::Int(i128::from(*count)),
+            AggregateState::Value(_, 0) if self.function == AggregateFunction::Avg => Scalar::None,
+            AggregateState::Value(value, count) => match self.function {
+                AggregateFunction::Avg => Scalar::Float(arithmetic::average(value, *count)?),
+                AggregateFunction::Sum => arithmetic::sum_result(value)?,
+                _ => value.clone(),
+            },
+        })
+    }
+}
+
+/// Returns the value as a part of the key of a group, as Python's `key_value` gives it: every NaN becomes the one
+/// NaN, any other value is kept.
+fn key_scalar(value: &Scalar) -> Scalar {
+    if is_nan(value) {
+        Scalar::Float(f64::NAN)
+    } else {
+        value.clone()
+    }
+}
+
+/// One group of [`GroupBy`]: the values of its grouping attributes as the first tuple of the group has them, and
+/// the intermediate values of every aggregate.
+struct Group {
+    /// The values of the grouping attributes of the first tuple of the group, every NaN as the one NaN (Python: the
+    /// key of the dict of groups, which keeps the key it was first given).
+    key: Vec<Scalar>,
+    /// The intermediate values of each aggregate, in the order of the aggregates.
+    state: Vec<AggregateState>,
+}
+
+/// Grouping operator to compute aggregates per group of tuples with equal grouping attributes, in a hash table.
+///
+/// It pushes one tuple per group: the grouping attributes, then one attribute per aggregate. Groups come out in the
+/// order in which they first appear in the input. Without grouping attributes it pushes exactly one tuple, also for
+/// empty input, as `SELECT count(*) FROM t` does; with grouping attributes, empty input gives no tuple. `None` in a
+/// grouping attribute forms a group of its own, and so do all NaNs, as in DuckDB: the key of a group is the
+/// [`join_key`] of the grouping attributes, in which every NaN has the one key of a NaN. Values that Python's dict
+/// finds equal, e.g. `1`, `1.0` and the decimal `1.00`, form one group; the group pushes the values of its first
+/// tuple. The grouping blocks like [`Sort`].
+///
+/// sum and avg compute with DuckDB's types by [`arithmetic`]: every value, the first of a group too, is checked and
+/// added by [`arithmetic::add_to_sum`], so a sum of integers is an exact integer and a running sum of decimals is
+/// exact and bounded like DuckDB's 128-bit sum. A sum is produced by [`arithmetic::sum_result`], so a sum of
+/// decimals has the values' scale and at most 38 digits; avg is a float, see [`arithmetic::average`]. min and max
+/// follow DuckDB's order, in which NaN is larger than every number, by [`arithmetic::minimum`] and
+/// [`arithmetic::maximum`].
+///
+/// Each group keeps the intermediate values of every aggregate, see [`Aggregate::state`].
+pub struct GroupBy {
+    /// The one child operator.
+    child: Rc<dyn Operator>,
+    /// The attributes whose equal values form a group.
+    group_attributes: Vec<String>,
+    /// The aggregates to compute per group.
+    aggregates: Vec<Aggregate>,
+    /// The groups by their key, in the order they first appeared (Python: `groups`).
+    groups: RefCell<indexmap::IndexMap<Vec<HashKey>, Group>>,
+    /// The operator this operator pushes its tuples to.
+    parent: Parent,
+}
+
+impl GroupBy {
+    /// Creates a grouping over the single child `child` that forms a group of the tuples with equal values of
+    /// `group_attributes` and computes `aggregates` per group.
+    ///
+    /// # Panics
+    ///
+    /// If an output name equals a grouping attribute or appears twice (Python: `ValueError`).
+    pub fn new(
+        child: Rc<dyn Operator>,
+        group_attributes: &[&str],
+        aggregates: Vec<Aggregate>,
+    ) -> Rc<GroupBy> {
+        let group_attributes: Vec<String> = group_attributes
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let names: Vec<&str> = group_attributes
+            .iter()
+            .map(String::as_str)
+            .chain(aggregates.iter().map(Aggregate::name))
+            .collect();
+        let unique: HashSet<&str> = names.iter().copied().collect();
+        if unique.len() != names.len() {
+            panic!("output attributes must be unique: {names:?}");
+        }
+        let group_by: Rc<GroupBy> = Rc::new(GroupBy {
+            child,
+            group_attributes,
+            aggregates,
+            groups: RefCell::new(indexmap::IndexMap::new()),
+            parent: Parent::new(),
+        });
+        adopt(&group_by, &[&group_by.child]);
+        group_by
+    }
+
+    /// Returns the number of groups: those of the last run until the plan is closed (Python: `len(groups)`).
+    pub fn group_count(&self) -> usize {
+        self.groups.borrow().len()
+    }
+
+    /// Returns the initial intermediate values of all aggregates for one group.
+    fn initial_state(&self) -> Vec<AggregateState> {
+        self.aggregates.iter().map(Aggregate::state).collect()
+    }
+
+    /// Returns the tuple that the group `group` pushes: its grouping attributes, then the result of each aggregate.
+    ///
+    /// # Errors
+    ///
+    /// As [`Aggregate::result`].
+    fn output(&self, group: &Group) -> Result<Tuple, QueryError> {
+        let mut tup: Tuple = self
+            .group_attributes
+            .iter()
+            .cloned()
+            .zip(group.key.iter().cloned())
+            .collect();
+        for (aggregate, state) in self.aggregates.iter().zip(&group.state) {
+            tup.insert(aggregate.name.clone(), aggregate.result(state)?);
+        }
+        Ok(tup)
+    }
+}
+
+impl Operator for GroupBy {
+    /// See [`Operator::set_parent`].
+    fn set_parent(&self, parent: Weak<dyn Operator>) {
+        self.parent.set(parent);
+    }
+
+    /// See [`Operator::interpret_open`].
+    ///
+    /// Collects the intermediate values of every group from the child's tuples, then pushes one tuple per group.
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        self.groups.borrow_mut().clear();
+        self.child.interpret_open()?;
+        // the groups are taken out of their cell, so that no borrow is held while the parent runs:
+        let mut groups: indexmap::IndexMap<Vec<HashKey>, Group> =
+            std::mem::take(&mut *self.groups.borrow_mut());
+        // without grouping attributes, the whole input is one group, even if it is empty:
+        if self.group_attributes.is_empty() && groups.is_empty() {
+            groups.insert(
+                Vec::new(),
+                Group {
+                    key: Vec::new(),
+                    state: self.initial_state(),
+                },
+            );
+        }
+        let pushed: Result<(), QueryError> = groups
+            .values()
+            .try_for_each(|group| self.parent.push(&self.output(group)?));
+        // the groups are kept until the plan is closed, as in Python:
+        *self.groups.borrow_mut() = groups;
+        pushed
+    }
+
+    /// See [`Operator::interpret_next`].
+    ///
+    /// Updates the intermediate values of the tuple's group; nothing is pushed before the child is done.
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        // every NaN has the one key of a NaN:
+        let key: Vec<HashKey> = join_key(tup, &self.group_attributes);
+        let mut groups = self.groups.borrow_mut();
+        let group: &mut Group = groups.entry(key).or_insert_with(|| Group {
+            key: self
+                .group_attributes
+                .iter()
+                .map(|name| key_scalar(column_value(tup, name)))
+                .collect(),
+            state: self.initial_state(),
+        });
+        for (aggregate, state) in self.aggregates.iter().zip(group.state.iter_mut()) {
+            let new: &Scalar = match &aggregate.attribute {
+                None => &Scalar::None,
+                Some(attribute) => column_value(tup, attribute),
+            };
+            aggregate.update(state, new)?;
+        }
+        Ok(())
+    }
+
+    /// See [`Operator::interpret_close`].
+    ///
+    /// Frees the groups and closes the single child operator.
+    fn interpret_close(&self) {
+        self.groups.borrow_mut().clear();
+        self.child.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        let aggregates: Vec<String> = self
+            .aggregates
+            .iter()
+            .map(|aggregate| {
+                format!(
+                    "{}({}{}) AS {}",
+                    aggregate.function,
+                    if aggregate.distinct { "DISTINCT " } else { "" },
+                    aggregate
+                        .attribute
+                        .as_deref()
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or("*"),
+                    aggregate.name
+                )
+            })
+            .collect();
+        // without grouping attributes, the whole input is one group, and no attributes are named:
+        let grouping: String = if self.group_attributes.is_empty() {
+            String::new()
+        } else {
+            format!(" `{}`", self.group_attributes.join(", "))
+        };
+        out.push_str(&format!(
+            "{}GroupBy{grouping} computing `{}`\n",
+            indent_(indent),
+            aggregates.join(", ")
         ));
         self.child.write_dump(indent + 2, out);
     }

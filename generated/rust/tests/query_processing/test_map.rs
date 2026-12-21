@@ -31,9 +31,9 @@ use std::rc::Rc;
 
 use explaindb::Scalar;
 use explaindb::interfaces::query_processing::operators::Operator;
-use explaindb::query_processing::expressions::{Predicate, Tuple, Value};
+use explaindb::query_processing::expressions::{AggregateFunction, Predicate, Tuple, Value};
 use explaindb::query_processing::operators::{
-    AntiJ, Collect, Filter, Map, Project, Relation, SemiJ, Shj,
+    Aggregate, AntiJ, Collect, Filter, GroupBy, Map, Project, Relation, SemiJ, Shj, Sort, SortKey,
 };
 use explaindb::query_processing::predicates::{Date, Decimal};
 
@@ -230,6 +230,42 @@ fn ratio_maps() -> (Rc<Map>, Rc<Map>) {
         [("r_ratio", Value::div(col("r_num"), col("r_den")))],
     );
     (left, right)
+}
+
+/// A map computing `l_extendedprice * l_discount` (Q6) and an integer product, then summed, gives DuckDB's sums in
+/// value, type and scale.
+#[test]
+fn test_q6_shaped_map_then_sum_gives_duckdbs_typed_values() {
+    // the plan sum(revenue), sum(double_quantity) over map(revenue, double_quantity)(lineitem):
+    let computed: Rc<Map> = Map::new(
+        lineitem_relation(lineitem()),
+        [
+            (
+                "revenue",
+                Value::mul(col("l_extendedprice"), col("l_discount")),
+            ),
+            ("double_quantity", Value::mul(col("l_quantity"), 2)),
+        ],
+    );
+    let grouped: Rc<GroupBy> = GroupBy::new(
+        computed,
+        &[],
+        vec![
+            Aggregate::new(AggregateFunction::Sum, Some("revenue"), "revenue", false),
+            Aggregate::new(
+                AggregateFunction::Sum,
+                Some("double_quantity"),
+                "double_quantity",
+                false,
+            ),
+        ],
+    );
+
+    // DuckDB's sums: a DECIMAL with scale 4 and an integer:
+    assert_eq!(
+        interpret(&Collect::new(grouped)),
+        vec![vec![dec(934692, 4), int(46)]]
+    );
 }
 
 /// A map keeps all columns of the input and appends the new column, as `SELECT *, expr AS revenue`.
@@ -584,7 +620,7 @@ fn test_a_filter_keeps_a_nan_that_a_map_computed_as_duckdb() {
     assert_eq!(interpret(&plan), expected);
 }
 
-/// A projection to the computed column gives DuckDB's rows.
+/// A projection to the computed column and a sort by it give DuckDB's rows.
 #[test]
 fn test_project_and_sort_over_a_map_give_duckdbs_rows() {
     // the plan project(revenue)(map(revenue)(lineitem)):
@@ -593,6 +629,36 @@ fn test_project_and_sort_over_a_map_give_duckdbs_rows() {
 
     // DuckDB's rows hold only the revenue:
     assert_eq!(interpret(&plan), revenues());
+
+    // the plan sort(revenue DESC)(map(revenue)(lineitem)):
+    let computed: Rc<Map> = Map::new(lineitem_relation(lineitem()), [("revenue", disc_price())]);
+    let plan: Rc<Collect> = Collect::new(Sort::new(computed, vec![SortKey::new("revenue", true)]));
+
+    // DuckDB's rows of SELECT *, revenue ORDER BY revenue DESC: the fourth row of lineitem first, then the others:
+    let rows: Vec<Vec<Scalar>> = lineitem_with(revenues());
+    let expected: Vec<Vec<Scalar>> = [3, 0, 1, 2].iter().map(|&i| rows[i].clone()).collect();
+    assert_eq!(interpret(&plan), expected);
+}
+
+/// A map above a grouping computes a column from a sum, as DuckDB does.
+#[test]
+fn test_a_map_over_a_group_by_computes_from_the_aggregates() {
+    // the plan map(twice = total * 2)(group by () sum(l_quantity) AS total (lineitem)):
+    let grouped: Rc<GroupBy> = GroupBy::new(
+        lineitem_relation(lineitem()),
+        &[],
+        vec![Aggregate::new(
+            AggregateFunction::Sum,
+            Some("l_quantity"),
+            "total",
+            false,
+        )],
+    );
+    let plan: Rc<Collect> =
+        Collect::new(Map::new(grouped, [("twice", Value::mul(col("total"), 2))]));
+
+    // DuckDB's row: the sum 23 and the sum times 2:
+    assert_eq!(interpret(&plan), vec![vec![int(23), int(46)]]);
 }
 
 /// A map on the build or the probe side of a hash join gives the joined rows.

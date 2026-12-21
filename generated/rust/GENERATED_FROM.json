@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:d3ee0ea03d9a6f4e",
+      "sha256": "sha256:52aad1fcaeee96c5",
       "sources": [],
       "path": "README.md"
     },
@@ -250,7 +250,7 @@
       "path": "src/query_processing/expressions.rs"
     },
     {
-      "sha256": "sha256:9200199cf978fbff",
+      "sha256": "sha256:81acd1a86b18fcf9",
       "sources": [
         {
           "sha256": "sha256:ddd4433121270cac",
@@ -530,12 +530,12 @@
       "path": "tests/query_processing/arithmetic.rs"
     },
     {
-      "sha256": "sha256:8aee8a50dd10ba20",
+      "sha256": "sha256:73d9c6a7a327ac81",
       "sources": [],
       "path": "tests/query_processing/main.rs"
     },
     {
-      "sha256": "sha256:2889299a26be5f69",
+      "sha256": "sha256:b52c6e127336141e",
       "sources": [],
       "path": "tests/query_processing/operators.rs"
     },
@@ -555,7 +555,7 @@
       "path": "tests/query_processing/test_arithmetic.rs"
     },
     {
-      "sha256": "sha256:dfe7232b19051cfe",
+      "sha256": "sha256:c5fd0e19100d927b",
       "sources": [
         {
           "sha256": "sha256:504a2c67596f49f5",
@@ -575,7 +575,27 @@
       "path": "tests/query_processing/test_expressions.rs"
     },
     {
-      "sha256": "sha256:fac7db8c09719eeb",
+      "sha256": "sha256:9d002d174339e666",
+      "sources": [
+        {
+          "sha256": "sha256:2deb8dbd4a71e1d5",
+          "path": "system/tests/query_processing/test_group_by.py"
+        }
+      ],
+      "path": "tests/query_processing/test_group_by.rs"
+    },
+    {
+      "sha256": "sha256:addf922a5c27aa8d",
+      "sources": [
+        {
+          "sha256": "sha256:062348509be441bd",
+          "path": "system/tests/query_processing/test_limit.py"
+        }
+      ],
+      "path": "tests/query_processing/test_limit.rs"
+    },
+    {
+      "sha256": "sha256:c9559008e4eb925f",
       "sources": [
         {
           "sha256": "sha256:8d4730180c6b9212",
@@ -593,6 +613,16 @@
         }
       ],
       "path": "tests/query_processing/test_query_processing.rs"
+    },
+    {
+      "sha256": "sha256:aa24656e437416ee",
+      "sources": [
+        {
+          "sha256": "sha256:1e1c86d8c0f63de5",
+          "path": "system/tests/query_processing/test_set_operations.py"
+        }
+      ],
+      "path": "tests/query_processing/test_set_operations.rs"
     },
     {
       "sha256": "sha256:4ed612597df19c54",

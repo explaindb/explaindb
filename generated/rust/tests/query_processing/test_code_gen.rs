@@ -34,9 +34,10 @@ use std::rc::{Rc, Weak};
 use explaindb::Scalar;
 use explaindb::interfaces::query_processing::operators::Operator;
 use explaindb::query_processing::arithmetic::QueryError;
-use explaindb::query_processing::expressions::{Predicate, Tuple, Value};
+use explaindb::query_processing::expressions::{AggregateFunction, Predicate, Tuple, Value};
 use explaindb::query_processing::operators::{
-    AntiJ, Collect, Filter, FullOuterJ, LeftOuterJ, Project, Relation, SemiJ, Shj,
+    Aggregate, AggregateState, AntiJ, Collect, Filter, FullOuterJ, GroupBy, LeftOuterJ, Project,
+    Relation, SemiJ, Shj, Sort, SortKey,
 };
 use explaindb::query_processing::predicates::Decimal;
 
@@ -1114,6 +1115,245 @@ fn test_project_keeps_the_given_attributes_in_the_given_order() {
     assert_eq!(run(plan), expected);
 }
 
+/// Runs the plan sort(keys) over the relation `name` holding `rows` and returns its rows (Python: `_sort_plan`).
+fn sorted(name: &str, rows: Vec<Tuple>, keys: &[SortKey]) -> Vec<Vec<Scalar>> {
+    run(Sort::new(relation(name, rows), keys.to_vec()))
+}
+
+/// The values at position `index` of the rows `rows`, e.g. their titles.
+fn column_of(rows: &[Vec<Scalar>], index: usize) -> Vec<Scalar> {
+    rows.iter().map(|values| values[index].clone()).collect()
+}
+
+/// The strings `values` as scalars.
+fn texts(values: &[&str]) -> Vec<Scalar> {
+    values.iter().map(|value| text(value)).collect()
+}
+
+/// The integers `values` as scalars.
+fn ints_of(values: &[i128]) -> Vec<Scalar> {
+    values.iter().map(|value| int(*value)).collect()
+}
+
+/// Sort orders the tuples by one key from the smallest to the largest value, or the other way round with a
+/// descending key.
+#[test]
+fn test_sort_by_one_key_ascending_and_descending() {
+    // the expected titles from the cheapest to the most expensive book:
+    let ascending: Vec<Scalar> = texts(&["Emma", "Ubik", "Dune", "Persuasion"]);
+    let descending: Vec<Scalar> = ascending.iter().rev().cloned().collect();
+    for (direction, titles) in [(false, ascending), (true, descending)] {
+        let result = sorted("books", books(), &[SortKey::new("price", direction)]);
+        assert_eq!(column_of(&result, 0), titles, "descending {direction}");
+    }
+}
+
+/// Sort orders by the first key and breaks its ties by the second key, each in its own direction.
+#[test]
+fn test_sort_by_two_keys_with_mixed_directions() {
+    // author ascending, and within the tie on Austen price descending:
+    let keys: [SortKey; 2] = [SortKey::new("author", false), SortKey::new("price", true)];
+
+    // Persuasion (15) comes before Emma (8), both by Austen:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("Persuasion"), text("Austen"), int(15)],
+        vec![text("Emma"), text("Austen"), int(8)],
+        vec![text("Ubik"), text("Dick"), int(10)],
+        vec![text("Dune"), text("Herbert"), int(12)],
+    ];
+    assert_eq!(sorted("books", books(), &keys), expected);
+}
+
+/// A projection over a sort keeps the sorted order and only the projected attributes.
+#[test]
+fn test_project_over_sort() {
+    // sort by price descending, then keep only title and price:
+    let ordered: Rc<Sort> = Sort::new(
+        relation("books", books()),
+        vec![SortKey::new("price", true)],
+    );
+    let plan: Rc<Project> = Project::new(ordered, &["title", "price"]);
+
+    // the most expensive book first, without the author:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("Persuasion"), int(15)],
+        vec![text("Dune"), int(12)],
+        vec![text("Ubik"), int(10)],
+        vec![text("Emma"), int(8)],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// Sort puts `None` last, when sorting ascending and when sorting descending, as DuckDB does.
+#[test]
+fn test_sort_puts_none_last_in_both_directions() {
+    let rows: Vec<Tuple> = vec![
+        row(&[("title", text("Dune")), ("price", int(12))]),
+        row(&[("title", text("Draft")), ("price", Scalar::None)]),
+        row(&[("title", text("Emma")), ("price", int(8))]),
+    ];
+
+    // the book without a price is at the end in both directions:
+    for (direction, titles) in [
+        (false, ["Emma", "Dune", "Draft"]),
+        (true, ["Dune", "Emma", "Draft"]),
+    ] {
+        let result = sorted("books", rows.clone(), &[SortKey::new("price", direction)]);
+        assert_eq!(
+            column_of(&result, 0),
+            texts(&titles),
+            "descending {direction}"
+        );
+    }
+}
+
+/// Sort treats a NaN as larger than every number, `inf` included, and two NaNs as equal, as DuckDB does, and puts
+/// `None` last in both directions; the orders are DuckDB's.
+#[test]
+fn test_sort_puts_nan_after_every_number_as_duckdb() {
+    let prices: [Scalar; 7] = [
+        float(f64::NAN),
+        float(1.0),
+        float(f64::INFINITY),
+        Scalar::None,
+        float(f64::NEG_INFINITY),
+        float(f64::NAN),
+        float(0.5),
+    ];
+    let rows: Vec<Tuple> = prices
+        .iter()
+        .enumerate()
+        .map(|(seq, price)| row(&[("seq", int(seq as i128)), ("price", price.clone())]))
+        .collect();
+
+    // DuckDB's order of the rows, ties in input order, NULL last by DuckDB's default:
+    for (direction, order) in [
+        (false, [4, 6, 1, 2, 0, 5, 3]),
+        (true, [0, 5, 2, 1, 6, 4, 3]),
+    ] {
+        let result = sorted("books", rows.clone(), &[SortKey::new("price", direction)]);
+        assert_eq!(
+            column_of(&result, 0),
+            ints_of(&order),
+            "descending {direction}"
+        );
+    }
+}
+
+/// Sort is stable: tuples with equal keys keep the order in which the child pushed them, ascending and descending.
+#[test]
+fn test_sort_keeps_the_input_order_of_tuples_with_equal_keys() {
+    // three tuples with key 1 and two with key 2, interleaved; seq is their input order:
+    let rows: Vec<Tuple> = [(1, "a"), (2, "b"), (1, "c"), (2, "d"), (1, "e")]
+        .iter()
+        .map(|(key, seq)| row(&[("key", int(*key)), ("seq", text(seq))]))
+        .collect();
+
+    // within each key the rows stay in input order, in both directions:
+    for (direction, order) in [
+        (false, ["a", "c", "e", "b", "d"]),
+        (true, ["b", "d", "a", "c", "e"]),
+    ] {
+        let result = sorted("rows", rows.clone(), &[SortKey::new("key", direction)]);
+        assert_eq!(
+            column_of(&result, 1),
+            texts(&order),
+            "descending {direction}"
+        );
+    }
+}
+
+/// Sort and Project over an empty relation give an empty result.
+#[test]
+fn test_sort_and_project_over_an_empty_relation_give_no_rows() {
+    assert!(sorted("books", Vec::new(), &[SortKey::new("price", false)]).is_empty());
+    assert!(run(Project::new(relation("books", Vec::new()), &["title"])).is_empty());
+}
+
+/// A sort over another sort orders by its own key and keeps the order of the inner sort for its ties.
+#[test]
+fn test_sort_over_sort() {
+    // the inner sort orders by price, the outer one by author:
+    let inner: Rc<Sort> = Sort::new(
+        relation("books", books()),
+        vec![SortKey::new("price", true)],
+    );
+    let plan: Rc<Sort> = Sort::new(inner, vec![SortKey::new("author", false)]);
+
+    // within the tie on Austen, Persuasion (15) stays before Emma (8) as in the inner sort:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("Persuasion"), text("Austen"), int(15)],
+        vec![text("Emma"), text("Austen"), int(8)],
+        vec![text("Ubik"), text("Dick"), int(10)],
+        vec![text("Dune"), text("Herbert"), int(12)],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// Sort panics when one key holds values of different types, an int and a str (Python: `TypeError`).
+#[test]
+fn test_sort_by_a_key_with_an_int_and_a_str_raises_type_error() {
+    let rows: Vec<Tuple> = vec![
+        row(&[("title", text("Dune")), ("price", int(12))]),
+        row(&[("title", text("Emma")), ("price", text("cheap"))]),
+    ];
+    assert_panics_with("not supported between instances of", || {
+        sorted("books", rows, &[SortKey::new("price", false)])
+    });
+}
+
+/// Opening the same interpreted plan with a sort a second time gives the same rows again, as the sort starts with an
+/// empty buffer on every open.
+#[test]
+fn test_opening_an_interpreted_sort_twice_gives_the_same_result() {
+    let plan: Rc<Collect> = Collect::new(Sort::new(
+        relation("books", books()),
+        vec![SortKey::new("price", false)],
+    ));
+    let expected: Vec<Scalar> = texts(&["Emma", "Ubik", "Dune", "Persuasion"]);
+
+    // open the plan twice; the second run must not see the tuples of the first:
+    for run in [1, 2] {
+        plan.interpret_open().expect("no query error");
+        assert_eq!(column_of(&plan.result(), 0), expected, "run {run}");
+    }
+}
+
+/// Closing an interpreted plan empties the buffer of the sort and closes the leaf below it exactly once.
+#[test]
+fn test_interpret_close_of_sort_frees_its_buffer_and_closes_the_leaf() {
+    let leaf: Rc<CountingLeaf> = CountingLeaf::new("books", books());
+    let sort: Rc<Sort> = Sort::new(leaf.clone(), vec![SortKey::new("price", false)]);
+    let plan: Rc<Collect> = Collect::new(sort.clone());
+    plan.interpret_open().expect("no query error");
+    assert_eq!(sort.buffer_len(), 4);
+
+    // closing the plan empties the buffer and reaches the leaf exactly once:
+    plan.interpret_close();
+    assert_eq!(sort.buffer_len(), 0);
+    assert_eq!(leaf.closes.get(), 1);
+}
+
+/// `dump` writes Project with its attributes and Sort with its keys and directions, each child indented by two more
+/// spaces.
+#[test]
+fn test_dump_of_project_and_sort() {
+    let ordered: Rc<Sort> = Sort::new(
+        relation("books", Vec::new()),
+        vec![SortKey::new("author", false), SortKey::new("price", true)],
+    );
+    let plan: Rc<Project> = Project::new(ordered, &["author", "title"]);
+    assert_eq!(
+        dump_lines(plan),
+        [
+            "Collect",
+            "  Project on `author, title`",
+            "    Sort on `author ASC, price DESC`",
+            "      Relation(books)",
+        ]
+    );
+}
+
 /// A projection over a filter keeps only the tuples the filter lets through and only the projected attributes.
 #[test]
 fn test_project_over_filter() {
@@ -1137,6 +1377,119 @@ fn test_project_of_a_missing_attribute_raises_key_error() {
     assert_panics_with("isbn", || run(plan));
 }
 
+/// Sort with two keys puts `None` last in the descending first key and in the ascending second key, which breaks the
+/// ties of the first key.
+#[test]
+fn test_sort_by_two_keys_with_none_and_ties() {
+    // the first key has a None group and a tie on 1; the second key has a None in both:
+    let rows: Vec<Tuple> = [
+        ("a", int(1), Scalar::None),
+        ("b", Scalar::None, int(2)),
+        ("c", int(2), int(1)),
+        ("d", int(1), int(3)),
+        ("e", Scalar::None, Scalar::None),
+        ("f", int(1), int(1)),
+        ("g", Scalar::None, int(1)),
+    ]
+    .iter()
+    .map(|(seq, k1, k2)| row(&[("seq", text(seq)), ("k1", k1.clone()), ("k2", k2.clone())]))
+    .collect();
+    let keys: [SortKey; 2] = [SortKey::new("k1", true), SortKey::new("k2", false)];
+
+    // k1 descending: 2 (c), then 1 (f, d, a), then None (g, b, e); within each group k2 ascending with None last:
+    let result = sorted("rows", rows, &keys);
+    assert_eq!(
+        column_of(&result, 0),
+        texts(&["c", "f", "d", "a", "g", "b", "e"])
+    );
+}
+
+/// Sort by three keys over values with `None`, NaN, infinities, strings and ties gives DuckDB's order for every mix of
+/// directions: `None` last and NaN after every number ascending, before every number descending; rows with equal keys
+/// in input order.
+#[test]
+fn test_sort_by_three_keys_in_mixed_directions_gives_duckdbs_order() {
+    // x is a DOUBLE with NaNs, infinities, None and ties; s is a string with None and ties; n is an INTEGER with None:
+    let nan: Scalar = float(f64::NAN);
+    let none: Scalar = Scalar::None;
+    let values: [(Scalar, Scalar, Scalar); 16] = [
+        (float(1.0), text("b"), int(2)),
+        (nan.clone(), none.clone(), int(1)),
+        (none.clone(), text("a"), none.clone()),
+        (float(1.0), none.clone(), int(1)),
+        (float(f64::INFINITY), text("a"), int(3)),
+        (nan.clone(), text("b"), none.clone()),
+        (none.clone(), none.clone(), int(2)),
+        (float(f64::NEG_INFINITY), text("b"), int(1)),
+        (float(1.0), text("a"), none.clone()),
+        (nan.clone(), text("a"), int(2)),
+        (none.clone(), text("a"), int(1)),
+        (float(1.0), text("b"), none.clone()),
+        (float(f64::INFINITY), none.clone(), int(2)),
+        // full duplicates of earlier rows, whose order only the input order decides:
+        (none.clone(), none.clone(), int(2)),
+        (nan.clone(), text("a"), int(2)),
+        (float(1.0), text("b"), none.clone()),
+    ];
+    let rows: Vec<Tuple> = values
+        .iter()
+        .enumerate()
+        .map(|(seq, (x, s, n))| {
+            row(&[
+                ("seq", int(seq as i128)),
+                ("x", x.clone()),
+                ("s", s.clone()),
+                ("n", n.clone()),
+            ])
+        })
+        .collect();
+
+    // DuckDB's order per directions of x, s and n, with the input position as the last key for the ties:
+    let orders: [([bool; 3], [i128; 16]); 8] = [
+        (
+            [false, false, false],
+            [7, 8, 0, 11, 15, 3, 4, 12, 9, 14, 5, 1, 10, 2, 6, 13],
+        ),
+        (
+            [false, false, true],
+            [7, 8, 0, 11, 15, 3, 4, 12, 9, 14, 5, 1, 10, 2, 6, 13],
+        ),
+        (
+            [false, true, false],
+            [7, 0, 11, 15, 8, 3, 4, 12, 5, 9, 14, 1, 10, 2, 6, 13],
+        ),
+        (
+            [false, true, true],
+            [7, 0, 11, 15, 8, 3, 4, 12, 5, 9, 14, 1, 10, 2, 6, 13],
+        ),
+        (
+            [true, false, false],
+            [9, 14, 5, 1, 4, 12, 8, 0, 11, 15, 3, 7, 10, 2, 6, 13],
+        ),
+        (
+            [true, false, true],
+            [9, 14, 5, 1, 4, 12, 8, 0, 11, 15, 3, 7, 10, 2, 6, 13],
+        ),
+        (
+            [true, true, false],
+            [5, 9, 14, 1, 4, 12, 0, 11, 15, 8, 3, 7, 10, 2, 6, 13],
+        ),
+        (
+            [true, true, true],
+            [5, 9, 14, 1, 4, 12, 0, 11, 15, 8, 3, 7, 10, 2, 6, 13],
+        ),
+    ];
+    for (directions, order) in orders {
+        let keys: Vec<SortKey> = ["x", "s", "n"]
+            .iter()
+            .zip(directions)
+            .map(|(attribute, descending)| SortKey::new(attribute, descending))
+            .collect();
+        let result = sorted("rows", rows.clone(), &keys);
+        assert_eq!(column_of(&result, 0), ints_of(&order), "{directions:?}");
+    }
+}
+
 /// Closing an interpreted plan with a projection closes the leaf below it exactly once.
 #[test]
 fn test_interpret_close_of_project_closes_the_leaf() {
@@ -1147,4 +1500,454 @@ fn test_interpret_close_of_project_closes_the_leaf() {
     // closing the plan reaches the leaf exactly once:
     plan.interpret_close();
     assert_eq!(leaf.closes.get(), 1);
+}
+
+/// The aggregate `function` over `attribute` (`None` for `count(*)`) named `name`, without DISTINCT.
+fn aggregate(function: AggregateFunction, attribute: Option<&str>, name: &str) -> Aggregate {
+    Aggregate::new(function, attribute, name, false)
+}
+
+/// count(*) as `count_name`, and sum, min, max and avg of the price as `total`, `cheapest`, `dearest` and `mean`.
+fn price_aggregates(count_name: &str) -> Vec<Aggregate> {
+    vec![
+        aggregate(AggregateFunction::Count, None, count_name),
+        aggregate(AggregateFunction::Sum, Some("price"), "total"),
+        aggregate(AggregateFunction::Min, Some("price"), "cheapest"),
+        aggregate(AggregateFunction::Max, Some("price"), "dearest"),
+        aggregate(AggregateFunction::Avg, Some("price"), "mean"),
+    ]
+}
+
+/// GroupBy pushes one tuple per author, in the order the authors first appear, with the author followed by count(*),
+/// sum, min, max and avg of the price.
+#[test]
+fn test_group_by_one_attribute_computes_every_aggregate_function() {
+    let plan: Rc<GroupBy> = GroupBy::new(
+        relation("books", books()),
+        &["author"],
+        price_aggregates("books"),
+    );
+
+    // Herbert comes first, Austen has the two books priced 8 and 15:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![
+            text("Herbert"),
+            int(1),
+            int(12),
+            int(12),
+            int(12),
+            float(12.0),
+        ],
+        vec![
+            text("Austen"),
+            int(2),
+            int(23),
+            int(8),
+            int(15),
+            float(11.5),
+        ],
+        vec![text("Dick"), int(1), int(10), int(10), int(10), float(10.0)],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// GroupBy with two grouping attributes forms one group per distinct pair of values, in the order the pairs first
+/// appear.
+#[test]
+fn test_group_by_two_attributes() {
+    let sales: Vec<Tuple> = [
+        ("north", "tea", 3),
+        ("south", "tea", 5),
+        ("north", "coffee", 2),
+        ("north", "tea", 4),
+        ("south", "tea", 1),
+    ]
+    .iter()
+    .map(|(region, product, amount)| {
+        row(&[
+            ("region", text(region)),
+            ("product", text(product)),
+            ("amount", int(*amount)),
+        ])
+    })
+    .collect();
+
+    // group the sales by region and product, count them and sum their amounts:
+    let plan: Rc<GroupBy> = GroupBy::new(
+        relation("sales", sales),
+        &["region", "product"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "sales"),
+            aggregate(AggregateFunction::Sum, Some("amount"), "total"),
+        ],
+    );
+
+    // north/tea and south/tea occur twice, north/coffee once:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("north"), text("tea"), int(2), int(7)],
+        vec![text("south"), text("tea"), int(2), int(6)],
+        vec![text("north"), text("coffee"), int(1), int(2)],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// GroupBy without grouping attributes pushes exactly one tuple with the aggregates over the whole input.
+#[test]
+fn test_group_by_without_grouping_attributes_gives_one_row() {
+    let plan: Rc<GroupBy> =
+        GroupBy::new(relation("books", books()), &[], price_aggregates("books"));
+
+    // the four prices are 12, 8, 15 and 10:
+    let expected: Vec<Vec<Scalar>> = vec![vec![int(4), int(45), int(8), int(15), float(11.25)]];
+    assert_eq!(run(plan), expected);
+}
+
+/// A sort over a grouping orders the groups by an aggregate.
+#[test]
+fn test_sort_over_group_by() {
+    // count the books per author, then order by the count descending and the author:
+    let grouped: Rc<GroupBy> = GroupBy::new(
+        relation("books", books()),
+        &["author"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "books"),
+            aggregate(AggregateFunction::Sum, Some("price"), "total"),
+        ],
+    );
+    let plan: Rc<Sort> = Sort::new(
+        grouped,
+        vec![SortKey::new("books", true), SortKey::new("author", false)],
+    );
+
+    // Austen has two books; Dick and Herbert, one each, are ordered by name:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("Austen"), int(2), int(23)],
+        vec![text("Dick"), int(1), int(10)],
+        vec![text("Herbert"), int(1), int(12)],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// Every aggregate over an attribute skips `None`, while count(*) counts the row.
+///
+/// A group whose values are all `None` gives `None` for sum, min, max and avg and 0 for the count of the attribute.
+#[test]
+fn test_group_by_skips_none_in_an_aggregated_attribute() {
+    // group a has the values 4 and 2 besides a None; group b has only None:
+    let rows: Vec<Tuple> = [
+        ("a", int(4)),
+        ("a", Scalar::None),
+        ("b", Scalar::None),
+        ("a", int(2)),
+        ("b", Scalar::None),
+    ]
+    .iter()
+    .map(|(g, v)| row(&[("g", text(g)), ("v", v.clone())]))
+    .collect();
+
+    // group by g and compute every aggregate function over v:
+    let plan: Rc<GroupBy> = GroupBy::new(
+        relation("rows", rows),
+        &["g"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "rows"),
+            aggregate(AggregateFunction::Count, Some("v"), "values"),
+            aggregate(AggregateFunction::Sum, Some("v"), "total"),
+            aggregate(AggregateFunction::Min, Some("v"), "least"),
+            aggregate(AggregateFunction::Max, Some("v"), "most"),
+            aggregate(AggregateFunction::Avg, Some("v"), "mean"),
+        ],
+    );
+
+    // a: three rows, two values; b: two rows, no value:
+    let none: Scalar = Scalar::None;
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![
+            text("a"),
+            int(3),
+            int(2),
+            int(6),
+            int(2),
+            int(4),
+            float(3.0),
+        ],
+        vec![
+            text("b"),
+            int(2),
+            int(0),
+            none.clone(),
+            none.clone(),
+            none.clone(),
+            none,
+        ],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// `None` in a grouping attribute forms a group of its own, which comes out in the order in which it first appears.
+#[test]
+fn test_group_by_forms_a_group_for_none_in_a_grouping_attribute() {
+    // None appears first, then x, then y:
+    let rows: Vec<Tuple> = [
+        (Scalar::None, 1),
+        (text("x"), 2),
+        (Scalar::None, 3),
+        (text("y"), 4),
+        (text("x"), 5),
+    ]
+    .iter()
+    .map(|(k, v)| row(&[("k", k.clone()), ("v", int(*v))]))
+    .collect();
+
+    // group by k, count the rows and sum v:
+    let plan: Rc<GroupBy> = GroupBy::new(
+        relation("rows", rows),
+        &["k"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "rows"),
+            aggregate(AggregateFunction::Sum, Some("v"), "total"),
+        ],
+    );
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![Scalar::None, int(2), int(4)],
+        vec![text("x"), int(2), int(7)],
+        vec![text("y"), int(1), int(4)],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// Over an empty relation, GroupBy with grouping attributes gives no row and GroupBy without grouping attributes gives
+/// exactly one row with count 0 and `None` for the other aggregates.
+#[test]
+fn test_group_by_over_an_empty_relation() {
+    let aggregates = || {
+        vec![
+            aggregate(AggregateFunction::Count, None, "books"),
+            aggregate(AggregateFunction::Count, Some("price"), "prices"),
+            aggregate(AggregateFunction::Sum, Some("price"), "total"),
+            aggregate(AggregateFunction::Min, Some("price"), "cheapest"),
+            aggregate(AggregateFunction::Max, Some("price"), "dearest"),
+            aggregate(AggregateFunction::Avg, Some("price"), "mean"),
+        ]
+    };
+
+    // only the plan without grouping attributes produces a row:
+    let grouped = run(GroupBy::new(
+        relation("books", Vec::new()),
+        &["author"],
+        aggregates(),
+    ));
+    assert!(grouped.is_empty());
+    let whole = run(GroupBy::new(
+        relation("books", Vec::new()),
+        &[],
+        aggregates(),
+    ));
+    let mut expected: Vec<Scalar> = vec![int(0), int(0)];
+    expected.extend([Scalar::None, Scalar::None, Scalar::None, Scalar::None]);
+    assert_eq!(whole, vec![expected]);
+}
+
+/// avg over int values gives a float, also when the average is a whole number.
+#[test]
+fn test_group_by_avg_of_ints_is_a_float() {
+    let plan: Rc<GroupBy> = GroupBy::new(
+        relation("books", books()),
+        &["author"],
+        vec![aggregate(AggregateFunction::Avg, Some("price"), "mean")],
+    );
+
+    // Herbert and Dick average to a whole number, Austen to 11.5; all are floats:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("Herbert"), float(12.0)],
+        vec![text("Austen"), float(11.5)],
+        vec![text("Dick"), float(10.0)],
+    ];
+    assert_eq!(run(plan), expected);
+}
+
+/// A grouping over another grouping aggregates the groups of the inner one.
+#[test]
+fn test_group_by_over_group_by() {
+    // count the books per author, then count the authors per number of books:
+    let inner: Rc<GroupBy> = GroupBy::new(
+        relation("books", books()),
+        &["author"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "books"),
+            aggregate(AggregateFunction::Sum, Some("price"), "total"),
+        ],
+    );
+    let plan: Rc<GroupBy> = GroupBy::new(
+        inner,
+        &["books"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "authors"),
+            aggregate(AggregateFunction::Max, Some("total"), "dearest"),
+        ],
+    );
+
+    // Herbert (12) and Dick (10) have one book each, Austen (23) has two:
+    let expected: Vec<Vec<Scalar>> =
+        vec![vec![int(1), int(2), int(12)], vec![int(2), int(1), int(23)]];
+    assert_eq!(run(plan), expected);
+}
+
+/// Aggregate panics for a missing attribute of a function other than count; GroupBy panics for an output name equal
+/// to a grouping attribute or used twice, each with a message naming the reason (Python: `ValueError`).
+#[test]
+fn test_aggregate_and_group_by_reject_invalid_arguments() {
+    // sum without attribute:
+    assert_eq!(
+        panic_message(|| aggregate(AggregateFunction::Sum, None, "s")),
+        "sum needs an attribute"
+    );
+
+    // name equals grouping attribute:
+    let message: String = panic_message(|| {
+        GroupBy::new(
+            relation("books", Vec::new()),
+            &["author"],
+            vec![aggregate(AggregateFunction::Count, None, "author")],
+        )
+    });
+    assert_eq!(
+        message,
+        "output attributes must be unique: [\"author\", \"author\"]"
+    );
+
+    // duplicated name:
+    let message: String = panic_message(|| {
+        GroupBy::new(
+            relation("books", Vec::new()),
+            &["author"],
+            vec![
+                aggregate(AggregateFunction::Count, None, "n"),
+                aggregate(AggregateFunction::Sum, Some("price"), "n"),
+            ],
+        )
+    });
+    assert_eq!(
+        message,
+        "output attributes must be unique: [\"author\", \"n\", \"n\"]"
+    );
+}
+
+/// `Aggregate::state` gives only a count of 0 for count, and for every other function a count of 0 and the value
+/// `None`.
+#[test]
+fn test_aggregate_state_holds_the_initial_intermediate_values() {
+    // count keeps only its count, also when it counts the values of an attribute:
+    assert_eq!(
+        aggregate(AggregateFunction::Count, None, "books").state(),
+        AggregateState::Count(0)
+    );
+    assert_eq!(
+        aggregate(AggregateFunction::Count, Some("price"), "prices").state(),
+        AggregateState::Count(0)
+    );
+
+    // every other function keeps a value besides its count:
+    for function in [
+        AggregateFunction::Sum,
+        AggregateFunction::Min,
+        AggregateFunction::Max,
+        AggregateFunction::Avg,
+    ] {
+        let state: AggregateState = aggregate(function, Some("price"), "total").state();
+        assert_eq!(state, AggregateState::Value(Scalar::None, 0), "{function}");
+    }
+}
+
+/// A join of two groupings in separate subtrees joins the groups of both, each grouping with its own groups.
+#[test]
+fn test_compiled_join_of_two_group_bys() {
+    // count the books per author on the build side, sum the prices per author on the probe side:
+    let counts: Rc<GroupBy> = GroupBy::new(
+        relation("books", books()),
+        &["author"],
+        vec![aggregate(AggregateFunction::Count, None, "books")],
+    );
+    let totals: Rc<GroupBy> = GroupBy::new(
+        relation("books", books()),
+        &["author"],
+        vec![aggregate(AggregateFunction::Sum, Some("price"), "total")],
+    );
+
+    // the join merges the probe tuple with the build tuple, so a row is (author, total, books), in probe order:
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("Herbert"), int(12), int(1)],
+        vec![text("Austen"), int(23), int(2)],
+        vec![text("Dick"), int(10), int(1)],
+    ];
+    assert_eq!(
+        run(Shj::new(counts, totals, &["author"], &["author"])),
+        expected
+    );
+}
+
+/// Opening the same interpreted plan with a grouping a second time gives the same rows again, as the grouping starts
+/// with no groups on every open.
+#[test]
+fn test_opening_an_interpreted_group_by_twice_gives_the_same_result() {
+    let plan: Rc<Collect> = Collect::new(GroupBy::new(
+        relation("books", books()),
+        &["author"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "books"),
+            aggregate(AggregateFunction::Sum, Some("price"), "total"),
+        ],
+    ));
+    let expected: Vec<Vec<Scalar>> = vec![
+        vec![text("Herbert"), int(1), int(12)],
+        vec![text("Austen"), int(2), int(23)],
+        vec![text("Dick"), int(1), int(10)],
+    ];
+
+    // open the plan twice; the second run must not add to the groups of the first:
+    for run in [1, 2] {
+        plan.interpret_open().expect("no query error");
+        assert_eq!(plan.result(), expected, "run {run}");
+    }
+}
+
+/// Closing an interpreted plan empties the groups of the grouping and closes the leaf below it exactly once.
+#[test]
+fn test_interpret_close_of_group_by_frees_its_groups_and_closes_the_leaf() {
+    let leaf: Rc<CountingLeaf> = CountingLeaf::new("books", books());
+    let group_by: Rc<GroupBy> = GroupBy::new(
+        leaf.clone(),
+        &["author"],
+        vec![aggregate(AggregateFunction::Count, None, "books")],
+    );
+    let plan: Rc<Collect> = Collect::new(group_by.clone());
+    plan.interpret_open().expect("no query error");
+    assert_eq!(group_by.group_count(), 3);
+
+    // closing the plan empties the groups and reaches the leaf exactly once:
+    plan.interpret_close();
+    assert_eq!(group_by.group_count(), 0);
+    assert_eq!(leaf.closes.get(), 1);
+}
+
+/// `dump` writes GroupBy with its grouping attributes and its aggregates, count(*) with a star, and the child indented
+/// by two more spaces.
+#[test]
+fn test_dump_of_group_by() {
+    let plan: Rc<GroupBy> = GroupBy::new(
+        relation("books", Vec::new()),
+        &["author"],
+        vec![
+            aggregate(AggregateFunction::Count, None, "books"),
+            aggregate(AggregateFunction::Avg, Some("price"), "mean"),
+        ],
+    );
+    assert_eq!(
+        dump_lines(plan),
+        [
+            "Collect",
+            "  GroupBy `author` computing `count(*) AS books, avg(price) AS mean`",
+            "    Relation(books)",
+        ]
+    );
 }
