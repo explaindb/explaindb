@@ -139,8 +139,10 @@ the outer graph holds its value as `(subquery 1)`, numbered in the order of the 
 outer one. When the outer query runs, the subquery runs first and its value becomes a constant
 (see [From the Query Graph to a Plan](<From the Query Graph to a Plan.md>)). As in DuckDB, a subquery gives one
 column; one without a row gives NULL, and one with more than one row is an error when it runs. Subqueries stand in
-`WHERE`, `HAVING` and the `SELECT` list, not inside a derived table. A **correlated** subquery, which reads a
-column of the outer query, is unnested in `WHERE` (see below) and refused elsewhere.
+`WHERE`, `HAVING` and the `SELECT` list, also of a derived table, whose graph then holds them, numbered there; they
+run before the query, too (TPC-H Q22). One that reads a table around the derived table makes it `LATERAL`, which is
+refused. A **correlated** subquery, which reads a column of the outer query, is unnested in `WHERE` (see below) and
+refused elsewhere.
 
 `a [INNER] JOIN r ON condition` is `a, r` with the condition in `WHERE`: both have the same graph, so the same plans
 and rows. Its `ON` may read `r` and every table before it, also one before a comma, as in DuckDB. `a CROSS JOIN r` is
@@ -366,6 +368,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-subqueries-inside-in-subqueries/DECISION.md`](../../changes/sql-subqueries-inside-in-subqueries/DECISION.md),
   for EXISTS in derived tables
   [`docs/changes/sql-exists-in-derived-tables/DECISION.md`](../../changes/sql-exists-in-derived-tables/DECISION.md),
+  for scalar subqueries in derived tables
+  [`docs/changes/sql-subqueries-inside-derived-tables/DECISION.md`](../../changes/sql-subqueries-inside-derived-tables/DECISION.md),
   for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for LIKE
   [`docs/changes/sql-like/DECISION.md`](../../changes/sql-like/DECISION.md), for arithmetic in the outputs
@@ -401,7 +405,7 @@ casts both to VARCHAR), a column of a set operation that is always NULL on one s
 (also under `OR`, after `ANY` or `ALL`) and `EXISTS`, the forms of such an `IN` that are not translated, `EXISTS`
 outside a conjunct of the `WHERE` of the query or of a derived table and with a subquery of several tables, grouping,
 order or limit, a derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER
-BY` or `LIMIT`, inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `IS TRUE`,
+BY` or `LIMIT`, inside an aggregate, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `IS TRUE`,
 `IS FALSE`, `NULL` as a condition, a condition as a value, `+`, `-` or `*` of a DECIMAL and NULL and a column of a
 derived table
 that is always NULL (both of DuckDB's type NULL), date arithmetic with a `CASE` of NULLs only, functions other than

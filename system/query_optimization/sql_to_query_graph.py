@@ -40,8 +40,8 @@ outputs, named by their name, their number or their value; LIMIT takes an intege
 :class:`~system.query_processing.expressions.Substring`, and ``LIKE`` takes any strings and an ``ESCAPE``. A scalar
 subquery ``(SELECT one value FROM …)`` in the SELECT list, WHERE or HAVING that reads no column of the outer query gets
 a graph of its own and becomes a :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph,
-which runs it before the outer query. ``[INNER] JOIN … ON`` and ``CROSS JOIN`` are translated as a comma with the ON
-condition in WHERE.
+which runs it before the outer query; one of a derived table is a subquery of the derived table's graph.
+``[INNER] JOIN … ON`` and ``CROSS JOIN`` are translated as a comma with the ON condition in WHERE.
 ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of FROM may be
 followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which become semi and anti edges of the
 graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE. A conjunct ``EXISTS (SELECT … FROM t WHERE condition)`` of
@@ -338,6 +338,9 @@ _DERIVED_NAMESPACE: str = "derived table"
 #: the construct of the refusal of a derived table that reads a relation of an enclosing FROM:
 _LATERAL: str = "a correlated derived table (LATERAL)"
 
+# the key in the meta data of the SELECT of a derived table under which _prepare keeps its prepared scalar subqueries:
+_SUBQUERIES: str = "prepared_subqueries"
+
 # the key in the meta data of sqlglot's node of a SELECT that _wrap_set_operations puts around a set operation:
 # "statement" around the set operation of the statement, "subquery" around one of a scalar or IN subquery:
 _WRAPPED: str = "wrapped_set_operation"
@@ -465,6 +468,9 @@ class _Relations:
     #: the DuckDB type of the value of every scalar subquery that is a number or NULL (see :func:`_number_type`), else
     #: None, subquery ``n`` at position ``n - 1``:
     subquery_number_types: tuple[_NumberType | None, ...] = ()
+    #: the type of the value of every scalar subquery that the catalog can name (see :func:`_output_type`), else None,
+    #: subquery ``n`` at position ``n - 1``:
+    subquery_types: tuple[ColumnType | None, ...] = ()
     #: the joined relations of SEMI and ANTI JOINs and of IN subqueries and the tables of EXISTS, whose columns only
     #: their ON or their subquery sees:
     joined: frozenset[RelationName] = frozenset()
@@ -782,8 +788,7 @@ def _prepare(
     :param unnested: Whether :func:`unnest_correlated_subqueries` has rewritten the tree, see
         :func:`_refuse_unsupported`.
     :return: The SELECT with its subqueries replaced by placeholders, its limit and its prepared subqueries.
-    :raises UnsupportedSQLError: For a construct that is not translated yet, also a scalar subquery inside a derived
-        table.
+    :raises UnsupportedSQLError: For a construct that is not translated yet.
     :raises ValueError: For SQL that DuckDB rejects, see :func:`sql_to_query_graph`.
     """
     select: exp.Select = _refuse_unsupported(tree, is_subquery, unnested)
@@ -834,13 +839,22 @@ def _prepare(
         )
     )
     subtrees: list[exp.Select] = _extract_scalar_subqueries(select)
+    # the scalar subqueries of each derived table, also of one inside an IN or EXISTS subquery, which _set_operation
+    # translates with it:
+    for each in list(select.find_all(exp.Select)):
+        # a derived table inside a subquery taken out above is prepared with that subquery:
+        if _is_derived_table(each) and _is_below(each, select):
+            each.meta[_SUBQUERIES] = tuple(
+                _prepare(subtree, _sql(subtree), is_subquery=True)
+                for subtree in _extract_scalar_subqueries(each)
+            )
     # an IN subquery of the SELECT or of a derived table whose rows are no column of one table reads a derived table:
     for each in list(select.find_all(exp.Select)):
         if each is select or _is_derived_table(each):
             for in_subquery in _in_subqueries(each):
                 if _needs_derived_table(in_subquery.select):
                     _read_rows_from_derived_table(in_subquery, select)
-    # the SELECT, its derived tables, whose scalar subqueries stay in them and are refused, their IN subqueries and
+    # the SELECT, its derived tables, whose scalar subqueries are taken out above, their IN subqueries and
     # its EXISTS:
     selects: list[exp.Select] = list(select.find_all(exp.Select))
     in_selects: list[exp.Select] = [
@@ -857,19 +871,6 @@ def _prepare(
         if each is select or _is_derived_table(each)
         for _, exists, _ in _exists_conjuncts(each)
     )
-    for inner in selects[1:]:
-        # before the unnesting, a scalar subquery inside an IN or EXISTS subquery may still become a derived table:
-        if (
-            not _is_derived_table(inner)
-            and all(inner is not s for s in in_selects)
-            and (unnested or not _is_inside_in_or_exists(inner, select))
-        ):
-            place: str = (
-                "a derived table"
-                if all(_set_operation_of(each) is None for each in selects)
-                else "a derived table or a set operation"
-            )
-            raise UnsupportedSQLError(f"a scalar subquery inside {place}", _sql(inner))
     for each in selects:
         _check_structure(each)
         _check_aggregate_places(each)
@@ -896,6 +897,7 @@ def _translate_prepared(
     TA_id: int | None,
     namespace: str,
     around: tuple[_Relations, ...],
+    lateral: "_Scopes" = (),
 ) -> tuple[QueryGraph, _Relations]:
     """Translates a prepared SELECT, the query or a scalar subquery, into its query graph.
 
@@ -904,6 +906,8 @@ def _translate_prepared(
     :param TA_id: The transaction the tables are looked up in.
     :param namespace: The namespace of a table that is written without one.
     :param around: The relations of the queries around a subquery, the innermost first; empty for the query itself.
+    :param lateral: For a subquery inside a derived table, the relations of the SELECTs around the derived table,
+        which the subquery cannot read, see :func:`_refuse_correlated_columns`.
     :return: The query graph and the relations of the SELECT.
     :raises UnsupportedSQLError: For a construct that is not translated yet, e.g. a correlated subquery.
     :raises ValueError: For SQL that DuckDB rejects, see :func:`sql_to_query_graph`.
@@ -918,6 +922,7 @@ def _translate_prepared(
         RelationNames(),
         (),
         around,
+        lateral,
     )
     return graph, relations
 
@@ -935,6 +940,7 @@ def _translate_select(
     relation_names: RelationNames,
     outer: _Scopes,
     around: tuple[_Relations, ...],
+    lateral: _Scopes = (),
 ) -> tuple[QueryGraph, _Relations, list[str]]:
     """Translates one SELECT, the query, a scalar subquery or the query of a derived table, whose checks before the
     lookup have passed.
@@ -948,27 +954,37 @@ def _translate_select(
     :param outer: The relations of the enclosing SELECTs, empty for the query itself and for a scalar subquery.
     :param around: The relations of the queries around the scalar subquery that holds the SELECT, the innermost
         first; empty outside of a scalar subquery.
+    :param lateral: For a SELECT inside a scalar subquery of a derived table, the relations of the SELECTs around
+        that derived table, see :func:`_translate_prepared`.
     :return: The query graph, the relations of the SELECT and the kinds of its outputs as written, before constants
         are computed, as operands of date arithmetic (see :func:`_date_operand_kind`).
     :raises RecursionError: If an expression is nested too deeply.
     """
     select: exp.Select = prepared.tree
     # look up the tables, translate the derived tables, then let sqlglot resolve every column to its relation:
+    # a derived table of a subquery of a derived table cannot read the SELECTs around that derived table either:
     relations: _Relations = _look_up_tables(
-        select, store, TA_id, namespace, relation_names, outer, around
+        select, store, TA_id, namespace, relation_names, (*outer, *lateral), around
     )
     _refuse_correlation(select, relations, outer)
     if around:
-        _refuse_correlated_columns(select, relations, around)
+        _refuse_correlated_columns(select, relations, around, lateral)
     tree: exp.Select = select
 
     # the scalar subqueries, each with a graph of its own, the kind of its value and the type of a number:
     subquery_graphs: list[QueryGraph] = []
     kinds: list[str] = []
     number_types: list[_NumberType | None] = []
+    types: list[ColumnType | None] = []
     for subquery in prepared.subqueries:
+        # a subquery of a derived table cannot read the SELECTs around the derived table:
         subquery_graph, inner = _translate_prepared(
-            subquery, store, TA_id, namespace, (relations, *around)
+            subquery,
+            store,
+            TA_id,
+            namespace,
+            (relations, *around),
+            (*outer, *lateral),
         )
         subquery_graphs.append(subquery_graph)
         value: Value = subquery_graph.outputs[0].value
@@ -976,10 +992,12 @@ def _translate_select(
         number_types.append(
             _number_type(value, inner) if kinds[-1] in ("number", "null") else None
         )
+        types.append(_output_type(value, inner))
     relations = dataclasses.replace(
         relations,
         subquery_kinds=tuple(kinds),
         subquery_number_types=tuple(number_types),
+        subquery_types=tuple(types),
     )
 
     # take the SEMI and ANTI JOINs out of the query, which does not see their tables:
@@ -1878,6 +1896,19 @@ def _refuse_unsupported(
     return tree
 
 
+def _is_below(node: exp.Expr, top: exp.Expr) -> bool:
+    """Whether a node still stands in a tree, below its top.
+
+    :param node: The node.
+    :param top: The top of the tree.
+    :return: True if ``top`` is an ancestor of the node; False for a node of a subtree taken out of the tree.
+    """
+    parent: exp.Expr | None = node.parent
+    while parent is not None and parent is not top:
+        parent = parent.parent
+    return parent is top
+
+
 def _is_inside_in_or_exists(node: exp.Expr, top: exp.Expr) -> bool:
     """Whether a node stands inside an IN or EXISTS subquery below a node around it.
 
@@ -2152,15 +2183,22 @@ def _extract_scalar_subqueries(select: exp.Select) -> list[exp.Select]:
                     f"{_sql(ancestor)}: aggregates do not skip NULL yet",
                 )
             ancestor = ancestor.parent
+        # the name that _prepare gives an output without a name of a set operation's first SELECT, see _outputs:
+        alias: exp.Expr | None = top.args.get("alias")
         inner: exp.Expr = top
         while isinstance(inner, exp.Subquery):
-            if set(_set_arguments(inner)) != {"this"}:
+            if set(_set_arguments(inner)) - ({"alias"} if inner is top else set()) != {
+                "this"
+            }:
                 raise UnsupportedSQLError("ORDER BY or LIMIT of a subquery", _sql(top))
             inner = inner.this
         subtree: exp.Select = cast(exp.Select, inner)
         if any(subtree.args.get(key) for key in ("order", "limit", "offset")):
             raise UnsupportedSQLError("ORDER BY or LIMIT of a subquery", _sql(top))
-        top.replace(exp.Placeholder(this=str(number)))
+        placeholder: exp.Expr = exp.Placeholder(this=str(number))
+        top.replace(
+            placeholder if alias is None else exp.Alias(this=placeholder, alias=alias)
+        )
         subtrees.append(subtree)
     return subtrees
 
@@ -3259,7 +3297,9 @@ def _set_operation(
         tree = tree.this
     if not isinstance(tree, exp.SetOperation):
         query, relations, written_kinds = _translate_select(
-            _Prepared(cast(exp.Select, tree).copy(), None, ()),
+            _Prepared(
+                cast(exp.Select, tree).copy(), None, tree.meta.get(_SUBQUERIES, ())
+            ),
             store,
             TA_id,
             namespace,
@@ -4091,7 +4131,10 @@ def _refuse_aggregates_written_alike(expressions: list[Value | Predicate]) -> No
 
 
 def _refuse_correlated_columns(
-    select: exp.Select, relations: _Relations, outer: tuple[_Relations, ...]
+    select: exp.Select,
+    relations: _Relations,
+    outer: tuple[_Relations, ...],
+    lateral: _Scopes = (),
 ) -> None:
     """Refuses a column of a subquery that belongs to a query around it, as DuckDB binds it.
 
@@ -4104,7 +4147,10 @@ def _refuse_correlated_columns(
     :param select: The SELECT of the subquery, with its own subqueries taken out.
     :param relations: The relations of the subquery.
     :param outer: The relations of the queries around it, the innermost first.
-    :raises UnsupportedSQLError: For a column of a query around the subquery: a correlated subquery.
+    :param lateral: For a subquery inside a derived table, the relations of the SELECTs around the derived table,
+        searched after ``outer`` as :func:`_refuse_correlation` does.
+    :raises UnsupportedSQLError: For a column of a query around the subquery: a correlated subquery; for a column of
+        a SELECT around the derived table that holds the subquery: a correlated derived table (LATERAL).
     :raises ValueError: For an unqualified name that is a column of several tables of the first query around the
         subquery that has it, which is ambiguous.
     """
@@ -4136,6 +4182,18 @@ def _refuse_correlated_columns(
                 )
             if aliases:
                 raise _correlated(column)
+        else:
+            # a SELECT around the derived table that holds the subquery:
+            for scope in lateral:
+                if (
+                    column.name in scope.get(column.table, frozenset())
+                    if column.table
+                    else any(column.name in names for names in scope.values())
+                ):
+                    raise UnsupportedSQLError(
+                        _LATERAL,
+                        f"{_sql(column)} reads a relation of FROM outside of the derived table",
+                    )
 
 
 def _correlated(column: exp.Column) -> UnsupportedSQLError:
@@ -5850,6 +5908,8 @@ def _output_type(value: Value, relations: _Relations) -> ColumnType | None:
     """
     if isinstance(value, QualifiedColumn):
         return _column_type(value, relations)
+    if isinstance(value, ScalarSubquery):
+        return relations.subquery_types[value.number - 1]
     if isinstance(value, Constant):
         if isinstance(value.value, str):
             return VARCHAR

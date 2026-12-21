@@ -105,10 +105,7 @@ from system.query_processing.expressions import (
 from system.query_optimization.unnesting import unnest_correlated_subqueries
 from system.query_processing.operators import SortKey
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
-from system.tests.datasets.test_tpch import (
-    generate_tpch_or_skip,
-    skip_unless_tpch_loads,
-)
+from system.tests.datasets.test_tpch import generate_tpch_or_skip
 
 #: the schema of shop.region, which only some tests create:
 REGION: TableSchema = TableSchema(
@@ -3952,6 +3949,45 @@ class ScalarSubqueryTest(ShopTestCase):
     """A scalar subquery that reads no column of the outer query gets a graph of its own; the outer graph holds its
     value as a :class:`ScalarSubquery`."""
 
+    def test_a_subquery_of_a_derived_table_is_a_subquery_of_its_graph(self) -> None:
+        """A scalar subquery in the WHERE or the SELECT list of a derived table, also of a side of its set operation,
+        is a subquery of the derived table's graph, numbered there; the outer graph has none.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT t.id, t.m FROM (SELECT n.id, (SELECT max(o.total) FROM orders o) AS m FROM nation n "
+            "WHERE n.id < (SELECT count(*) FROM customer c)) t"
+        )
+        self.assertEqual(graph.subqueries, ())
+
+        # the derived table's graph holds both, in the order of the text:
+        (inner,) = graph.derived_graphs()
+        self.assertEqual(len(inner.subqueries), 2)
+        self.assertEqual(str(inner.outputs[1].value), "(subquery 1)")
+        self.assertEqual(str(inner.nodes[0].filters[0]), "n.id < (subquery 2)")
+
+        # in a set operation, each side numbers its own:
+        graph = self.translate(
+            "SELECT o.id FROM orders o UNION SELECT (SELECT max(c.id) FROM customer c) FROM nation n"
+        )
+        left, right = graph.derived_graphs()
+        self.assertEqual((len(left.subqueries), len(right.subqueries)), (0, 1))
+
+    def test_a_derived_column_of_a_subquery_has_the_subquery_type(self) -> None:
+        """The column of a derived table that shows a scalar subquery has the type of the subquery's value, so the
+        outer query compares a string with a string and a date with a date, and rejects arithmetic on a string.
+        """
+        for sql in (
+            "SELECT t.m FROM (SELECT (SELECT max(c.name) FROM customer c) AS m FROM nation n) t WHERE t.m = 'q'",
+            "SELECT t.d FROM (SELECT (SELECT max(o.order_date) FROM orders o) AS d FROM nation n) t "
+            "WHERE t.d > DATE '2000-01-01'",
+        ):
+            with self.subTest(sql=sql):
+                self.translate(sql)
+        with self.assertRaises(ValueError):
+            self.translate(
+                "SELECT t.m + 1 AS x FROM (SELECT (SELECT max(c.name) FROM customer c) AS m FROM nation n) t"
+            )
+
     def test_subquery_in_having_has_a_graph_of_its_own(self) -> None:
         """A subquery in HAVING, shaped like that of TPC-H Q11: its unnamed output is named ``value``, its tables may
         have the names of the outer query's, and the text form shows it below the outer graph.
@@ -4414,27 +4450,6 @@ class UnnestingTest(ShopTestCase):
                     self.translate(sql)
                 self.assertEqual(raised.exception.construct, construct)
                 self.assertIn(reason, str(raised.exception))
-
-    def test_a_scalar_subquery_inside_a_derived_table_is_refused_before_any_catalog_lookup(
-        self,
-    ) -> None:
-        """Only a scalar subquery inside an IN or EXISTS subquery waits for the unnesting, which looks up tables; one
-        inside a derived table is refused before, so a store without any table suffices.
-        """
-        store: SchemaCheckingStore = SchemaCheckingStore(
-            IndexedTransactionalKeyValueStore()
-        )
-        with self.assertRaises(UnsupportedSQLError) as raised:
-            sql_to_query_graph(
-                "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id = "
-                "(SELECT max(c.id) FROM customer c WHERE c.nation_id = n.id)) t",
-                store,
-                None,
-                "shop",
-            )
-        self.assertEqual(
-            raised.exception.construct, "a scalar subquery inside a derived table"
-        )
 
     def test_a_name_of_two_semi_joined_tables_is_a_column_of_the_query(self) -> None:
         """The tables of a SEMI JOIN are seen only in its ON, so a name that two of them have is the query's column."""
@@ -5150,10 +5165,6 @@ class RefusalTest(ShopTestCase):
             "a column that is always NULL on one side, column 1 of a set operation",
         ),
         (
-            "SELECT o.id FROM orders o UNION SELECT (SELECT max(c.id) FROM customer c) FROM nation n",
-            "a scalar subquery inside a derived table or a set operation",
-        ),
-        (
             "SELECT o.id, o.id FROM orders o UNION SELECT 1, 2 FROM nation n",
             "the output name id for two columns",
         ),
@@ -5204,15 +5215,49 @@ class RefusalTest(ShopTestCase):
             "SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.id) FROM customer c WHERE c.nation_id < n.id)",
             "a correlated subquery",
         ),
-        # a derived table inside a subquery that reads the outer query, and a subquery inside a derived table:
+        # a derived table inside a subquery that reads the outer query, and a subquery inside a derived table that
+        # reads a query around the derived table, qualified and not:
         (
             "SELECT n.id FROM nation n WHERE n.id = (SELECT max(t.id) FROM "
             "(SELECT c.id FROM customer c WHERE c.nation_id = n.id) t)",
             "a correlated subquery",
         ),
         (
-            "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.id) FROM customer c)) t",
-            "a scalar subquery inside a derived table",
+            "SELECT n.id FROM nation n, (SELECT c.id FROM customer c WHERE c.id > (SELECT max(o.id) FROM orders o "
+            "WHERE o.customer_id < n.id)) t WHERE t.id = n.id",
+            "a correlated derived table (LATERAL)",
+        ),
+        (
+            "SELECT o.id FROM orders o, (SELECT n.id FROM nation n WHERE n.id > (SELECT max(c.id) FROM customer c "
+            "WHERE c.id < total)) t WHERE t.id = o.id",
+            "a correlated derived table (LATERAL)",
+        ),
+        (
+            "SELECT o.id, t.m FROM orders o, (SELECT n.id, (SELECT max(c.id) FROM customer c WHERE c.id < o.total) "
+            "AS m FROM nation n) t WHERE t.id = o.id",
+            "a correlated derived table (LATERAL)",
+        ),
+        (
+            "SELECT o.id FROM orders o, (SELECT n.id FROM nation n GROUP BY n.id HAVING n.id > (SELECT max(c.id) "
+            "FROM customer c WHERE c.id < o.total)) t WHERE t.id = o.id",
+            "a correlated derived table (LATERAL)",
+        ),
+        # the same from a derived table inside such a subquery, qualified and not, and from a subquery of it:
+        (
+            "SELECT o.id FROM orders o, (SELECT c.id FROM customer c WHERE c.id > (SELECT min(x.i) FROM "
+            "(SELECT n.id AS i FROM nation n WHERE n.id < o.id) x)) d WHERE d.id = o.id",
+            "a correlated derived table (LATERAL)",
+        ),
+        (
+            "SELECT o.id FROM orders o, (SELECT c.id FROM customer c WHERE c.id > (SELECT min(x.i) FROM "
+            "(SELECT n.id AS i FROM nation n WHERE n.id < total) x)) d WHERE d.id = o.id",
+            "a correlated derived table (LATERAL)",
+        ),
+        (
+            "SELECT o.id FROM orders o, (SELECT c.id FROM customer c WHERE c.id > (SELECT min(x.i) FROM "
+            "(SELECT n.id AS i FROM nation n WHERE n.id >= (SELECT min(id) FROM nation WHERE id < total)) x)) d "
+            "WHERE d.id = o.id",
+            "a correlated derived table (LATERAL)",
         ),
         (
             "SELECT id FROM nation ORDER BY (SELECT max(id) FROM customer)",
@@ -6859,12 +6904,11 @@ class InSubqueryTest(ShopTestCase):
                 "AND c.nation_id NOT IN (SELECT id FROM orders)",
                 "the alias orders twice in the query, the second time for the table of an IN subquery",
             ),
-            # a scalar subquery inside an IN subquery, also inside a derived table there, and a derived table that reads
-            # the query:
+            # a derived table of an IN subquery that reads the query, also through a scalar subquery:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.cid FROM (SELECT o.customer_id AS cid "
-                "FROM orders o WHERE o.total > (SELECT avg(total) FROM orders)) t)",
-                "subquery",
+                "FROM orders o WHERE o.total > (SELECT max(n.id) FROM nation n WHERE n.id = c.nation_id)) t)",
+                "a correlated subquery",
             ),
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.cid FROM (SELECT o.customer_id AS cid "
@@ -8321,14 +8365,9 @@ class TpchTest(unittest.TestCase):
     The tests run in CI and are skipped elsewhere when DuckDB cannot load its extension ``tpch``.
     """
 
-    #: the construct each query is refused for before any lookup in the catalog: the first one in the fixed order of
-    #: the checks:
-    EXPECTED: dict[int, str] = {
-        22: "a scalar subquery inside a derived table",
-    }
-
     #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries,
-    #: IN subqueries, also inside IN subqueries, EXISTS and correlated scalar subqueries:
+    #: IN subqueries, also inside IN subqueries, EXISTS and correlated scalar subqueries, also inside derived tables;
+    #: all 22:
     FULL_QUERIES: tuple[int, ...] = (
         1,
         2,
@@ -8351,6 +8390,7 @@ class TpchTest(unittest.TestCase):
         19,
         20,
         21,
+        22,
     )
 
     #: the queries whose select-project-join part is translated:
@@ -8392,28 +8432,10 @@ class TpchTest(unittest.TestCase):
             spj_part(self.texts[number]), self.store, None, "tpch"
         )
 
-    def test_every_text_is_refused_for_its_first_unsupported_construct(self) -> None:
-        """Every text of EXPECTED is refused before any catalog lookup, so an empty store suffices."""
-        skip_unless_tpch_loads()
-        self.assertEqual(sorted(self.texts), list(range(1, 23)))
-        self.assertEqual(
-            sorted([*self.EXPECTED, *self.FULL_QUERIES]),
-            list(range(1, 23)),
-        )
-
-        # translate each in a store without any table:
-        store: SchemaCheckingStore = SchemaCheckingStore(
-            IndexedTransactionalKeyValueStore()
-        )
-        for number, construct in sorted(self.EXPECTED.items()):
-            with self.subTest(query=number):
-                with self.assertRaises(UnsupportedSQLError) as raised:
-                    sql_to_query_graph(self.texts[number], store, None, "tpch")
-                self.assertEqual(raised.exception.construct, construct)
-
     def test_full_texts_are_translated(self) -> None:
         """The texts of FULL_QUERIES give graphs with the outputs of DuckDB and the group keys, sort keys and limit
         of the text."""
+        self.assertEqual(sorted(self.texts), list(range(1, 23)))
         for number in self.FULL_QUERIES:
             with self.subTest(query=number):
                 sql: str = self.texts[number]

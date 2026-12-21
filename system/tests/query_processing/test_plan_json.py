@@ -141,6 +141,18 @@ def shop_queries() -> list[str]:
     return queries
 
 
+def has_subqueries_in_derived_tables(graph: QueryGraph) -> bool:
+    """Whether a derived table of a graph or of its subqueries, at any depth, has scalar subqueries, which a query
+    document cannot hold yet.
+
+    :param graph: The query graph.
+    :return: True if one has.
+    """
+    return any(derived.subqueries for derived in graph.derived_graphs()) or any(
+        has_subqueries_in_derived_tables(subquery) for subquery in graph.subqueries
+    )
+
+
 def bound_plan(graph: QueryGraph, store: Any, TA_id: int) -> Collect:
     """The simple plan of a graph after its scalar subqueries have run, as :func:`run_simple_plan` builds it.
 
@@ -1512,10 +1524,14 @@ class QueryToJsonTest(test_simple_plan.ShopDuckDBTestCase):
 
     def test_every_shop_query_gives_the_rows_of_run_simple_plan(self) -> None:
         """The rows of the document read back are those of run_simple_plan, in the same order, with the same
-        types."""
+        types; a query whose derived table has a subquery has no document yet."""
         for sql in shop_queries():
             with self.subTest(sql=sql):
                 graph: QueryGraph = self.graph_of(sql)
+                if has_subqueries_in_derived_tables(graph):
+                    with self.assertRaisesRegex(ValueError, "derived table"):
+                        query_to_json(graph, self.store, self.TA_id)
+                    continue
                 document: Any = parse_json(
                     dump_json(query_to_json(graph, self.store, self.TA_id))
                 )
@@ -1530,7 +1546,7 @@ class QueryToJsonTest(test_simple_plan.ShopDuckDBTestCase):
         with_subqueries: int = 0
         for sql in shop_queries():
             graph: QueryGraph = self.graph_of(sql)
-            if not graph.subqueries:
+            if not graph.subqueries or has_subqueries_in_derived_tables(graph):
                 continue
             with self.subTest(sql=sql):
                 with_subqueries += 1
@@ -1881,12 +1897,18 @@ class TpchPlanJsonTest(unittest.TestCase):
         self,
     ) -> None:
         """For each of TpchTest.FULL_QUERIES, the text of its document gives the rows of run_simple_plan in the same
-        order with the same types; a failure shows no rows."""
+        order with the same types; a failure shows no rows. Q22, whose derived table has a subquery, has no document
+        yet."""
         for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
             with self.subTest(query=number):
                 graph: QueryGraph = sql_to_query_graph(
                     self.texts[number], self.store, self.TA_id, "tpch"
                 )
+                if number == 22:
+                    self.assertTrue(has_subqueries_in_derived_tables(graph))
+                    with self.assertRaisesRegex(ValueError, "derived table"):
+                        query_to_json(graph, self.store, self.TA_id)
+                    continue
                 document: Any = parse_json(
                     dump_json(query_to_json(graph, self.store, self.TA_id))
                 )

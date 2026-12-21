@@ -469,7 +469,7 @@ def _unnest(select: exp.Select, resolved: dict[int, str], tree: exp.Expr) -> Non
         or query.args.get("from_") is None
     ):
         raise _NotUnnested("only a correlated subquery in WHERE is unnested")
-    # the derived table would hold them where the translation does not take them yet:
+    # a subquery's own scalar subqueries and EXISTS would move into the derived table with it; this is not done yet:
     if (
         any(
             _top_of_scalar_subquery(inner) is not None

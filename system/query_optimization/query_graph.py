@@ -26,7 +26,14 @@ import dataclasses
 import itertools
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from types import MappingProxyType
 from typing import Any, Deque, Literal, cast, get_args
 from dataclasses import dataclass, field
@@ -521,6 +528,33 @@ class DerivedTableNode:
 
 #: a node of the graph of a query: an occurrence of a table or a derived table:
 type Node = RelationNode | DerivedTableNode
+
+
+def _branches_of(query: QueryGraph | SetOperation) -> tuple[QueryGraph, ...]:
+    """The graphs of the SELECTs of a query: the graph itself, or each SELECT of a set operation.
+
+    :param query: The query of a derived table.
+    :return: The graphs, from left to right.
+    """
+    return query.branches if isinstance(query, SetOperation) else (query,)
+
+
+def _transformed(
+    query: QueryGraph | SetOperation, transform: Callable[[QueryGraph], QueryGraph]
+) -> QueryGraph | SetOperation:
+    """A query with each of its SELECTs transformed, see :meth:`QueryGraph.with_derived_queries`.
+
+    :param query: The query of a derived table.
+    :param transform: The function that gives the new graph of a SELECT.
+    :return: The new graph, or the set operation with new sides.
+    """
+    if isinstance(query, SetOperation):
+        return dataclasses.replace(
+            query,
+            left=_transformed(query.left, transform),
+            right=_transformed(query.right, transform),
+        )
+    return transform(query)
 
 
 def _relation_names_of(nodes: Iterable[Node]) -> list[RelationName]:
@@ -1244,6 +1278,46 @@ class QueryGraph:
         expressions.extend(self.having)
         return expressions
 
+    def derived_graphs(self) -> list[QueryGraph]:
+        """The graphs of the queries of the derived tables, of each SELECT of their set operations, at any depth.
+
+        The graphs of the scalar subqueries and their derived tables are not among them.
+
+        :return: The graphs, each before those of its own derived tables.
+        """
+        graphs: list[QueryGraph] = []
+        for node in self.nodes:
+            if isinstance(node, DerivedTableNode):
+                for graph in _branches_of(node.query):
+                    graphs.append(graph)
+                    graphs.extend(graph.derived_graphs())
+        return graphs
+
+    def with_derived_queries(
+        self, transform: Callable[[QueryGraph], QueryGraph]
+    ) -> QueryGraph:
+        """The graph whose derived tables hold the transformed graphs of their queries, e.g. with the values of their
+        scalar subqueries bound.
+
+        :param transform: The function that gives the new graph of the query of a derived table, or of each SELECT of
+            its set operation; it is applied to the derived tables of the graph itself only, not to deeper ones.
+        :return: The new graph; the graph itself if it has no derived table.
+        """
+        if not any(isinstance(node, DerivedTableNode) for node in self.nodes):
+            return self
+        return self._rebuilt(
+            [
+                (
+                    dataclasses.replace(node, query=_transformed(node.query, transform))
+                    if isinstance(node, DerivedTableNode)
+                    else node
+                )
+                for node in self.nodes
+            ],
+            lambda value: value,
+            self.subqueries,
+        )
+
     def bind_subqueries(self, values: Sequence[Any]) -> QueryGraph:
         """The graph in which every scalar subquery is replaced by its value, after the subqueries have run.
 
@@ -1260,35 +1334,55 @@ class QueryGraph:
             raise ValueError(
                 f"the graph has {len(self.subqueries)} subqueries, not {len(values)}"
             )
-        return QueryGraph.of_query(
+        return self._rebuilt(
             [
                 dataclasses.replace(
                     node, filters=tuple(_bound(f, values) for f in node.filters)
                 )
                 for node in self.nodes
             ],
+            lambda value: _bound(value, values),
+            (),
+        )
+
+    def _rebuilt(
+        self,
+        nodes: Sequence[Node],
+        change: Callable[[Any], Any],
+        subqueries: Iterable[QueryGraph],
+    ) -> QueryGraph:
+        """The graph with other nodes, its residuals, join predicates, outputs, HAVING and post-join filters changed.
+
+        :param nodes: The new nodes, in the order of the graph's.
+        :param change: The function that changes each residual, join predicate, output value, conjunct of HAVING and
+            post-join filter.
+        :param subqueries: The scalar subqueries of the new graph.
+        :return: The new graph, with the graph's group keys, order, limit and DISTINCT.
+        """
+        return QueryGraph.of_query(
+            nodes,
             [
                 dataclasses.replace(
-                    edge,
-                    residuals=tuple(_bound(r, values) for r in edge.residuals),
+                    edge, residuals=tuple(change(r) for r in edge.residuals)
                 )
                 for edge in self.edges
             ],
             [
-                dataclasses.replace(join, predicate=_bound(join.predicate, values))
+                dataclasses.replace(join, predicate=change(join.predicate))
                 for join in self.join_predicates
             ],
             [
-                dataclasses.replace(output, value=_bound(output.value, values))
+                dataclasses.replace(output, value=change(output.value))
                 for output in self.outputs
             ],
             group_by=self.group_by,
-            having=[_bound(conjunct, values) for conjunct in self.having],
+            having=[change(conjunct) for conjunct in self.having],
             order_by=self.order_by,
             limit=self.limit,
+            subqueries=subqueries,
             distinct=self.distinct,
             post_join_filters=[
-                _bound(condition, values) for condition in self.post_join_filters
+                change(condition) for condition in self.post_join_filters
             ],
         )
 

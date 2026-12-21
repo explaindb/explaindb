@@ -179,6 +179,18 @@ class ParameterVariantTest(unittest.TestCase):
             {"SELECT name FROM items LIMIT 3"},
         )
 
+    def test_the_arguments_of_substring_stay(self) -> None:
+        """The position and the length of a ``substring`` in WHERE stay, as they pick a part of a string, e.g. the
+        country code of a phone number in TPC-H Q22, while a number compared with a column moves.
+        """
+        sql: str = (
+            "SELECT name FROM items WHERE substring(name, 1, 2) = 'pe' AND price > 10"
+        )
+        variants: list[str] = list(self.variants(sql))
+        for variant in variants:
+            self.assertIn("SUBSTRING(name, 1, 2)", variant)
+        self.assertTrue(any("price > 10" not in variant for variant in variants))
+
     def test_a_number_moved_below_zero_is_negative(self) -> None:
         """A number moved below zero is written with a unary minus, which DuckDB reads as a negative number."""
         sql: str = "SELECT name FROM items WHERE amount >= 0"

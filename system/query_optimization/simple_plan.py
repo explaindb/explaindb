@@ -169,17 +169,24 @@ def _output_positions(graph: QueryGraph) -> list[int]:
 def with_subquery_values(
     graph: QueryGraph, run: Callable[[QueryGraph], list[tuple[Any, ...]]]
 ) -> QueryGraph:
-    """Runs the scalar subqueries of a graph and gives the graph with their values as constants.
+    """Runs the scalar subqueries of a graph, also those of its derived tables at any depth, and gives the graph with
+    their values as constants.
 
     A subquery reads no column of the outer query, so it runs once, before it, as DuckDB's result is the same for
-    every row. As in DuckDB, a subquery without a row gives NULL, and one with more than one row is an error.
+    every row. As in DuckDB, a subquery without a row gives NULL, and one with more than one row is an error. The
+    subqueries of the derived tables run first, each derived table's before those of the graph around it.
 
     :param graph: The query graph.
     :param run: Runs a graph and gives its rows, e.g. interpreted (:func:`run_simple_plan`) or compiled; it runs each
         subquery, which may have subqueries of its own.
-    :return: The graph of :meth:`QueryGraph.bind_subqueries`; the graph itself if it has no subquery.
+    :return: The graph of :meth:`QueryGraph.bind_subqueries`, whose derived tables are bound, too; the graph itself if
+        it has no subquery.
     :raises ValueError: If a subquery gives more than one row.
     """
+    if any(derived.subqueries for derived in graph.derived_graphs()):
+        graph = graph.with_derived_queries(
+            lambda derived: with_subquery_values(derived, run)
+        )
     if not graph.subqueries:
         return graph
     values: list[Any] = []
@@ -278,7 +285,8 @@ def simple_plan(
         is the right end of an outer edge, the right end of a full outer edge would be joined to more than its left
         end, a relation has no edge to the others, also in the query of a derived table (a cross product is not
         supported, and a join predicate gives no key to hash on), or the graph has scalar subqueries, whose values
-        must be bound first, see :func:`with_subquery_values`, unless ``unbound_subqueries`` is set.
+        must be bound first, see :func:`with_subquery_values`, unless ``unbound_subqueries`` is set; a derived table
+        with scalar subqueries, at any depth, also then.
     """
     if not graph.nodes or not graph.outputs:
         raise ValueError(
@@ -288,6 +296,12 @@ def simple_plan(
         raise ValueError(
             "the scalar subqueries run before the plan of their query: bind their values first, see "
             "with_subquery_values"
+        )
+    # the plan of a derived table is part of this plan, whose placeholders are those of the graph's own subqueries:
+    if any(derived.subqueries for derived in graph.derived_graphs()):
+        raise ValueError(
+            "the scalar subqueries of a derived table run before the plan of their query: bind their values first, "
+            "see with_subquery_values; a query document cannot hold them yet"
         )
     return Collect(
         Project(

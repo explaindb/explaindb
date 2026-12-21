@@ -73,10 +73,9 @@ optimization. Unit tests for all of this live in [`system/tests/`](system/tests)
 **TPC-H**, the decision-support benchmark of the Transaction Processing Performance Council (22 analytical queries
 over 8 tables): [`datasets/tpch.py`](system/datasets/tpch.py) generates TPC-H with DuckDB at run time and loads it
 into a schema-checking store; the query texts, too, come from DuckDB at run time, so none are part of this
-repository. 21 of the 22 queries translate and run in full, with the same rows as in DuckDB: Q1 to Q21. Not yet
-translated is Q22 with a `NOT EXISTS` and a scalar subquery inside a derived table. The tests also run these queries
-with other constants, as TPC-H does, a nightly CI job compares them with DuckDB at scale factor 0.1 with new constants
-each night (see
+repository. All 22 queries translate and run in full, with the same rows as in DuckDB. The tests also run these
+queries with other constants, as TPC-H does, a nightly CI job compares them with DuckDB at scale factor 0.1 with new
+constants each night (see
 [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-nightly)), and `uv run python -m system.benchmarks.tpch` times them
 interpreted, compiled and in DuckDB (see [Running the Tests](#running-the-tests)). This workload is derived from the
 TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this implementation does not comply
@@ -101,8 +100,7 @@ joins in the order of `FROM`, interpreted or compiled to Python code. The tests 
 [From the Query Graph to a Plan](<docs/tutorial/04 Query Optimization/From the Query Graph to a Plan.md>) explain
 the translation and the plans.
 
-**TPC-H: 21 of the 22 queries run in full** and give the same rows as DuckDB (Q1 to Q21). Q22 needs subqueries
-inside a derived table, which are not translated yet; the TPC-H paragraph in
+**TPC-H: all 22 queries run in full** and give the same rows as DuckDB; the TPC-H paragraph in
 [What's Inside](#whats-inside-the-system-package) says how they are loaded, tested and timed.
 
 What it translates:
@@ -114,14 +112,14 @@ What it translates:
   JOIN` and `ANTI JOIN … ON`, and `CROSS JOIN` with the join condition in `WHERE`. Every table needs an equality of
   two columns that links it to the other tables.
 - **Subqueries** that read no column of the outer query: scalar subqueries `(SELECT one value …)` in `SELECT`, `WHERE`
-  and `HAVING` of the outermost query, and `column [NOT] IN (SELECT …)` as an `AND` part of `WHERE`. Correlated scalar
-  subqueries in `WHERE` whose value is computed from aggregates and which read the query only by equalities, e.g.
-  `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id = c.id)`: they are unnested into a grouped derived
-  table, following Neumann and Kemper (BTW 2015). An `IN` subquery may also read the table of its left side. Also
-  `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE` or of a derived table, linked to
-  one table of the query by an equality of columns; `t` may also be a derived table or a query of `WITH`. A correlated
-  `EXISTS` or `IN` over several tables or with `GROUP BY` is unnested, too: its body becomes a derived table and its
-  correlation is pulled above it. `IN` and `EXISTS` become semi and anti joins.
+  and `HAVING` of the outermost query and of derived tables, and `column [NOT] IN (SELECT …)` as an `AND` part of
+  `WHERE`. Correlated scalar subqueries in `WHERE` whose value is computed from aggregates and which read the query only
+  by equalities, e.g. `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id = c.id)`: they are unnested into
+  a grouped derived table, following Neumann and Kemper (BTW 2015). An `IN` subquery may also read the table of its left
+  side. Also `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE` or of a derived table,
+  linked to one table of the query by an equality of columns; `t` may also be a derived table or a query of `WITH`. A
+  correlated `EXISTS` or `IN` over several tables or with `GROUP BY` is unnested, too: its body becomes a derived table
+  and its correlation is pulled above it. `IN` and `EXISTS` become semi and anti joins.
 - **Expressions**: comparisons, `AND`, `OR` and `NOT` with SQL's three-valued logic (true, false, unknown),
   `BETWEEN`, `IN (list)`, `LIKE … [ESCAPE …]`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `CASE`, `COALESCE`,
   `NULLIF`; arithmetic `+ - * /` with DuckDB's types; the string functions `substring`, `trim`, `upper`, `lower`,

@@ -555,12 +555,10 @@ class ShopSemiJoinReductionTest(ShopDuckDBTestCase):
         the plans without the reduction)."""
         for case in self.CASES:
             with self.subTest(sql=case.sql):
-                graph: QueryGraph = self.graph_of(case.sql)
-                if graph.subqueries:
-                    graph = with_subquery_values(
-                        graph,
-                        lambda query: run_simple_plan(query, self.store, self.TA_id),
-                    )
+                graph: QueryGraph = with_subquery_values(
+                    self.graph_of(case.sql),
+                    lambda query: run_simple_plan(query, self.store, self.TA_id),
+                )
                 plan: Collect = simple_plan(graph, self.store, self.TA_id)
                 self.assertEqual(slots_of(plan), [])
                 self.assertEqual(checks_of(plan), [])

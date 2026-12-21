@@ -302,6 +302,19 @@ class ExplainTest(ShopShellTestCase):
         self.shell.run_text(".bloom on\nEXPLAIN SELECT n.name FROM nation n;")
         self.assertIn("without the Bloom filters", self.out.getvalue())
 
+    def test_explain_of_a_subquery_in_a_derived_table_shows_the_graph_then_the_error(
+        self,
+    ) -> None:
+        """A query whose derived table has a scalar subquery shows its graph; its plan has no query document yet, which
+        the error says."""
+        self.shell.run_text(
+            "EXPLAIN SELECT t.id FROM (SELECT n.id FROM nation n "
+            "WHERE n.id = (SELECT max(c.nation_id) FROM customer c)) t;"
+        )
+        self.assertTrue(self.out.getvalue().startswith("query graph:\n"))
+        self.assertNotIn("plan:", self.out.getvalue())
+        self.assertIn("derived table", self.err.getvalue())
+
     def test_explain_analyze_is_not_supported(self) -> None:
         """EXPLAIN ANALYZE is refused as not supported."""
         self.shell.run_text("EXPLAIN ANALYZE SELECT n.name FROM nation n;")

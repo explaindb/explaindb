@@ -66,7 +66,10 @@ A **scalar subquery** that reads no column of the outer query has the same value
 the plan of the outer query: `run_simple_plan` first runs the plan of each subquery, takes its single value (NULL if it
 has no row; more than one row is an error, as in DuckDB) and puts it into the graph as a constant
 (`QueryGraph.bind_subqueries`). Then the outer graph is planned as above, e.g. `o.total > (subquery 1)` becomes the
-`Filter` on `o.total > 49.995`. `simple_plan` refuses a graph whose subqueries have not run yet.
+`Filter` on `o.total > 49.995`. The subqueries of a derived table run the same way, before those of the graph around
+it, and their values go into the derived table's graph (`QueryGraph.with_derived_queries`). `simple_plan` refuses a
+graph whose subqueries, also those of its derived tables, have not run yet; so does the query document, which cannot
+hold the subqueries of a derived table yet.
 
 Because each hash table holds one filtered base relation and the first relation streams through all joins, the plan
 is a **right-deep tree** (in ExplainDB the left child of a hash join is its build side): no intermediate result is
@@ -125,8 +128,8 @@ all dimension tables of a star join at the scan of the fact table; here the same
 - **Tests:**
   [`system/tests/query_optimization/test_simple_plan.py`](../../../system/tests/query_optimization/test_simple_plan.py)
   compare every result with DuckDB, on a small shop and on the select-project-join parts of the TPC-H queries at
-  scale factor 0.01, whose texts DuckDB provides at run time; 21 of the 22 queries also in full, all but Q22,
-  with their grouping, `ORDER BY`, `LIMIT`, derived tables and subqueries, interpreted and compiled, with and
+  scale factor 0.01, whose texts DuckDB provides at run time; all 22 queries also in full, with their grouping,
+  `ORDER BY`, `LIMIT`, derived tables and subqueries, interpreted and compiled, with and
   without the semi-join reduction. A sorted result is compared in DuckDB's order, as far as the order is determined:
   rows with equal sort keys may come in any order, and under a `LIMIT` any of the rows tied at the cut may be kept.
   These queries also run with other constants, as TPC-H runs each query with other parameters:

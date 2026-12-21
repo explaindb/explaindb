@@ -56,10 +56,7 @@ from system.query_optimization.simple_plan import (
     simple_plan,
     with_subquery_values,
 )
-from system.query_optimization.sql_to_query_graph import (
-    UnsupportedSQLError,
-    sql_to_query_graph,
-)
+from system.query_optimization.sql_to_query_graph import sql_to_query_graph
 from system.query_processing.expressions import Case, Mul, Neg, QualifiedColumn
 from system.query_processing.plan_json import dump_json, run_query_json
 from system.query_processing.operators import (
@@ -1335,6 +1332,130 @@ class ShopScalarSubquerySimplePlanTest(ShopDuckDBTestCase):
                 "      TableScan(shop.orders AS o)",
             ],
         )
+
+
+class ShopSubqueryInDerivedTableSimplePlanTest(ShopDuckDBTestCase):
+    """Scalar subqueries inside derived tables run before the query, each derived table's own, and the query returns
+    the rows of DuckDB, interpreted and compiled, with and without the semi-join reduction.
+    """
+
+    #: the queries over nation n, customer c and orders o that are compared:
+    QUERIES: list[str] = [
+        # a subquery in the WHERE and in the SELECT list of a derived table, of a string and of a date:
+        "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.nation_id) FROM customer c)) t",
+        "SELECT t.m, t.id FROM (SELECT (SELECT max(name) FROM customer) AS m, n.id FROM nation n) t "
+        "WHERE t.m <> 'q' AND t.id > 0",
+        "SELECT t.d, t.id FROM (SELECT (SELECT max(order_date) FROM orders) AS d, n.id FROM nation n) t "
+        "WHERE t.d > DATE '2000-01-01'",
+        # in HAVING of a grouped derived table, and next to a subquery of the outer query:
+        "SELECT t.k, t.s FROM (SELECT o.customer_id AS k, sum(o.total) AS s FROM orders o GROUP BY o.customer_id "
+        "HAVING sum(o.total) > (SELECT avg(o2.total) FROM orders o2)) t",
+        "SELECT t.a, (SELECT count(*) FROM orders) AS k FROM (SELECT n.id AS a, (SELECT max(id) FROM customer) AS m "
+        "FROM nation n) t WHERE t.a < t.m",
+        # nested derived tables, each with a subquery, and the sides of a set operation, also of the statement:
+        "SELECT u.a FROM (SELECT t.a FROM (SELECT n.id AS a FROM nation n WHERE n.id < (SELECT count(*) FROM "
+        "customer)) t WHERE t.a > (SELECT min(id) FROM orders)) u",
+        "SELECT t.a FROM (SELECT n.id AS a FROM nation n WHERE n.id < (SELECT count(*) FROM customer) UNION ALL "
+        "SELECT c.id FROM customer c WHERE c.id = (SELECT max(id) FROM orders)) t",
+        "SELECT o.id FROM orders o UNION SELECT (SELECT max(c.id) FROM customer c) FROM nation n",
+        # in a query of WITH, in the ON of a join inside a derived table, and a subquery of no row, which is NULL:
+        "WITH w AS (SELECT n.id FROM nation n WHERE n.id <= (SELECT count(*) FROM customer)) SELECT w.id FROM w",
+        "SELECT t.id FROM (SELECT c.id FROM customer c JOIN orders o ON o.customer_id = c.id "
+        "AND o.total > (SELECT avg(total) FROM orders)) t",
+        "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id > (SELECT max(o.id) FROM orders o "
+        "WHERE o.id < 0) OR n.id = 1) t",
+        # with NOT EXISTS in the same derived table, grouped and sorted as in TPC-H Q22, and with a correlated
+        # subquery that is unnested inside the derived table:
+        "SELECT t.k, count(*) AS n FROM (SELECT c.nation_id AS k FROM customer c WHERE c.id > (SELECT avg(id) FROM "
+        "customer) AND NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id)) t GROUP BY t.k ORDER BY t.k",
+        "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id < (SELECT max(c.nation_id) FROM customer c "
+        "WHERE c.id = n.id)) t",
+        # in a derived table of an IN subquery, of a scalar subquery and of an EXISTS subquery:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.cid FROM (SELECT o.customer_id AS cid FROM orders o "
+        "WHERE o.total > (SELECT avg(total) FROM orders)) t)",
+        "SELECT c.id FROM customer c WHERE c.id > (SELECT min(t.id) FROM (SELECT o.customer_id AS id FROM orders o "
+        "WHERE o.total > (SELECT avg(total) FROM orders)) t)",
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM (SELECT o.customer_id AS k FROM orders o "
+        "WHERE o.total > (SELECT avg(total) FROM orders)) t WHERE t.k = c.id)",
+        # a derived table with a subquery inside a subquery of a derived table, in WHERE and in the SELECT list:
+        "SELECT d.id FROM (SELECT c.id FROM customer c WHERE c.id > (SELECT min(x.i) FROM (SELECT n.id AS i "
+        "FROM nation n WHERE n.id >= (SELECT min(id) FROM nation)) x)) d",
+        "SELECT d.id, d.m FROM (SELECT c.id, (SELECT max(d2.t) FROM (SELECT o.total AS t FROM orders o "
+        "WHERE o.total < (SELECT avg(total) FROM orders)) d2) AS m FROM customer c) d",
+    ]
+
+    def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's multiset of rows, interpreted and compiled, with and
+        without the semi-join reduction."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(sql).fetchall())
+                )
+                graph: QueryGraph = self.graph_of(sql)
+                for reduction in (False, True):
+                    for mode, rows in (
+                        (
+                            "interpreted",
+                            run_simple_plan(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                        (
+                            "compiled",
+                            query_rows_compiled(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                    ):
+                        with self.subTest(mode=mode, reduction=reduction):
+                            self.assertEqual(Counter(typed_rows(rows)), expected)
+
+    def test_a_subquery_with_more_than_one_row_is_an_error_also_over_no_row(
+        self,
+    ) -> None:
+        """A subquery of a derived table that gives two rows is an error, as in DuckDB, also when the derived table
+        has no row."""
+        sql: str = (
+            "SELECT t.a FROM (SELECT n.id AS a FROM nation n WHERE n.id < 0 AND n.id = (SELECT c.id FROM customer c)) t"
+        )
+        # DuckDB rejects it when it runs:
+        with self.assertRaisesRegex(duckdb.Error, "More than one row"):
+            self.connection.execute(sql)
+
+        # so do both modes here:
+        graph: QueryGraph = self.graph_of(sql)
+        with self.assertRaisesRegex(ValueError, "More than one row"):
+            run_simple_plan(graph, self.store, self.TA_id)
+        with self.assertRaisesRegex(ValueError, "More than one row"):
+            query_rows_compiled(graph, self.store, self.TA_id)
+
+    def test_a_plan_needs_the_values_of_the_subqueries_of_its_derived_tables(
+        self,
+    ) -> None:
+        """The plan of a graph whose derived table has a subquery cannot be built before the values are bound, also
+        not as a query document; after binding it can."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id = (SELECT max(c.nation_id) FROM customer c)) t"
+        )
+        # unbound, neither a plan nor a document:
+        with self.assertRaisesRegex(ValueError, "derived table"):
+            simple_plan(graph, self.store, self.TA_id)
+        with self.assertRaisesRegex(ValueError, "derived table"):
+            query_to_json(graph, self.store, self.TA_id)
+
+        # bound, the derived table's graph has no subquery left:
+        bound: QueryGraph = with_subquery_values(
+            graph, lambda query: run_simple_plan(query, self.store, self.TA_id)
+        )
+        self.assertEqual([g.subqueries for g in bound.derived_graphs()], [()])
+        simple_plan(bound, self.store, self.TA_id)
 
 
 class ShopLeftJoinSimplePlanTest(ShopDuckDBTestCase):
@@ -5183,41 +5304,6 @@ class TpchSimplePlanTest(TpchDuckDBTestCase):
                 # compared without printing the rows, which would show TPC-H data:
                 self.assertTrue(actual == expected, "the rows differ")
                 self.assertGreater(len(expected), 0)
-
-    def test_q22_without_its_subqueries_returns_the_rows_of_duckdb(self) -> None:
-        """TPC-H Q22 groups by ``substring(c_phone FROM 1 FOR 2)``. It is refused for its NOT EXISTS inside a
-        derived table; without it, for the scalar subquery inside the derived table; without both, its plan returns
-        DuckDB's rows in DuckDB's order, in both modes and with and without the semi-join reduction.
-
-        The parts are cut out of DuckDB's text at run time; the texts are not printed.
-        """
-        text: str = self.texts[22]
-
-        # without the NOT EXISTS, the scalar subquery inside the derived table is refused:
-        without_exists, count = re.subn(
-            r"\s+AND NOT EXISTS \(\s*SELECT\s+\*\s+FROM\s+orders\s+WHERE\s+o_custkey = c_custkey\)",
-            "",
-            text,
-        )
-        self.assertEqual(count, 1)
-        with self.assertRaises(UnsupportedSQLError) as raised:
-            sql_to_query_graph(without_exists, self.store, self.TA_id, "tpch")
-        self.assertEqual(
-            raised.exception.construct, "a scalar subquery inside a derived table"
-        )
-
-        # without the scalar subquery too, the substrings group the customers as in DuckDB:
-        without_subqueries, count = re.subn(
-            r"\s+AND c_acctbal > \(\s*SELECT.*?IN \([^)]*\)\)",
-            "",
-            without_exists,
-            flags=re.DOTALL,
-        )
-        self.assertEqual(count, 1)
-        expected: list[tuple[Any, ...]] = self.assertSameRowsAsDuckDBInBothModes(
-            without_subqueries
-        )
-        self.assertGreater(len(expected), 0)
 
     def test_full_queries_return_the_rows_of_duckdb_in_order_in_both_modes(
         self,

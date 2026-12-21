@@ -33,8 +33,9 @@ clause of the query, also of those in derived tables, common table expressions a
   from a ``*``, the string stays. Equal strings compared with the same column get the same
   value, as a query that names one constant twice, e.g. in a subquery, means the same one.
 
-Everything else stays as it is: other strings (e.g. a LIKE pattern), the parameters of a type (``DECIMAL(10, 2)``)
-or of an ``INTERVAL``, and every constant outside the WHERE and HAVING clauses, e.g. of the outermost SELECT list, of a
+Everything else stays as it is: other strings (e.g. a LIKE pattern), the parameters of a type (``DECIMAL(10, 2)``),
+of an ``INTERVAL`` or of a ``substring`` (the country code of TPC-H Q22 is ``substring(c_phone, 1, 2)``), and every
+constant outside the WHERE and HAVING clauses, e.g. of the outermost SELECT list, of a
 join condition after ON or of a GROUP BY, ORDER BY or LIMIT, also of a subquery inside a WHERE. A seed makes every
 variant the same in each run.
 """
@@ -99,7 +100,7 @@ def parameter_variant(
             ),
             (exp.Where, exp.Having),
         )
-        and literal.find_ancestor(exp.DataType, exp.Interval) is None
+        and literal.find_ancestor(exp.DataType, exp.Interval, exp.Substring) is None
     ]
     for literal in literals:
         if literal.is_number:
