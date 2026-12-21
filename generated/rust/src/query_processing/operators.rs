@@ -1873,7 +1873,8 @@ impl Operator for Sort {
     ///
     /// # Panics
     ///
-    /// Also if a key holds values that Python cannot order, e.g. an integer and a string (Python: `TypeError`).
+    /// If a tuple lacks the attribute of a key, also when it is the only tuple (Python: `KeyError`); also if a key
+    /// holds values that Python cannot order, e.g. an integer and a string (Python: `TypeError`).
     fn interpret_open(&self) -> Result<(), QueryError> {
         self.buffer.borrow_mut().clear();
         self.child.interpret_open()?;
@@ -1882,6 +1883,10 @@ impl Operator for Sort {
         // sort by the least significant key first; as the sort is stable, also with a descending key, the later
         // sorts keep the order of tuples with equal keys:
         for key in self.keys.iter().rev() {
+            // a sort of one tuple compares nothing, but reads its key, as Python's sort does:
+            if let [only] = buffer.as_slice() {
+                column_value(only, &key.attribute);
+            }
             buffer.sort_by(|left, right| {
                 sort_order(
                     column_value(left, &key.attribute),

@@ -233,6 +233,18 @@ fn test_a_sort_orders_numbers_of_different_types_exactly() {
     }
 }
 
+/// A sort of a single tuple that lacks the attribute of its key panics, as Python's sort raises a `KeyError`
+/// although it compares nothing.
+#[test]
+#[should_panic(expected = "the row has no column \"b\"")]
+fn test_a_sort_of_one_tuple_without_the_key_column_panics() {
+    let plan: Rc<Collect> = Collect::new(Sort::new(
+        Relation::new("t", vec![row(&[("a", Scalar::Int(1))])]),
+        vec![SortKey::new("b", false)],
+    ));
+    let _ = plan.interpret_open();
+}
+
 /// A `QueryError` of the final sum of a grouping is returned by `interpret_open` of the root through a sort above
 /// it, with Python's message; the sort pushes nothing.
 #[test]
