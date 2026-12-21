@@ -306,24 +306,6 @@ impl AggregateCall {
         call
     }
 
-    /// Creates a call as [`AggregateCall::new`] does, whose column above the grouping is `name` instead of the call's
-    /// text: the reader of the plan JSON takes the column that Python wrote, so that the call reads it also where
-    /// Rust's text of a constant differs from Python's (Python's reader checks instead that the column is the text).
-    ///
-    /// # Panics
-    ///
-    /// As [`AggregateCall::new`].
-    pub fn with_name(
-        function: AggregateFunction,
-        argument: Option<Value>,
-        distinct: bool,
-        name: &str,
-    ) -> AggregateCall {
-        let mut call: AggregateCall = AggregateCall::new(function, argument, distinct);
-        call.name = name.to_string();
-        call
-    }
-
     /// Returns the aggregate function.
     pub fn function(&self) -> AggregateFunction {
         self.function

@@ -528,9 +528,8 @@ const NO_SUBQUERIES: Scope<'static> = Scope {
 /// {"op": "ScalarSubquery", "number": 1}
 /// ```
 ///
-/// An aggregate call reads the column that its `column` names above the grouping, as Python wrote it (see
-/// [`AggregateCall::with_name`]), where Python's reader refuses a `column` that is not the text of the call: so the
-/// reader does not depend on Rust writing every constant of a call exactly as Python does.
+/// The `column` of an aggregate call, the column that holds its result above the grouping, must be the text of the
+/// call, as Rust's `Display` writes Python's `str`.
 ///
 /// # Errors
 ///
@@ -941,13 +940,13 @@ fn leaf(data: &Json, path: &str, op: &str, scope: Scope<'_>) -> Result<AnyExpres
     }
 }
 
-/// Reads an aggregate call, which reads the column its `column` names, see [`expression_from_json`].
+/// Reads an aggregate call, see [`expression_from_json`].
 ///
 /// # Errors
 ///
-/// For JSON that Python's `expression_to_json` does not write, or a call its constructor refuses: an unknown function,
+/// For JSON that Python's `expression_to_json` does not write, a call its constructor refuses (an unknown function,
 /// no argument for a function other than `count`, an argument that holds an aggregate call, or `distinct` without an
-/// argument.
+/// argument), or a `column` that is not the text of the call.
 fn aggregate_call(
     data: &Json,
     path: &str,
@@ -974,7 +973,7 @@ fn aggregate_call(
     };
     let distinct: bool = boolean(&fields["distinct"], &format!("{path}.distinct"))?;
     let column: &str = string(&fields["column"], &format!("{path}.column"))?;
-    built(path, || {
+    let call: AggregateCall = built(path, || {
         let function: AggregateFunction = aggregate_function(function)?;
         let argument: Option<Value> = argument.map(value).transpose()?;
         // the checks of Python's AggregateCall:
@@ -992,11 +991,17 @@ fn aggregate_call(
             }
             _ => {}
         }
-        Ok(Value::AggregateCall(AggregateCall::with_name(
-            function, argument, distinct, column,
-        ))
-        .into())
-    })
+        Ok(AggregateCall::new(function, argument, distinct))
+    })?;
+    // the column is the text of the call:
+    if column != call.to_string() {
+        return Err(PlanError::new(format_args!(
+            "{path}: the column of {call} is {}, not {}",
+            python_repr(&call.to_string()),
+            python_repr(column)
+        )));
+    }
+    Ok(Value::AggregateCall(call).into())
 }
 
 /// Reads a CASE expression; `scope` and `depth` as for [`expression`].

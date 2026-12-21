@@ -37,9 +37,7 @@ use explaindb::interfaces::query_processing::operators::Operator;
 use explaindb::interfaces::query_processing::readable_store::ReadableStore;
 use explaindb::json::{Json, MAX_DEPTH, dump_json, parse_json};
 use explaindb::query_processing::arithmetic::QueryError;
-use explaindb::query_processing::expressions::{
-    AggregateCall, AggregateFunction, Predicate, Tuple, Value,
-};
+use explaindb::query_processing::expressions::{AggregateFunction, Predicate, Tuple, Value};
 use explaindb::query_processing::plan_json::{
     AnyExpression, FORMAT, PlanError, RunError, VERSION, expression_from_json, plan_from_json,
     query_document, run_query_json, type_from_json, type_to_json, value_from_json, value_to_json,
@@ -1222,6 +1220,13 @@ fn test_the_reader_refuses_wrong_json() {
             r#"e.distinct: true or false, not 0"#,
         ),
         (
+            concat!(
+                r#"{"op":"AggregateCall","function":"sum","argument":{"op":"Column","name":"a"},"distinct":false,"c"#,
+                r#"olumn":"sum(b)"}"#,
+            ),
+            r#"e: the column of sum(a) is 'sum(a)', not 'sum(b)'"#,
+        ),
+        (
             r#"{"op":"ScalarSubquery","number":1}"#,
             r#"e: the query has 0 subqueries, no subquery 1"#,
         ),
@@ -2218,35 +2223,6 @@ fn plan_over(child: &str, attributes: &str) -> Json {
 
 /// The scan of the shop's nation table under the relation `n`, as JSON text.
 const NATION: &str = r#"{"op":"TableScan","namespace":"shop","table":"nation","relation":"n"}"#;
-
-/// An aggregate call reads the column its JSON names, also one that is not the text of the call, which Python's
-/// reader refuses.
-#[test]
-fn test_an_aggregate_call_reads_the_column_its_json_names() {
-    let read: AnyExpression = expression_from_json(
-        &json(concat!(
-            r#"{"op":"AggregateCall","function":"sum","argument":{"op":"Column","name":"a"},"#,
-            r#""distinct":false,"column":"sum(b)"}"#
-        )),
-        "e",
-    )
-    .unwrap();
-    let AnyExpression::Value(Value::AggregateCall(call)) = &read else {
-        panic!("{read:?} is no aggregate call");
-    };
-    // the call is sum(a), above the grouping it reads the column sum(b):
-    assert_eq!(call.to_string(), "sum(a)");
-    assert_eq!(call.name(), "sum(b)");
-    assert_eq!(
-        call,
-        &AggregateCall::with_name(
-            AggregateFunction::Sum,
-            Some(Value::column("a")),
-            false,
-            "sum(b)"
-        )
-    );
-}
 
 /// An aggregate call inside the argument of another, the nesting DuckDB refuses, is refused with Python's message.
 #[test]
