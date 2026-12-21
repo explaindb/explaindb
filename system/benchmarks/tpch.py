@@ -18,13 +18,15 @@
 #
 #
 
-"""Times the TPC-H queries that ExplainDB runs in full: the simple plan interpreted and compiled, and DuckDB.
+"""Times the TPC-H queries that ExplainDB runs in full: the simple plan in four modes, and DuckDB.
 
-Run as ``python -m system.benchmarks.tpch`` (about 15 minutes for the scale factors 0.01 and 0.1 with three
-repetitions). Each scale factor runs in its own process, which loads TPC-H into a store and into DuckDB and times
-every query in every mode. The results go to a JSON file in ``benchmarks/tpch/``, which git ignores, and a table
-goes to the standard output; ``--compare`` puts the medians of an earlier run beside them. The files hold times and
-row counts only, no TPC-H data, texts or answers.
+The four modes are the plan interpreted and compiled, each without and with the semi-join reduction; by default
+only the two without it run, ``--modes`` chooses others.
+
+Run as ``python -m system.benchmarks.tpch``. Each scale factor runs in its own process, which loads TPC-H into a
+store and into DuckDB and times every query in every chosen mode. The results go to a JSON file in
+``benchmarks/tpch/``, which git ignores, and a table goes to the standard output; ``--compare`` puts the medians of
+an earlier run beside them. The files hold times and row counts only, no TPC-H data, texts or answers.
 
 This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as
 this implementation does not comply with all requirements of the TPC-H Benchmark.
@@ -80,9 +82,24 @@ ENGINES: dict[str, Engine] = {
     "compiled": lambda text, store, TA_id: query_rows_compiled(
         sql_to_query_graph(text, store, TA_id, "tpch"), store, TA_id
     ),
+    # the same plans with the semi-join reduction by Bloom filters of the hash joins, see simple_plan:
+    "interpreted+bloom": lambda text, store, TA_id: run_simple_plan(
+        sql_to_query_graph(text, store, TA_id, "tpch"),
+        store,
+        TA_id,
+        semi_join_reduction=True,
+    ),
+    "compiled+bloom": lambda text, store, TA_id: query_rows_compiled(
+        sql_to_query_graph(text, store, TA_id, "tpch"),
+        store,
+        TA_id,
+        semi_join_reduction=True,
+    ),
 }
 # the modes in the order of the table: ExplainDB's engines, then DuckDB on the same data:
 MODES: tuple[str, ...] = (*ENGINES, "duckdb")
+# the engines timed without --modes: those without the semi-join reduction, which doubles the run time:
+DEFAULT_MODES: tuple[str, ...] = ("interpreted", "compiled")
 DEFAULT_SCALE_FACTORS: tuple[float, ...] = (0.01, 0.1)
 DEFAULT_REPETITIONS: int = 3
 # DuckDB runs on one thread, as ExplainDB does:
@@ -201,8 +218,10 @@ def time_scale_factor(  # pylint: disable=too-many-locals
     queries: Sequence[int],
     repetitions: int,
     progress: Callable[[str], None] = lambda message: None,
+    modes: Sequence[str] = DEFAULT_MODES,
 ) -> ScaleFactorRun:
-    """Loads TPC-H at one scale factor into a store and into DuckDB, and times each query in each of MODES.
+    """Loads TPC-H at one scale factor into a store and into DuckDB, and times each query in the given modes and in
+    DuckDB.
 
     Every mode is timed from the query text to the rows. DuckDB runs on one thread, after one untimed run that warms
     up its caches; ExplainDB's modes get no untimed run, so their first timed run also pays any one-off cost of
@@ -213,12 +232,16 @@ def time_scale_factor(  # pylint: disable=too-many-locals
     :param queries: The numbers of the queries, each one of ``TpchTest.FULL_QUERIES``.
     :param repetitions: The timed runs per query and mode, at least 1.
     :param progress: Called with a line of text before each query.
-    :return: The timings, with the load time and the peak memory of this process.
-    :raises ValueError: If `repetitions` is less than 1, a query is not one of ``TpchTest.FULL_QUERIES``, or a mode
-        returns another number of rows than DuckDB.
+    :param modes: The modes of ExplainDB to time, each a key of ``ENGINES``.
+    :return: The timings in the order of ``MODES``, with the load time and the peak memory of this process.
+    :raises ValueError: If `repetitions` is less than 1, a query is not one of ``TpchTest.FULL_QUERIES``, a mode is
+        not a key of ``ENGINES``, or a mode returns another number of rows than DuckDB.
     """
     if repetitions < 1:
         raise ValueError("at least one repetition is needed")
+    unknown_modes: list[str] = [mode for mode in modes if mode not in ENGINES]
+    if unknown_modes:
+        raise ValueError(f"the modes {unknown_modes} do not exist")
     unknown: list[int] = [q for q in queries if q not in TpchTest.FULL_QUERIES]
     if unknown:
         raise ValueError(f"the queries {unknown} do not run in full")
@@ -247,14 +270,14 @@ def time_scale_factor(  # pylint: disable=too-many-locals
             measured: dict[str, tuple[list[float], int]] = {
                 "duckdb": time_runs(in_duckdb, repetitions)
             }
-            for mode, engine in ENGINES.items():
+            for mode in modes:
                 measured[mode] = time_runs(
-                    functools.partial(engine, text, store, TA_id), repetitions
+                    functools.partial(ENGINES[mode], text, store, TA_id), repetitions
                 )
 
             # the row counts agree with DuckDB's:
             expected: int = measured["duckdb"][1]
-            for mode in MODES:
+            for mode in (mode for mode in MODES if mode in measured):
                 seconds, rows = measured[mode]
                 if rows != expected:
                     raise ValueError(
@@ -267,16 +290,23 @@ def time_scale_factor(  # pylint: disable=too-many-locals
 
 
 def run_in_process(
-    scale_factor: float, queries: Sequence[int], repetitions: int
+    scale_factor: float,
+    queries: Sequence[int],
+    repetitions: int,
+    modes: Sequence[str] = DEFAULT_MODES,
 ) -> ScaleFactorRun:
     """Runs :func:`time_scale_factor` in a new Python process, so that the peak memory is that of one scale factor.
 
     The process writes its run to a temporary file, as anything that the code under test prints would spoil the
-    standard output; its progress and errors go to the terminal.
+    standard output; its progress and errors go to the terminal. The parameters are those of
+    :func:`time_scale_factor`.
 
     :return: The run that the process wrote.
+    :raises ValueError: If `modes` is empty.
     :raises subprocess.CalledProcessError: If the process fails.
     """
+    if not modes:
+        raise ValueError("at least one mode is needed")
     with tempfile.TemporaryDirectory() as folder:
         result: Path = Path(folder) / "run.json"
         run_command(
@@ -291,6 +321,8 @@ def run_in_process(
                 str(repetitions),
                 "--queries",
                 *(str(number) for number in queries),
+                "--modes",
+                *modes,
             ],
             ROOT,
         )
@@ -360,7 +392,8 @@ def comparison_warnings(
 def format_table(
     runs: list[ScaleFactorRun], baseline: list[ScaleFactorRun] | None = None
 ) -> str:
-    """Formats the medians of the runs as one table per scale factor, one line per query.
+    """Formats the medians of the runs as one table per scale factor, one line per query and one column per mode
+    that the runs timed.
 
     With a baseline, each mode also shows the baseline's median divided by this median (above 1: faster now) where
     both runs have the scale factor, query and mode; ``-`` where the baseline has none.
@@ -374,24 +407,34 @@ def format_table(
         for run in baseline or []
         for timing in run.timings
     }
+    # the modes the runs timed, in the order of MODES:
+    timed: list[str] = [
+        mode
+        for mode in MODES
+        if any(timing.mode == mode for run in runs for timing in run.timings)
+    ]
     columns: list[str] = ["query", "rows"]
-    for mode in MODES:
+    for mode in timed:
         columns.append(f"{mode} [s]")
         if baseline is not None:
             columns.append("old/new")
+    # each column 16 characters wide, or one more than its header, so that a long header keeps a space before it:
+    widths: list[int] = [max(16, len(column) + 1) for column in columns]
     lines: list[str] = []
     for run in runs:
         lines.append(
             f"scale factor {run.scale_factor}: load {run.load_seconds:.1f} s, "
             f"peak memory {run.peak_memory_bytes / 2**20:.0f} MiB"
         )
-        lines.append("".join(f"{column:>16}" for column in columns))
+        lines.append(
+            "".join(f"{column:>{width}}" for column, width in zip(columns, widths))
+        )
         by_query: dict[int, dict[str, Timing]] = {}
         for timing in run.timings:
             by_query.setdefault(timing.query, {})[timing.mode] = timing
         for query, timings in by_query.items():
             cells: list[str] = [f"Q{query}", str(next(iter(timings.values())).rows)]
-            for mode in MODES:
+            for mode in timed:
                 current: Timing | None = timings.get(mode)
                 cells.append("-" if current is None else f"{current.median:.4f}")
                 if baseline is not None:
@@ -401,7 +444,9 @@ def format_table(
                         if current is None or before is None
                         else f"{before / current.median:.2f}"
                     )
-            lines.append("".join(f"{cell:>16}" for cell in cells))
+            lines.append(
+                "".join(f"{cell:>{width}}" for cell, width in zip(cells, widths))
+            )
         lines.append("")
     lines.append(
         "Medians from the query text to the rows; compiled includes writing the rows of the table scans to files "
@@ -415,8 +460,8 @@ def main(arguments: list[str]) -> None:
     """Times the queries at each scale factor in its own process, writes the results and prints the table."""
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         prog="python -m system.benchmarks.tpch",
-        description="Times the TPC-H queries ExplainDB runs in full, interpreted, compiled and in DuckDB. "
-        + DISCLAIMER,
+        description="Times the TPC-H queries ExplainDB runs in full, interpreted and compiled, each without and with "
+        "the semi-join reduction (--modes), and in DuckDB. " + DISCLAIMER,
     )
     parser.add_argument(
         "--scale-factors",
@@ -437,6 +482,15 @@ def main(arguments: list[str]) -> None:
         type=int,
         default=DEFAULT_REPETITIONS,
         help=f"timed runs per query and mode, at least 1 (default {DEFAULT_REPETITIONS})",
+    )
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        choices=list(ENGINES),
+        default=list(DEFAULT_MODES),
+        help="the modes of ExplainDB to time; DuckDB always runs (default: "
+        + " ".join(DEFAULT_MODES)
+        + ")",
     )
     parser.add_argument(
         "--output",
@@ -462,6 +516,7 @@ def main(arguments: list[str]) -> None:
             options.queries,
             options.repetitions,
             lambda message: print(message, file=sys.stderr),
+            options.modes,
         )
         options.worker.write_text(json.dumps(run.to_json()), encoding="utf-8")
         return
@@ -478,7 +533,11 @@ def main(arguments: list[str]) -> None:
     # the file is written again after each scale factor, so that a failure later keeps the runs before it:
     runs: list[ScaleFactorRun] = []
     for scale_factor in options.scale_factors:
-        runs.append(run_in_process(scale_factor, options.queries, options.repetitions))
+        runs.append(
+            run_in_process(
+                scale_factor, options.queries, options.repetitions, options.modes
+            )
+        )
         output.write_text(
             json.dumps(results_json(started_from, options.repetitions, runs), indent=2)
             + "\n",

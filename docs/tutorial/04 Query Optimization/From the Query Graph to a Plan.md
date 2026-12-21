@@ -60,6 +60,46 @@ Because each hash table holds one filtered base relation and the first relation 
 is a **right-deep tree** (in ExplainDB the left child of a hash join is its build side): no intermediate result is
 stored. The order ignores sizes, so a bad `FROM` order costs time but never changes the result.
 
+## Semi-join reduction
+
+A hash join that finds no partner for a row drops it, but only late: the row has already been scanned, filtered and
+perhaps inserted into another hash table. For an **acyclic** query (its relations form a tree whose edges are joins,
+see [Join Graphs & Problems](<Join Graphs & Problems.md>)) Yannakakis' algorithm (1981) removes such rows first: a
+bottom-up pass of semi-joins reduces every relation to the rows with a partner in each of its children, so that the
+joins afterwards produce no row that later disappears. With `simple_plan(…, semi_join_reduction=True)` (off by
+default) the simple plan does this pass with **Bloom filters** instead of exact semi-joins, at no extra scan:
+
+1. The join tree is rooted at the first relation of the plan, which probes all joins (`QueryGraph.join_tree`). A
+   cyclic query, such as TPC-H Q5, keeps its plan.
+2. The plan joins every relation `x` by the one edge to its parent `p` in that tree, and `p` was joined earlier, so
+   `p` is scanned in the probe side of `x`'s hash join, *after* `x`'s hash table is complete. That hash join fills a
+   Bloom filter over the keys of its hash table (`fills BLOOM(x)` in the dump), and a `Filter` directly above the
+   filtered scan of `p` checks it (`… IN BLOOM(x)`) and drops the rows of `p` without a partner in `x`, before they
+   enter `p`'s own hash table or the probe pipeline.
+3. Since `x`'s hash table was already reduced by the filters of `x`'s children, the reduction travels up to the
+   root, as in Yannakakis' bottom-up pass. With exact filters, every root row that probes would yield at least one
+   row of the joins. The top-down pass is not needed for the join result, as the probe pipeline joins parents before
+   children.
+
+A Bloom filter (Bloom 1970) never rejects a key of the hash table; the few keys it passes without a partner (about
+0.8 % at 10 bits per key) are dropped by the hash join as before. So the rows of the result stay the same, only
+fewer rows flow. Not every edge gets a filter, as a check in Python (about a microsecond) costs more than a lookup in
+a dict:
+
+- only a **reduced** `x` fills one: a relation with filters, semi or anti joins or a check of its own, or a derived
+  table. A whole table at the end of a foreign key holds nearly every key and would drop nothing;
+- the first join after the root fills none, unless the root has semi or anti joins: its lookup follows the check
+  directly and drops the same rows;
+- no filter from or into the nullable side of an outer join, where a dropped row would turn its partners into rows
+  padded with `None`, and none in a query with a `FULL JOIN`. The preserved side of a `LEFT JOIN` may be checked,
+  below the `LeftOuterJ`. Semi edges need no filter (the `SemiJ` is the exact semi-join), anti edges get none (a
+  "maybe present" must not drop a row that `NOT EXISTS` keeps).
+
+The reduction flows only towards the root. If the selective relation is the root itself (TPC-H Q9 filters `part`,
+its first relation) or its first join (Q7), nothing is reduced; choosing another root, or a second, top-down pass
+as in predicate transfer (Yang et al., CIDR 2024), would. LIP (Zhu et al., PVLDB 2017) applies the Bloom filters of
+all dimension tables of a star join at the scan of the fact table; here the same idea follows the tree.
+
 ## In this repo
 
 - **Implementation:**
@@ -82,6 +122,8 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
   numbers by a few steps and draws their names from the data, in every `WHERE` and `HAVING`, also of derived tables,
   common table expressions and subqueries, all at run time.
 - **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md),
+  for the semi-join reduction
+  [`docs/changes/semi-join-reduction/DECISION.md`](../../changes/semi-join-reduction/DECISION.md),
   for the grouping [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md),
   for the order and the limit
   [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
@@ -213,6 +255,42 @@ Collect
 
 `per` comes second in `FROM`, so the counts build the hash table and `nation` probes it.
 
+Reduce a chain of three relations, the customers of Ada's nation, with Bloom filters:
+
+```python
+graph = sql_to_query_graph(
+    "SELECT c.name, n.name AS nation FROM nation n, customer c, customer a "
+    "WHERE n.id = c.nation_id AND c.nation_id = a.nation_id AND a.name = 'Ada'",
+    store, t, "shop",
+)
+plan = simple_plan(graph, store, t, semi_join_reduction=True)
+plan.dump()
+plan.interpret_open()
+plan.interpret_close()
+print(plan.result)
+bloom = plan.children[0].children[0].join_filter
+print(bloom.checked, bloom.passed)
+```
+
+```text
+Collect
+  Project on `c.name, n.name`
+    SHJ on `a.nation_id=c.nation_id`, fills BLOOM(a)
+      Filter on `a.name = 'Ada'`
+        TableScan(shop.customer AS a)
+      SHJ on `c.nation_id=n.id`
+        Filter on `c.nation_id IN BLOOM(a)`
+          TableScan(shop.customer AS c)
+        TableScan(shop.nation AS n)
+[('Ada', 'SPAIN'), ('Cy', 'SPAIN')]
+3 2
+```
+
+`a`, filtered to Ada, builds the top hash table first; its Bloom filter drops Bob, of ITALY, from `c` before `c`
+builds the hash table of the lower join. Without the switch, all three customers would enter that hash
+table. On TPC-H Q3 at scale factor
+0.1, the filter of `lineitem` shrinks the hash table of `orders` from about 73,000 to about 6,300 rows.
+
 ## Measure it
 
 How long do the plans of the TPC-H queries take, interpreted and compiled, and how far are they from DuckDB on the
@@ -222,7 +300,8 @@ same data? Time all queries that run in full at scale factor 0.01, once each:
 uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1
 ```
 
-At 0.01 most queries take about half a second interpreted, DuckDB a few milliseconds. The plans join in the order of
+The modes `interpreted+bloom` and `compiled+bloom` run the same plans with the semi-join reduction. At 0.01 most
+queries take about half a second interpreted, DuckDB a few milliseconds. The plans join in the order of
 `FROM` and filter only the scans; the optimizer steps to come should close part of that gap. See the section
 "TPC-H benchmark" of [`CONTRIBUTING.md`](../../../CONTRIBUTING.md) for comparing two runs.
 

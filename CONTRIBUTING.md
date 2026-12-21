@@ -638,11 +638,14 @@ EXPLAINDB_NIGHTLY=1 uv run python -m unittest -v system.tests.stores.test_mvcc_s
 
 `system/benchmarks/tpch.py` times every TPC-H query that ExplainDB runs in full: its simple plan interpreted and
 compiled, and DuckDB on the same data with one thread. It is the yardstick for optimizer steps: run it before and
-after a change and compare.
+after a change and compare. `--modes` chooses the modes of ExplainDB; besides `interpreted` and `compiled` (the
+default) there are `interpreted+bloom` and `compiled+bloom`, the same plans with the semi-join reduction. Each mode
+adds its own runs to the time the benchmark takes; DuckDB always runs.
 
 ```sh
-uv run python -m system.benchmarks.tpch                    # scale factors 0.01 and 0.1, about 15 minutes
+uv run python -m system.benchmarks.tpch                    # scale factors 0.01 and 0.1, interpreted and compiled
 uv run python -m system.benchmarks.tpch --scale-factors 0.01 --queries 3 5 --repetitions 1
+uv run python -m system.benchmarks.tpch --modes compiled compiled+bloom
 uv run python -m system.benchmarks.tpch --compare benchmarks/tpch/<earlier run>.json
 ```
 

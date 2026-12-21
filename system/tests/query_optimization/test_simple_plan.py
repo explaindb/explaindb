@@ -80,7 +80,11 @@ from system.tests.query_processing.test_run_compiled_plan import dump_of
 
 
 def query_rows_compiled(
-    graph: QueryGraph, store: SchemaCheckingStore, TA_id: int
+    graph: QueryGraph,
+    store: SchemaCheckingStore,
+    TA_id: int,
+    *,
+    semi_join_reduction: bool = False,
 ) -> list[tuple[Any, ...]]:
     """The rows of a query graph like :func:`run_simple_plan`, but with the simple plan run compiled.
 
@@ -89,12 +93,18 @@ def query_rows_compiled(
     :param graph: The query graph.
     :param store: The store holding its tables.
     :param TA_id: The id of the open transaction that the plan reads in.
+    :param semi_join_reduction: Whether the plans reduce their relations by Bloom filters, see :func:`simple_plan`.
     :return: One tuple per row, with one value per output of the graph, in SELECT order.
     """
     graph = with_subquery_values(
-        graph, lambda subquery: query_rows_compiled(subquery, store, TA_id)
+        graph,
+        lambda subquery: query_rows_compiled(
+            subquery, store, TA_id, semi_join_reduction=semi_join_reduction
+        ),
     )
-    root: Collect = simple_plan(graph, store, TA_id)
+    root: Collect = simple_plan(
+        graph, store, TA_id, semi_join_reduction=semi_join_reduction
+    )
     with tempfile.TemporaryDirectory() as folder:
         rows: list[tuple[Any, ...]] = run_compiled_plan(root, store, TA_id, folder)
     # the plan holds each output column once, in the order of its projection:
@@ -2475,15 +2485,20 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                 self.assertTrue(actual == expected, "the rows differ")
                 self.assertGreater(len(expected), 0)
 
-    def assertSameRowsAsDuckDBInBothModes(self, sql: str) -> list[tuple[Any, ...]]:
+    def assertSameRowsAsDuckDBInBothModes(
+        self, sql: str, semi_join_reductions: tuple[bool, ...] = (False, True)
+    ) -> list[tuple[Any, ...]]:
         """Asserts that the simple plan of a query returns DuckDB's rows in DuckDB's order, interpreted and compiled,
-        with DuckDB's types; an average is compared up to :data:`REL_TOL`.
+        each with every setting of `semi_join_reductions`, with DuckDB's types; an average is compared up to
+        :data:`REL_TOL`.
 
         The order is compared as far as it is determined, see :meth:`assertSameRowsInSortOrder`: rows with equal sort
         keys as multisets, and under a LIMIT that cuts the rows the rows with the last key value as rows that DuckDB
         has with that key without the LIMIT. A failure does not print the rows, which would show TPC-H data.
 
         :param sql: The query.
+        :param semi_join_reductions: The settings of ``semi_join_reduction`` to run the plan with; the parameter
+            variants pass ``(False,)``, as each setting adds a run in both modes to every pipeline.
         :return: DuckDB's rows.
         """
         # DuckDB's rows, with and without the LIMIT:
@@ -2492,11 +2507,19 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
             without_limit(sql)
         ).fetchall()
         graph: QueryGraph = sql_to_query_graph(sql, self.store, self.TA_id, "tpch")
-        for mode, rows in (
-            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
-            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+        for mode, reduction, rows in (
+            (
+                mode,
+                reduction,
+                run(graph, self.store, self.TA_id, semi_join_reduction=reduction),
+            )
+            for mode, run in (
+                ("interpreted", run_simple_plan),
+                ("compiled", query_rows_compiled),
+            )
+            for reduction in semi_join_reductions
         ):
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode, semi_join_reduction=reduction):
                 try:
                     self.assertSameRowsInSortOrder(
                         rows,
@@ -2515,7 +2538,8 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
         self,
     ) -> None:
         """For each of TpchTest.FULL_QUERIES, the simple plan returns DuckDB's rows in DuckDB's order, interpreted and
-        compiled, by :meth:`assertSameRowsAsDuckDBInBothModes`."""
+        compiled, without and with the semi-join reduction, by :meth:`assertSameRowsAsDuckDBInBothModes`.
+        """
         for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
             with self.subTest(query=number):
                 expected: list[tuple[Any, ...]] = (
@@ -2527,7 +2551,8 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
         self,
     ) -> None:
         """For VARIANTS variants of each of TpchTest.FULL_QUERIES with other constants, see :mod:`tpch_variants`, the
-        simple plan returns DuckDB's rows in DuckDB's order, interpreted and compiled.
+        simple plan returns DuckDB's rows in DuckDB's order, interpreted and compiled, without the semi-join reduction;
+        the full queries check it switched on.
 
         A variant may select no rows, but each query has a variant with rows, and fewer than half of all variants
         select none. Each query but UNVARIED_QUERIES has a variant that differs from the query, and those equal it.
@@ -2548,7 +2573,9 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                         )
                         texts.add(sql)
                         expected: list[tuple[Any, ...]] = (
-                            self.assertSameRowsAsDuckDBInBothModes(sql)
+                            self.assertSameRowsAsDuckDBInBothModes(
+                                sql, semi_join_reductions=(False,)
+                            )
                         )
                         if is_empty(expected):
                             empty += 1

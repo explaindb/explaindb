@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from system.interfaces.query_processing.operators import Operator
@@ -28,6 +28,7 @@ from system.interfaces.query_processing.readable_store import ReadableStore
 from system.query_optimization.query_graph import (
     DerivedTableNode,
     JoinEdge,
+    JoinTree,
     Node,
     OutputColumn,
     QueryGraph,
@@ -40,6 +41,7 @@ from system.query_processing.expressions import (
     QualifiedColumn,
     Value,
 )
+from system.query_processing.join_filters import BloomJoinFilter, InJoinFilter
 from system.query_processing.operators import (
     SHJ,
     Aggregate,
@@ -61,7 +63,11 @@ from system.query_processing.plan_json import query_body, query_document
 
 
 def run_simple_plan(
-    graph: QueryGraph, store: ReadableStore, TA_id: int
+    graph: QueryGraph,
+    store: ReadableStore,
+    TA_id: int,
+    *,
+    semi_join_reduction: bool = False,
 ) -> list[tuple[Any, ...]]:
     """Runs the simple plan of a query graph and returns the rows of the query.
 
@@ -73,14 +79,21 @@ def run_simple_plan(
     :param graph: A query graph of :meth:`QueryGraph.of_query`, e.g. of :func:`sql_to_query_graph`.
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the plan reads in.
+    :param semi_join_reduction: Whether the plans of the query and of its subqueries reduce the relations of acyclic
+        queries by Bloom filters of their hash joins, see :func:`simple_plan`.
     :return: One tuple per row of the result, with one value per output of the graph, in SELECT order; an output
         that shows the same column as an earlier one repeats its value.
     :raises ValueError: As :func:`simple_plan` and :func:`with_subquery_values`.
     """
     graph = with_subquery_values(
-        graph, lambda subquery: run_simple_plan(subquery, store, TA_id)
+        graph,
+        lambda subquery: run_simple_plan(
+            subquery, store, TA_id, semi_join_reduction=semi_join_reduction
+        ),
     )
-    root: Collect = simple_plan(graph, store, TA_id)
+    root: Collect = simple_plan(
+        graph, store, TA_id, semi_join_reduction=semi_join_reduction
+    )
     root.interpret_open()
     root.interpret_close()
     positions: list[int] = _output_positions(graph)
@@ -168,6 +181,7 @@ def simple_plan(
     TA_id: int,
     *,
     unbound_subqueries: bool = False,
+    semi_join_reduction: bool = False,
 ) -> Collect:
     """The right-deep plan of a query graph, joined in a fixed order without costs.
 
@@ -215,11 +229,24 @@ def simple_plan(
     A derived table is planned like a relation: the plan of its query (see :func:`_derived_scan`) takes the place of
     the scan.
 
+    With ``semi_join_reduction``, the plan of an acyclic query (see :meth:`QueryGraph.join_tree`, rooted at the first
+    relation) reduces its relations by semi-joins as in the first pass of Yannakakis' algorithm, with Bloom filters
+    instead of exact semi-joins (see :func:`_join_filters`): the hash join of a relation ``x`` fills a
+    :class:`~system.query_processing.join_filters.BloomJoinFilter` from the keys of its hash table, and a
+    :class:`Filter` with an :class:`~system.query_processing.join_filters.InJoinFilter` above the filtered scan of
+    its parent ``p`` in the join tree, below the semi and anti joins of ``p``, drops the rows of ``p`` without a
+    partner in ``x``. The hash table of ``x`` is complete before ``p`` is scanned, as ``p`` lies in the probe side of
+    the join of ``x``. The rows of the result stay the same; only fewer rows flow. The plans of derived tables and
+    scalar subqueries are reduced in the same way, each on its own.
+
     :param graph: A query graph of :meth:`QueryGraph.of_query`.
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the scans read in.
     :param unbound_subqueries: Whether the graph may hold scalar subqueries whose values are not bound; the plan
         then holds their placeholders and cannot run by itself, see :func:`query_to_json`.
+    :param semi_join_reduction: Whether to reduce the relations of an acyclic query by Bloom filters of its hash
+        joins; off by default. Plan JSON cannot write a hash join with a Bloom filter, so :func:`query_to_json`
+        plans without the reduction.
     :return: The root of the plan, not yet opened.
     :raises ValueError: If the graph has no relations or no outputs (a graph of numbered relations), every relation
         is the right end of an outer edge, the right end of a full outer edge would be joined to more than its left
@@ -236,15 +263,22 @@ def simple_plan(
             "the scalar subqueries run before the plan of their query: bind their values first, see "
             "with_subquery_values"
         )
-    return Collect(Project(_rows(graph, store, TA_id), _projected_columns(graph)))
+    return Collect(
+        Project(
+            _rows(graph, store, TA_id, semi_join_reduction), _projected_columns(graph)
+        )
+    )
 
 
-def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
+def _rows(
+    graph: QueryGraph, store: ReadableStore, TA_id: int, semi_join_reduction: bool
+) -> Operator:
     """The plan of a query graph below its projection: joins, grouping, HAVING, computed outputs, sort and limit.
 
     :param graph: A query graph of a query, with relations and outputs.
     :param store: The store holding the tables of the graph.
     :param TA_id: The id of the open transaction that the scans read in.
+    :param semi_join_reduction: Whether to reduce the relations by Bloom filters, see :func:`simple_plan`.
     :return: The topmost operator, whose rows hold the attributes of all outputs (see :func:`attribute_of`).
     :raises ValueError: If a relation has no edge to the others or the outer joins cannot be ordered, see
         :func:`simple_plan`.
@@ -262,24 +296,21 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
         raise ValueError(
             "every relation is the right end of an outer edge: no relation to start with"
         )
-    plan: Operator = _filtered_scan(first, graph, store, TA_id)
-    joined: set[str] = {first.name}
     remaining.remove(first)
+    order: list[tuple[Node, tuple[JoinEdge, ...]]] = _join_order(
+        graph, {first.name}, remaining
+    )
+    # the checks above the scan of each relation and the slot that the join of each relation fills:
+    checks: dict[str, list[InJoinFilter]] = {}
+    slots: dict[str, BloomJoinFilter] = {}
+    if semi_join_reduction:
+        checks, slots = _join_filters(graph, first, order)
 
-    # join the first remaining relation with an edge to those joined so far, until none remains; a relation of a
-    # LEFT JOIN waits for all relations its ON condition reads:
-    while remaining:
-        node: Node
-        edges: tuple[JoinEdge, ...] = ()
-        for node in remaining:
-            edges = graph.edges_between(joined, {node.name})
-            if edges and _outer_partners(graph, node.name) <= joined:
-                break
-        else:
-            raise ValueError(
-                f"the relations {', '.join(n.name for n in remaining)} have no join edge to "
-                f"{', '.join(sorted(joined))}: a cross product is not supported"
-            )
+    plan: Operator = _filtered_scan(
+        first, graph, store, TA_id, semi_join_reduction, checks.get(first.name, [])
+    )
+    joined: set[str] = {first.name}
+    for node, edges in order:
         build_key, probe_key = _join_key(edges, node.name)
         full: JoinEdge | None = next((edge for edge in edges if edge.full_outer), None)
         if full is not None:
@@ -291,7 +322,7 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
                 )
             plan = FullOuterJ(
                 plan,
-                _filtered_scan(node, graph, store, TA_id),
+                _filtered_scan(node, graph, store, TA_id, semi_join_reduction),
                 probe_key,
                 build_key,
                 _columns_of(graph.node(full.left)),
@@ -300,20 +331,30 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
         elif node.name in graph.nullable_relations:
             plan = LeftOuterJ(
                 plan,
-                _filtered_scan(node, graph, store, TA_id),
+                _filtered_scan(node, graph, store, TA_id, semi_join_reduction),
                 probe_key,
                 build_key,
                 _columns_of(node),
             )
         else:
             plan = SHJ(
-                _filtered_scan(node, graph, store, TA_id), plan, build_key, probe_key
+                _filtered_scan(
+                    node,
+                    graph,
+                    store,
+                    TA_id,
+                    semi_join_reduction,
+                    checks.get(node.name, []),
+                ),
+                plan,
+                build_key,
+                probe_key,
+                slots.get(node.name),
             )
         # the join predicates whose second relation this join adds, each in its own filter:
         for join_predicate in graph.predicates_between(joined, {node.name}):
             plan = Filter(plan, join_predicate.predicate)
         joined.add(node.name)
-        remaining.remove(node)
 
     if graph.is_aggregated:
         plan = _grouped(plan, graph)
@@ -347,6 +388,115 @@ def _rows(graph: QueryGraph, store: ReadableStore, TA_id: int) -> Operator:
     if graph.limit is not None:
         plan = Limit(plan, graph.limit)
     return plan
+
+
+def _join_order(
+    graph: QueryGraph, joined: set[str], remaining: list[Node]
+) -> list[tuple[Node, tuple[JoinEdge, ...]]]:
+    """The order in which the simple plan joins the relations after the first one, with the edges of each join.
+
+    Each step takes the first remaining relation, in the order of the nodes, that has an edge to the relations joined
+    so far; a relation of a LEFT JOIN waits for all relations its ON condition reads.
+
+    :param graph: The query graph.
+    :param joined: The names of the relations joined so far: the first relation.
+    :param remaining: The other relations, except the joined relations of semi and anti edges, in the order of the
+        nodes.
+    :return: The relations in join order, each with its edges to the relations joined before it.
+    :raises ValueError: If a relation cannot be joined, as it has no edge to the others (a cross product).
+    """
+    joined = set(joined)
+    remaining = list(remaining)
+    order: list[tuple[Node, tuple[JoinEdge, ...]]] = []
+    while remaining:
+        node: Node
+        edges: tuple[JoinEdge, ...] = ()
+        for node in remaining:
+            edges = graph.edges_between(joined, {node.name})
+            if edges and _outer_partners(graph, node.name) <= joined:
+                break
+        else:
+            raise ValueError(
+                f"the relations {', '.join(n.name for n in remaining)} have no join edge to "
+                f"{', '.join(sorted(joined))}: a cross product is not supported"
+            )
+        order.append((node, edges))
+        joined.add(node.name)
+        remaining.remove(node)
+    return order
+
+
+def _join_filters(
+    graph: QueryGraph, first: Node, order: list[tuple[Node, tuple[JoinEdge, ...]]]
+) -> tuple[dict[str, list[InJoinFilter]], dict[str, BloomJoinFilter]]:
+    """The Bloom filters of the semi-join reduction: which hash join fills one, and which scan checks it.
+
+    In the join tree of an acyclic query rooted at the first relation (see :meth:`QueryGraph.join_tree`), the join
+    order of the simple plan is top-down: each relation ``x`` after the first is joined by the one edge to its parent
+    ``p``, which is joined before it and so lies in the probe side of the join of ``x``. The hash join of ``x`` fills
+    a filter from the keys of its hash table, and ``p`` checks its columns of the edge, the probe key of that join,
+    above its filtered scan. A row of ``p`` without a partner in ``x`` cannot be in the result of the inner join, and
+    every operator between the check and the join treats each row on its own and keeps the key, so the result stays
+    the same. The relations are visited bottom-up, so the hash table of ``x`` is already reduced by the filters of
+    its own children, and the reduction travels up to the root.
+
+    A filter is placed only where it may drop rows and the scan does not drop them anyway:
+
+    - not to or from a nullable relation (see :attr:`QueryGraph.nullable_relations`): dropping a row of the nullable
+      side of a LEFT JOIN would turn the rows it matches into rows padded with ``None``, and the relation of a LEFT
+      JOIN is built by a :class:`LeftOuterJ`, which fills no filter. An outer edge always has a nullable end, so only
+      inner edges carry filters. A check may stand on the preserved side, below a :class:`LeftOuterJ`, which treats
+      each of its rows on its own; not in a query with a FULL JOIN, which keeps unmatched rows of both sides;
+    - only from a *reduced* relation ``x``: one with filters of its own, semi or anti joins, a check of a filter of
+      its own children, or a derived table. The hash table of a relation that is not reduced, e.g. a whole table at
+      the end of a foreign key, holds about every key, and a check (about a microsecond in Python) would cost more
+      than it drops;
+    - not from the first join to the first relation, unless that relation has semi or anti joins: its rows probe that
+      join right after the check, and a lookup in the hash table drops them as well, and faster.
+
+    Semi and anti edges get no filter: a :class:`SemiJ` already is the exact semi-join at the same place, and an
+    anti-join may not drop a row whose key is only maybe present.
+
+    :param graph: The query graph.
+    :param first: The first relation, the root of the join tree, whose rows probe all joins.
+    :param order: The other relations in join order, with their edges, see :func:`_join_order`.
+    :return: The checks above the filtered scan of each relation, in join order of their joins, and the slot that
+        the hash join of each relation fills; both empty if the query is cyclic.
+    """
+    tree: JoinTree | None = graph.join_tree(first.name)
+    checks: dict[str, list[InJoinFilter]] = {}
+    slots: dict[str, BloomJoinFilter] = {}
+    # a FULL JOIN keeps the rows of its right input that lose their partner, so no check may stand below it. Today it
+    # joins only the first relation, and both of its ends are nullable, so no check could; this keeps it so:
+    if tree is None or any(edge.full_outer for edge in graph.edges):
+        return checks, slots
+    nullable: frozenset[str] = graph.nullable_relations
+    # bottom-up: the children of a relation come after it in the join order:
+    for position in reversed(range(len(order))):
+        node, edges = order[position]
+        parent: str = tree.parent[node.name]
+        # in a tree, the relation is joined only to its parent:
+        assert all(parent in (edge.left, edge.right) for edge in edges)
+        # a nullable relation is joined by a LeftOuterJ, which fills no filter; the parent of an inner edge is never
+        # nullable, as the graph has no inner edge to a nullable relation, which this guards:
+        if node.name in nullable or parent in nullable:
+            continue
+        reduced: bool = (
+            isinstance(node, DerivedTableNode)
+            or bool(node.filters)
+            or bool(graph.semi_joins_of(node.name))
+            or node.name in checks
+        )
+        if not reduced:
+            continue
+        if position == 0 and not graph.semi_joins_of(first.name):
+            continue
+        _, probe_key = _join_key(edges, node.name)
+        slot: BloomJoinFilter = BloomJoinFilter(node.name)
+        slots[node.name] = slot
+        # the checks of the parent in join order of their joins, as the relations are visited backwards:
+        checks.setdefault(parent, []).insert(0, InJoinFilter(slot, probe_key))
+    return checks, slots
 
 
 def _grouped(plan: Operator, graph: QueryGraph) -> Operator:
@@ -446,10 +596,15 @@ def _columns_of(node: Node) -> list[str]:
 
 
 def _filtered_scan(
-    node: Node, graph: QueryGraph, store: ReadableStore, TA_id: int
+    node: Node,
+    graph: QueryGraph,
+    store: ReadableStore,
+    TA_id: int,
+    semi_join_reduction: bool,
+    checks: Sequence[InJoinFilter] = (),
 ) -> Operator:
     """The scan of a relation, or the plan of a derived table, with one :class:`Filter` per filter of its node above it,
-    then its semi and anti joins.
+    then one per check of a Bloom filter of the semi-join reduction, then its semi and anti joins.
 
     Each semi or anti edge of the relation (see :meth:`QueryGraph.semi_joins_of`), in the order of the graph, becomes a
     :class:`SemiJ` or :class:`AntiJ` whose probe side is the plan so far and whose build side is the filtered scan of
@@ -459,11 +614,13 @@ def _filtered_scan(
     :param graph: The query graph, for the semi and anti edges and the joined relations.
     :param store: The store holding its table.
     :param TA_id: The id of the open transaction that the scan reads in.
+    :param semi_join_reduction: Whether the plans of derived tables reduce their relations, see :func:`simple_plan`.
+    :param checks: The checks of Bloom filters of hash joins on the rows of the relation, see :func:`_join_filters`.
     :return: The scan or the plan of the derived table, or the topmost filter, semi-join or anti-join above it.
     :raises ValueError: If the query of a derived table needs a cross product, see :func:`simple_plan`.
     """
     plan: Operator = (
-        _derived_scan(node, store, TA_id)
+        _derived_scan(node, store, TA_id, semi_join_reduction)
         if isinstance(node, DerivedTableNode)
         else TableScan(
             store, node.schema.namespace, node.schema.name, TA_id, relation=node.name
@@ -471,11 +628,16 @@ def _filtered_scan(
     )
     for predicate in node.filters:
         plan = Filter(plan, predicate)
+    # below the semi and anti joins, so that fewer rows probe them; each row is kept or dropped on its own there:
+    for check in checks:
+        plan = Filter(plan, check)
     for edge in graph.semi_joins_of(node.name):
         # the pairs are (column of the relation, column of the joined relation):
         keep_key: list[str] = [left.name for left, _ in edge.column_pairs]
         joined_key: list[str] = [right.name for _, right in edge.column_pairs]
-        joined: Operator = _filtered_scan(graph.node(edge.right), graph, store, TA_id)
+        joined: Operator = _filtered_scan(
+            graph.node(edge.right), graph, store, TA_id, semi_join_reduction
+        )
         semi_or_anti: type[SemiJ] | type[AntiJ] = (
             SemiJ if edge.kind == "semi" else AntiJ
         )
@@ -489,7 +651,12 @@ def _filtered_scan(
     return plan
 
 
-def _derived_scan(node: DerivedTableNode, store: ReadableStore, TA_id: int) -> Operator:
+def _derived_scan(
+    node: DerivedTableNode,
+    store: ReadableStore,
+    TA_id: int,
+    semi_join_reduction: bool,
+) -> Operator:
     """The plan of a derived table, whose rows hold its columns under qualified names, as the rows of a table scan do.
 
     The plan of its query (without the projection) is followed by a :class:`Map` that copies the attribute of every
@@ -500,6 +667,7 @@ def _derived_scan(node: DerivedTableNode, store: ReadableStore, TA_id: int) -> O
     :param node: The node of the derived table.
     :param store: The store holding the tables of its query.
     :param TA_id: The id of the open transaction that the scans read in.
+    :param semi_join_reduction: Whether the plan of its query reduces its relations, see :func:`simple_plan`.
     :return: The projection.
     :raises ValueError: If the query needs a cross product, see :func:`simple_plan`.
     """
@@ -507,7 +675,7 @@ def _derived_scan(node: DerivedTableNode, store: ReadableStore, TA_id: int) -> O
         QualifiedColumn(node.name, column).name: Column(attribute_of(output))
         for column, output in zip(node.columns, node.query.outputs, strict=True)
     }
-    plan: Operator = Map(_rows(node.query, store, TA_id), names)
+    plan: Operator = Map(_rows(node.query, store, TA_id, semi_join_reduction), names)
     return Project(plan, list(names))
 
 

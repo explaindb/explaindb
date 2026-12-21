@@ -143,6 +143,32 @@ class FormatTableTest(unittest.TestCase):
         q6_large: list[str] = lines[6].split()
         self.assertEqual(q6_large[3], "-")
 
+    def test_table_has_a_column_for_each_mode_the_runs_timed(self) -> None:
+        """A mode that no run timed has no column; a mode that one run timed has one, with ``-`` where another run
+        lacks it."""
+        # the second run also timed the compiled plan with the semi-join reduction:
+        with_bloom: ScaleFactorRun = example_run(0.1, [2.0])
+        with_bloom.timings.append(Timing(6, "compiled+bloom", [0.5], 1))
+        table: str = tpch.format_table([example_run(0.01, [0.2]), with_bloom])
+        lines: list[str] = table.splitlines()
+
+        # the columns: interpreted, compiled, compiled+bloom and DuckDB, in the order of MODES:
+        self.assertEqual(
+            lines[1].split(),
+            ["query", "rows"]
+            + ["interpreted", "[s]", "compiled", "[s]", "compiled+bloom", "[s]"]
+            + ["duckdb", "[s]"],
+        )
+        self.assertNotIn("interpreted+bloom", table)
+
+        # the first run lacks compiled+bloom, the second has it:
+        self.assertEqual(
+            lines[2].split(), ["Q6", "1", "0.2000", "0.8000", "-", "0.0010"]
+        )
+        self.assertEqual(
+            lines[6].split(), ["Q6", "1", "2.0000", "0.8000", "0.5000", "0.0010"]
+        )
+
     def test_comparison_warns_about_other_machines_and_repetitions(self) -> None:
         """Runs on other CPUs or with other repetitions give one warning each; equal runs give none."""
         new: dict[str, Any] = {"cpu": "A", "machine": "arm64", "duckdb_threads": 1}
@@ -182,10 +208,40 @@ class TimeScaleFactorTest(unittest.TestCase):
             "Q6 compiled: 0 rows instead of DuckDB's 1", str(raised.exception)
         )
 
+    def test_only_the_given_modes_run_and_unknown_modes_are_refused(self) -> None:
+        """The given modes and DuckDB are timed, in the order of MODES; the other modes do not run. A mode that is
+        not a key of ENGINES raises ValueError before anything is loaded."""
+        # no TPC-H is loaded; each mode returns DuckDB's single row and records that it ran:
+        ran: list[str] = []
+        engines: dict[str, tpch.Engine] = {
+            mode: lambda text, store, TA_id, mode=mode: ran.append(mode) or [(1,)]
+            for mode in tpch.ENGINES
+        }
+        with (
+            mock.patch.object(tpch, "tpch_texts", return_value={6: "SELECT 1"}),
+            mock.patch.object(tpch, "load_tpch"),
+            mock.patch.object(
+                tpch, "generate_tpch", side_effect=lambda scale_factor: duckdb.connect()
+            ),
+            mock.patch.dict(tpch.ENGINES, engines),
+        ):
+            run: ScaleFactorRun = tpch.time_scale_factor(
+                0.01, [6], 1, modes=["compiled+bloom", "interpreted"]
+            )
+        self.assertEqual(ran, ["compiled+bloom", "interpreted"])
+        self.assertEqual(
+            [timing.mode for timing in run.timings],
+            ["interpreted", "compiled+bloom", "duckdb"],
+        )
+
+        # an unknown mode:
+        with self.assertRaises(ValueError):
+            tpch.time_scale_factor(0.01, [6], 1, modes=["vectorized"])
+
     def test_q6_runs_in_every_mode_in_its_own_process(self) -> None:
         """Q6, derived from TPC-H, timed once per mode in a worker process, returns one row in every mode."""
         skip_unless_tpch_loads()
-        run: ScaleFactorRun = tpch.run_in_process(0.01, [6], 1)
+        run: ScaleFactorRun = tpch.run_in_process(0.01, [6], 1, list(tpch.ENGINES))
 
         # one timing per mode, each with one repetition and DuckDB's single row:
         self.assertEqual(run.scale_factor, 0.01)
@@ -222,7 +278,7 @@ class MainTest(unittest.TestCase):
                 mock.patch.object(
                     tpch,
                     "run_in_process",
-                    side_effect=lambda scale_factor, queries, repetitions: runs[
+                    side_effect=lambda scale_factor, queries, repetitions, modes: runs[
                         scale_factor
                     ],
                 ) as run_in_process,
@@ -238,10 +294,14 @@ class MainTest(unittest.TestCase):
                     ]
                 )  # fmt: skip
 
-            # each scale factor ran in its own process with the given queries and repetitions:
+            # each scale factor ran in its own process with the given queries and repetitions, in the modes without
+            # the semi-join reduction:
             self.assertEqual(
                 [call.args for call in run_in_process.call_args_list],
-                [(0.01, [6], 1), (0.1, [6], 1)],
+                [
+                    (0.01, [6], 1, ["interpreted", "compiled"]),
+                    (0.1, [6], 1, ["interpreted", "compiled"]),
+                ],
             )
 
             # the results file holds both runs:
@@ -255,6 +315,31 @@ class MainTest(unittest.TestCase):
         texts: list[str] = [str(call.args[0]) for call in printed.call_args_list]
         self.assertIn("old/new", "\n".join(texts))
         self.assertTrue(any("the runs differ in" in text for text in texts))
+
+    def test_modes_choose_the_modes_of_explaindb(self) -> None:
+        """``--modes`` passes the given modes to each process; a mode that is not a key of ENGINES is refused."""
+        with tempfile.TemporaryDirectory() as folder:
+            output: Path = Path(folder) / "results.json"
+            with (
+                mock.patch.object(
+                    tpch, "run_in_process", return_value=example_run(0.01, [0.2])
+                ) as run_in_process,
+                mock.patch("builtins.print"),
+            ):
+                tpch.main(
+                    [
+                        "--scale-factors", "0.01",
+                        "--modes", "interpreted+bloom", "compiled+bloom",
+                        f"--output={output}",
+                    ]
+                )  # fmt: skip
+        self.assertEqual(
+            run_in_process.call_args.args[3], ["interpreted+bloom", "compiled+bloom"]
+        )
+
+        # an unknown mode, refused before anything runs:
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            tpch.main(["--modes", "vectorized"])
 
     def test_a_worker_runs_exactly_one_scale_factor(self) -> None:
         """``--worker`` with two scale factors and fewer than one repetition are refused before anything runs."""
