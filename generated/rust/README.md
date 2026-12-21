@@ -421,11 +421,14 @@ includes the test files of that folder and, where they need them, the shared tes
   of a wrong type shows the value as Rust's `Debug` text, e.g. `Int(1)`, where Python's `TypeError` shows `1`.
 - `read_rows` reads from any `BufRead` and returns all tables at once, or the first error; Python's generator yields
   the tables one by one. A DECIMAL value with more than 38 digits after the point or whose digits do not fit an
-  `i128` (beyond 38 digits) does not fit its column, as the Rust `Decimal` cannot hold it; Python reads it for a
-  column of a larger precision. A line that is no UTF-8 and a stream that cannot be read are a `RowFileError` with a
-  message of its own (Python: the errors of decoding and of the stream). The forms of INT, DECIMAL and DATE fields
-  are checked character by character, as the crate has no regular expressions. An object id that `split_object_id`
-  refuses gets its message, which quotes the id as Rust's `Debug` text (see `InvalidObjectId` above).
+  `i128` (beyond 170141183460469231731687303715884105727) does not fit its column, as the Rust `Decimal` cannot hold
+  it, also a negative zero of that form (Python: "is a negative zero"); Python reads such a value for a column of a
+  larger precision. An integer of the header beyond 128 bits is refused by the JSON reader, where Python gives the
+  message of the field or reads a header of 0 rows. A line that is no UTF-8 and a stream that cannot be read are a
+  `RowFileError` with a message of its own (Python: the errors of decoding and of the stream). The forms of INT,
+  DECIMAL and DATE fields are checked character by character, as the crate has no regular expressions. An object id
+  that `split_object_id` refuses gets its message, which quotes the id as Rust's `Debug` text (see `InvalidObjectId`
+  above).
 - `show` and `show_transaction_dictionary` print all levels; Python's `pprint` stops at depth 3.
 - The `Debug` text of an expression is Python's `repr` with Rust's double quotes, e.g. `Lt(Column("price"),
   Constant(10))` and `Constant(Decimal("9.50"))`. `Value::trim`, `ltrim` and `rtrim` take the characters to remove

@@ -403,11 +403,9 @@ fn table_rows<R: BufRead>(stream: &mut R, header: &Header) -> Result<Vec<ObjectR
     let prefix: String = format!("{namespace}/{table}/");
     let mut rows: Vec<ObjectRow> = Vec::new();
     let mut ids: HashSet<String> = HashSet::new();
+    let fewer: String = format!("{namespace}.{table} has fewer rows than its header announces");
     for number in 1..=header.count {
-        let line: String = read_line(
-            stream,
-            &format!("{namespace}.{table} has fewer rows than its header announces"),
-        )?;
+        let line: String = read_line(stream, &fewer)?;
         let fields: Vec<&str> = line.split('\t').collect();
         let where_: String = format!("row {number} of {namespace}.{table}");
         if fields.len() != header.columns.len() + 1 {
@@ -484,7 +482,7 @@ fn value(field: &str, column: &Column, where_: &str) -> Result<Scalar, RowFileEr
             }
             // a sign, the digits of the precision, a point and a 0 before it hold every value of the column:
             let precision: usize = column_type.precision().unwrap_or(0) as usize;
-            let value: Option<Decimal> = if field.len() <= precision + 3 {
+            let value: Option<Decimal> = if field.len() <= precision.saturating_add(3) {
                 decimal_of(field)
             } else {
                 None
