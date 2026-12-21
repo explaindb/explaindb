@@ -44,12 +44,14 @@ from system.query_optimization.query_graph import (
 )
 from system.query_optimization.simple_plan import (
     attribute_of,
+    query_to_json,
     run_simple_plan,
     simple_plan,
     with_subquery_values,
 )
 from system.query_optimization.sql_to_query_graph import sql_to_query_graph
 from system.query_processing.expressions import Case, Mul, Neg, QualifiedColumn
+from system.query_processing.plan_json import dump_json, run_query_json
 from system.query_processing.operators import (
     SHJ,
     Collect,
@@ -3481,6 +3483,300 @@ class ShopCoalesceNullifSimplePlanTest(ShopDuckDBTestCase):
         ):
             with self.subTest(mode=mode):
                 self.assertSameRowsInAnyOrder(rows, expected, 0.0)
+
+
+class ShopPostJoinFilterSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries whose WHERE reads a table padded with NULL by an outer join return DuckDB's rows,
+    interpreted and compiled, with and without the reduction by Bloom filters: the condition is a filter above the
+    joins.
+
+    Over the sample rows, customers 5 and 6 have no order, and orders 7 and 8 have no customer of the same id.
+    """
+
+    #: pairs of queries with the same rows: the anti-join idiom and NOT EXISTS, the semi-join idiom and EXISTS:
+    PAIRS: list[tuple[str, str]] = [
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.id IS NULL",
+            "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id)",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND o.total > 5 "
+            "WHERE o.id IS NULL",
+            "SELECT c.id FROM customer c WHERE NOT EXISTS "
+            "(SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total > 5)",
+        ),
+        (
+            "SELECT c.id FROM orders o RIGHT JOIN customer c ON o.customer_id = c.id WHERE o.id IS NULL",
+            "SELECT c.id FROM customer c ANTI JOIN orders o ON o.customer_id = c.id",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND c.nation_id = o.id "
+            "WHERE o.customer_id IS NULL",
+            "SELECT c.id FROM customer c WHERE NOT EXISTS "
+            "(SELECT * FROM orders o WHERE o.customer_id = c.id AND o.id = c.nation_id)",
+        ),
+        (
+            "SELECT n.id FROM nation n LEFT JOIN customer c ON n.id = c.nation_id AND c.id > 4 WHERE c.id IS NULL",
+            "SELECT n.id FROM nation n WHERE NOT EXISTS (SELECT * FROM customer c WHERE n.id = c.nation_id "
+            "AND c.id > 4)",
+        ),
+        (
+            "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "WHERE o.id IS NOT NULL",
+            "SELECT c.id, o.id AS oid FROM customer c, orders o WHERE c.id = o.customer_id",
+        ),
+    ]
+
+    #: the comparison operators of SQL:
+    OPERATORS: list[str] = ["=", "<>", "<", "<=", ">", ">="]
+
+    #: the LEFT JOIN of customers and their orders, which most queries read:
+    LEFT: str = "FROM customer c LEFT JOIN orders o ON c.id = o.customer_id"
+
+    def queries(self) -> list[str]:
+        """The queries that are compared with DuckDB.
+
+        :return: The queries, each with ORDER BY where the order of its rows matters.
+        """
+        left: str = self.LEFT
+        queries: list[str] = [query for pair in self.PAIRS for query in pair]
+        # every comparison over the padded table, alone and under NOT, and with a value of each side:
+        for operator in self.OPERATORS:
+            queries.extend(
+                [
+                    f"SELECT c.id, o.id AS oid {left} WHERE o.total {operator} 1.50",
+                    f"SELECT c.id, o.id AS oid {left} WHERE NOT (o.total {operator} 1.50)",
+                    f"SELECT c.id, o.id AS oid {left} WHERE o.id {operator} c.id + 1",
+                ]
+            )
+        queries.extend(
+            [
+                # IS [NOT] NULL, LIKE, arithmetic and CASE over the padded table, and a column that only WHERE reads:
+                f"SELECT c.id, o.total {left} WHERE o.total IS NOT NULL AND o.total < 2",
+                "SELECT o.id, c.name FROM orders o LEFT JOIN customer c ON o.id = c.id WHERE c.name LIKE 'A%'",
+                "SELECT o.id, c.name FROM orders o LEFT JOIN customer c ON o.id = c.id WHERE c.name NOT LIKE 'A%'",
+                "SELECT o.id FROM orders o LEFT JOIN customer c ON o.id = c.id WHERE NOT (c.name LIKE 'A%')",
+                f"SELECT c.id, o.id AS oid {left} WHERE o.total * 2 + c.id > 5",
+                f"SELECT c.id, o.id AS oid {left} WHERE o.customer_id - c.id = 0",
+                f"SELECT c.id {left} WHERE CASE WHEN o.id IS NULL THEN 0 ELSE o.total END < 2",
+                f"SELECT c.id {left} WHERE o.order_date >= DATE '2024-06-01'",
+                f"SELECT c.id, o.id AS oid {left} WHERE o.id + NULL IS NULL",
+                # OR over both sides, and three-valued logic of the padded rows:
+                f"SELECT c.id, o.id AS oid {left} WHERE c.id = 5 OR o.total > 5",
+                f"SELECT c.id, o.id AS oid {left} WHERE o.id IS NULL OR o.total < 1",
+                f"SELECT c.id, o.id AS oid {left} WHERE NOT (c.id = 5 OR o.total > 5)",
+                f"SELECT c.id, o.id AS oid {left} WHERE NOT (c.id < 3 AND o.total > 1)",
+                # both padded sides of FULL JOIN, which pads customer 6 and orders 7 and 8:
+                "SELECT c.id, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id "
+                "WHERE c.id IS NULL OR o.id IS NULL",
+                "SELECT c.id, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id "
+                "WHERE c.id > 2 OR o.total > 5",
+                "SELECT c.id, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id WHERE NOT (c.id > 2)",
+                "SELECT c.id, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id "
+                "WHERE c.id IS NOT NULL AND o.id IS NOT NULL",
+                "SELECT c.id, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id WHERE o.total < 1",
+                # RIGHT JOIN: WHERE over the kept table filters it, over the padded one after the join:
+                "SELECT n.id, c.id AS cid FROM nation n RIGHT JOIN customer c ON n.id = c.id "
+                "WHERE c.id > 1 AND (n.id IS NULL OR n.name = 'ITALY')",
+                # several outer joins in a row, and an inner join of a comma table:
+                f"SELECT c.id, o.id AS oid, n.id AS nid {left} LEFT JOIN nation n ON n.id = o.id WHERE n.id IS NULL",
+                f"SELECT c.id, o.id AS oid, n.id AS nid {left} LEFT JOIN nation n ON n.id = o.id "
+                "WHERE n.id IS NOT NULL AND o.total < 5",
+                "SELECT c.id, o.id AS oid, n.id AS nid FROM customer c FULL JOIN orders o ON c.id = o.id "
+                "LEFT JOIN nation n ON n.id = o.customer_id WHERE n.id IS NULL OR c.id IS NULL",
+                f"SELECT c.id, n.name, o.id AS oid {left}, nation n "
+                "WHERE n.id = c.nation_id AND n.name <> 'ITALY' AND o.id IS NULL",
+                f"SELECT c.id, n.name, o.id AS oid {left}, nation n "
+                "WHERE n.id = c.nation_id AND (o.total > 1 OR n.id + o.id > 6)",
+                # grouping, HAVING, aggregates over no row, ORDER BY and LIMIT above the filter:
+                f"SELECT c.id, count(*) AS k, count(o.id) AS n {left} WHERE o.id IS NULL OR o.total < 2 "
+                "GROUP BY c.id HAVING count(*) >= 1 ORDER BY c.id",
+                f"SELECT count(*) AS k, sum(o.total) AS s, max(o.id) AS m {left} WHERE o.total > 1000",
+                f"SELECT count(*) AS k, count(o.id) AS n {left} WHERE o.id IS NULL",
+                f"SELECT c.nation_id, sum(o.total) AS s {left} WHERE o.total < 50 GROUP BY c.nation_id "
+                "ORDER BY s DESC",
+                f"SELECT c.id, o.id AS oid {left} WHERE o.id = 1 OR c.id = 5 OR o.id IS NULL "
+                "ORDER BY c.id DESC LIMIT 2",
+                f"SELECT c.id, o.total * 2 AS doubled {left} WHERE o.id IS NOT NULL ORDER BY doubled LIMIT 3",
+                # scalar subqueries, one of them without a row, and IN and EXISTS over the kept table:
+                f"SELECT c.id, o.id AS oid {left} WHERE o.total > (SELECT avg(x.total) FROM orders x)",
+                f"SELECT c.id, o.id AS oid {left} WHERE o.id IS NULL "
+                "OR o.total > (SELECT max(x.total) FROM orders x WHERE x.id > 100)",
+                f"SELECT c.id {left} WHERE c.id IN (SELECT x.id FROM customer x WHERE x.nation_id = 3) "
+                "AND o.id IS NULL",
+                f"SELECT c.id {left} WHERE EXISTS (SELECT * FROM nation x WHERE x.id = c.nation_id AND x.id > 1) "
+                "AND o.id IS NULL",
+                # a derived table: as the padded side, and with a post-join filter of its own:
+                "SELECT c.id, t.s FROM customer c LEFT JOIN (SELECT o.customer_id AS k, sum(o.total) AS s "
+                "FROM orders o GROUP BY o.customer_id) t ON c.id = t.k WHERE t.s IS NULL OR t.s < 2",
+                f"SELECT t.cid, n.name FROM (SELECT c.id AS cid, c.nation_id AS nid {left} WHERE o.id IS NULL) t, "
+                "nation n WHERE n.id = t.nid",
+                # next to an inner JOIN … ON, under SELECT DISTINCT and an aggregate over DISTINCT values, with
+                # COALESCE, NULLIF and IS NOT DISTINCT FROM:
+                f"SELECT c.id, n.name {left} JOIN nation n ON n.id = c.nation_id WHERE o.id IS NULL",
+                f"SELECT DISTINCT c.nation_id {left} WHERE o.id IS NULL",
+                f"SELECT count(DISTINCT c.nation_id) AS k {left} WHERE nullif(o.id, 1) IS NULL",
+                f"SELECT c.id {left} WHERE coalesce(o.total, 0) < 2",
+                f"SELECT c.id {left} WHERE o.id IS NOT DISTINCT FROM NULL",
+            ]
+        )
+        return queries
+
+    def rows_in_every_mode(
+        self, graph: QueryGraph
+    ) -> list[tuple[str, list[tuple[Any, ...]]]]:
+        """The rows of a graph's simple plan, interpreted and compiled, each with and without the reduction.
+
+        :param graph: The query graph.
+        :return: One pair of a name of the mode and the rows per mode.
+        """
+        modes: list[tuple[str, list[tuple[Any, ...]]]] = []
+        for reduction in (False, True):
+            modes.append(
+                (
+                    f"interpreted, reduction={reduction}",
+                    run_simple_plan(
+                        graph, self.store, self.TA_id, semi_join_reduction=reduction
+                    ),
+                )
+            )
+            modes.append(
+                (
+                    f"compiled, reduction={reduction}",
+                    query_rows_compiled(
+                        graph, self.store, self.TA_id, semi_join_reduction=reduction
+                    ),
+                )
+            )
+        return modes
+
+    def test_queries_return_the_rows_of_duckdb_in_every_mode(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, in DuckDB's order as far as it is determined,
+        interpreted and compiled, each with and without the reduction by Bloom filters; some keep padded rows.
+        """
+        nulls: int = 0
+        empty: int = 0
+        for sql in self.queries():
+            with self.subTest(sql=sql):
+                # DuckDB's rows:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                nulls += sum(value is None for row in expected for value in row)
+                empty += not expected
+                graph: QueryGraph = self.graph_of(sql)
+
+                # the rows of every mode:
+                for mode, rows in self.rows_in_every_mode(graph):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows, expected, sort_positions(graph), rel_tol=REL_TOL
+                        )
+        # padded rows pass the filters, and few queries keep no row:
+        self.assertGreater(nulls, 10)
+        self.assertLess(empty, 3)
+
+    def test_anti_join_idiom_and_not_exists_give_the_same_rows(self) -> None:
+        """The anti-join idiom and NOT EXISTS (the semi-join idiom and the inner join) give the same rows here,
+        in every mode, and DuckDB agrees."""
+        for idiom, other in self.PAIRS:
+            with self.subTest(sql=idiom):
+                # DuckDB gives both the same rows, and they are not empty:
+                expected: Counter[Any] = Counter(
+                    typed_rows(self.connection.execute(other).fetchall())
+                )
+                self.assertEqual(
+                    Counter(typed_rows(self.connection.execute(idiom).fetchall())),
+                    expected,
+                )
+
+                # so do both plans in every mode:
+                for sql in (idiom, other):
+                    for mode, rows in self.rows_in_every_mode(self.graph_of(sql)):
+                        with self.subTest(other=sql, mode=mode):
+                            self.assertEqual(Counter(typed_rows(rows)), expected)
+
+    def test_post_join_filter_sits_above_the_outer_join_and_below_the_grouping(
+        self,
+    ) -> None:
+        """The condition over the padded table is a filter directly above the LeftOuterJ, below the GroupBy; the
+        condition over the kept table stays above its scan."""
+        graph: QueryGraph = self.graph_of(
+            f"SELECT c.id, count(*) AS k {self.LEFT} WHERE c.id > 1 AND o.id IS NULL GROUP BY c.id"
+        )
+        self.assertEqual(
+            dump_of(simple_plan(graph, self.store, self.TA_id)).splitlines(),
+            [
+                "Collect",
+                "  Project on `c.id, count(*)`",
+                "    GroupBy `c.id` computing `count(*) AS count(*)`",
+                "      Filter on `o.id IS NULL`",
+                "        LeftOuterJ on `c.id=o.customer_id`",
+                "          Filter on `c.id > 1`",
+                "            TableScan(shop.customer AS c)",
+                "          TableScan(shop.orders AS o)",
+            ],
+        )
+
+    def test_post_join_filters_sit_above_the_last_join(self) -> None:
+        """Above a FULL JOIN and a later LEFT JOIN, each condition is a filter of its own above the last join."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id LEFT JOIN nation n "
+            "ON n.id = o.customer_id WHERE n.id IS NULL AND c.id > 2"
+        )
+        self.assertEqual(
+            dump_of(simple_plan(graph, self.store, self.TA_id)).splitlines(),
+            [
+                "Collect",
+                "  Project on `c.id`",
+                "    Filter on `c.id > 2`",
+                "      Filter on `n.id IS NULL`",
+                "        LeftOuterJ on `o.customer_id=n.id`",
+                "          FullOuterJ on `c.id=o.id`",
+                "            TableScan(shop.customer AS c)",
+                "            TableScan(shop.orders AS o)",
+                "          TableScan(shop.nation AS n)",
+            ],
+        )
+
+    def test_reduction_checks_the_kept_table_below_the_post_join_filter(self) -> None:
+        """With the reduction, the join of the filtered nation checks customer below the LeftOuterJ, and the
+        anti-join idiom's filter stays above all joins."""
+        graph: QueryGraph = self.graph_of(
+            f"SELECT c.id {self.LEFT}, nation n WHERE n.id = c.nation_id AND n.name <> 'ITALY' AND o.id IS NULL"
+        )
+        self.assertEqual(
+            dump_of(
+                simple_plan(graph, self.store, self.TA_id, semi_join_reduction=True)
+            ).splitlines(),
+            [
+                "Collect",
+                "  Project on `c.id`",
+                "    Filter on `o.id IS NULL`",
+                "      SHJ on `n.id=c.nation_id`, fills BLOOM(n)",
+                "        Filter on `n.name <> 'ITALY'`",
+                "          TableScan(shop.nation AS n)",
+                "        LeftOuterJ on `c.id=o.customer_id`",
+                "          Filter on `c.nation_id IN BLOOM(n)`",
+                "            TableScan(shop.customer AS c)",
+                "          TableScan(shop.orders AS o)",
+            ],
+        )
+
+    def test_query_document_of_a_post_join_filter_with_a_subquery(self) -> None:
+        """The query document holds the post-join filter with the placeholder of its subquery and gives DuckDB's
+        rows."""
+        sql: str = (
+            f"SELECT c.id, o.id AS oid {self.LEFT} WHERE o.id IS NULL OR o.total > (SELECT avg(x.total) FROM orders x)"
+        )
+        document: dict[str, Any] = query_to_json(
+            self.graph_of(sql), self.store, self.TA_id
+        )
+        self.assertIn('"op":"IsNull"', dump_json(document))
+        self.assertEqual(
+            Counter(typed_rows(run_query_json(document, self.store, self.TA_id))),
+            Counter(typed_rows(self.connection.execute(sql).fetchall())),
+        )
 
 
 class TpchSimplePlanTest(DuckDBRowsTestCase):

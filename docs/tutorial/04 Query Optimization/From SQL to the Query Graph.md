@@ -131,13 +131,24 @@ cheaper, with NULL, while `WHERE o.total > 1` would drop it. So such a conjunct 
 `ON` condition may read only `r` and the tables before it up to the last comma, and it needs an equality of a column of
 `r` and a column of the left side. NULL then flows on: `count(o.id)` does not count it (`count(*)` does), `sum`,
 `avg`, `min` and `max` skip it and are NULL over NULL only, arithmetic over NULL is NULL, a comparison with NULL keeps
-no row, NULL forms a group of its own, and `ORDER BY` puts it last in both directions. Refused are a conjunct of `ON`
-that does not read `r` or compares the two sides other than by an equality of two columns, and a `WHERE` conjunct that
-reads `r` (DuckDB applies it after the join).
+no row, NULL forms a group of its own, and `ORDER BY` puts it last in both directions. Refused is a conjunct of `ON`
+that does not read `r` or compares the two sides other than by an equality of two columns.
+
+A `WHERE` conjunct that reads a nullable relation sees the rows **after** the joins, where its columns may be NULL. The
+graph keeps it as a **post-join filter**, shown under `after the joins:`, which may read any number of tables. So the
+customers without an order are
+
+```sql
+SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.id IS NULL
+```
+
+the *anti-join idiom*, which gives the rows of `NOT EXISTS`. A post-join filter joins no tables: if it alone would
+link a table to the others (`FROM c LEFT JOIN o ON …, nation n WHERE n.id = o.id`), the query is refused.
 
 `a RIGHT [OUTER] JOIN r ON condition` is `r LEFT JOIN a ON condition` with the tables swapped: it keeps every row of
 `r`, and `a` is the nullable relation. The graph shows the outer edge from `r` to `a`, `r - a (left outer)`, though
-`a` comes first in `FROM`; a conjunct of `ON` over `a` only filters `a`, a `WHERE` conjunct over `r` filters `r`. The
+`a` comes first in `FROM`; a conjunct of `ON` over `a` only filters `a`, a `WHERE` conjunct over `r` filters `r`, and
+one over `a` is a post-join filter. The
 columns of `SELECT *` keep the order of `FROM`, as in DuckDB. `a FULL [OUTER] JOIN r ON condition` keeps the rows of
 both tables, each without a partner with NULL for the columns of the other; the graph shows a **full outer edge**
 `a - r (full outer)`, and both tables are nullable. Its `ON` holds only equalities of a column of each side: a
@@ -236,7 +247,9 @@ enumeration algorithms can use.
   for EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for inner joins
   [`docs/changes/sql-inner-join-on/DECISION.md`](../../changes/sql-inner-join-on/DECISION.md), for COALESCE and NULLIF
-  [`docs/changes/sql-coalesce-nullif/DECISION.md`](../../changes/sql-coalesce-nullif/DECISION.md).
+  [`docs/changes/sql-coalesce-nullif/DECISION.md`](../../changes/sql-coalesce-nullif/DECISION.md), for
+  WHERE over nullable relations
+  [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for

@@ -2829,5 +2829,139 @@ class TestResidualsOfSemiAndAntiEdges(unittest.TestCase):
                     )
 
 
+class TestPostJoinFiltersOfQueryGraph(unittest.TestCase):
+    """The post-join filters of a query graph: conditions of WHERE over a nullable relation, checked after the joins."""
+
+    #: the nodes c (customer), o (orders) and n (nation), in this order:
+    NODES: tuple[RelationNode, ...] = (
+        RelationNode("c", "c", CUSTOMER),
+        RelationNode("o", "o", ORDERS),
+        RelationNode("n", "n", NATION),
+    )
+
+    #: the edges c - o (left outer) and c - n (inner):
+    EDGES: tuple[JoinEdge, ...] = (
+        JoinEdge(
+            "c", "o", ((col("c", "id"), col("o", "customer_id")),), left_outer=True
+        ),
+        JoinEdge("c", "n", ((col("c", "nation_id"), col("n", "id")),)),
+    )
+
+    #: the subquery ``SELECT max(x.total) AS m FROM orders x``:
+    SUBQUERY: QueryGraph = QueryGraph.of_query(
+        (RelationNode("x", "x", ORDERS),),
+        (),
+        (),
+        (OutputColumn("m", AggregateCall("max", col("x", "total"))),),
+    )
+
+    def graph(self, *conditions: Any, **parts: Any) -> QueryGraph:
+        """Builds the graph over c, o and n with post-join filters.
+
+        :param conditions: The post-join filters.
+        :param parts: Further keyword arguments of :meth:`QueryGraph.of_query`, e.g. ``subqueries``.
+        :return: The graph.
+        """
+        return QueryGraph.of_query(
+            self.NODES,
+            self.EDGES,
+            (),
+            (OutputColumn("id", col("c", "id")),),
+            post_join_filters=conditions,
+            **parts,
+        )
+
+    def test_post_join_filters_are_parts_and_text(self) -> None:
+        """Post-join filters may read the nullable relation alone or with others; the text shows them after the join
+        predicates, and a graph without them shows no such section."""
+        is_null: IsNull = IsNull(col("o", "id"))
+        mixed: Or = Or(
+            Eq(col("c", "id"), 5),
+            Lt(Add(col("n", "id"), col("c", "id")), col("o", "id")),
+        )
+        graph: QueryGraph = self.graph(is_null, mixed)
+        self.assertEqual(graph.post_join_filters, (is_null, mixed))
+        self.assertIn(
+            "join predicates:\n  (none)\nafter the joins:\n  o.id IS NULL\n"
+            "  c.id = 5 OR n.id + c.id < o.id\noutputs:\n",
+            str(graph),
+        )
+        # without post-join filters:
+        self.assertEqual(self.graph().post_join_filters, ())
+        self.assertNotIn("after the joins", str(self.graph()))
+
+    def test_post_join_filters_are_checked(self) -> None:
+        """A post-join filter reads a nullable relation, known columns, no aggregate and no joined relation of a semi
+        or anti edge, and is a predicate."""
+        cases: list[tuple[Any, type[Exception], str]] = [
+            (Gt(col("c", "id"), 1), ValueError, "reads no relation of an outer join"),
+            (
+                Eq(col("c", "id"), col("n", "id")),
+                ValueError,
+                "reads no relation of an outer join",
+            ),
+            (Gt(col("o", "missing"), 1), ValueError, "missing"),
+            (
+                Gt(AggregateCall("sum", col("o", "total")), 1),
+                ValueError,
+                "WHERE cannot contain aggregates",
+            ),
+            (col("o", "id"), TypeError, "expected Predicate"),
+        ]
+        for condition, error, message in cases:
+            with self.subTest(condition=str(condition)):
+                with self.assertRaisesRegex(error, message):
+                    self.graph(condition)
+
+        # a joined relation of a semi edge is not visible above its join:
+        with self.assertRaisesRegex(
+            ValueError, "the post-join filter o.id = n.id reads n"
+        ):
+            QueryGraph.of_query(
+                self.NODES,
+                (
+                    self.EDGES[0],
+                    JoinEdge(
+                        "c", "n", ((col("c", "nation_id"), col("n", "id")),), "semi"
+                    ),
+                ),
+                (),
+                (OutputColumn("id", col("c", "id")),),
+                post_join_filters=(Eq(col("o", "id"), col("n", "id")),),
+            )
+
+    def test_post_join_filters_of_both_ends_of_a_full_outer_edge(self) -> None:
+        """Both ends of a full outer edge are nullable, so a post-join filter may read either."""
+        graph: QueryGraph = QueryGraph.of_query(
+            self.NODES[:2],
+            (JoinEdge("c", "o", ((col("c", "id"), col("o", "id")),), full_outer=True),),
+            (),
+            (OutputColumn("id", col("c", "id")),),
+            post_join_filters=(IsNull(col("c", "id")), Gt(col("o", "id"), 2)),
+        )
+        self.assertEqual(
+            graph.post_join_filters, (IsNull(col("c", "id")), Gt(col("o", "id"), 2))
+        )
+
+    def test_subqueries_in_post_join_filters(self) -> None:
+        """A scalar subquery in a post-join filter is numbered and bound as in any other part of the graph."""
+        condition: Gt = Gt(col("o", "total"), ScalarSubquery(1))
+        graph: QueryGraph = self.graph(condition, subqueries=(self.SUBQUERY,))
+
+        # binding puts in the value, also NULL for None:
+        self.assertEqual(
+            graph.bind_subqueries([Decimal("9.99")]).post_join_filters,
+            (Gt(col("o", "total"), Constant(Decimal("9.99"))),),
+        )
+        self.assertEqual(
+            graph.bind_subqueries([None]).post_join_filters,
+            (Gt(col("o", "total"), Null()),),
+        )
+
+        # a number above the number of subqueries is refused:
+        with self.assertRaisesRegex(ValueError, "is no subquery of the graph"):
+            self.graph(condition)
+
+
 if __name__ == "__main__":
     unittest.main()

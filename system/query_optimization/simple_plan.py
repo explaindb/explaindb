@@ -204,6 +204,10 @@ def simple_plan(
     :class:`FullOuterJ` with the plan so far as its left (probe) child and the filtered scan of ``r`` as its right
     (build) child: rows of either side without a match are kept, with ``None`` for the columns of the other side.
 
+    A condition of WHERE over a nullable relation (see :attr:`QueryGraph.post_join_filters`), e.g. ``o.id IS NULL``
+    after ``c LEFT JOIN o``, is a :class:`Filter` above the last join, where the columns of the relation hold ``None``
+    for the rows padded by its outer join; there is one filter per condition, below the grouping.
+
     A semi or anti edge (``a SEMI JOIN b ON …``) is a :class:`SemiJ` or :class:`AntiJ` directly above the filtered scan
     of its relation ``a``, with the filtered scan of the joined relation ``b`` as build side and the residuals of the
     edge (e.g. ``a.x <> b.y``) as its residual; ``a`` then enters the hash joins with its reduced rows. Its ON reads only ``a`` and ``b``, so the filters and joins above it give the
@@ -275,8 +279,8 @@ def simple_plan(
 def _rows(
     graph: QueryGraph, store: ReadableStore, TA_id: int, semi_join_reduction: bool
 ) -> Operator:
-    """The plan of a query graph below its projection: joins, grouping, HAVING, computed outputs, DISTINCT, sort and
-    limit.
+    """The plan of a query graph below its projection: joins, post-join filters, grouping, HAVING, computed outputs,
+    DISTINCT, sort and limit.
 
     :param graph: A query graph of a query, with relations and outputs.
     :param store: The store holding the tables of the graph.
@@ -358,6 +362,11 @@ def _rows(
         for join_predicate in graph.predicates_between(joined, {node.name}):
             plan = Filter(plan, join_predicate.predicate)
         joined.add(node.name)
+
+    # the conditions of WHERE over a nullable relation, each in its own filter above the last join, so that it sees
+    # the rows that the outer joins pad with None; below the outer join of its relation it would see them unpadded:
+    for condition in graph.post_join_filters:
+        plan = Filter(plan, condition)
 
     if graph.is_aggregated:
         plan = _grouped(plan, graph)

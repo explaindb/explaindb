@@ -52,6 +52,7 @@ from system.query_optimization.query_graph import (
     JoinEdge,
     JoinKind,
     JoinTree,
+    Node,
     QueryGraph,
     RelationNode,
     ScalarSubquery,
@@ -4245,6 +4246,95 @@ class DeepConditionTest(ShopTestCase):
                 )
 
 
+class PostJoinFilterTest(ShopTestCase):
+    """A condition of WHERE over a table padded with NULL by an outer join is a post-join filter, checked after the
+    joins, as DuckDB applies WHERE."""
+
+    def test_anti_join_idiom_is_a_post_join_filter(self) -> None:
+        """``LEFT JOIN … WHERE o.id IS NULL`` keeps the outer edge and checks ``o.id IS NULL`` after the joins; the
+        text shows it under ``after the joins:``."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.id IS NULL"
+        )
+        self.assertEqual(
+            str(graph),
+            textwrap.dedent("""\
+                nodes:
+                  0 c: shop.customer AS c
+                  1 o: shop.orders AS o
+                edges:
+                  c - o (left outer): c.id = o.customer_id
+                join predicates:
+                  (none)
+                after the joins:
+                  o.id IS NULL
+                outputs:
+                  c.id AS id"""),
+        )
+
+    def test_conditions_are_sorted_by_the_tables_they_read(self) -> None:
+        """A condition over the kept table alone stays a filter of its node; one that reads a nullable table, alone,
+        under OR with the kept table or next to a third table, is a post-join filter, in the order of WHERE.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM nation n, customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "WHERE n.id = c.nation_id AND c.id > 1 AND o.total > 1 AND (c.id = 5 OR o.id < 3) "
+            "AND n.id + c.id > o.id"
+        )
+        self.assertEqual([str(f) for f in graph.node("c").filters], ["c.id > 1"])
+        self.assertEqual(
+            [str(f) for f in graph.post_join_filters],
+            ["o.total > 1", "c.id = 5 OR o.id < 3", "n.id + c.id > o.id"],
+        )
+        self.assertEqual(
+            [(e.left, e.right, e.left_outer) for e in graph.edges],
+            [("c", "o", True), ("n", "c", False)],
+        )
+        self.assertEqual(graph.join_predicates, ())
+
+    def test_right_and_full_join(self) -> None:
+        """WHERE over the kept table of a RIGHT JOIN filters it; over its nullable table, and over either table of a
+        FULL JOIN, it is a post-join filter."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id WHERE o.id > 1 AND c.id IS NULL"
+        )
+        self.assertEqual([str(f) for f in graph.node("o").filters], ["o.id > 1"])
+        self.assertEqual([str(f) for f in graph.post_join_filters], ["c.id IS NULL"])
+        graph = self.translate(
+            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id "
+            "WHERE c.id > 2 AND (c.id IS NULL OR o.id IS NULL)"
+        )
+        self.assertEqual(graph.node("c").filters, ())
+        self.assertEqual(
+            [str(f) for f in graph.post_join_filters],
+            ["c.id > 2", "c.id IS NULL OR o.id IS NULL"],
+        )
+
+    def test_scalar_subquery_in_a_post_join_filter(self) -> None:
+        """A post-join filter may compare with a scalar subquery, which the graph numbers as everywhere else."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "WHERE o.total > (SELECT avg(x.total) FROM orders x)"
+        )
+        self.assertEqual(
+            [str(f) for f in graph.post_join_filters], ["o.total > (subquery 1)"]
+        )
+        self.assertEqual(len(graph.subqueries), 1)
+
+    def test_post_join_filter_inside_a_derived_table(self) -> None:
+        """The query of a derived table has post-join filters of its own; the outer query has none."""
+        graph: QueryGraph = self.translate(
+            "SELECT t.cid FROM (SELECT c.id AS cid FROM customer c LEFT JOIN orders o "
+            "ON c.id = o.customer_id WHERE o.id IS NULL) t"
+        )
+        node: Node = graph.node("t")
+        assert isinstance(node, DerivedTableNode)
+        self.assertEqual(
+            [str(f) for f in node.query.post_join_filters], ["o.id IS NULL"]
+        )
+        self.assertEqual(graph.post_join_filters, ())
+
+
 class RefusalTest(ShopTestCase):
     """Valid SQL that cannot be translated yet is refused with UnsupportedSQLError naming the construct."""
 
@@ -4611,11 +4701,6 @@ class RefusalTest(ShopTestCase):
             "SELECT CASE WHEN o.id = 1 THEN o.order_date ELSE NULL END + 1 AS x FROM orders o",
             "date arithmetic",
         ),
-        # WHERE over the right table of a LEFT JOIN, also with IS NULL:
-        (
-            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.id IS NULL",
-            "the condition o.id IS NULL of WHERE over a nullable table of an outer join",
-        ),
         ("SELECT id FROM nation WHERE id = 7 // 2", "the integer division 7 // 2"),
         ("SELECT id FROM nation WHERE id = 7 % 2", "the expression 7 % 2 (Mod)"),
         (
@@ -4733,15 +4818,7 @@ class RefusalTest(ShopTestCase):
             "SELECT c.id FROM customer c RIGHT JOIN orders o ON TRUE",
             "RIGHT JOIN o without an equality of columns in ON",
         ),
-        # WHERE, IN, EXISTS and NOT over the nullable tables of RIGHT and FULL JOIN:
-        (
-            "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id WHERE c.id > 2",
-            "the condition c.id > 2 of WHERE over a nullable table of an outer join",
-        ),
-        (
-            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id WHERE o.id > 2",
-            "the condition o.id > 2 of WHERE over a nullable table of an outer join",
-        ),
+        # IN and EXISTS over the nullable tables of RIGHT and FULL JOIN:
         (
             "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id WHERE c.id IN (SELECT n.id FROM nation n)",
             "c.id IN (SELECT n.id AS id FROM shop.nation AS n) over a nullable table of an outer join",
@@ -4758,10 +4835,6 @@ class RefusalTest(ShopTestCase):
         (
             "SELECT n.id FROM nation n FULL JOIN customer c ON n.id = c.id SEMI JOIN orders o ON c.id = o.id",
             "a SEMI JOIN after a FULL JOIN",
-        ),
-        (
-            "SELECT c.id FROM customer c FULL JOIN orders o ON c.id = o.id WHERE c.id > 2",
-            "the condition c.id > 2 of WHERE over a nullable table of an outer join",
         ),
         (
             "SELECT c.id FROM customer c RIGHT JOIN orders o ON c.id = o.id "
@@ -4790,15 +4863,30 @@ class RefusalTest(ShopTestCase):
             "SELECT n.id FROM nation n FULL JOIN customer c USING (id)",
             "JOIN … USING",
         ),
-        # WHERE over the right table of a LEFT JOIN, which DuckDB applies after the join:
-        (
-            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.total > 1",
-            "the condition o.total > 1 of WHERE over a nullable table of an outer join",
-        ),
+        # a condition of WHERE over the right table of a LEFT JOIN that alone joins a table, also under OR and
+        # next to a third table (DuckDB joins by it):
         (
             "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id, nation n "
             "WHERE n.id = o.id",
-            "the condition n.id = o.id of WHERE over a nullable table of an outer join",
+            "the condition n.id = o.id of WHERE, which reads a nullable table of an outer join and alone joins "
+            "its relations",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id, nation n "
+            "WHERE n.id = o.id OR o.id IS NULL",
+            "the condition n.id = o.id OR o.id IS NULL of WHERE, which reads a nullable table of an outer join "
+            "and alone joins its relations",
+        ),
+        (
+            "SELECT c.id FROM nation n, customer c FULL JOIN orders o ON c.id = o.id WHERE n.id = c.nation_id",
+            "the condition n.id = c.nation_id of WHERE, which reads a nullable table of an outer join and alone "
+            "joins its relations",
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id, nation n, nation m "
+            "WHERE n.id = c.nation_id AND m.id + n.id > o.id",
+            "the condition m.id + n.id > o.id of WHERE, which reads a nullable table of an outer join and "
+            "alone joins its relations",
         ),
         # date arithmetic over a column, which DuckDB accepts:
         (

@@ -30,7 +30,8 @@ with a fixed order already runs every select-project-join query whose relations 
 3. **Join keys.** The key of a join is every equality between the new relation and the relations joined so far. If
    the new relation is equal to two of them (a cycle in the graph), the key has two columns and checks both at once.
 4. **Join predicates.** A join predicate such as `n1.name <> n2.name` becomes a `Filter` directly above the join that
-   brings its second relation in.
+   brings its second relation in. A post-join filter, a `WHERE` condition over a nullable relation such as
+   `o.id IS NULL`, becomes a `Filter` above the last join, where every outer join has padded its rows with `None`.
 5. **Group.** A query with `GROUP BY` or aggregates gets a `GroupBy` above the joins. A `Map` below it
    computes the aggregate arguments that are no plain column (`c.id * 10` for `sum(c.id * 10)`), each named by its
    text (two different arguments written alike, `1.0` and `1e0`, get `1.0` and `1.0#2`); the `GroupBy` groups
@@ -139,7 +140,9 @@ all dimension tables of a star join at the scan of the fact table; here the same
   `RIGHT` and `FULL JOIN`
   [`docs/changes/sql-right-full-outer-join/DECISION.md`](../../changes/sql-right-full-outer-join/DECISION.md), for
   semi and anti joins [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md),
-  for their residuals [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md).
+  for their residuals [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md),
+  for post-join filters
+  [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which

@@ -5147,6 +5147,49 @@ def _semi_join_parts(
     return JoinEdge(outer, joined, tuple(pairs), kind, tuple(residuals)), filters
 
 
+def _refuse_post_join_filters_as_joins(
+    post_join_filters: list[Predicate],
+    edges: list[JoinEdge],
+    join_predicates: list[JoinPredicate],
+    relations: _Relations,
+) -> None:
+    """Refuses a condition of WHERE over a nullable table that would be the only join between relations.
+
+    E.g. in ``FROM c LEFT JOIN o ON c.id = o.customer_id, nation n WHERE n.id = o.id`` only the condition links ``n``
+    to the others. A post-join filter joins nothing, so the plan would need a cross product; DuckDB turns the LEFT
+    JOIN into an inner join, as the condition is never TRUE on a row padded with NULL.
+
+    :param post_join_filters: The conditions of WHERE over a nullable table.
+    :param edges: All edges of the query: outer, inner, semi and anti.
+    :param join_predicates: The join predicates.
+    :param relations: The relations of the query.
+    :raises UnsupportedSQLError: If a condition reads relations that the edges and join predicates do not connect.
+    """
+    # the connected parts of the relations, each named by one of its relations (union-find):
+    part: dict[RelationName, RelationName] = {name: name for name in relations.schemas}
+
+    def find(name: RelationName) -> RelationName:
+        """The relation that names the part of a relation.
+
+        :param name: The relation.
+        :return: The name of its part.
+        """
+        while part[name] != name:
+            name = part[name]
+        return name
+
+    for join in (*edges, *join_predicates):
+        part[find(join.left)] = find(join.right)
+    for condition in post_join_filters:
+        if len({find(name) for name in relations_of(condition)}) > 1:
+            raise UnsupportedSQLError(
+                f"the condition {condition} of WHERE, which reads a nullable table of an outer join and alone "
+                "joins its relations",
+                "a post-join filter joins nothing; DuckDB joins by it, by an inner join where the condition is "
+                "never TRUE on a row padded with NULL",
+            )
+
+
 def _build_graph(
     conjuncts: list[Predicate],
     outputs: list[OutputColumn],
@@ -5163,9 +5206,10 @@ def _build_graph(
 ) -> QueryGraph:
     """Sorts the conjuncts of WHERE by the relations they read and builds the graph.
 
-    One relation: a filter of its node; two relations and an equality of two columns: a column pair of the edge of
-    the two; two relations otherwise: a join predicate. The outer edges come first, and the filters of ON are filters
-    of the nullable table of their LEFT or RIGHT JOIN.
+    A nullable table of an outer join, among any others: a post-join filter, which DuckDB applies after the joins,
+    where the columns of that table may be NULL; otherwise one relation: a filter of its node; two relations and an
+    equality of two columns: a column pair of the edge of the two; two relations otherwise: a join predicate. The outer
+    edges come first, and the filters of ON are filters of the nullable table of their LEFT or RIGHT JOIN.
 
     :param conjuncts: The conjuncts of the condition, without repetitions, and those of ON that read only the joined
         table of a SEMI or ANTI JOIN.
@@ -5181,8 +5225,9 @@ def _build_graph(
     :param semi_edges: The edges of the SEMI and ANTI JOINs, in the order of FROM; they follow the inner edges.
     :param distinct: Whether the query is a ``SELECT DISTINCT``.
     :return: The query graph.
-    :raises UnsupportedSQLError: For a conjunct that reads no column, three or more relations or a nullable table of
-        an outer join.
+    :raises UnsupportedSQLError: For a conjunct that reads no column, or three or more relations and no nullable table
+        of an outer join, or a conjunct over a nullable table that alone would join relations, see
+        :func:`_refuse_post_join_filters_as_joins`.
     :raises ValueError: If the query groups its rows and a column outside an aggregate is no group key.
     """
     filters: dict[RelationName, list[Predicate]] = {
@@ -5196,21 +5241,20 @@ def _build_graph(
         list[tuple[QualifiedColumn, QualifiedColumn]],
     ] = {}
     join_predicates: list[JoinPredicate] = []
+    post_join_filters: list[Predicate] = []
     for conjunct in conjuncts:
         names: list[RelationName] = sorted(
             relations_of(conjunct), key=relations.position
         )
+        if nullable.intersection(names):
+            post_join_filters.append(conjunct)
+            continue
         if len(names) == 0:
             raise UnsupportedSQLError(f"the condition {conjunct} without a column")
         if len(names) >= 3:
             raise UnsupportedSQLError(
                 f"the condition {conjunct} over {len(names)} relations",
                 "a predicate over three or more relations needs a hypergraph enumerator such as DPhyp",
-            )
-        if nullable.intersection(names):
-            raise UnsupportedSQLError(
-                f"the condition {conjunct} of WHERE over a nullable table of an outer join",
-                "DuckDB applies it after the join, where the columns of that table may be NULL",
             )
         if len(names) == 1:
             filters[names[0]].append(conjunct)
@@ -5233,6 +5277,9 @@ def _build_graph(
             for (left, right), pairs in edges.items()
         ]
         + semi_edges
+    )
+    _refuse_post_join_filters_as_joins(
+        post_join_filters, edge_list, join_predicates, relations
     )
     nodes: list[Node] = []
     for alias, name in relations.names.items():
@@ -5260,4 +5307,5 @@ def _build_graph(
         limit=limit,
         subqueries=tuple(subqueries),
         distinct=distinct,
+        post_join_filters=tuple(post_join_filters),
     )

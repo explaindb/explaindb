@@ -679,6 +679,11 @@ class QueryGraph:
       from ``a`` to the joined relation ``b`` (see :class:`JoinEdge`). Such an edge is a join of
       ``adjacency_matrix`` too, but a plan must not reorder joins across it: it reduces the rows of ``a`` alone.
 
+      a query with ``a LEFT JOIN b ON …`` and a condition of WHERE over ``b`` has an outer edge (see
+      :class:`JoinEdge`) and the condition as a post-join filter, checked above all joins::
+
+          graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, post_join_filters=[condition])
+
     The methods that take or give names (:meth:`node`, :meth:`relation_id`, :meth:`name_of`,
     :meth:`edges_between`, :meth:`predicates_between`, :meth:`semi_joins_of`) need the graph of a query.
 
@@ -700,6 +705,7 @@ class QueryGraph:
         self._nodes: tuple[Node, ...] = ()
         self._edges: tuple[JoinEdge, ...] = ()
         self._join_predicates: tuple[JoinPredicate, ...] = ()
+        self._post_join_filters: tuple[Predicate, ...] = ()
         self._outputs: tuple[OutputColumn, ...] = ()
         self._group_by: tuple[QualifiedColumn, ...] = ()
         self._having: tuple[Predicate, ...] = ()
@@ -825,6 +831,16 @@ class QueryGraph:
         return self._join_predicates
 
     @property
+    def post_join_filters(self) -> tuple[Predicate, ...]:
+        """The conditions of WHERE that read a nullable relation (see :attr:`nullable_relations`), checked on the rows
+        of all joins, where the columns of that relation may be NULL; empty without such conditions.
+
+        E.g. ``o.id IS NULL`` of ``FROM c LEFT JOIN o ON c.id = o.customer_id WHERE o.id IS NULL`` keeps the customers
+        without an order. Such a condition may read any number of relations; it joins none of them.
+        """
+        return self._post_join_filters
+
+    @property
     def nullable_relations(self) -> frozenset[RelationName]:
         """The relations whose columns may be NULL: the right ends of the ``left_outer`` edges (the right table of a
         LEFT JOIN, the left table of a RIGHT JOIN) and both ends of the ``full_outer`` edges.
@@ -906,6 +922,7 @@ class QueryGraph:
         limit: int | None = None,
         subqueries: Iterable[QueryGraph] = (),
         distinct: bool = False,
+        post_join_filters: Iterable[Predicate] = (),
     ) -> QueryGraph:
         """Builds the graph of a query and checks that its parts fit together.
 
@@ -920,17 +937,20 @@ class QueryGraph:
         :param limit: The number of rows of LIMIT; None for no LIMIT.
         :param subqueries: The graphs of the scalar subqueries, subquery ``n`` at position ``n - 1``.
         :param distinct: Whether the query is a ``SELECT DISTINCT``, see :attr:`distinct`.
+        :param post_join_filters: The conditions of WHERE that read a nullable relation, checked above all joins, see
+            :attr:`post_join_filters`.
         :return: The graph; a pair that an edge and a join predicate (or several join predicates) connect is joined
             once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
             predicate names an unknown relation or has ``right`` before ``left`` in node order (allowed for a
             ``left_outer`` edge), two edges join the
             same pair, a column is not in the schema of its relation, an inner edge or a join predicate reads a
-            nullable relation (see :attr:`nullable_relations`), a filter, join predicate or residual holds an
-            aggregate, a group key repeats, two different aggregates have the same text, in an aggregated query or one
-            with HAVING a column outside an aggregate is no group key, a sort key names no output, the limit is
-            negative, a subquery has not exactly one output, a :class:`ScalarSubquery` has a number above the number
-            of subqueries, or a joined relation of a semi or anti edge is read above its join (see :class:`JoinEdge`).
+            nullable relation (see :attr:`nullable_relations`), a post-join filter reads none, a filter, join
+            predicate, residual or post-join filter holds an aggregate, a group key repeats, two different aggregates
+            have the same text, in an aggregated query or one with HAVING a column outside an aggregate is no group
+            key, a sort key names no output, the limit is negative, a subquery has not exactly one output, a
+            :class:`ScalarSubquery` has a number above the number of subqueries, or a joined relation of a semi or
+            anti edge is read above its join (see :class:`JoinEdge`), e.g. by a post-join filter.
         :raises TypeError: If a part has the wrong type, e.g. a limit that is not exactly an ``int`` (a ``bool``), or
             ``distinct`` is no ``bool``.
         """
@@ -946,6 +966,9 @@ class QueryGraph:
         having_tuple: tuple[Any, ...] = _tuple_of("the having conjuncts", having)
         order_tuple: tuple[Any, ...] = _tuple_of("the sort keys", order_by)
         subquery_tuple: tuple[Any, ...] = _tuple_of("the subqueries", subqueries)
+        post_join_tuple: tuple[Any, ...] = _tuple_of(
+            "the post-join filters", post_join_filters
+        )
         kinds: tuple[tuple[tuple[Any, ...], tuple[type, ...]], ...] = (
             (node_tuple, (RelationNode, DerivedTableNode)),
             (edge_tuple, (JoinEdge,)),
@@ -955,6 +978,7 @@ class QueryGraph:
             (having_tuple, (Predicate,)),
             (order_tuple, (SortKey,)),
             (subquery_tuple, (QueryGraph,)),
+            (post_join_tuple, (Predicate,)),
         )
         for parts, kind in kinds:
             for part in parts:
@@ -1007,6 +1031,7 @@ class QueryGraph:
         for predicate in graph.join_predicates:
             graph._check_columns(_qualified_columns(predicate.predicate))
         graph._set_nullable_relations()
+        graph._set_post_join_filters(post_join_tuple)
 
         # the outputs: at least one, no name twice, the columns they read in the schemas:
         if len(graph.outputs) == 0:
@@ -1037,7 +1062,8 @@ class QueryGraph:
 
         :param subqueries: The graphs of the subqueries.
         :raises ValueError: If a subquery has not exactly one output, or a :class:`ScalarSubquery` of the filters,
-            residuals, join predicates, outputs or HAVING has a number above the number of subqueries.
+            residuals, join predicates, post-join filters, outputs or HAVING has a number above the number of
+            subqueries.
         """
         for number, subquery in enumerate(subqueries, start=1):
             if len(subquery.outputs) != 1:
@@ -1054,7 +1080,7 @@ class QueryGraph:
 
     def _expressions(self) -> list[Expression]:
         """The expressions of a query graph that may hold a scalar subquery: filters, residuals of edges, join
-        predicates, outputs, HAVING.
+        predicates, post-join filters, outputs, HAVING.
 
         :return: The expressions, in this order.
         """
@@ -1065,6 +1091,7 @@ class QueryGraph:
             residual for edge in self.edges for residual in edge.residuals
         )
         expressions.extend(join.predicate for join in self.join_predicates)
+        expressions.extend(self.post_join_filters)
         expressions.extend(output.value for output in self.outputs)
         expressions.extend(self.having)
         return expressions
@@ -1112,14 +1139,33 @@ class QueryGraph:
             order_by=self.order_by,
             limit=self.limit,
             distinct=self.distinct,
+            post_join_filters=[
+                _bound(condition, values) for condition in self.post_join_filters
+            ],
         )
+
+    def _set_post_join_filters(self, post_join_filters: tuple[Predicate, ...]) -> None:
+        """Sets the post-join filters of a query graph and checks them, after the nullable relations are set.
+
+        :param post_join_filters: The conditions of WHERE that read a nullable relation.
+        :raises ValueError: If a condition reads no nullable relation, which would make it a filter, an edge or a join
+            predicate, or a column that is not in the schema of its relation.
+        """
+        for condition in post_join_filters:
+            self._check_columns(_qualified_columns(condition))
+            if not relations_of(condition) & self.nullable_relations:
+                raise ValueError(
+                    f"the post-join filter {condition} reads no relation of an outer join"
+                )
+        self._post_join_filters = post_join_filters
 
     def _set_nullable_relations(self) -> None:
         """Sets the nullable relations, the ends that the outer edges pad with NULL, and checks how they are joined.
 
         A nullable relation is joined only by outer edges: the edges of its ON condition, and outer edges out of it to
         later nullable relations. An inner edge or a join predicate over it would be a condition of WHERE, which
-        reads the row after the outer join, where its columns may be NULL. A semi or anti edge out of it reduces its
+        reads the row after the outer join, where its columns may be NULL: such a condition is a post-join filter (see
+        :attr:`post_join_filters`). A semi or anti edge out of it reduces its
         rows before any join, e.g. ``a SEMI JOIN s ON … RIGHT JOIN r ON …``; a semi or anti edge into it would make it
         a joined relation, which the plan does not join by its outer edges.
 
@@ -1155,7 +1201,7 @@ class QueryGraph:
         A joined relation may itself be the left end of further semi or anti edges.
 
         :raises ValueError: If a relation is the joined relation of two semi or anti edges, or an inner edge, a join
-            predicate, an output, a group key or a conjunct of HAVING reads a joined relation.
+            predicate, a post-join filter, an output, a group key or a conjunct of HAVING reads a joined relation.
         """
         joined: list[RelationName] = [
             edge.right for edge in self.edges if edge.kind != "inner"
@@ -1174,6 +1220,10 @@ class QueryGraph:
         readers.extend(
             (f"the join predicate {join.predicate}", frozenset((join.left, join.right)))
             for join in self.join_predicates
+        )
+        readers.extend(
+            (f"the post-join filter {condition}", relations_of(condition))
+            for condition in self.post_join_filters
         )
         readers.extend(
             (f"the output {output.name}", relations_of(output.value))
@@ -1224,7 +1274,8 @@ class QueryGraph:
 
         :param group_by: The group keys.
         :param having: The conjuncts of HAVING.
-        :raises ValueError: If a filter, join predicate or residual holds an aggregate, a group key repeats, a column
+        :raises ValueError: If a filter, join predicate, residual or post-join filter holds an aggregate, a group key
+            repeats, a column
             is not in the schema of its relation, two different aggregates have the same text, or in an aggregated query or
             one with HAVING a column outside an aggregate is no group key.
         """
@@ -1233,6 +1284,7 @@ class QueryGraph:
             [predicate for node in self.nodes for predicate in node.filters]
             + [join.predicate for join in self.join_predicates]
             + [residual for edge in self.edges for residual in edge.residuals]
+            + list(self.post_join_filters)
         )
         for condition in conditions:
             if aggregates_in(condition):
@@ -1497,10 +1549,10 @@ class QueryGraph:
               1 - 2
 
         The graph of a query shows one line per node, filter, edge, join predicate and output, and, only if set, per
-        group key, conjunct of HAVING and sort key, the limit, and the text of each scalar subquery, indented; the
-        outputs of a ``SELECT DISTINCT`` are headed ``outputs (distinct):``. An inner
-        edge is written ``a - b``, an outer edge ``a - b (left outer)`` or ``a - b (full outer)``, a semi edge ``a ⋉
-        b`` and an anti edge ``a ▷ b``, e.g.::
+        post-join filter (under ``after the joins:``), group key, conjunct of HAVING and sort key, the limit, and the
+        text of each scalar subquery, indented; the outputs of a ``SELECT DISTINCT`` are headed ``outputs
+        (distinct):``. An inner edge is written ``a - b``, an outer edge ``a - b (left outer)`` or ``a - b (full
+        outer)``, a semi edge ``a ⋉ b`` and an anti edge ``a ▷ b``, e.g.::
 
             nodes:
               0 n1: shop.nation AS n1
@@ -1561,6 +1613,9 @@ class QueryGraph:
         )
         if not self.join_predicates:
             lines.append("  (none)")
+        if self.post_join_filters:
+            lines.append("after the joins:")
+            lines.extend(f"  {condition}" for condition in self.post_join_filters)
         if self.group_by:
             lines.append("group by:")
             lines.extend(f"  {key}" for key in self.group_by)
