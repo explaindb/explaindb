@@ -71,13 +71,15 @@ stored. The order ignores sizes, so a bad `FROM` order costs time but never chan
   rows with equal sort keys may come in any order, and under a `LIMIT` any of the rows tied at the cut may be kept.
   These queries also run with other constants, as TPC-H runs each query with other parameters:
   [`tpch_variants.py`](../../../system/tests/query_optimization/tpch_variants.py) shifts their dates, moves their
-  numbers by a few steps and draws their names from the data, all at run time.
+  numbers by a few steps and draws their names from the data, in every `WHERE` and `HAVING`, also of derived tables,
+  common table expressions and subqueries, all at run time.
 - **Design decisions:** [`docs/changes/simple-plans/DECISION.md`](../../changes/simple-plans/DECISION.md),
   for the grouping [`docs/changes/sql-group-by-aggregates/DECISION.md`](../../changes/sql-group-by-aggregates/DECISION.md),
   for the order and the limit
   [`docs/changes/sql-order-by-limit/DECISION.md`](../../changes/sql-order-by-limit/DECISION.md),
   for the variants with other constants
-  [`docs/changes/tpch-parameter-variants/DECISION.md`](../../changes/tpch-parameter-variants/DECISION.md), for derived
+  [`docs/changes/tpch-parameter-variants/DECISION.md`](../../changes/tpch-parameter-variants/DECISION.md) and
+  [`docs/changes/tpch-variants-everywhere/DECISION.md`](../../changes/tpch-variants-everywhere/DECISION.md), for derived
   tables [`docs/changes/sql-derived-tables/DECISION.md`](../../changes/sql-derived-tables/DECISION.md), for scalar
   subqueries [`docs/changes/sql-scalar-subquery/DECISION.md`](../../changes/sql-scalar-subquery/DECISION.md), for
   `LEFT JOIN` [`docs/changes/sql-left-outer-join/DECISION.md`](../../changes/sql-left-outer-join/DECISION.md), for

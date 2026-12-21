@@ -30,6 +30,7 @@ from collections import Counter
 from typing import Any, cast
 
 import duckdb
+import sqlglot
 
 from system.catalog.schema_checking_store import SchemaCheckingStore
 from system.datasets.tpch import load_tpch
@@ -2099,6 +2100,9 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
     #: the number of variants of each query with other constants:
     VARIANTS: int = 3
 
+    #: the queries whose WHERE and HAVING hold only LIKE patterns, so their variants equal the query:
+    UNVARIED_QUERIES: frozenset[int] = frozenset({9, 13})
+
     texts: dict[int, str]
     duckdb_connection: duckdb.DuckDBPyConnection
     store: SchemaCheckingStore
@@ -2218,13 +2222,15 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
         simple plan returns DuckDB's rows in DuckDB's order, interpreted and compiled.
 
         A variant may select no rows, but each query has a variant with rows, and fewer than half of all variants
-        select none. The variant texts are not printed, as they show TPC-H's queries.
+        select none. Each query but UNVARIED_QUERIES has a variant that differs from the query, and those equal it.
+        The variant texts are not printed, as they show TPC-H's queries.
         """
         empty: int = 0
         for number in test_sql_to_query_graph.TpchTest.FULL_QUERIES:
             with self.subTest(query=number):
                 # the variants of the query, compared with DuckDB:
                 with_rows: int = 0
+                texts: set[str] = set()
                 for index in range(self.VARIANTS):
                     with self.subTest(variant=index):
                         sql: str = parameter_variant(
@@ -2232,6 +2238,7 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                             self.duckdb_connection,
                             seed=100 * number + index,
                         )
+                        texts.add(sql)
                         expected: list[tuple[Any, ...]] = (
                             self.assertSameRowsAsDuckDBInBothModes(sql)
                         )
@@ -2242,6 +2249,17 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
 
                 # the query has a variant with rows:
                 self.assertGreater(with_rows, 0)
+
+                # a variant differs from the query, written as sqlglot writes the variants, unless the query has only
+                # LIKE patterns:
+                original: str = sqlglot.parse_one(
+                    self.texts[number], read="duckdb"
+                ).sql("duckdb")
+                self.assertEqual(
+                    texts == {original},
+                    number in self.UNVARIED_QUERIES,
+                    "only a query with nothing but LIKE patterns has no variant that differs",
+                )
 
         # fewer than half of all variants select no rows:
         variants: int = self.VARIANTS * len(
