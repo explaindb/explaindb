@@ -49,7 +49,7 @@ from system.query_optimization.simple_plan import (
     with_subquery_values,
 )
 from system.query_optimization.sql_to_query_graph import sql_to_query_graph
-from system.query_processing.expressions import Mul, Neg, QualifiedColumn
+from system.query_processing.expressions import Case, Mul, Neg, QualifiedColumn
 from system.query_processing.operators import (
     SHJ,
     Collect,
@@ -3299,6 +3299,188 @@ class ShopNullSimplePlanTest(ShopDuckDBTestCase):
             "FROM customer c LEFT JOIN orders o ON c.id = o.customer_id"
         ).fetchall()
         self.assertEqual(sorted(rows), sorted(itertools.product("TFU", repeat=2)))
+
+
+class ShopCoalesceNullifSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with COALESCE, IFNULL, NULLIF and IS [NOT] DISTINCT FROM return DuckDB's rows with
+    DuckDB's types, interpreted and compiled, with and without the reduction by Bloom filters.
+
+    ``customer c LEFT JOIN orders o ON c.id = o.customer_id`` pads customers 5 and 6 with NULL;
+    ``customer c FULL JOIN orders o ON c.id = o.id`` pads customer 6 and orders 7 and 8.
+    """
+
+    #: the LEFT JOIN of the class docstring:
+    LEFT: str = "customer c LEFT JOIN orders o ON c.id = o.customer_id"
+
+    #: a derived table over the LEFT JOIN, whose columns oid and tot may be NULL:
+    DERIVED: str = (
+        "(SELECT c.id AS cid, o.id AS oid, o.total AS tot FROM customer c LEFT JOIN orders o "
+        "ON c.id = o.customer_id) t"
+    )
+
+    def queries(self) -> list[str]:
+        """The queries that are compared with DuckDB.
+
+        :return: The queries, each with ORDER BY where the order of its rows matters.
+        """
+        left: str = self.LEFT
+        derived: str = self.DERIVED
+        return [
+            # COALESCE over the NULLs of LEFT, RIGHT and FULL JOIN, with the common type of its arguments (INTEGER,
+            # DECIMAL(15,2), DECIMAL(11,1), DECIMAL(16,3), DOUBLE), and IFNULL:
+            f"SELECT c.id, coalesce(o.total, 0) AS t, coalesce(o.id, -1) AS oid, coalesce(o.total, o.id, 1e0) AS d, "
+            f"coalesce(o.id, 1.5) AS e, coalesce(o.total, 1.125) AS f, coalesce(o.id, o.total) AS g, "
+            f"ifnull(o.total, 1) AS h FROM {left}",
+            f"SELECT c.id, coalesce(o.order_date, DATE '2000-01-01') AS d, coalesce(o.id, c.id) AS k, "
+            f"coalesce(o.id, c.nation_id, 0) AS m FROM {left}",
+            "SELECT c.id, coalesce(n.name, 'none') AS n FROM nation n RIGHT JOIN customer c ON n.id = c.id",
+            "SELECT coalesce(c.id, o.id) AS k, coalesce(c.name, 'no customer') AS n, coalesce(o.total, 0) AS t "
+            "FROM customer c FULL JOIN orders o ON c.id = o.id ORDER BY k",
+            # NULLIF has the type of its first argument and compares in the common type of both:
+            "SELECT o.id, nullif(o.id, 1.5) AS a, nullif(o.id, 1e0) AS b, nullif(o.total, 1.5) AS c, "
+            "nullif(o.total, 1e0) AS d, nullif(o.id, o.customer_id) AS e, nullif(o.total, NULL) AS f, "
+            "nullif(o.total, 0.1e0) AS g, nullif(o.order_date, DATE '2024-01-01') AS h, "
+            "nullif(o.id + 1, 2) AS i FROM orders o",
+            f"SELECT c.id, nullif(o.id, 3) AS a, nullif(c.name, 'Bob') AS b FROM {left}",
+            # NULL literals, constants and arithmetic over NULL as arguments; COALESCE over constants is no constant
+            # but keeps DuckDB's type:
+            "SELECT o.id, coalesce(NULL, o.id) AS a, coalesce(o.id, NULL) AS b, coalesce(NULL, NULL) AS c, "
+            "nullif(NULL, o.id) AS d, nullif(1, NULL) AS e, coalesce(NULL, 2.5) AS f, "
+            "coalesce(o.id + NULL, 2) AS g, coalesce(NULL, o.total) AS h FROM orders o",
+            "SELECT o.id, coalesce(1, 2) AS a, nullif(1, 1) AS b, nullif(2, 1) AS c, 1 + coalesce(2, 3) AS d, "
+            "coalesce(1, 1.25, 1e0) AS e, coalesce(2, 1.25) * o.total AS f FROM orders o",
+            # nested COALESCE and NULLIF, and either inside CASE and CASE inside either, also a CASE without ELSE:
+            f"SELECT c.id, coalesce(coalesce(o.id, NULL), coalesce(NULL, -1)) AS a, "
+            f"nullif(coalesce(o.id, 0), 0) AS b, coalesce(nullif(o.id, 1), 100) AS d FROM {left}",
+            f"SELECT c.id, CASE WHEN coalesce(o.total, 0) > 1 THEN 'big' ELSE 'small' END AS s, "
+            f"CASE WHEN o.id > 3 THEN coalesce(o.total, 0) END AS t, "
+            f"coalesce(CASE WHEN o.id > 3 THEN o.total END, -1) AS u, "
+            f"nullif(CASE WHEN o.id > 3 THEN o.id ELSE 0 END, 0) AS v FROM {left}",
+            # in ON, in WHERE over a derived table of the LEFT JOIN, under NOT and in NOT IN:
+            f"SELECT c.id, o.id AS oid FROM {left} AND coalesce(o.total, 0) > 1",
+            f"SELECT t.cid, t.oid FROM {derived} WHERE coalesce(t.tot, 0) < 2",
+            f"SELECT t.cid, t.oid FROM {derived} WHERE NOT (coalesce(t.oid, 0) > 2)",
+            "SELECT o.id FROM orders o WHERE nullif(o.customer_id, 1) IS NULL",
+            "SELECT o.id FROM orders o WHERE NOT (nullif(o.id, 3) > 2)",
+            "SELECT o.id FROM orders o WHERE coalesce(nullif(o.id, 3), 0) <> 0",
+            "SELECT o.id FROM orders o WHERE o.id NOT IN (nullif(1, 1), 2)",
+            "SELECT o.id FROM orders o WHERE o.id IN (nullif(1, 1), 2)",
+            "SELECT o.id FROM orders o WHERE o.id NOT IN (SELECT coalesce(nullif(n.id, 1), 0) AS x FROM nation n)",
+            # as arguments of aggregates, over aggregates without a row, in HAVING:
+            f"SELECT c.id, sum(coalesce(o.total, 0)) AS s, count(nullif(o.id, 1)) AS k, avg(coalesce(o.id, 0)) AS a, "
+            f"max(nullif(o.total, 99.99)) AS m, sum(coalesce(o.id, 0.5)) AS h FROM {left} GROUP BY c.id",
+            "SELECT coalesce(sum(o.total), 0) AS s, coalesce(max(o.id), -1) AS m, coalesce(avg(o.total), 0) AS a, "
+            "coalesce(count(*), 1.5) AS k, nullif(count(*), 0) AS z FROM orders o WHERE o.id > 100",
+            f"SELECT c.id, coalesce(sum(o.total), 0) AS s FROM {left} GROUP BY c.id "
+            f"HAVING coalesce(sum(o.total), 0) < 2",
+            f"SELECT c.id, count(o.id) AS k FROM {left} GROUP BY c.id HAVING nullif(count(o.id), 0) IS NULL",
+            # in ORDER BY, where NULL comes last in both directions:
+            f"SELECT c.id, coalesce(o.total, 0) AS t FROM {left} ORDER BY t DESC, c.id",
+            "SELECT o.id, nullif(o.customer_id, 2) AS k FROM orders o ORDER BY k, o.id",
+            "SELECT o.id, nullif(o.customer_id, 2) AS k FROM orders o ORDER BY k DESC, o.id",
+            # over a scalar subquery without a row and with one:
+            "SELECT o.id, coalesce((SELECT max(n.id) FROM nation n WHERE n.id > 10), -1) AS a, "
+            "nullif((SELECT max(n.id) FROM nation n), 3) AS b FROM orders o",
+            "SELECT o.id FROM orders o WHERE o.id > coalesce((SELECT max(n.id) FROM nation n WHERE n.id > 10), 4)",
+            # as a group key and as a join key through a derived table:
+            f"SELECT t.k, count(*) AS n FROM (SELECT coalesce(o.id, 0) AS k FROM {left}) t GROUP BY t.k "
+            f"ORDER BY t.k",
+            "SELECT t.k, count(*) AS n FROM (SELECT nullif(o.customer_id, 2) AS k FROM orders o) t GROUP BY t.k "
+            "ORDER BY t.k",
+            f"SELECT n.id, t.cid FROM (SELECT c.id AS cid, coalesce(o.customer_id, c.nation_id) AS k FROM {left}) t, "
+            f"nation n WHERE t.k = n.id",
+            "SELECT c.id, t.k FROM (SELECT coalesce(o.total, 1) AS k FROM orders o) t, customer c WHERE t.k = c.id",
+            # IS [NOT] DISTINCT FROM with columns, constants, NULL, under NOT, in CASE, ON, HAVING, as a join residual:
+            "SELECT o.id FROM orders o WHERE o.id IS DISTINCT FROM 3",
+            "SELECT o.id FROM orders o WHERE o.id IS NOT DISTINCT FROM NULL",
+            "SELECT o.id FROM orders o WHERE o.id IS DISTINCT FROM NULL AND NULL IS DISTINCT FROM o.total",
+            "SELECT o.id FROM orders o WHERE NOT (o.id IS DISTINCT FROM 3)",
+            "SELECT o.id FROM orders o WHERE o.total IS NOT DISTINCT FROM 1.5",
+            "SELECT o.id FROM orders o WHERE nullif(o.id, 2) IS NOT DISTINCT FROM nullif(o.customer_id, 1)",
+            "SELECT o.id FROM orders o WHERE NOT (nullif(o.id, 2) IS DISTINCT FROM nullif(o.customer_id, 1))",
+            "SELECT c.id FROM customer c WHERE c.name IS DISTINCT FROM 'Ada'",
+            "SELECT o.id FROM orders o WHERE o.order_date IS NOT DISTINCT FROM DATE '2024-01-01'",
+            f"SELECT c.id, CASE WHEN o.id IS DISTINCT FROM 2 THEN 'd' ELSE 'n' END AS x, "
+            f"CASE WHEN o.total IS NOT DISTINCT FROM NULL THEN 1 ELSE 0 END AS y, "
+            f"CASE WHEN NOT (o.id IS NOT DISTINCT FROM c.id) THEN 1 ELSE 0 END AS z FROM {left}",
+            f"SELECT c.id, o.id AS oid FROM {left} AND o.id IS DISTINCT FROM 2",
+            "SELECT o.id, c.id AS cid FROM orders o, customer c WHERE o.customer_id = c.nation_id "
+            "AND o.id IS NOT DISTINCT FROM c.id",
+            f"SELECT t.cid, t.oid FROM {derived} WHERE t.oid IS DISTINCT FROM 3",
+            f"SELECT t.cid, t.oid FROM {derived} WHERE t.oid IS NOT DISTINCT FROM nullif(t.cid, 1)",
+            f"SELECT c.id, max(o.id) AS m FROM {left} GROUP BY c.id HAVING max(o.id) IS DISTINCT FROM 8",
+            "SELECT o.id, CASE WHEN NULL IS NOT DISTINCT FROM NULL THEN 1 ELSE 0 END AS a, "
+            "CASE WHEN 1 IS DISTINCT FROM NULL THEN 1 ELSE 0 END AS b, "
+            "CASE WHEN 1 IS NOT DISTINCT FROM 1.0 THEN 1 ELSE 0 END AS c FROM orders o",
+            # with SELECT DISTINCT, inside an aggregate over DISTINCT values and in the ON of an inner JOIN:
+            f"SELECT DISTINCT coalesce(o.customer_id, 0) AS k, nullif(c.nation_id, 1) AS n FROM {left}",
+            f"SELECT count(DISTINCT coalesce(o.customer_id, 0)) AS k, sum(DISTINCT nullif(o.id, 2)) AS s FROM {left}",
+            "SELECT c.id, o.id AS oid FROM customer c JOIN orders o "
+            "ON o.customer_id = c.id AND coalesce(nullif(o.id, 2), 0) <> 0 AND o.total IS DISTINCT FROM 1.5",
+        ]
+
+    def test_queries_return_the_rows_of_duckdb_in_every_mode(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows with DuckDB's types, in DuckDB's order as far as it
+        is determined, interpreted and compiled, each with and without the reduction by Bloom filters.
+        """
+        nulls: int = 0
+        for sql in self.queries():
+            with self.subTest(sql=sql):
+                # DuckDB's rows:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                nulls += sum(value is None for row in expected for value in row)
+                graph: QueryGraph = self.graph_of(sql)
+
+                # the rows of every mode:
+                for reduction in (False, True):
+                    for mode, rows in (
+                        (
+                            "interpreted",
+                            run_simple_plan(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                        (
+                            "compiled",
+                            query_rows_compiled(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                    ):
+                        with self.subTest(mode=mode, reduction=reduction):
+                            self.assertSameRowsInSortOrder(
+                                rows, expected, sort_positions(graph), rel_tol=REL_TOL
+                            )
+        # the queries do produce NULL:
+        self.assertGreater(nulls, 0)
+
+    def test_nested_coalesce_runs_in_both_modes(self) -> None:
+        """A COALESCE nested 30 levels deep in its first argument is merged into one call, so its plan stays small
+        and returns DuckDB's rows, interpreted and compiled."""
+        # build coalesce(coalesce(… coalesce(o.id, NULL) …, NULL), 0):
+        sql: str = "o.id"
+        for _ in range(30):
+            sql = f"coalesce({sql}, NULL)"
+        query: str = f"SELECT c.id, coalesce({sql}, 0) AS x FROM {self.LEFT}"
+        expected: list[tuple[Any, ...]] = self.connection.execute(query).fetchall()
+        graph: QueryGraph = self.graph_of(query)
+
+        # one CASE of 31 branches and an ELSE:
+        self.assertEqual(len(cast(Case, graph.outputs[1].value).branches), 31)
+        for mode, rows in (
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+        ):
+            with self.subTest(mode=mode):
+                self.assertSameRowsInAnyOrder(rows, expected, 0.0)
 
 
 class TpchSimplePlanTest(DuckDBRowsTestCase):

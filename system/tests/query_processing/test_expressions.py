@@ -554,6 +554,15 @@ class TestThreeValuedLogic(unittest.TestCase):
                         truth_value(Not(IsNull(value)), row, compiled), not expected
                     )
 
+    def test_is_null_of_a_constant_compiles_to_a_boolean(self) -> None:
+        """IS NULL of a constant, which is never NULL, compiles to ``False`` and its NOT to ``True``, so the code has
+        no ``1 is None``, about which Python warns."""
+        for constant in (Constant(1), Constant("a"), Constant(1.5)):
+            with self.subTest(constant=str(constant)):
+                self.assertEqual(IsNull(constant).compile(), "False")
+                self.assertEqual(IsNull(constant).compile_false(), "True")
+                self.assertEqual(Not(IsNull(constant)).compile(), "(True)")
+
     def test_is_not_null_text(self) -> None:
         """The NOT of IS NULL is written IS NOT NULL; arithmetic is put in parentheses."""
         self.assertEqual(str(Not(IsNull(Column("x")))), "x IS NOT NULL")

@@ -87,6 +87,8 @@ from system.query_processing.expressions import (
     Predicate,
     QualifiedColumn,
     Sub,
+    Value,
+    aggregates_in,
 )
 from system.query_processing.operators import SortKey
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
@@ -1725,6 +1727,332 @@ class NullTest(ShopTestCase):
         """extract of NULL is a Binder Error in DuckDB."""
         with self.assertRaisesRegex(ValueError, "extract needs a date, not a null"):
             self.translate("SELECT extract(year FROM NULL) AS y FROM orders o")
+
+
+class CoalesceNullifTest(ShopTestCase):
+    """COALESCE (also IFNULL) and NULLIF become the CASE that SQL-92 defines them as, typed as in DuckDB;
+    ``IS [NOT] DISTINCT FROM`` becomes IS NULL tests and an equality that are never UNKNOWN.
+    """
+
+    def test_coalesce_is_a_case_of_is_not_null_tests(self) -> None:
+        """Each argument but the last is chosen if it is not NULL; the results get their common type; a single
+        argument is the argument itself; IFNULL is COALESCE; a COALESCE as an argument is merged into the call.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT coalesce(o.id, 0) AS a, coalesce(o.id, o.total, 1e0) AS b, coalesce(o.id) AS c, "
+            "ifnull(o.total, 1) AS d, coalesce(coalesce(o.id, NULL), 1.5) AS e FROM orders o"
+        )
+        id_: QualifiedColumn = col("o", "id")
+        total: QualifiedColumn = col("o", "total")
+        self.assertEqual(
+            [repr(output.value) for output in graph.outputs],
+            [
+                repr(Case([(_not_null(id_), id_)], Constant(0))),
+                # a DOUBLE next to an INTEGER and a DECIMAL makes all three DOUBLEs:
+                repr(
+                    Case(
+                        [
+                            (_not_null(id_), Add(id_, 0.0)),
+                            (_not_null(total), Add(total, 0.0)),
+                        ],
+                        Constant(1.0),
+                    )
+                ),
+                repr(id_),
+                repr(Case([(_not_null(total), total)], Constant(Decimal("1.00")))),
+                # coalesce(coalesce(o.id, NULL), 1.5) is coalesce(o.id, NULL, 1.5), a DECIMAL(11,1):
+                repr(
+                    Case(
+                        [
+                            (_not_null(id_), Add(id_, Decimal("0.0"))),
+                            (_not_null(Null()), Null()),
+                        ],
+                        Constant(Decimal("1.5")),
+                    )
+                ),
+            ],
+        )
+
+    def test_nullif_is_a_case_with_a_null_result(self) -> None:
+        """NULLIF(a, b) is NULL where a = b, else a, with the type of a: a is never converted."""
+        graph: QueryGraph = self.translate(
+            "SELECT nullif(o.id, 1.5) AS a, nullif(o.total, o.id) AS b, nullif(1, 1) AS c FROM orders o"
+        )
+        id_: QualifiedColumn = col("o", "id")
+        self.assertEqual(
+            [repr(output.value) for output in graph.outputs],
+            [
+                repr(Case([(Eq(id_, Decimal("1.5")), Null())], id_)),
+                repr(Case([(Eq(col("o", "total"), id_), Null())], col("o", "total"))),
+                repr(Case([(Eq(Constant(1), Constant(1)), Null())], Constant(1))),
+            ],
+        )
+
+    def test_coalesce_and_nullif_over_constants_are_not_folded(self) -> None:
+        """Like a CASE, COALESCE and NULLIF over constants stay a CASE, also inside arithmetic."""
+        graph: QueryGraph = self.translate(
+            "SELECT 1 + coalesce(2, 3) AS a, nullif(2, 1) * 2 AS b FROM orders o"
+        )
+        self.assertEqual(
+            [str(output.value) for output in graph.outputs],
+            [
+                "1 + CASE WHEN 2 IS NOT NULL THEN 2 ELSE 3 END",
+                "CASE WHEN 2 = 1 THEN NULL ELSE 2 END * 2",
+            ],
+        )
+
+    def test_coalesce_and_nullif_wherever_a_value_stands(self) -> None:
+        """In WHERE, in HAVING next to the same output, inside an aggregate and in a CASE; an aggregate written twice
+        is one aggregate."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.customer_id, coalesce(sum(o.total), 0) AS s, max(nullif(o.id, 1)) AS m FROM orders o "
+            "WHERE coalesce(nullif(o.id, 3), 0) <> 0 GROUP BY o.customer_id HAVING coalesce(sum(o.total), 0) > 2"
+        )
+        self.assertEqual(
+            [str(predicate) for predicate in graph.node("o").filters],
+            [
+                "CASE WHEN CASE WHEN o.id = 3 THEN NULL ELSE o.id END IS NOT NULL "
+                "THEN CASE WHEN o.id = 3 THEN NULL ELSE o.id END ELSE 0 END <> 0"
+            ],
+        )
+        self.assertEqual(
+            [str(predicate) for predicate in graph.having],
+            ["CASE WHEN sum(o.total) IS NOT NULL THEN sum(o.total) ELSE 0.00 END > 2"],
+        )
+
+        # sum(o.total) stands three times but is one aggregate; max has the NULLIF as its argument:
+        calls: set[AggregateCall] = {
+            call
+            for expression in [
+                *(output.value for output in graph.outputs),
+                *graph.having,
+            ]
+            for call in aggregates_in(expression)
+        }
+        self.assertEqual(
+            calls,
+            {
+                AggregateCall("sum", col("o", "total")),
+                AggregateCall(
+                    "max", Case([(Eq(col("o", "id"), 1), Null())], col("o", "id"))
+                ),
+            },
+        )
+
+    def test_is_distinct_from(self) -> None:
+        """``a IS NOT DISTINCT FROM b`` is ``(a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL AND
+        a = b)``, without the tests of a constant side, ``IS NULL`` next to NULL; ``IS DISTINCT FROM`` is its NOT.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT o.id FROM orders o, customer c WHERE o.customer_id = c.nation_id "
+            "AND o.id IS DISTINCT FROM 3 AND o.total IS NOT DISTINCT FROM NULL AND NULL IS DISTINCT FROM o.id "
+            "AND o.id IS NOT DISTINCT FROM c.id"
+        )
+        self.assertEqual(
+            [str(predicate) for predicate in graph.node("o").filters],
+            [
+                "NOT (o.id IS NOT NULL AND o.id = 3)",
+                "o.total IS NULL",
+                "o.id IS NOT NULL",
+            ],
+        )
+        # the equality of two relations stands inside an OR, so it is a join predicate, no edge:
+        self.assertEqual(
+            [str(edge) for edge in graph.edges], ["o.customer_id = c.nation_id"]
+        )
+        self.assertIn(
+            "o - c: (o.id IS NULL AND c.id IS NULL) OR (o.id IS NOT NULL AND c.id IS NOT NULL AND o.id = c.id)",
+            str(graph),
+        )
+
+    def test_is_distinct_from_over_values_of_the_kind_null(self) -> None:
+        """A value that is always NULL but no NULL literal, e.g. ``min(NULL)``, gets the full form."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.customer_id FROM orders o GROUP BY o.customer_id HAVING min(NULL) IS NOT DISTINCT FROM max(o.id)"
+        )
+        lowest: AggregateCall = AggregateCall("min", Null())
+        highest: AggregateCall = AggregateCall("max", col("o", "id"))
+        self.assertEqual(
+            graph.having,
+            (
+                Or(
+                    And(IsNull(lowest), IsNull(highest)),
+                    And(Not(IsNull(lowest)), Not(IsNull(highest)), Eq(lowest, highest)),
+                ),
+            ),
+        )
+
+    def test_derived_columns_of_coalesce_and_nullif_that_may_be_null(self) -> None:
+        """A COALESCE whose last argument is never NULL is never NULL, also with its results converted, and is a
+        join key; a COALESCE of values that may all be NULL, NULLIF and a CASE whose IS NOT NULL test guards another
+        value may be NULL and are refused as join keys, also of NOT IN."""
+        left: str = "customer c LEFT JOIN orders o ON c.id = o.customer_id"
+        allowed: list[str] = [
+            f"SELECT n.id FROM (SELECT coalesce(o.id, 0) AS k FROM {left}) t, nation n WHERE t.k = n.id",
+            f"SELECT n.id FROM (SELECT coalesce(o.id, 1.5) AS k FROM {left}) t, nation n WHERE t.k = n.id",
+            f"SELECT n.id FROM (SELECT coalesce(o.id, o.customer_id, c.id) AS k FROM {left}) t, nation n "
+            "WHERE t.k = n.id",
+            "SELECT o.id FROM orders o WHERE o.id NOT IN (SELECT coalesce(nullif(n.id, 1), 0) AS x FROM nation n)",
+        ]
+        for sql in allowed:
+            with self.subTest(sql=sql):
+                self.assertEqual(len(self.translate(sql).edges), 1)
+        refused: list[str] = [
+            f"SELECT n.id FROM (SELECT coalesce(o.id, o.customer_id) AS k FROM {left}) t, nation n WHERE t.k = n.id",
+            f"SELECT n.id FROM (SELECT coalesce(o.id, NULL) AS k FROM {left}) t, nation n WHERE t.k = n.id",
+            f"SELECT n.id FROM (SELECT coalesce(c.id, CASE WHEN c.id > 1 THEN 1 END) AS k FROM {left}) t, nation n "
+            "WHERE t.k = n.id",
+            f"SELECT n.id FROM (SELECT CASE WHEN o.id IS NOT NULL THEN o.customer_id ELSE 0 END AS k FROM {left}) t, "
+            "nation n WHERE t.k = n.id",
+            f"SELECT n.id FROM (SELECT CASE WHEN o.id IS NOT NULL THEN o.id + 1 ELSE 0 END AS k FROM {left}) t, "
+            "nation n WHERE t.k = n.id",
+            "SELECT c.id FROM (SELECT nullif(o.id, 1) AS k FROM orders o) t, customer c WHERE t.k = c.id",
+            "SELECT o.id FROM orders o WHERE o.id NOT IN (SELECT nullif(n.id, 1) AS x FROM nation n)",
+        ]
+        for sql in refused:
+            with self.subTest(sql=sql):
+                with self.assertRaisesRegex(
+                    UnsupportedSQLError, "of a derived table that may be NULL"
+                ):
+                    self.translate(sql)
+
+    def test_what_duckdb_accepts_but_is_not_translated(self) -> None:
+        """A string literal next to another kind (DuckDB casts it), an unnamed output (DuckDB names it), a group key
+        or an ORDER BY value that is no column or output, date arithmetic, IS DISTINCT FROM as a value, and IS NOT
+        DISTINCT FROM as the only link of two tables are refused."""
+        cases: list[tuple[str, str]] = [
+            (
+                "SELECT coalesce(o.id, 'a') AS x FROM orders o",
+                "a string literal next to a number in COALESCE",
+            ),
+            (
+                "SELECT coalesce(o.order_date, '2024-01-01') AS x FROM orders o",
+                "a string literal next to a date in COALESCE",
+            ),
+            (
+                "SELECT coalesce(o.id, 0) FROM orders o",
+                "a computed output without a name",
+            ),
+            (
+                "SELECT nullif(o.id, 0) FROM orders o",
+                "a computed output without a name",
+            ),
+            ("SELECT coalesce(o.id) FROM orders o", "a computed output without a name"),
+            (
+                "SELECT coalesce(o.id, 0) AS x FROM orders o GROUP BY coalesce(o.id, 0)",
+                "the GROUP BY key",
+            ),
+            (
+                "SELECT o.id FROM orders o ORDER BY coalesce(o.total, 0) DESC",
+                "which is no output",
+            ),
+            (
+                "SELECT o.order_date + coalesce(o.id, 1) AS x FROM orders o",
+                "date arithmetic",
+            ),
+            ("SELECT o.id IS DISTINCT FROM 1 AS b FROM orders o", "as a value"),
+        ]
+        for sql, construct in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertIn(construct, raised.exception.construct)
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """Arguments of kinds DuckDB does not mix or compare, nvl, which DuckDB lacks, and ifnull with other than two
+        arguments."""
+        cases: list[tuple[str, str]] = [
+            (
+                "SELECT coalesce(c.name, 1) AS x FROM customer c",
+                "DuckDB cannot mix values of the kinds number, string in COALESCE",
+            ),
+            (
+                "SELECT coalesce(o.order_date, o.id) AS x FROM orders o",
+                "DuckDB cannot mix values of the kinds date, number in COALESCE",
+            ),
+            (
+                "SELECT nullif(c.name, 1) AS x FROM customer c",
+                "c.name is a VARCHAR, the literal 1 is a number: they cannot be compared",
+            ),
+            (
+                "SELECT nullif(o.order_date, o.id) AS x FROM orders o",
+                "cannot be compared",
+            ),
+            (
+                "SELECT o.id FROM orders o WHERE o.id IS DISTINCT FROM 'a'",
+                "o.id is an INT, the literal 'a' is a string: they cannot be compared",
+            ),
+            ("SELECT nvl(o.id, 1) AS x FROM orders o", "DuckDB has no function nvl"),
+            (
+                "SELECT ifnull(o.id, (1), 2) AS x FROM orders o",
+                "DuckDB's ifnull takes two arguments, not 3",
+            ),
+            (
+                'SELECT "nvl"(o.id, 0) AS x FROM orders o',
+                "DuckDB has no function nvl",
+            ),
+            (
+                'SELECT "coalesce"(o.id, 1) AS x FROM orders o',
+                "DuckDB has no function coalesce",
+            ),
+            (
+                'SELECT "ifnull"(o.id, 0, 1) AS x FROM orders o',
+                "DuckDB's ifnull takes two arguments, not 3",
+            ),
+            (
+                "SELECT ifnull(o.id,) AS x FROM orders o",
+                "no comma before the closing parenthesis of ifnull",
+            ),
+            (
+                "SELECT nullif(o.id, 1,) AS x FROM orders o",
+                "no comma before the closing parenthesis of nullif",
+            ),
+            ("SELECT o.id ?? 0 AS x FROM orders o", "DuckDB has no operator ??"),
+            ("SELECT coalesce() AS x FROM orders o", "does not parse"),
+            ("SELECT nullif(o.id) AS x FROM orders o", "does not parse"),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
+        # the two arguments of ifnull may hold commas inside parentheses:
+        self.translate(
+            "SELECT ifnull(o.id, coalesce(o.customer_id, 1)) AS x FROM orders o"
+        )
+
+        # DuckDB accepts a comma before the closing parenthesis of COALESCE and the names ifnull and nullif in
+        # double quotes:
+        self.assertEqual(
+            str(
+                self.translate("SELECT coalesce(o.id, 1,) AS x FROM orders o")
+                .outputs[0]
+                .value
+            ),
+            "CASE WHEN o.id IS NOT NULL THEN o.id ELSE 1 END",
+        )
+        self.translate(
+            'SELECT "ifnull"(o.id, 0) AS x, "nullif"(o.id, 1) AS y FROM orders o'
+        )
+
+        # nvl and ifnull with column names are names of tables, no calls:
+        self.translate(
+            "WITH nvl(x) AS (SELECT o.id FROM orders o) SELECT n.x FROM nvl n"
+        )
+        self.translate(
+            "SELECT t.a, ifnull(t.a, 0) AS b FROM (SELECT o.id FROM orders o) ifnull(a), "
+            "(SELECT o.id FROM orders o) t(a) WHERE t.a = ifnull.a"
+        )
+
+
+def _not_null(value: Value) -> Predicate:
+    """``value IS NOT NULL``.
+
+    :param value: The value.
+    :return: The NOT of IS NULL.
+    """
+    return Not(IsNull(value))
 
 
 class GroupByTest(ShopTestCase):

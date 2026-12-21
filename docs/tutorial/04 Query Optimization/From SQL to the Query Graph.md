@@ -59,6 +59,14 @@ TRUE. Hence `x NOT IN (1, NULL)`, which is `NOT (x = 1 OR x = NULL)`, keeps no r
 `x IS NULL` or `x IS NOT NULL`, which are always TRUE or FALSE. A condition is no value here: `SELECT x IS NULL AS b`
 (a BOOLEAN in DuckDB), `IS TRUE`, `IS FALSE` and `NULL` as a whole condition are refused; write a `CASE`.
 
+`COALESCE(v1, v2, …)` (or `IFNULL(a, b)`) is the first argument that is not NULL, and `NULLIF(a, b)` is NULL where
+`a = b`, else `a`. As SQL-92 defines them, both become a `CASE`: `CASE WHEN v1 IS NOT NULL THEN v1 … ELSE vn END` and
+`CASE WHEN a = b THEN NULL ELSE a END`. So `COALESCE` has the common type of its arguments (`COALESCE(o.id, 1.5)` is a
+`DECIMAL` with scale 1) and `NULLIF` the type of `a`, as in DuckDB. `a IS NOT DISTINCT FROM b` (SQL:1999) is equality
+where NULL equals NULL: `(a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL AND a = b)`, never UNKNOWN;
+`IS DISTINCT FROM` is its `NOT`. Typical uses: `COALESCE(sum(o.total), 0)` over no row, `COALESCE(o.total, 0)` over the
+padded rows of a LEFT JOIN, `x / NULLIF(y, 0)`.
+
 | `p`     | `q`     | `NOT p` | `p AND q` | `p OR q` |
 |---------|---------|---------|-----------|----------|
 | TRUE    | UNKNOWN | FALSE   | UNKNOWN   | TRUE     |
@@ -227,7 +235,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-in-subquery-grouped-general/DECISION.md`](../../changes/sql-in-subquery-grouped-general/DECISION.md),
   for EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for inner joins
-  [`docs/changes/sql-inner-join-on/DECISION.md`](../../changes/sql-inner-join-on/DECISION.md).
+  [`docs/changes/sql-inner-join-on/DECISION.md`](../../changes/sql-inner-join-on/DECISION.md), for COALESCE and NULLIF
+  [`docs/changes/sql-coalesce-nullif/DECISION.md`](../../changes/sql-coalesce-nullif/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -248,26 +257,24 @@ derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in
 inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`,
 `IS TRUE`, `IS FALSE`, `NULL` as a condition, a condition as a value, `+`, `-` or `*` of a DECIMAL and NULL and a
 column of a derived table that is always NULL (both of DuckDB's type NULL), date arithmetic with a `CASE` of NULLs only,
-functions other than `CASE`, the aggregates and `extract` of the year, computed outputs without a name other than
-columns, constants, arithmetic and aggregates (or with a unary plus or a number such as `.5`, which DuckDB shows in
-its name), and computed outputs without a name inside a derived table unless a column alias names them. A
-correlated derived table, a correlated subquery, a join of a computed number of a derived table (which may
-be a `float`) with a DECIMAL, a join on a column of a derived table that may be NULL (e.g. a column of the right
-table of a LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no
-output (`SELECT o.id … ORDER BY o.total`) and a string literal next to a number or date in a `CASE` (DuckDB casts
-it) are refused after the tables are looked up, and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an
-equality of a column of each table. A correlated `IN` subquery, a subquery table with an alias of the query, an
-output name left of `IN` that stands for an expression, and an `EXISTS` whose condition reads no table of the query
-or several, has no such equality, or whose subquery has an aggregate in its `SELECT` list are refused after the
-lookup, too.
-The checks run in a fixed order, so a query is always refused for the same reason. A `LIKE` whose left side is a
-string constant, `NULL` or an expression, or whose pattern is no string literal (a column, an expression, `NULL`), is
-refused only after the tables are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a
-`ValueError`: an unknown table or column, an ambiguous column, a repeated alias, arithmetic on a string or a date
-(`n.name + 1`, `sum(n.name)`), a column that is neither a group key nor inside an aggregate, an `ORDER BY` number out
-of range, a `LIMIT` that DuckDB rejects (`-1`, `'abc'`, `o.id`), a comparison of values that cannot be compared, or a
-`CASE` whose values DuckDB does not mix (a VARCHAR column and a number).
-A date has to be written as a date (with `store` and `t` of "Try it" below):
+functions other than `CASE`, `COALESCE`, `IFNULL`, `NULLIF`, the aggregates and `extract` of the year, computed outputs
+without a name other than columns, constants, arithmetic and aggregates (or with a unary plus or a number such as `.5`,
+which DuckDB shows in its name), and computed outputs without a name inside a derived table unless a column alias names
+them. A correlated derived table, a correlated subquery, a join of a computed number of a derived table (which may be a
+`float`) with a DECIMAL, a join on a column of a derived table that may be NULL (e.g. a column of the right table of a
+LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no output (`SELECT
+o.id … ORDER BY o.total`) and a string literal next to a number or date in a `CASE` (DuckDB casts it) are refused after
+the tables are looked up, and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an equality of a column of each
+table. A correlated `IN` subquery, a subquery table with an alias of the query, an output name left of `IN` that stands
+for an expression, and an `EXISTS` whose condition reads no table of the query or several, has no such equality, or
+whose subquery has an aggregate in its `SELECT` list are refused after the lookup, too. The checks run in a fixed order,
+so a query is always refused for the same reason. A `LIKE` whose left side is a string constant, `NULL` or an
+expression, or whose pattern is no string literal (a column, an expression, `NULL`), is refused only after the tables
+are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a `ValueError`: an unknown table or column, an
+ambiguous column, a repeated alias, arithmetic on a string or a date (`n.name + 1`, `sum(n.name)`), a column that is
+neither a group key nor inside an aggregate, an `ORDER BY` number out of range, a `LIMIT` that DuckDB rejects (`-1`,
+`'abc'`, `o.id`), a comparison of values that cannot be compared, or a `CASE` whose values DuckDB does not mix (a
+VARCHAR column and a number). A date has to be written as a date (with `store` and `t` of "Try it" below):
 
 ```python
 sql_to_query_graph("SELECT o.id FROM orders o WHERE o.order_date < '2024-03-15'", store, t, "shop")

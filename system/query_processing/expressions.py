@@ -1111,11 +1111,16 @@ class IsNull(Predicate):
         return self.operand.evaluate(_object) is not None
 
     def compile(self) -> str:
-        """See :meth:`Expression.compile`."""
+        """See :meth:`Expression.compile`; ``False`` for a constant, which is never ``None`` and which Python warns
+        about in ``1 is None``."""
+        if isinstance(self.operand, Constant):
+            return "False"
         return f"{self.operand.compile()} is None"
 
     def compile_false(self) -> str:
-        """See :meth:`Predicate.compile_false`."""
+        """See :meth:`Predicate.compile_false`; ``True`` for a constant, see :meth:`compile`."""
+        if isinstance(self.operand, Constant):
+            return "True"
         return f"{self.operand.compile()} is not None"
 
     def __str__(self) -> str:

@@ -59,7 +59,7 @@ from typing import Any, Callable, Iterator, Literal, cast
 
 import duckdb
 import sqlglot
-from sqlglot import TokenType, exp
+from sqlglot import Token, TokenType, exp
 from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
@@ -939,7 +939,8 @@ def _parse(sql: str) -> exp.Expr:
     :return: The tree of the statement.
     :raises ValueError: If the text does not parse, holds no or several statements, is no query (e.g. INSERT), a
         SELECT has no columns, ``*`` stands inside an expression, a join has neither ON nor USING nor CROSS
-        (``a JOIN b``), or it has ``WITH TIES`` or ``FETCH … PERCENT``.
+        (``a JOIN b``), it has ``WITH TIES`` or ``FETCH … PERCENT``, or a form of COALESCE, ``ifnull``, ``nvl`` or
+        NULLIF that DuckDB rejects, see :func:`_check_ifnull_and_nvl`.
     """
     try:
         statements: list[exp.Expr] = [
@@ -984,6 +985,7 @@ def _parse(sql: str) -> exp.Expr:
         for join in statements[0].find_all(exp.Join)
     ):
         raise ValueError("a join needs ON or USING: write JOIN … ON or CROSS JOIN")
+    _check_ifnull_and_nvl(sql, statements[0])
     # DuckDB refuses * inside an expression, e.g. (o.*) + 1, but accepts (o.*) as an entry of the SELECT list:
     for star in statements[0].find_all(exp.Star):
         around: exp.Expr | None = _expression_around_star(star)
@@ -992,6 +994,62 @@ def _parse(sql: str) -> exp.Expr:
                 f"DuckDB allows * only as an entry of the SELECT list, not inside {_sql(around)}"
             )
     return statements[0]
+
+
+def _check_ifnull_and_nvl(sql: str, tree: exp.Expr) -> None:
+    """Rejects the forms of COALESCE, ``ifnull``, ``nvl`` and NULLIF that DuckDB rejects but sqlglot reads.
+
+    sqlglot gives COALESCE, ``ifnull``, ``nvl`` and ``??`` the same tree and drops a comma before the closing
+    parenthesis, so the tokens of the SQL text are read. DuckDB has no function ``nvl`` and no ``"coalesce"`` (in
+    double quotes) and no ``??``; its ``ifnull`` takes exactly two arguments; ``ifnull`` and NULLIF take no comma
+    before the closing parenthesis (COALESCE does). A name followed by ``(`` that the tree holds as an identifier,
+    e.g. the name of a common table expression ``WITH nvl(x) AS …`` or a table alias with column names
+    ``… AS ifnull(a)``, is no call.
+
+    :param sql: The SQL text, which parses.
+    :param tree: Its tree.
+    :raises ValueError: For ``??``, a call of ``nvl`` or ``"coalesce"``, of ``ifnull`` without exactly two
+        arguments, or of ``ifnull`` or NULLIF with a comma before the closing parenthesis.
+    """
+    # the start of every identifier in the text, as sqlglot records it:
+    identifiers: set[int] = {
+        identifier.meta["start"]
+        for identifier in tree.find_all(exp.Identifier)
+        if "start" in identifier.meta
+    }
+    tokens: list[Token] = sqlglot.tokenize(sql, read="duckdb")
+    for position, token in enumerate(tokens[:-1]):
+        if token.token_type == TokenType.DQMARK:
+            raise ValueError("DuckDB has no operator ??: write COALESCE")
+        name: str = token.text.lower()
+        quoted: bool = token.token_type == TokenType.IDENTIFIER
+        if (
+            token.start in identifiers
+            or token.token_type not in (TokenType.VAR, TokenType.IDENTIFIER)
+            or name not in ("ifnull", "nvl", "nullif", "coalesce")
+            or tokens[position + 1].token_type != TokenType.L_PAREN
+        ):
+            continue
+        if name == "nvl" or (name == "coalesce" and quoted):
+            raise ValueError(f"DuckDB has no function {token.text}: write COALESCE")
+        # the commas of the call: those at depth 1, up to its closing parenthesis, and whether one comes last:
+        commas: int = 0
+        depth: int = 0
+        previous: Token = token
+        for inner in tokens[position + 1 :]:
+            depth += (inner.token_type in _OPENING) - (inner.token_type in _CLOSING)
+            if depth == 0:
+                break
+            commas += depth == 1 and inner.token_type == TokenType.COMMA
+            previous = inner
+        if name in ("ifnull", "nullif") and previous.token_type == TokenType.COMMA:
+            raise ValueError(
+                f"DuckDB takes no comma before the closing parenthesis of {name}"
+            )
+        if name == "ifnull" and commas != 1:
+            raise ValueError(
+                f"DuckDB's ifnull takes two arguments, not {commas + 1}: write COALESCE"
+            )
 
 
 def _inline_common_table_expressions(tree: exp.Expr) -> exp.Expr:
@@ -1117,10 +1175,10 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     query, of a derived table or of a scalar subquery, and EXISTS; then the forms of such an IN that are not translated
     (see :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT … FROM t WHERE …)`` of
     the WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a derived table; parameters;
-    ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max`` and
-    ``extract`` of the year; in the SELECT list and in that of every derived table, ``*`` with a name and a computed
-    output (no column) without a name, unless a column alias of its derived table names it or, in the SELECT list of the
-    query, :func:`_duckdb_name` gives DuckDB's name for it.
+    ILIKE, LIKE … ESCAPE, functions other than CASE, COALESCE, NULLIF, the aggregates ``count``, ``sum``, ``avg``,
+    ``min`` and ``max`` and ``extract`` of the year; in the SELECT list and in that of every derived table, ``*`` with a
+    name and a computed output (no column) without a name, unless a column alias of its derived table names it or, in
+    the SELECT list of the query, :func:`_duckdb_name` gives DuckDB's name for it.
 
     :param tree: The tree of the statement.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
@@ -1206,7 +1264,10 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     for function in tree.find_all(exp.Func):
         # sqlglot takes CASE and each of its branches (an If) for functions:
         if (
-            isinstance(function, (exp.Connector, exp.Case, exp.Exists))
+            isinstance(
+                function,
+                (exp.Connector, exp.Case, exp.Coalesce, exp.Nullif, exp.Exists),
+            )
             or (
                 isinstance(function, exp.If)
                 and isinstance(function.parent, exp.Case)
@@ -1227,8 +1288,8 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         )
         raise UnsupportedSQLError(
             f"the function {name}",
-            "only CASE, CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd', extract(year FROM …) and the aggregates "
-            "count, sum, avg, min and max are translated",
+            "only CASE, COALESCE, NULLIF, CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd', extract(year FROM …) and "
+            "the aggregates count, sum, avg, min and max are translated",
         )
 
     # the SELECT list of the query and of every derived table (a scalar subquery's when it is prepared): * and a.*
@@ -3283,7 +3344,9 @@ def _may_be_null(
     :return: True for NULL, a scalar subquery (NULL without a row), a column of a nullable relation or of
         ``null_columns``, ``sum``, ``avg``, ``min`` or ``max`` without GROUP BY (NULL over no row) or over an argument
         that may be NULL, a CASE without ELSE or with a result that may be NULL, and arithmetic or ``extract`` over a
-        value that may be NULL; ``count`` and a constant never are.
+        value that may be NULL; ``count`` and a constant never are. A result ``r`` whose condition is
+        ``r IS NOT NULL`` is never NULL, also as ``r`` converted by :func:`_converted`, so ``COALESCE(t.x, 0)`` is
+        never NULL.
     """
     if isinstance(value, (Null, ScalarSubquery)):
         return True
@@ -3298,14 +3361,38 @@ def _may_be_null(
             )
         )
     if isinstance(value, Case):
-        return value.default is None or any(
-            _may_be_null(result, grouped, nullable, null_columns)
-            for result in value.results()
+        return (
+            value.default is None
+            or _may_be_null(value.default, grouped, nullable, null_columns)
+            or any(
+                not _is_guarded(condition, result)
+                and _may_be_null(result, grouped, nullable, null_columns)
+                for condition, result in value.branches
+            )
         )
     return any(
         _may_be_null(child, grouped, nullable, null_columns)
         for child in value.children()
         if isinstance(child, Value)
+    )
+
+
+def _is_guarded(condition: Predicate, result: Value) -> bool:
+    """Whether the condition of a CASE branch makes sure that its result is no NULL, as in a translated COALESCE.
+
+    :param condition: The condition of the branch.
+    :param result: Its result.
+    :return: True if the condition is ``v IS NOT NULL`` and the result is ``v`` or ``v`` plus a zero constant, the
+        conversion of :func:`_converted`.
+    """
+    if not (isinstance(condition, Not) and isinstance(condition.part, IsNull)):
+        return False
+    guarded: Value = condition.part.operand
+    return result == guarded or (
+        isinstance(result, Add)
+        and result.left == guarded
+        and isinstance(result.right, Constant)
+        and result.right.value == 0
     )
 
 
@@ -3584,6 +3671,17 @@ def _predicate(expression: exp.Expr, relations: _Relations) -> Predicate:
         return Not(_predicate(expression.this, relations))
     if isinstance(expression, exp.Is):
         return _is_null(expression, relations)
+    if isinstance(expression, (exp.NullSafeEQ, exp.NullSafeNEQ)):
+        not_distinct: Predicate = _not_distinct(
+            _expression(expression.this, relations),
+            _expression(expression.expression, relations),
+            relations,
+        )
+        return (
+            not_distinct
+            if isinstance(expression, exp.NullSafeEQ)
+            else Not(not_distinct)
+        )
     if type(expression) in _COMPARISONS:
         return _comparison(
             _COMPARISONS[type(expression)],
@@ -3641,6 +3739,36 @@ def _is_null(expression: exp.Is, relations: _Relations) -> IsNull:
             "IS tests only for NULL; a condition is no value here",
         )
     return IsNull(_expression(expression.this, relations))
+
+
+def _not_distinct(left: Value, right: Value, relations: _Relations) -> Predicate:
+    """The predicate of ``left IS NOT DISTINCT FROM right`` (SQL:1999): equal, where NULL equals NULL.
+
+    It is ``(left IS NULL AND right IS NULL) OR (left IS NOT NULL AND right IS NOT NULL AND left = right)``, which is
+    never UNKNOWN. A constant is never NULL, so its tests are dropped: ``x IS NOT DISTINCT FROM 5`` is
+    ``x IS NOT NULL AND x = 5``; with NULL on one side it is ``IS NULL`` of the other.
+
+    :param left: The left side.
+    :param right: The right side.
+    :param relations: The relations of the query, for the kinds of the sides.
+    :return: The predicate.
+    :raises ValueError: If the sides cannot be compared, e.g. a DATE column and a string, as for ``=``.
+    """
+    equal: Predicate = _comparison(Eq, left, right, relations)
+    if isinstance(left, Null):
+        return IsNull(right)
+    if isinstance(right, Null):
+        return IsNull(left)
+    sides: list[Value] = [
+        side for side in (left, right) if not isinstance(side, Constant)
+    ]
+    if not sides:
+        return equal
+    both_not_null: list[Predicate] = [Not(IsNull(side)) for side in sides]
+    equal_values: And = And(*both_not_null, equal)
+    if len(sides) == 1:
+        return equal_values
+    return Or(And(IsNull(left), IsNull(right)), equal_values)
 
 
 def _like(expression: exp.Like, relations: _Relations) -> Predicate:
@@ -3797,11 +3925,23 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
         return _aggregate(expression, relations)
     if isinstance(expression, exp.Case):
         return _case(expression, relations)
-    # a CASE is never folded, even over constants: it becomes a Case, whose conditions are evaluated per row; a
-    # subquery is no constant either: its value is known only when it has run; arithmetic over NULL stays a tree
-    # (``1 + NULL`` is ``Add(1, NULL)``), whose value is NULL:
+    if isinstance(expression, exp.Coalesce):
+        return _coalesce(expression, relations)
+    if isinstance(expression, exp.Nullif):
+        return _nullif(expression, relations)
+    # a CASE, COALESCE and NULLIF are never folded, even over constants: each becomes a Case, whose conditions are
+    # evaluated per row; a subquery is no constant either: its value is known only when it has run; arithmetic over
+    # NULL stays a tree (``1 + NULL`` is ``Add(1, NULL)``), whose value is NULL:
     if (
-        expression.find(exp.Column, exp.AggFunc, exp.Case, exp.Placeholder, exp.Null)
+        expression.find(
+            exp.Column,
+            exp.AggFunc,
+            exp.Case,
+            exp.Coalesce,
+            exp.Nullif,
+            exp.Placeholder,
+            exp.Null,
+        )
         is None
     ):
         return Constant(_constant(expression))
@@ -3988,6 +4128,25 @@ def _case(expression: exp.Case, relations: _Relations) -> Case:
         if default_expression is None
         else _expression(default_expression, relations)
     )
+    return _typed_case(branches, default, expression, relations)
+
+
+def _typed_case(
+    branches: list[tuple[Predicate, Value]],
+    default: Value | None,
+    written: exp.Func,
+    relations: _Relations,
+) -> Case:
+    """A :class:`Case` of translated branches whose results get one type, as in DuckDB, see :func:`_case`.
+
+    :param branches: The conditions and their results.
+    :param default: The result of ELSE, or None.
+    :param written: The CASE, COALESCE or NULLIF as written, for messages.
+    :param relations: The relations of the query, for the types of the results.
+    :return: The CASE expression.
+    :raises UnsupportedSQLError: For a string literal next to a result of another kind.
+    :raises ValueError: For results of different kinds that DuckDB does not mix.
+    """
     results: list[Value] = [result for _, result in branches]
     results += [] if default is None else [default]
     # NULL fits every type, so only the other results decide the type; a value of the kind null is NULL, e.g. a CASE
@@ -3995,7 +4154,7 @@ def _case(expression: exp.Case, relations: _Relations) -> Case:
     typed: list[Value] = [
         result for result in results if _kind(result, relations) != "null"
     ]
-    _check_result_kinds(typed, expression, relations)
+    _check_result_kinds(typed, written, relations)
     if not typed or _kind(typed[0], relations) != "number":
         return Case(branches, default)
     common: _NumberType = _common_number_type(
@@ -4010,13 +4169,72 @@ def _case(expression: exp.Case, relations: _Relations) -> Case:
     )
 
 
+def _coalesce(expression: exp.Coalesce, relations: _Relations) -> Value:
+    """Translates ``COALESCE(v1, …, vn)`` (also written ``IFNULL`` or ``NVL``) into the CASE that SQL-92 defines it
+    as: ``CASE WHEN v1 IS NOT NULL THEN v1 … WHEN vn-1 IS NOT NULL THEN vn-1 ELSE vn END``.
+
+    Its results get one type as those of a CASE (see :func:`_case`), as in DuckDB, e.g. ``COALESCE(o.id, 1.5)`` is a
+    DECIMAL with scale 1. Each argument is translated once and shared by its condition and its result. A COALESCE as
+    an argument is merged into the call, ``COALESCE(COALESCE(a, b), c)`` is ``COALESCE(a, b, c)`` with the same value
+    and type, so a nesting of COALESCE does not double the CASE per level.
+
+    :param expression: The call.
+    :param relations: The relations of the query.
+    :return: The CASE; for a single argument the argument itself.
+    :raises UnsupportedSQLError: For a string literal next to an argument of another kind (DuckDB casts the literal).
+    :raises ValueError: For arguments of kinds that DuckDB does not mix, e.g. a VARCHAR column and a number.
+    """
+    values: list[Value] = [
+        _expression(argument, relations) for argument in _coalesce_arguments(expression)
+    ]
+    if len(values) == 1:
+        return values[0]
+    branches: list[tuple[Predicate, Value]] = [
+        (Not(IsNull(value)), value) for value in values[:-1]
+    ]
+    return _typed_case(branches, values[-1], expression, relations)
+
+
+def _coalesce_arguments(expression: exp.Coalesce) -> list[exp.Expr]:
+    """The arguments of a COALESCE, with the arguments of each COALESCE among them in its place.
+
+    :param expression: The call.
+    :return: The arguments, none of them a COALESCE, e.g. ``a, b, c`` for ``COALESCE(COALESCE(a, b), c)``.
+    """
+    arguments: list[exp.Expr] = []
+    for argument in [expression.this, *expression.expressions]:
+        inner: exp.Expr = _unwrap(argument)
+        if isinstance(inner, exp.Coalesce):
+            arguments += _coalesce_arguments(inner)
+        else:
+            arguments.append(argument)
+    return arguments
+
+
+def _nullif(expression: exp.Nullif, relations: _Relations) -> Case:
+    """Translates ``NULLIF(a, b)`` into the CASE that SQL-92 defines it as: ``CASE WHEN a = b THEN NULL ELSE a END``.
+
+    As in DuckDB, its type is the type of ``a``, and ``a = b`` compares in the common type of both.
+
+    :param expression: The call.
+    :param relations: The relations of the query.
+    :return: The CASE.
+    :raises ValueError: For arguments that cannot be compared, e.g. a VARCHAR column and a number.
+    """
+    value: Value = _expression(expression.this, relations)
+    equal: Predicate = _comparison(
+        Eq, value, _expression(expression.expression, relations), relations
+    )
+    return _typed_case([(equal, Null())], value, expression, relations)
+
+
 def _check_result_kinds(
-    results: list[Value], expression: exp.Case, relations: _Relations
+    results: list[Value], expression: exp.Func, relations: _Relations
 ) -> None:
     """Refuses results of a CASE of different kinds (number, string, date), as DuckDB does.
 
     :param results: The results that are no NULL, the default last.
-    :param expression: The CASE, for the message.
+    :param expression: The CASE, COALESCE or NULLIF as written, for the message, which names it.
     :param relations: The relations of the query, for the types of columns.
     :raises UnsupportedSQLError: For a string literal next to results of one other kind, which DuckDB casts to it.
     :raises ValueError: For results of two kinds that are no string literals, which DuckDB does not mix.
@@ -4024,6 +4242,8 @@ def _check_result_kinds(
     kinds: set[str] = {_kind(result, relations) for result in results}
     if len(kinds) <= 1:
         return
+    # CASE, COALESCE and NULLIF are functions to sqlglot:
+    construct: str = expression.sql_name()
     # the kinds of the results that are no string literals: DuckDB casts a string literal, but nothing else:
     other_kinds: set[str] = {
         _kind(result, relations)
@@ -4033,11 +4253,11 @@ def _check_result_kinds(
     if len(other_kinds) == 1:
         kind: str = next(iter(other_kinds))
         raise UnsupportedSQLError(
-            f"a string literal next to {_with_article(kind)} in CASE",
+            f"a string literal next to {_with_article(kind)} in {construct}",
             f"{_sql(expression)}: DuckDB casts the literal to {_with_article(kind)}; write it as one",
         )
     raise ValueError(
-        f"DuckDB cannot mix values of the kinds {', '.join(sorted(kinds))} in CASE: {_sql(expression)}"
+        f"DuckDB cannot mix values of the kinds {', '.join(sorted(kinds))} in {construct}: {_sql(expression)}"
     )
 
 
@@ -4294,9 +4514,10 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
         not cast, ``integer`` or ``number`` for a literal or column of that kind (an INT column is an integer, a
         DECIMAL column a number), the kind of the argument for ``min`` and ``max`` (but ``string`` for a string
         literal: ``min('2024-01-01')`` is a VARCHAR, which DuckDB does not cast), ``number`` for ``count``, ``sum``
-        and ``avg`` and for ``extract`` (a BIGINT), the kind of its results for a CASE (see :func:`_case_kind`), the
-        kind of its column for a column of a derived table (see :func:`_value_operand_kind`), ``date`` or ``string``
-        for a scalar subquery of that kind, else ``other``.
+        and ``avg`` and for ``extract`` (a BIGINT), the kind of its results for a CASE and its arguments for a
+        COALESCE (see :func:`_results_kind`), the kind of its first argument for NULLIF (but ``string`` for a string
+        literal), the kind of its column for a column of a derived table (see :func:`_value_operand_kind`), ``date`` or
+        ``string`` for a scalar subquery of that kind, else ``other``.
     """
     operand = _unwrap(operand)
     if _is_date_literal(operand):
@@ -4315,9 +4536,15 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
         return "string" if kind == "string literal" else kind
     if type(operand) in _AGGREGATES or isinstance(operand, exp.Extract):
         return "number"
-    # a CASE has the kind of its results, found without translating it, so a nesting of CASEs takes linear time:
+    # a CASE has the kind of its results, found without translating it, so a nesting of CASEs takes linear time;
+    # COALESCE has the kind of the CASE of its arguments, NULLIF that of its first argument:
     if isinstance(operand, exp.Case) and relations is not None:
         return _case_kind(operand, relations)
+    if isinstance(operand, exp.Coalesce) and relations is not None:
+        return _results_kind([operand.this, *operand.expressions], relations)
+    if isinstance(operand, exp.Nullif):
+        kind = _date_operand_kind(operand.this, relations)
+        return "string" if kind == "string literal" else kind
     # a subquery's value is a number of a type that is not known here, a date or a string:
     if isinstance(operand, exp.Placeholder) and relations is not None:
         kind = relations.subquery_kinds[int(operand.this) - 1]
@@ -4332,16 +4559,26 @@ def _case_kind(case: exp.Case, relations: _Relations) -> str:
 
     :param case: The CASE.
     :param relations: The relations of the query.
-    :return: ``integer`` if all results are integers, ``number`` if all are numbers, ``date``, ``interval`` or
-        ``string`` if one result is of that kind and the others are string literals (as DuckDB casts them) or of the
-        same kind, ``string`` for string literals only (a CASE of literals is a VARCHAR), else ``other``, also for
-        NULL results only.
+    :return: The kind of its results, see :func:`_results_kind`.
     """
     results: list[exp.Expr] = [
         branch.args["true"] for branch in case.args.get("ifs") or []
     ]
     default: exp.Expr | None = case.args.get("default")
     results += [] if default is None else [default]
+    return _results_kind(results, relations)
+
+
+def _results_kind(results: list[exp.Expr], relations: _Relations) -> str:
+    """The kind in date arithmetic of the results of a CASE or the arguments of a COALESCE, which get one type.
+
+    :param results: The results, as written.
+    :param relations: The relations of the query.
+    :return: ``integer`` if all results are integers, ``number`` if all are numbers, ``date``, ``interval`` or
+        ``string`` if one result is of that kind and the others are string literals (as DuckDB casts them) or of the
+        same kind, ``string`` for string literals only (a CASE of literals is a VARCHAR), else ``other``, also for
+        NULL results only.
+    """
     # NULL fits every kind:
     kinds: set[str] = {
         _date_operand_kind(result, relations)
