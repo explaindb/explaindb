@@ -51,3 +51,10 @@ missing_panics_doc = "deny"
 name = "workloads"
 path = "examples/benchmarks/workloads.rs"
 test = true
+
+# The query program, which runs the plans of Python (see docs/changes/rust-query-execution); `cargo test` also runs
+# its tests.
+[[example]]
+name = "run_queries"
+path = "examples/queries/run_queries.rs"
+test = true

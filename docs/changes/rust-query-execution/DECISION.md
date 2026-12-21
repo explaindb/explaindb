@@ -76,6 +76,19 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
   panic, the reader runs their checks first (Python: `_built`). `run_query_json` returns `RunError::Plan` or
   `RunError::Query` (a scalar subquery with more than one row, an operator's `QueryError`), as Python raises a
   `ValueError` for both. While a document is only checked, a subquery stands as `Null`.
+- **Query program** (`examples/queries/run_queries.rs`, a new `[[example]]`): reads a row file and then one request
+  `{"query": DOC, "repetitions": k, "rows": true|false}` per line on standard input, and answers one flushed line per
+  request on standard output (`{"seconds": [...], "row_count": n, "rows": [...]|null}` or `{"error": ...}`). Each run
+  is timed alone and covers checking the document, building the operators, running the subqueries and the plan. An
+  error, also a malformed line or a panic of an operator (caught per request), ends only its request. Requests are
+  read and run in a thread with a 64 MiB stack, as a valid document within the reader's depth limit can recurse
+  deeper than a main thread's stack allows in a debug build. The program uses
+  standard input and output only, no files, environment or processes, so `.ci/check_generated.py` needs no new allowed
+  line. Its Python client `system/benchmarks/rust_engine.py` builds it with `cargo`, starts it once per store with an
+  argument list, streams the store's row file into it and reads the rows back with `value_from_json`; it is the source
+  the program names, as it holds the other half of the protocol. `test_rust_plans.py` (skipped without `cargo`,
+  required by `EXPLAINDB_RUST=1`) compares Rust's rows with those of `run_simple_plan` strictly, for every shop query
+  and every TPC-H query that runs in full with its variants.
 
 ## Consequences
 

@@ -6,12 +6,12 @@
       "path": "Cargo.lock"
     },
     {
-      "sha256": "sha256:ce39f2cbb9cc5470",
+      "sha256": "sha256:33788c4f4420bfa4",
       "sources": [],
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:b21e1614446ce3d6",
+      "sha256": "sha256:6c69f349853ad092",
       "sources": [],
       "path": "README.md"
     },
@@ -28,6 +28,16 @@
         }
       ],
       "path": "examples/benchmarks/workloads.rs"
+    },
+    {
+      "sha256": "sha256:6b4cd242d111446a",
+      "sources": [
+        {
+          "sha256": "sha256:47840edee6f8223c",
+          "path": "system/benchmarks/rust_engine.py"
+        }
+      ],
+      "path": "examples/queries/run_queries.rs"
     },
     {
       "sha256": "sha256:e3ef2c7ad58ae133",
