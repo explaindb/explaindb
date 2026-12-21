@@ -4248,6 +4248,157 @@ class UnnestingTest(ShopTestCase):
                 self.assertEqual(raised.exception.construct, "a correlated subquery")
                 self.assertIn(reason, str(raised.exception))
 
+    def test_the_body_of_exists_and_in_becomes_a_derived_table(self) -> None:
+        """The correlation of an EXISTS over several tables, or of a grouped IN, is pulled above its body, which
+        becomes a derived table that gives the columns it reads; the subquery then reads one relation.
+        """
+        self.assertEqual(
+            unnested(
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
+                "AND o.customer_id = c.id AND o.total > c.nation_id)"
+            ),
+            "SELECT c.id FROM customer AS c WHERE EXISTS(SELECT * FROM (SELECT o.customer_id AS col_1, o.total AS "
+            "col_2 FROM orders AS o, nation AS n WHERE o.id = n.id) AS unnested_1 WHERE unnested_1.col_1 = c.id "
+            "AND unnested_1.col_2 > c.nation_id)",
+        )
+        # the output of IN is a column of the derived table, too:
+        self.assertEqual(
+            unnested(
+                "SELECT c.id FROM customer c WHERE c.nation_id NOT IN (SELECT count(*) FROM orders o "
+                "WHERE o.customer_id = c.id GROUP BY o.customer_id)"
+            ),
+            "SELECT c.id FROM customer AS c WHERE NOT c.nation_id IN (SELECT unnested_1.col_2 FROM (SELECT "
+            "o.customer_id AS col_1, COUNT(*) AS col_2 FROM orders AS o GROUP BY o.customer_id) AS unnested_1 "
+            "WHERE unnested_1.col_1 = c.id)",
+        )
+        # a grouped EXISTS keeps its SELECT list, which the translation checks against GROUP BY:
+        self.assertEqual(
+            unnested(
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.customer_id, count(*) FROM orders o "
+                "WHERE o.customer_id = c.id GROUP BY o.customer_id)"
+            ),
+            "SELECT c.id FROM customer AS c WHERE EXISTS(SELECT * FROM (SELECT o.customer_id AS col_1, "
+            "o.customer_id AS col_2, COUNT(*) AS col_3 FROM orders AS o GROUP BY o.customer_id) AS unnested_1 "
+            "WHERE unnested_1.col_1 = c.id)",
+        )
+
+    def test_exists_and_in_subqueries_that_are_not_unnested_are_refused_with_the_reason(
+        self,
+    ) -> None:
+        """A correlated EXISTS or IN subquery that pulling the correlation up does not cover is refused, saying why,
+        in the names of the query as written."""
+        for sql, reason in (
+            # a correlation with a column that is no group key, or one in HAVING:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.customer_id FROM orders o "
+                "WHERE o.customer_id = c.id AND o.total > c.id GROUP BY o.customer_id)",
+                "which is no GROUP BY key",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.customer_id FROM orders o "
+                "GROUP BY o.customer_id HAVING o.customer_id = c.id)",
+                "reads the query outside of the subquery's WHERE",
+            ),
+            # GROUP BY by a position next to a column, or by an output name in HAVING:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.customer_id, o.total FROM orders o "
+                "WHERE o.customer_id = c.id GROUP BY o.customer_id, 2)",
+                "a GROUP BY item of the subquery is no column",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT count(*) AS n FROM orders o "
+                "WHERE o.customer_id = c.id GROUP BY o.customer_id HAVING n > 1)",
+                "reads the output name n",
+            ),
+            # an aggregate over all rows of the subquery:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT max(o.customer_id) FROM orders o, nation n "
+                "WHERE o.id = n.id AND o.total > c.nation_id)",
+                "aggregates all its rows",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT 1 FROM orders o, nation n WHERE o.id = n.id "
+                "AND o.customer_id = c.id HAVING count(*) > 1)",
+                "aggregates all its rows",
+            ),
+            # no equality, two tables of the query, or another table than that of the left side of IN:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
+                "AND o.total > c.id)",
+                "its correlation has no equality of a column of the subquery with a column of the query",
+            ),
+            (
+                "SELECT c.id FROM customer c, nation n2 WHERE c.nation_id = n2.id AND EXISTS (SELECT * FROM orders o, "
+                "nation n WHERE o.id = n.id AND o.customer_id = c.id AND n.id = n2.id)",
+                "its correlation reads the tables c, n2 of the query",
+            ),
+            (
+                "SELECT c.id FROM customer c, nation n2 WHERE c.nation_id = n2.id AND c.id IN (SELECT o.customer_id "
+                "FROM orders o, nation n WHERE o.id = n.id AND n.id = n2.id)",
+                "another table of the query than that of the left side of IN",
+            ),
+            # tables joined only through the query, and a correlated output:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.customer_id = c.id "
+                "AND n.id = c.nation_id)",
+                "a cross product",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id + c.nation_id FROM orders o, nation n "
+                "WHERE o.id = n.id)",
+                "outside of the subquery's WHERE",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertIn(reason, str(raised.exception))
+
+    def test_a_name_of_two_semi_joined_tables_is_a_column_of_the_query(self) -> None:
+        """The tables of a SEMI JOIN are seen only in its ON, so a name that two of them have is the query's column."""
+        for sql in (
+            "SELECT c.id FROM customer c WHERE 0 < (SELECT count(*) FROM nation n SEMI JOIN customer c2 "
+            "ON c2.nation_id = n.id SEMI JOIN customer c3 ON c3.nation_id = n.id WHERE n.id = nation_id)",
+            "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM nation n SEMI JOIN customer c2 "
+            "ON c2.nation_id = n.id SEMI JOIN customer c3 ON c3.nation_id = n.id WHERE n.id = nation_id)",
+        ):
+            with self.subTest(sql=sql):
+                self.assertIn("c.nation_id", unnested(sql))
+
+    def test_what_duckdb_rejects_in_a_correlated_subquery_is_a_value_error(
+        self,
+    ) -> None:
+        """A name of two tables of the subquery, an ungrouped column of a grouped EXISTS and ``t.*`` of several
+        columns as the output of IN are rejected, as DuckDB does, although the rewrite would hide them.
+        """
+        for sql, message in (
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT 1 FROM orders o, nation n WHERE o.id = n.id "
+                "AND o.customer_id = id)",
+                'Ambiguous reference to column name "id"',
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id > (SELECT count(*) FROM orders o, nation n WHERE o.id = n.id "
+                "AND o.customer_id = id)",
+                'Ambiguous reference to column name "id"',
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.total FROM orders o WHERE o.customer_id = c.id "
+                "GROUP BY o.customer_id)",
+                "must appear in the GROUP BY clause",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.* FROM orders o, nation n WHERE o.id = n.id "
+                "AND o.total > c.id)",
+                "Subquery returns 4 columns - expected 1",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertIn(message, str(raised.exception))
+
     def test_correlated_subqueries_outside_where_are_refused(self) -> None:
         """A correlated subquery in the SELECT list or in HAVING is not unnested yet."""
         for sql in (
@@ -6538,10 +6689,11 @@ class InSubqueryTest(ShopTestCase):
                 "WHERE o.id = nation_id GROUP BY o.customer_id HAVING count(*) > 1)",
                 "a correlated subquery",
             ),
-            # a subquery over several tables or with a computed output that reads a column of the query:
+            # a subquery over several tables whose correlation reads no GROUP BY key, or with a computed output that reads
+            # a column of the query:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n "
-                "WHERE o.id = n.id AND n.id = c.nation_id)",
+                "WHERE o.id = n.id AND n.name < c.name GROUP BY o.customer_id)",
                 "a correlated subquery",
             ),
             (
@@ -6866,11 +7018,6 @@ class ExistsTest(ShopTestCase):
             ),
             (
                 "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.customer_id = c.id)",
-                "a subquery of EXISTS with several tables or a JOIN",
-            ),
-            (
-                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o SEMI JOIN nation n ON o.id = n.id "
-                "WHERE o.customer_id = c.id)",
                 "a subquery of EXISTS with several tables or a JOIN",
             ),
             (

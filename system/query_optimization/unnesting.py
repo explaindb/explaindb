@@ -41,6 +41,16 @@ read through ``COALESCE(…, 0)``.
 :func:`unnest_correlated_subqueries` rewrites sqlglot's tree before the translation into a query graph, which sees
 only derived tables and joins. A correlated subquery that it cannot unnest stays in the tree, with the reason in the
 ``meta`` of its SELECT under :data:`NOT_UNNESTED`; the translation refuses it and shows the reason.
+
+A correlated ``EXISTS`` or ``IN`` subquery is a semi join that depends on the row: the translation turns it into a
+semi or anti edge as long as the subquery reads one table. If it reads several tables or groups, its body without the
+correlated conjuncts becomes a derived table, and the correlated conjuncts are pulled above it into the subquery's
+WHERE, which then reads one relation again::
+
+    EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id AND o.customer_id = c.id)
+    -- becomes
+    EXISTS (SELECT * FROM (SELECT o.customer_id AS col_1 FROM orders o, nation n WHERE o.id = n.id) AS unnested_1
+            WHERE unnested_1.col_1 = c.id)
 """
 
 from __future__ import annotations
@@ -111,24 +121,30 @@ class _Correlation:
 def unnest_correlated_subqueries(
     tree: exp.Expr, columns_of: ColumnsOf, namespace: str
 ) -> exp.Expr:
-    """Unnests every correlated scalar subquery of the tree that simple unnesting covers, innermost first.
+    """Unnests every correlated subquery of the tree that simple unnesting covers, innermost first.
 
     A scalar subquery ``(SELECT f(aggregates) FROM … WHERE condition)`` in the WHERE of a SELECT is unnested if every
     conjunct of its condition that reads a column of a query around it is an equality of a column of its own tables
     with a value over such columns only, and it has no GROUP BY, HAVING, DISTINCT, ORDER BY or LIMIT; see the module
-    docstring for the rewrite. If the tree names an unknown table or sqlglot cannot resolve its columns, it stays as it
-    is, so the translation reports the error in its usual order.
+    docstring for the rewrite. A correlated ``[NOT] EXISTS`` or ``x [NOT] IN`` subquery over several tables or with
+    GROUP BY or HAVING reads its body from a derived table, see :func:`_unnest_semi_join`. If the tree names
+    an unknown table or sqlglot cannot resolve its columns, it stays as it is, so the translation reports the error in
+    its usual order.
 
     :param tree: The statement, with its common table expressions inlined and its set operations wrapped; changed in
         place.
     :param columns_of: The columns of a table of the catalog.
     :param namespace: The namespace of a table written without one.
     :return: The tree.
+    :raises ValueError: For SQL that DuckDB rejects and that the rewrite would hide: a name without a table that two
+        relations of a correlated subquery have, see :func:`_check_unambiguous`, or ``t.*`` of several columns as the
+        output of a correlated IN subquery.
     """
     subqueries: list[exp.Select] = [
         select
         for select in tree.find_all(exp.Select, bfs=False)
         if _top_of_scalar_subquery(select) is not None
+        or _is_in_or_exists_subquery(select)
     ]
     # USING and NATURAL JOIN merge columns, which the expansion of * and the qualifiers written here would not:
     if not subqueries or any(
@@ -148,13 +164,57 @@ def unnest_correlated_subqueries(
     _note_source_columns(tree, columns_of, namespace)
     # the innermost subqueries first, so that a subquery that held a correlated one is checked once it holds a join:
     for select in reversed(subqueries):
-        if not _free_columns(select, resolved):
+        free: list[exp.Column] = _free_columns(select, resolved)
+        if not free:
             continue
+        for column in free:
+            _check_unambiguous(column, resolved)
         try:
-            _unnest(select, resolved, tree)
+            if _is_in_or_exists_subquery(select):
+                _unnest_semi_join(select, resolved, tree)
+            else:
+                _unnest(select, resolved, tree)
         except _NotUnnested as reason:
             select.meta[NOT_UNNESTED] = str(reason)
     return tree
+
+
+def _check_unambiguous(column: exp.Column, resolved: dict[int, str]) -> None:
+    """Rejects a column written without a table that two relations of the subquery around it have, as DuckDB does.
+
+    sqlglot's ``qualify`` resolves such a name to the query around, e.g. ``id`` in ``EXISTS (SELECT … FROM orders o,
+    nation n WHERE … o.customer_id = id)`` to ``c.id``; DuckDB finds it in ``o`` and in ``n`` first.
+
+    :param column: A column of a subquery that reads a query around it.
+    :param resolved: The aliases that ``qualify`` found.
+    :raises ValueError: If a SELECT between the column and the query whose relation it reads has two relations with
+        that name.
+    """
+    if column.table:
+        return
+    owner: exp.Select | None = _owner(column, resolved)
+    select: exp.Expr | None = column.parent_select
+    while select is not None and select is not owner:
+        if isinstance(select, exp.Select):
+            # the table of a SEMI or ANTI JOIN is seen only in its ON:
+            hidden: list[exp.Expr] = [
+                join.this
+                for join in select.args.get("joins") or []
+                if str(join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
+            ]
+            having: list[str] = [
+                item.alias_or_name
+                for item in _items(select)
+                if all(item is not h for h in hidden)
+                and column.name.lower() in (item.meta.get(_COLUMNS) or frozenset())
+            ]
+            if len(having) > 1:
+                raise ValueError(
+                    f'Ambiguous reference to column name "{column.name}" (use: '
+                    + " or ".join(f'"{alias}.{column.name}"' for alias in having)
+                    + ")"
+                )
+        select = select.parent_select
 
 
 def _note_source_columns(tree: exp.Expr, columns_of: ColumnsOf, namespace: str) -> None:
@@ -221,8 +281,8 @@ def _is_in_or_exists_subquery(select: exp.Select) -> bool:
     top: exp.Expr = select
     while isinstance(top.parent, exp.Subquery):
         top = top.parent
-    return top is not select and (
-        top.arg_key == "query" or isinstance(top.parent, exp.Exists)
+    return isinstance(top.parent, exp.Exists) or (
+        top is not select and top.arg_key == "query"
     )
 
 
@@ -585,6 +645,253 @@ def _unnest(select: exp.Select, resolved: dict[int, str], tree: exp.Expr) -> Non
     else:
         assert outer_alias is not None
         _insert_left_join(query, outer_alias, subquery, exp.and_(*on))
+
+
+def _unnest_semi_join(
+    select: exp.Select, resolved: dict[int, str], tree: exp.Expr
+) -> None:
+    """Moves the body of a correlated EXISTS or IN subquery into a derived table and pulls its correlation above it.
+
+    ``EXISTS (SELECT … FROM t, u WHERE inner AND correlated GROUP BY …)`` becomes ``EXISTS (SELECT * FROM (SELECT
+    t.a AS col_1, … FROM t, u WHERE inner GROUP BY …) AS unnested_n WHERE correlated')``, where ``correlated'`` reads
+    ``unnested_n.col_1`` for ``t.a``; ``x IN (SELECT y …)`` becomes ``x IN (SELECT unnested_n.col_2 FROM …)`` with
+    ``y AS col_2`` in the derived table. The translation turns the subquery, which reads one relation, into a semi or
+    anti edge with the correlated conjuncts as column pairs and residuals. A subquery that reads one table without
+    grouping is translated as it is and stays.
+
+    Pulling a conjunct above the body keeps the rows of the subquery for each row of the query: above a join it is a
+    filter of the joined rows, and above GROUP BY it reads only group keys, so it keeps or drops whole groups.
+
+    :param select: The SELECT of the subquery.
+    :param resolved: The aliases that ``qualify`` found.
+    :param tree: The statement, whose names the new names avoid.
+    :raises _NotUnnested: If the subquery has a form that this rule does not cover.
+    :raises ValueError: For ``t.*`` of several columns as the output of IN.
+    """
+    is_exists: bool = isinstance(select.find_ancestor(exp.Exists, exp.In), exp.Exists)
+    output: exp.Expr = select.expressions[0].unalias().unnest()
+    if not (
+        select.args.get("joins")
+        or any(select.args.get(key) for key in ("group", "having"))
+        or (not is_exists and not isinstance(output, (exp.Column, exp.Star)))
+    ):
+        return
+    # a * of IN is left to the translation, which counts its columns, except t.* of a table with several, which the
+    # translation of a correlated subquery would refuse before it counts them:
+    if not is_exists and (
+        isinstance(output, exp.Star)
+        or (isinstance(output, exp.Column) and isinstance(output.this, exp.Star))
+    ):
+        if isinstance(output, exp.Column) and isinstance(output.this, exp.Star):
+            for item in _items(select):
+                columns: frozenset[str] | None = item.meta.get(_COLUMNS)
+                if (
+                    item.alias_or_name.lower() == output.table.lower()
+                    and columns
+                    and len(columns) > 1
+                ):
+                    raise ValueError(
+                        f"Subquery returns {len(columns)} columns - expected 1: {output.sql('duckdb')}"
+                    )
+        return
+    query: exp.Select | None = select.parent_select
+    assert query is not None
+    for key, words in (("order", "ORDER BY"), ("limit", "LIMIT"), ("offset", "OFFSET")):
+        if select.args.get(key):
+            raise _NotUnnested(f"a correlated subquery with {words} is not unnested")
+    distinct: exp.Expr | None = select.args.get("distinct")
+    if distinct is not None and distinct.args.get("on") is not None:
+        raise _NotUnnested("a correlated subquery with DISTINCT ON is not unnested")
+    if any(
+        inner is not select and not _is_derived_table(inner)
+        for inner in select.find_all(exp.Select)
+    ):
+        raise _NotUnnested("the subquery holds a subquery of its own")
+    group: exp.Expr | None = select.args.get("group")
+    # without GROUP BY, an aggregate makes one row of all rows, whose value depends on the row of the query:
+    if group is None and (
+        select.args.get("having") is not None
+        or any(e.find(exp.AggFunc) is not None for e in select.expressions)
+    ):
+        raise _NotUnnested(
+            "the subquery aggregates all its rows, which depend on the row of the query; that needs the general "
+            "unnesting with the domain of the query's values, which is not implemented yet"
+        )
+    if group is not None:
+        if not all(isinstance(key, exp.Column) for key in group.expressions):
+            raise _NotUnnested(
+                "a GROUP BY item of the subquery is no column, e.g. a position, which the derived table would change"
+            )
+        having: exp.Expr | None = select.args.get("having")
+        for column in [
+            *group.find_all(exp.Column),
+            *([] if having is None else having.find_all(exp.Column)),
+        ]:
+            if not _alias_of(column, resolved):
+                raise _NotUnnested(
+                    f"GROUP BY or HAVING of the subquery reads the output name {column.name}"
+                )
+        if any(
+            isinstance(e, exp.Star)
+            or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star))
+            for e in select.expressions
+        ):
+            raise _NotUnnested("the grouped subquery has * in its SELECT list")
+    free: list[exp.Column] = _free_columns(select, resolved)
+    for column in free:
+        if _owner(column, resolved) is not query:
+            raise _NotUnnested(
+                f"{column.sql('duckdb')} reads a query further out than the one around the subquery"
+            )
+    where: exp.Expr | None = select.args.get("where")
+    correlated: list[exp.Expr] = []
+    inner_conjuncts: list[exp.Expr] = []
+    for conjunct in _conjuncts(None if where is None else where.this):
+        if any(_is_inside(column, conjunct) for column in free):
+            correlated.append(conjunct)
+        else:
+            inner_conjuncts.append(conjunct)
+    for column in free:
+        if not any(_is_inside(column, conjunct) for conjunct in correlated):
+            raise _NotUnnested(
+                f"{column.sql('duckdb')} reads the query outside of the subquery's WHERE"
+            )
+    outer_aliases: set[str] = {_alias_of(column, resolved) for column in free}
+    if is_exists:
+        if len(outer_aliases) != 1:
+            raise _NotUnnested(
+                f"its correlation reads the tables {', '.join(sorted(outer_aliases))} of the query; EXISTS may read "
+                "one of them"
+            )
+        if not any(
+            isinstance(conjunct, exp.EQ)
+            and {type(conjunct.this.unnest()), type(conjunct.expression.unnest())}
+            == {exp.Column}
+            and sum(
+                any(side.unnest() is f for f in free)
+                for side in (conjunct.this, conjunct.expression)
+            )
+            == 1
+            for conjunct in correlated
+        ):
+            raise _NotUnnested(
+                "its correlation has no equality of a column of the subquery with a column of the query"
+            )
+    else:
+        operand: exp.Expr = cast(exp.In, select.find_ancestor(exp.In)).this.unnest()
+        if not isinstance(operand, exp.Column) or outer_aliases != {
+            _alias_of(operand, resolved)
+        }:
+            raise _NotUnnested(
+                "its correlation reads another table of the query than that of the left side of IN"
+            )
+    # the columns of the subquery's own tables that the correlated conjuncts read, which the derived table gives:
+    inner_columns: dict[str, exp.Column] = {}
+    for conjunct in correlated:
+        if conjunct.find(exp.AggFunc, exp.Select) is not None:
+            raise _NotUnnested(
+                f"the correlated conjunct {conjunct.sql('duckdb')} holds an aggregate or a subquery"
+            )
+        for column in conjunct.find_all(exp.Column):
+            if any(column is f for f in free):
+                continue
+            if _owner(column, resolved) is not select:
+                raise _NotUnnested(
+                    f"{column.sql('duckdb')} could not be resolved for the unnesting"
+                )
+            inner_columns.setdefault(
+                f"{_alias_of(column, resolved)}.{column.name.lower()}", column
+            )
+    # above GROUP BY, a conjunct may read only the group keys:
+    if group is not None:
+        keys: set[str] = {
+            f"{_alias_of(key, resolved)}.{key.name.lower()}"
+            for key in group.expressions
+            if isinstance(key, exp.Column)
+        }
+        for text, column in inner_columns.items():
+            if text not in keys:
+                raise _NotUnnested(
+                    f"the correlation reads {column.sql('duckdb')}, which is no GROUP BY key; that needs the general "
+                    "unnesting with the domain of the query's values, which is not implemented yet"
+                )
+    if not _is_connected(select, inner_conjuncts, resolved):
+        raise _NotUnnested(
+            "without its correlation, the tables of the subquery are joined by no equality, a cross product"
+        )
+
+    # the names of the derived table and of its columns, which no name of the statement equals:
+    taken: set[str] = {
+        identifier.name.lower() for identifier in tree.find_all(exp.Identifier)
+    }
+    alias: str = _fresh("unnested", taken)
+    names: dict[str, str] = {
+        text: _fresh(f"col_{number}", taken)
+        for number, text in enumerate(inner_columns, start=1)
+    }
+    outputs: list[exp.Expr] = [
+        exp.alias_(column.copy(), names[text]) for text, column in inner_columns.items()
+    ]
+    output_name: str | None = None
+    kept: list[str] = []
+    if not is_exists:
+        output_name = _fresh(f"col_{len(names) + 1}", taken)
+        outputs.append(exp.alias_(output.copy(), output_name))
+    elif group is not None:
+        # EXISTS reads no output, but the outputs of a grouped SELECT must be group keys or aggregates:
+        for expression in select.expressions:
+            kept.append(_fresh(f"col_{len(names) + len(kept) + 1}", taken))
+            outputs.append(exp.alias_(expression.unalias().copy(), kept[-1]))
+    derived: exp.Select = select.copy()
+    derived.set("expressions", outputs)
+    derived.set(
+        "where",
+        (
+            exp.Where(this=exp.and_(*(c.copy() for c in inner_conjuncts)))
+            if inner_conjuncts
+            else None
+        ),
+    )
+    subquery: exp.Subquery = exp.Subquery(
+        this=derived, alias=exp.TableAlias(this=exp.to_identifier(alias))
+    )
+    subquery.meta[_COLUMNS] = frozenset(
+        [*names.values(), *kept, *([output_name] if output_name else [])]
+    )
+
+    # the correlated conjuncts above the derived table, each reading its columns and the qualified columns of the query:
+    for column in free:
+        column.set("table", exp.to_identifier(_alias_of(column, resolved)))
+    pulled: list[exp.Expr] = []
+    for conjunct in correlated:
+        copy: exp.Expr = conjunct.copy()
+        for column in list(copy.find_all(exp.Column)):
+            text = f"{_alias_of(column, resolved)}.{column.name.lower()}"
+            if column.meta.get(_NUMBER) is not None and any(
+                column.meta.get(_NUMBER) == f.meta.get(_NUMBER) for f in free
+            ):
+                continue
+            column.replace(exp.column(names[text], alias))
+        pulled.append(copy)
+    rewritten: exp.Select = exp.select(
+        exp.column(output_name, alias) if output_name else exp.Star()
+    ).from_(subquery)
+    rewritten.set("where", exp.Where(this=exp.and_(*pulled)))
+    select.replace(rewritten)
+
+
+def _is_derived_table(select: exp.Select) -> bool:
+    """Whether a SELECT is the query of an item of FROM, maybe in several parentheses, also as a SELECT of a set
+    operation there.
+
+    :param select: A SELECT of the tree.
+    :return: True for the inner SELECT of ``FROM (SELECT …) AS t`` and for both of ``FROM (SELECT … UNION SELECT …)
+        AS t``.
+    """
+    top: exp.Expr = select
+    while isinstance(top.parent, (exp.Subquery, exp.SetOperation)):
+        top = top.parent
+    return top is not select and isinstance(top.parent, (exp.From, exp.Join))
 
 
 def _aggregates_of(

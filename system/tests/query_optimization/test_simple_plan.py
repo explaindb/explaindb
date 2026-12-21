@@ -2638,6 +2638,50 @@ class ShopCorrelatedSubquerySimplePlanTest(ShopDuckDBTestCase):
         "o.total > 1000) = 0",
         "SELECT c.id FROM customer c WHERE c.id <> (SELECT avg(o.total) FROM orders o WHERE o.customer_id = "
         "c.id AND o.total > 1000)",
+        # EXISTS over several tables, by a comma, a JOIN or a SEMI JOIN, with a correlated residual, and NOT EXISTS
+        # next to a LEFT JOIN of the query:
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
+        "AND o.customer_id = c.id AND o.total > c.nation_id)",
+        "SELECT n.name FROM nation n WHERE EXISTS (SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id "
+        "WHERE c.nation_id = n.id AND o.total > 30)",
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o SEMI JOIN nation n ON o.id = n.id "
+        "WHERE o.customer_id = c.id)",
+        "SELECT c.id, n.name FROM customer c LEFT JOIN nation n ON n.id = c.nation_id WHERE NOT EXISTS "
+        "(SELECT * FROM orders o JOIN orders o2 ON o2.id = o.id WHERE o.customer_id = c.id AND o2.total > 50)",
+        # grouped EXISTS, whose correlation reads a group key, with HAVING, DISTINCT and unqualified names:
+        "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT o.customer_id FROM orders o "
+        "WHERE o.customer_id = c.id GROUP BY o.customer_id HAVING sum(o.total) > 20)",
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT DISTINCT o.customer_id FROM orders o, nation n "
+        "WHERE n.id = o.id AND o.customer_id = c.id)",
+        "SELECT name FROM customer WHERE EXISTS (SELECT customer_id FROM orders WHERE customer_id = customer.id "
+        "AND total > 10 GROUP BY customer_id HAVING count(*) > 1)",
+        # IN and NOT IN over several tables or grouped, also with a count as the output and a LEFT JOIN inside:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n "
+        "WHERE n.id = o.id AND o.total > c.nation_id)",
+        "SELECT c.id FROM customer c WHERE c.nation_id NOT IN (SELECT count(*) FROM orders o "
+        "WHERE o.customer_id = c.id GROUP BY o.customer_id)",
+        "SELECT c.id FROM customer c WHERE c.nation_id IN (SELECT n.id FROM orders o JOIN nation n ON o.id = n.id "
+        "WHERE o.customer_id = c.id)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
+        "LEFT JOIN nation n ON n.id = o.id WHERE n.name IS NULL AND o.total > c.nation_id)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o, nation n "
+        "WHERE o.id = n.id AND n.id = c.nation_id)",
+        # an outer join inside in both directions, DISTINCT with GROUP BY, one inner column in two correlated
+        # conjuncts, a table joined to itself and a set operation in a derived table of the body:
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM nation n RIGHT JOIN orders o ON n.id = o.id "
+        "WHERE o.customer_id = c.id AND n.id IS NULL)",
+        "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT DISTINCT o.customer_id FROM orders o, nation n "
+        "WHERE o.id = n.id AND o.customer_id = c.id GROUP BY o.customer_id)",
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
+        "AND o.customer_id = c.id AND o.customer_id <> c.nation_id)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o JOIN orders o2 "
+        "ON o2.customer_id = o.customer_id AND o2.id <> o.id WHERE o.total > c.nation_id)",
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, (SELECT n.id FROM nation n UNION "
+        "SELECT o3.id FROM orders o3) t WHERE t.id = o.id AND o.customer_id = c.id)",
+        # an EXISTS and an IN next to a correlated scalar subquery:
+        "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
+        "AND o.customer_id = c.id) AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.customer_id = c.id "
+        "GROUP BY o.customer_id) AND c.id < (SELECT max(o.total) FROM orders o WHERE o.customer_id = c.id)",
     ]
 
     def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:

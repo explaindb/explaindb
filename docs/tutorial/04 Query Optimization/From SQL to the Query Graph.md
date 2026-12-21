@@ -301,6 +301,24 @@ like `o.customer_id < c.id` needs a cross product, a subquery without an aggrega
 in SQL that only running it shows), and a correlated subquery in the `SELECT` list or in `HAVING` is not unnested yet.
 TPC-H Q2 and Q17 are unnested this way.
 
+The same idea unnests a correlated `EXISTS` or `IN` whose subquery reads several tables or groups, which the semi
+edge cannot read directly. Its conjuncts that read the query are pulled above the body, and the body becomes a
+derived table that gives the columns they read:
+
+```sql
+SELECT c.name FROM customer c
+WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id AND o.customer_id = c.id)
+-- becomes
+SELECT c.name FROM customer c
+WHERE EXISTS (SELECT * FROM (SELECT o.customer_id AS col_1 FROM orders o, nation n WHERE o.id = n.id) AS unnested_1
+              WHERE unnested_1.col_1 = c.id)
+```
+
+Above a join, the pulled conjunct filters the joined rows as before; above `GROUP BY` it may read only group keys,
+so that it keeps or drops whole groups. A correlation on a column that is no group key, or a subquery that aggregates
+all its rows (`IN (SELECT max(…) …)` without `GROUP BY`), would need the general unnesting with the domain `D` and is
+refused.
+
 One rewrite needs care: a conjunct hidden inside an `OR`. In `(A AND B) OR (A AND C)` the condition `A` must hold in
 every branch, so the whole is `A AND (B OR C)`. Pulling `A` out matters when `A` is a join condition such as
 `c.id = o.customer_id`: inside the `OR` it is just part of a join predicate, outside it is a join edge, which the
@@ -339,6 +357,8 @@ enumeration algorithms can use.
   for EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
   derived tables inside IN and EXISTS subqueries
   [`docs/changes/sql-subqueries-over-derived-tables/DECISION.md`](../../changes/sql-subqueries-over-derived-tables/DECISION.md),
+  for correlated EXISTS and IN subqueries over several tables
+  [`docs/changes/sql-correlated-exists-in-derived/DECISION.md`](../../changes/sql-correlated-exists-in-derived/DECISION.md),
   for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for LIKE
   [`docs/changes/sql-like/DECISION.md`](../../changes/sql-like/DECISION.md), for arithmetic in the outputs

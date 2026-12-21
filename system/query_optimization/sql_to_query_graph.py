@@ -674,7 +674,7 @@ def _translate(
     _refuse_functions_duckdb_lacks(sql)
     # the checks of the text first, on a copy, so that unnesting never changes which construct is refused; then each
     # correlated subquery that the rules cover becomes a joined derived table, see unnesting:
-    _prepare(tree.copy(), sql, is_subquery=False)
+    _prepare(tree.copy(), sql, is_subquery=False, unnested=False)
     tree = unnest_correlated_subqueries(
         tree,
         functools.partial(_catalog_columns, store=store, TA_id=TA_id),
@@ -770,19 +770,23 @@ def _refuse_functions_duckdb_lacks(sql: str) -> None:
             )
 
 
-def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
+def _prepare(
+    tree: exp.Expr, sql: str, is_subquery: bool, unnested: bool = True
+) -> _Prepared:
     """Checks a SELECT, its derived tables and its scalar subqueries before any lookup in the catalog and takes the
     subqueries out.
 
     :param tree: The tree of the SELECT, or of a set operation, which is refused.
     :param sql: The SQL text of the SELECT, whose tokens show a unary plus in ORDER BY.
     :param is_subquery: Whether the SELECT is a scalar subquery, whose outputs need no names.
+    :param unnested: Whether :func:`unnest_correlated_subqueries` has rewritten the tree, see
+        :func:`_refuse_unsupported`.
     :return: The SELECT with its subqueries replaced by placeholders, its limit and its prepared subqueries.
     :raises UnsupportedSQLError: For a construct that is not translated yet, also a scalar subquery inside a derived
         table.
     :raises ValueError: For SQL that DuckDB rejects, see :func:`sql_to_query_graph`.
     """
-    select: exp.Select = _refuse_unsupported(tree, is_subquery)
+    select: exp.Select = _refuse_unsupported(tree, is_subquery, unnested)
     # DuckDB's name of each computed output of the query without a name, kept in the node of its value, which
     # normalize_identifiers and qualify keep, while * may move it to another position; _outputs reads it. sqlglot
     # drops a unary plus and writes .5 as 0.5, which DuckDB's name shows, so the tokens of the text are read. The
@@ -1629,7 +1633,9 @@ def _expression_around_star(star: exp.Star) -> exp.Expr | None:
     return node
 
 
-def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select:
+def _refuse_unsupported(
+    tree: exp.Expr, is_subquery: bool = False, unnested: bool = True
+) -> exp.Select:
     """Refuses the first construct that cannot be translated yet, searching the whole tree, also inside subqueries.
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH inside a
@@ -1655,6 +1661,8 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     :param tree: The tree of the statement, whose set operations :func:`_wrap_set_operations` has made the queries of
         derived tables.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
+    :param unnested: Whether :func:`unnest_correlated_subqueries` has rewritten the tree; before, a subquery of EXISTS
+        with several tables, GROUP BY or HAVING passes, as the unnesting may give it a derived table.
     :return: The tree, which is a SELECT.
     :raises UnsupportedSQLError: For the first construct found.
     """
@@ -1737,7 +1745,7 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         translated.append(select)
     for in_subquery in in_subqueries:
         _refuse_unsupported_in(in_subquery)
-    _refuse_unsupported_exists(tree)
+    _refuse_unsupported_exists(tree, unnested)
     # a parameter ($1, ?) of a prepared statement; _extract_scalar_subqueries uses placeholders of its own:
     if tree.find(exp.Placeholder, exp.Parameter) is not None:
         raise UnsupportedSQLError("a parameter")
@@ -1864,7 +1872,7 @@ def _exists_conjuncts(
     return conjuncts
 
 
-def _refuse_unsupported_exists(tree: exp.Select) -> None:
+def _refuse_unsupported_exists(tree: exp.Select, unnested: bool = True) -> None:
     """Refuses an EXISTS that is no conjunct of WHERE and an EXISTS whose subquery is not translated.
 
     The subquery of a translated EXISTS is ``SELECT … FROM t WHERE condition``: one table, no GROUP BY, HAVING, ORDER
@@ -1872,6 +1880,8 @@ def _refuse_unsupported_exists(tree: exp.Select) -> None:
     also with DISTINCT, is not read.
 
     :param tree: The tree of the statement, whose subqueries other than those of EXISTS are refused.
+    :param unnested: Whether the correlated subqueries are unnested already; before, several tables, GROUP BY and
+        HAVING pass.
     :raises UnsupportedSQLError: For an EXISTS whose subquery is no SELECT, e.g. ``EXISTS (VALUES (1))``; an EXISTS in
         the SELECT list, in an OR, under a NOT other than ``NOT EXISTS``, in ON, HAVING or a subquery; a subquery of
         EXISTS with several tables or a JOIN; or one of the clauses above.
@@ -1890,10 +1900,13 @@ def _refuse_unsupported_exists(tree: exp.Select) -> None:
                 "EXISTS and NOT EXISTS are translated as conjuncts of the WHERE of the query",
             )
     for select in _exists_selects(tree):
-        if select.args.get("joins"):
+        # the reason why the unnesting left a correlated subquery, see unnesting.unnest_correlated_subqueries:
+        reason: str | None = select.meta.get(NOT_UNNESTED)
+        not_unnested: str = "" if reason is None else f"; it is not unnested: {reason}"
+        if select.args.get("joins") and unnested:
             raise UnsupportedSQLError(
                 "a subquery of EXISTS with several tables or a JOIN",
-                "the subquery of EXISTS reads one table",
+                "the subquery of EXISTS reads one table" + not_unnested,
             )
         for key, words in (
             ("group", "GROUP BY"),
@@ -1902,8 +1915,10 @@ def _refuse_unsupported_exists(tree: exp.Select) -> None:
             ("limit", "LIMIT"),
             ("offset", "OFFSET"),
         ):
-            if select.args.get(key):
-                raise UnsupportedSQLError(f"{words} in EXISTS")
+            if select.args.get(key) and (unnested or key not in ("group", "having")):
+                raise UnsupportedSQLError(
+                    f"{words} in EXISTS", not_unnested.removeprefix("; ")
+                )
 
 
 def _is_derived_table(select: exp.Select) -> bool:
@@ -2970,10 +2985,12 @@ def _look_up_tables(
                 # the derived table of an IN subquery, see _read_rows_from_derived_table, is no
                 # LATERAL of the query: what it reads makes the IN subquery correlated:
                 if any(source is t for t in in_tables) and error.construct == _LATERAL:
+                    reason: str | None = source.this.meta.get(NOT_UNNESTED)
                     raise UnsupportedSQLError(
                         "a correlated subquery",
                         "the IN subquery reads a column of the query and needs a derived table (GROUP BY, HAVING, "
-                        "several tables or a computed output), which cannot read the query",
+                        "several tables or a computed output), which cannot read the query"
+                        + ("" if reason is None else f"; it is not unnested: {reason}"),
                     ) from error
                 raise
             source.replace(
