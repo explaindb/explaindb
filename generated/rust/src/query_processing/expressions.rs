@@ -29,8 +29,9 @@
 //! Python has one class per kind of node; Rust has one variant of [`Value`] or [`Predicate`] per kind, built with the
 //! functions of the two enums, e.g. `Predicate::lt(Value::column("price"), 10)` for Python's
 //! `Lt(Column("price"), 10)`. They check their input as Python's constructors do and panic where Python raises a
-//! `TypeError` or `ValueError`; an input that Python refuses by its type (e.g. a predicate as the operand of a
-//! comparison) does not compile. Python's `compile` and `imports`, which serve code generation, are not ported.
+//! `TypeError` or `ValueError`; every variant with such checks holds a payload with private fields, so it can only be
+//! built by its function. An input that Python refuses by its type (e.g. a predicate as the operand of a comparison)
+//! does not compile. Python's `compile` and `imports`, which serve code generation, are not ported.
 //!
 //! An error that DuckDB reports for a query (Python: `ValueError`), e.g. a DECIMAL of more than 38 digits, the range
 //! of a substring or the pattern of LIKE taken from a column, is a [`QueryError`] of `evaluate`; a row without a
@@ -263,6 +264,8 @@ pub struct AggregateCall {
     argument: Option<Box<Value>>,
     /// Whether the call aggregates different values only.
     distinct: bool,
+    /// The text of the call, the name of its column above the grouping, e.g. `sum(o.total)`.
+    name: String,
 }
 
 impl AggregateCall {
@@ -293,11 +296,14 @@ impl AggregateCall {
             !(distinct && argument.is_none()),
             "count(*) counts rows, not distinct values"
         );
-        AggregateCall {
+        let mut call: AggregateCall = AggregateCall {
             function,
             argument: argument.map(Box::new),
             distinct,
-        }
+            name: String::new(),
+        };
+        call.name = call.to_string();
+        call
     }
 
     /// Returns the aggregate function.
@@ -313,6 +319,11 @@ impl AggregateCall {
     /// Returns whether the call aggregates different values only.
     pub fn distinct(&self) -> bool {
         self.distinct
+    }
+
+    /// Returns the name of the column of the call above the grouping, its text, e.g. `sum(o.total)`.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -494,12 +505,123 @@ fn as_number(operand: Value) -> Value {
     operand
 }
 
+/// The one operand of `-`, `extract(year FROM …)`, `upper`, `lower` or `char_length`. Its field is private, so the
+/// operand has passed the checks of the building function, e.g. [`Value::neg`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Operand {
+    /// The operand.
+    operand: Box<Value>,
+}
+
+impl Operand {
+    /// Returns the operand.
+    pub fn operand(&self) -> &Value {
+        &self.operand
+    }
+}
+
+/// The two operands of `+`, `-`, `*`, `/` or `||`. Its fields are private, so the operands have passed the checks
+/// of the building function, e.g. [`Value::add`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Operands {
+    /// The left operand.
+    left: Box<Value>,
+    /// The right operand.
+    right: Box<Value>,
+}
+
+impl Operands {
+    /// Returns the left operand.
+    pub fn left(&self) -> &Value {
+        &self.left
+    }
+
+    /// Returns the right operand.
+    pub fn right(&self) -> &Value {
+        &self.right
+    }
+}
+
+/// The arguments of `substring(operand FROM start [FOR length])`. Its fields are private, so the arguments have
+/// passed the checks of [`Value::substring`] or [`Value::substring_for`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Substring {
+    /// The string.
+    operand: Box<Value>,
+    /// The start: 1 is the first code point, -1 the last, 0 just before the first.
+    start: Box<Value>,
+    /// The number of code points; `None` for all up to the end (no `FOR`).
+    length: Option<Box<Value>>,
+}
+
+impl Substring {
+    /// Returns the string.
+    pub fn operand(&self) -> &Value {
+        &self.operand
+    }
+
+    /// Returns the start.
+    pub fn start(&self) -> &Value {
+        &self.start
+    }
+
+    /// Returns the number of code points; `None` for all up to the end.
+    pub fn length(&self) -> Option<&Value> {
+        self.length.as_deref()
+    }
+}
+
+/// The arguments of `trim(side characters FROM operand)`. Its fields are private, so the arguments have passed the
+/// checks of [`Value::trim`], [`Value::ltrim`] or [`Value::rtrim`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct TrimArguments {
+    /// The string to trim.
+    operand: Box<Value>,
+    /// The code points to remove.
+    characters: Box<Value>,
+}
+
+impl TrimArguments {
+    /// Returns the string to trim.
+    pub fn operand(&self) -> &Value {
+        &self.operand
+    }
+
+    /// Returns the code points to remove.
+    pub fn characters(&self) -> &Value {
+        &self.characters
+    }
+}
+
+/// The arguments of `position(needle IN haystack)`. Its fields are private, so the arguments have passed the checks
+/// of [`Value::position`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Position {
+    /// The string to find.
+    needle: Box<Value>,
+    /// The string to search.
+    haystack: Box<Value>,
+}
+
+impl Position {
+    /// Returns the string to find.
+    pub fn needle(&self) -> &Value {
+        &self.needle
+    }
+
+    /// Returns the string to search.
+    pub fn haystack(&self) -> &Value {
+        &self.haystack
+    }
+}
+
 /// An expression that gives a single value: a column, a constant, arithmetic over values, a string function, an
 /// aggregate call or a CASE (Python: the subclasses of `Value`).
 ///
 /// Build it with the functions of this enum, e.g. [`Value::add`], which check their input as Python's constructors
 /// do; a plain value given as an operand, e.g. `10`, `2.5`, `"R"`, a [`Decimal`] or a [`Date`], becomes a
-/// [`Constant`]. Two values are equal if they are of the same kind with equal parts, and equal values hash alike, so
+/// [`Constant`]. Every variant with such checks holds a payload with private fields, so it can only be built by its
+/// function. Two values are equal if they are of the same kind with equal parts, and equal values hash alike, so
 /// values can be kept in sets.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Value {
@@ -513,39 +635,39 @@ pub enum Value {
     /// `None`, and a comparison with it is UNKNOWN. Every NULL equals every other, as an expression.
     Null,
     /// `left + right` (Python: `Add`).
-    Add(Box<Value>, Box<Value>),
+    Add(Operands),
     /// `left - right` (Python: `Sub`).
-    Sub(Box<Value>, Box<Value>),
+    Sub(Operands),
     /// `left * right` (Python: `Mul`).
-    Mul(Box<Value>, Box<Value>),
+    Mul(Operands),
     /// `left / right`, always a float, as DuckDB's `/` gives a DOUBLE; `x / 0` is an infinity or NaN (Python: `Div`).
-    Div(Box<Value>, Box<Value>),
+    Div(Operands),
     /// `-operand` (Python: `Neg`).
-    Neg(Box<Value>),
+    Neg(Operand),
     /// `extract(year FROM operand)`: the year of a date, an integer, as DuckDB's BIGINT; `None` for `None` (Python:
     /// `ExtractYear`).
-    ExtractYear(Box<Value>),
+    ExtractYear(Operand),
     /// `upper(operand)`: each code point in upper case, see [`strings::upper`] (Python: `Upper`).
-    Upper(Box<Value>),
+    Upper(Operand),
     /// `lower(operand)`: each code point in lower case, see [`strings::lower`] (Python: `Lower`).
-    Lower(Box<Value>),
+    Lower(Operand),
     /// `char_length(operand)`: the number of code points, an integer, as DuckDB's `length` (Python: `CharLength`).
-    CharLength(Box<Value>),
+    CharLength(Operand),
     /// `substring(operand FROM start [FOR length])`, see [`strings::substring_for`]; no length for all up to the end
     /// (Python: `Substring`).
-    Substring(Box<Value>, Box<Value>, Option<Box<Value>>),
+    Substring(Substring),
     /// `trim(BOTH characters FROM operand)`: removes the characters at both ends (Python: `Trim`).
-    Trim(Box<Value>, Box<Value>),
+    Trim(TrimArguments),
     /// `trim(LEADING characters FROM operand)`: removes the characters at the start (Python: `LTrim`).
-    LTrim(Box<Value>, Box<Value>),
+    LTrim(TrimArguments),
     /// `trim(TRAILING characters FROM operand)`: removes the characters at the end (Python: `RTrim`).
-    RTrim(Box<Value>, Box<Value>),
+    RTrim(TrimArguments),
     /// `position(needle IN haystack)`: where the needle first occurs, an integer counted from 1, 0 if nowhere, see
     /// [`strings::position`] (Python: `Position`).
-    Position(Box<Value>, Box<Value>),
+    Position(Position),
     /// `left || right`: the two strings one after the other, `None` if one is `None`, see [`strings::concat`]
     /// (Python: `Concat`).
-    Concat(Box<Value>, Box<Value>),
+    Concat(Operands),
     /// A call of an aggregate function, read as the column of the aggregate (Python: `AggregateCall`).
     AggregateCall(AggregateCall),
     /// `CASE WHEN … THEN … ELSE … END` (Python: `Case`).
@@ -590,10 +712,7 @@ impl Value {
     ///
     /// If an operand is a constant that is no number, e.g. a string (Python: `TypeError`).
     pub fn add(left: impl Into<Value>, right: impl Into<Value>) -> Value {
-        Value::Add(
-            Box::new(as_number(left.into())),
-            Box::new(as_number(right.into())),
-        )
+        Value::Add(numbers(left, right))
     }
 
     /// Returns `left - right` (Python: `Sub(left, right)`), see [`Value::add`].
@@ -602,10 +721,7 @@ impl Value {
     ///
     /// As [`Value::add`].
     pub fn sub(left: impl Into<Value>, right: impl Into<Value>) -> Value {
-        Value::Sub(
-            Box::new(as_number(left.into())),
-            Box::new(as_number(right.into())),
-        )
+        Value::Sub(numbers(left, right))
     }
 
     /// Returns `left * right` (Python: `Mul(left, right)`), see [`Value::add`].
@@ -614,10 +730,7 @@ impl Value {
     ///
     /// As [`Value::add`].
     pub fn mul(left: impl Into<Value>, right: impl Into<Value>) -> Value {
-        Value::Mul(
-            Box::new(as_number(left.into())),
-            Box::new(as_number(right.into())),
-        )
+        Value::Mul(numbers(left, right))
     }
 
     /// Returns `left / right` (Python: `Div(left, right)`), see [`Value::add`].
@@ -626,10 +739,7 @@ impl Value {
     ///
     /// As [`Value::add`].
     pub fn div(left: impl Into<Value>, right: impl Into<Value>) -> Value {
-        Value::Div(
-            Box::new(as_number(left.into())),
-            Box::new(as_number(right.into())),
-        )
+        Value::Div(numbers(left, right))
     }
 
     /// Returns `-operand` (Python: `Neg(operand)`), see [`Value::add`].
@@ -638,7 +748,9 @@ impl Value {
     ///
     /// As [`Value::add`].
     pub fn neg(operand: impl Into<Value>) -> Value {
-        Value::Neg(Box::new(as_number(operand.into())))
+        Value::Neg(Operand {
+            operand: Box::new(as_number(operand.into())),
+        })
     }
 
     /// Returns the year of a date (Python: `ExtractYear(operand)`), e.g. of
@@ -654,7 +766,9 @@ impl Value {
                 "extract(year FROM …) needs a date, not {operand:?}"
             );
         }
-        Value::ExtractYear(Box::new(operand))
+        Value::ExtractYear(Operand {
+            operand: Box::new(operand),
+        })
     }
 
     /// Returns `upper(operand)` (Python: `Upper(operand)`); a plain string becomes a constant.
@@ -663,11 +777,7 @@ impl Value {
     ///
     /// If the operand is a constant that is no string (Python: `TypeError`).
     pub fn upper(operand: impl Into<Value>) -> Value {
-        Value::Upper(Box::new(as_argument(
-            operand.into(),
-            ArgumentKind::Str,
-            "upper",
-        )))
+        Value::Upper(string_operand(operand, "upper"))
     }
 
     /// Returns `lower(operand)` (Python: `Lower(operand)`), see [`Value::upper`].
@@ -676,11 +786,7 @@ impl Value {
     ///
     /// As [`Value::upper`].
     pub fn lower(operand: impl Into<Value>) -> Value {
-        Value::Lower(Box::new(as_argument(
-            operand.into(),
-            ArgumentKind::Str,
-            "lower",
-        )))
+        Value::Lower(string_operand(operand, "lower"))
     }
 
     /// Returns `char_length(operand)` (Python: `CharLength(operand)`), see [`Value::upper`].
@@ -689,11 +795,7 @@ impl Value {
     ///
     /// As [`Value::upper`].
     pub fn char_length(operand: impl Into<Value>) -> Value {
-        Value::CharLength(Box::new(as_argument(
-            operand.into(),
-            ArgumentKind::Str,
-            "char_length",
-        )))
+        Value::CharLength(string_operand(operand, "char_length"))
     }
 
     /// Returns `substring(operand FROM start)` (Python: `Substring(operand, start)`): 1 is the first code point, -1
@@ -704,11 +806,11 @@ impl Value {
     /// If the operand is a constant that is no string or the start a constant that is no integer (Python:
     /// `TypeError`).
     pub fn substring(operand: impl Into<Value>, start: impl Into<Value>) -> Value {
-        Value::Substring(
-            Box::new(as_argument(operand.into(), ArgumentKind::Str, "substring")),
-            Box::new(as_argument(start.into(), ArgumentKind::Int, "substring")),
-            None,
-        )
+        Value::Substring(Substring {
+            operand: Box::new(as_argument(operand.into(), ArgumentKind::Str, "substring")),
+            start: Box::new(as_argument(start.into(), ArgumentKind::Int, "substring")),
+            length: None,
+        })
     }
 
     /// Returns `substring(operand FROM start FOR length)` (Python: `Substring(operand, start, length)`), see
@@ -722,15 +824,15 @@ impl Value {
         start: impl Into<Value>,
         length: impl Into<Value>,
     ) -> Value {
-        Value::Substring(
-            Box::new(as_argument(operand.into(), ArgumentKind::Str, "substring")),
-            Box::new(as_argument(start.into(), ArgumentKind::Int, "substring")),
-            Some(Box::new(as_argument(
+        Value::Substring(Substring {
+            operand: Box::new(as_argument(operand.into(), ArgumentKind::Str, "substring")),
+            start: Box::new(as_argument(start.into(), ArgumentKind::Int, "substring")),
+            length: Some(Box::new(as_argument(
                 length.into(),
                 ArgumentKind::Int,
                 "substring",
             ))),
-        )
+        })
     }
 
     /// Returns `trim(BOTH characters FROM operand)` (Python: `Trim(operand, characters)`): `characters` are the code
@@ -740,8 +842,7 @@ impl Value {
     ///
     /// If an argument is a constant that is no string (Python: `TypeError`).
     pub fn trim(operand: impl Into<Value>, characters: impl Into<Value>) -> Value {
-        let (operand, characters): (Box<Value>, Box<Value>) = trim_arguments(operand, characters);
-        Value::Trim(operand, characters)
+        Value::Trim(trim_arguments(operand, characters))
     }
 
     /// Returns `trim(LEADING characters FROM operand)` (Python: `LTrim(operand, characters)`), see [`Value::trim`].
@@ -750,8 +851,7 @@ impl Value {
     ///
     /// As [`Value::trim`].
     pub fn ltrim(operand: impl Into<Value>, characters: impl Into<Value>) -> Value {
-        let (operand, characters): (Box<Value>, Box<Value>) = trim_arguments(operand, characters);
-        Value::LTrim(operand, characters)
+        Value::LTrim(trim_arguments(operand, characters))
     }
 
     /// Returns `trim(TRAILING characters FROM operand)` (Python: `RTrim(operand, characters)`), see [`Value::trim`].
@@ -760,8 +860,7 @@ impl Value {
     ///
     /// As [`Value::trim`].
     pub fn rtrim(operand: impl Into<Value>, characters: impl Into<Value>) -> Value {
-        let (operand, characters): (Box<Value>, Box<Value>) = trim_arguments(operand, characters);
-        Value::RTrim(operand, characters)
+        Value::RTrim(trim_arguments(operand, characters))
     }
 
     /// Returns `position(needle IN haystack)` (Python: `Position(needle, haystack)`); a plain string becomes a
@@ -771,10 +870,10 @@ impl Value {
     ///
     /// If an argument is a constant that is no string (Python: `TypeError`).
     pub fn position(needle: impl Into<Value>, haystack: impl Into<Value>) -> Value {
-        Value::Position(
-            Box::new(as_argument(needle.into(), ArgumentKind::Str, "position")),
-            Box::new(as_argument(haystack.into(), ArgumentKind::Str, "position")),
-        )
+        Value::Position(Position {
+            needle: Box::new(as_argument(needle.into(), ArgumentKind::Str, "position")),
+            haystack: Box::new(as_argument(haystack.into(), ArgumentKind::Str, "position")),
+        })
     }
 
     /// Returns `left || right` (Python: `Concat(left, right)`); a plain string becomes a constant.
@@ -783,10 +882,10 @@ impl Value {
     ///
     /// If an argument is a constant that is no string (Python: `TypeError`).
     pub fn concat(left: impl Into<Value>, right: impl Into<Value>) -> Value {
-        Value::Concat(
-            Box::new(as_argument(left.into(), ArgumentKind::Str, "||")),
-            Box::new(as_argument(right.into(), ArgumentKind::Str, "||")),
-        )
+        Value::Concat(Operands {
+            left: Box::new(as_argument(left.into(), ArgumentKind::Str, "||")),
+            right: Box::new(as_argument(right.into(), ArgumentKind::Str, "||")),
+        })
     }
 
     /// Returns a call of an aggregate function (Python: `AggregateCall(function, argument, distinct)`), see
@@ -826,60 +925,72 @@ impl Value {
     ///
     /// # Panics
     ///
-    /// For a column the row does not have (Python: `KeyError`), and for an operand of a wrong type, e.g. a string in
-    /// arithmetic or a number in a string function (Python: `TypeError`).
+    /// For a column the row does not have (Python: `KeyError`), for an operand of a wrong type, e.g. a string in
+    /// arithmetic or a number in a string function (Python: `TypeError`), and for a value of `extract(year FROM …)`
+    /// that is no date and not `None` (Python: `AttributeError`, as the value has no `year`).
     pub fn evaluate(&self, row: &Tuple) -> Result<Scalar, QueryError> {
         Ok(match self {
             Value::Column(name) => column_value(row, name).clone(),
             Value::QualifiedColumn(column) => column_value(row, &column.name).clone(),
             Value::Constant(constant) => constant.value.clone(),
             Value::Null => Scalar::None,
-            Value::Add(left, right) => {
-                arithmetic::add(&left.evaluate(row)?, &right.evaluate(row)?)?
-            }
-            Value::Sub(left, right) => {
-                arithmetic::sub(&left.evaluate(row)?, &right.evaluate(row)?)?
-            }
-            Value::Mul(left, right) => {
-                arithmetic::mul(&left.evaluate(row)?, &right.evaluate(row)?)?
-            }
-            Value::Div(left, right) => {
-                arithmetic::div(&left.evaluate(row)?, &right.evaluate(row)?)?
-            }
-            Value::Neg(operand) => arithmetic::neg(&operand.evaluate(row)?)?,
-            Value::ExtractYear(operand) => match operand.evaluate(row)? {
+            Value::Add(operands) => arithmetic::add(
+                &operands.left.evaluate(row)?,
+                &operands.right.evaluate(row)?,
+            )?,
+            Value::Sub(operands) => arithmetic::sub(
+                &operands.left.evaluate(row)?,
+                &operands.right.evaluate(row)?,
+            )?,
+            Value::Mul(operands) => arithmetic::mul(
+                &operands.left.evaluate(row)?,
+                &operands.right.evaluate(row)?,
+            )?,
+            Value::Div(operands) => arithmetic::div(
+                &operands.left.evaluate(row)?,
+                &operands.right.evaluate(row)?,
+            )?,
+            Value::Neg(operand) => arithmetic::neg(&operand.operand.evaluate(row)?)?,
+            Value::ExtractYear(operand) => match operand.operand.evaluate(row)? {
                 Scalar::None => Scalar::None,
                 Scalar::Date(date) => Scalar::Int(i128::from(date.year())),
                 other => panic!("extract(year FROM …) needs a date, not {other:?}"),
             },
-            Value::Upper(operand) => strings::upper(&operand.evaluate(row)?),
-            Value::Lower(operand) => strings::lower(&operand.evaluate(row)?),
-            Value::CharLength(operand) => strings::char_length(&operand.evaluate(row)?),
-            Value::Substring(operand, start, None) => {
-                strings::substring(&operand.evaluate(row)?, &start.evaluate(row)?)?
+            Value::Upper(operand) => strings::upper(&operand.operand.evaluate(row)?),
+            Value::Lower(operand) => strings::lower(&operand.operand.evaluate(row)?),
+            Value::CharLength(operand) => strings::char_length(&operand.operand.evaluate(row)?),
+            Value::Substring(substring) => {
+                let operand: Scalar = substring.operand.evaluate(row)?;
+                let start: Scalar = substring.start.evaluate(row)?;
+                match &substring.length {
+                    None => strings::substring(&operand, &start)?,
+                    Some(length) => {
+                        strings::substring_for(&operand, &start, &length.evaluate(row)?)?
+                    }
+                }
             }
-            Value::Substring(operand, start, Some(length)) => strings::substring_for(
-                &operand.evaluate(row)?,
-                &start.evaluate(row)?,
-                &length.evaluate(row)?,
-            )?,
-            Value::Trim(operand, characters) => {
-                strings::trim(&operand.evaluate(row)?, &characters.evaluate(row)?)
-            }
-            Value::LTrim(operand, characters) => {
-                strings::ltrim(&operand.evaluate(row)?, &characters.evaluate(row)?)
-            }
-            Value::RTrim(operand, characters) => {
-                strings::rtrim(&operand.evaluate(row)?, &characters.evaluate(row)?)
-            }
-            Value::Position(needle, haystack) => {
-                strings::position(&needle.evaluate(row)?, &haystack.evaluate(row)?)
-            }
-            Value::Concat(left, right) => {
-                strings::concat(&left.evaluate(row)?, &right.evaluate(row)?)
-            }
+            Value::Trim(arguments) => strings::trim(
+                &arguments.operand.evaluate(row)?,
+                &arguments.characters.evaluate(row)?,
+            ),
+            Value::LTrim(arguments) => strings::ltrim(
+                &arguments.operand.evaluate(row)?,
+                &arguments.characters.evaluate(row)?,
+            ),
+            Value::RTrim(arguments) => strings::rtrim(
+                &arguments.operand.evaluate(row)?,
+                &arguments.characters.evaluate(row)?,
+            ),
+            Value::Position(position) => strings::position(
+                &position.needle.evaluate(row)?,
+                &position.haystack.evaluate(row)?,
+            ),
+            Value::Concat(operands) => strings::concat(
+                &operands.left.evaluate(row)?,
+                &operands.right.evaluate(row)?,
+            ),
             // the column of the aggregate, which the grouping computed:
-            Value::AggregateCall(call) => column_value(row, &call.to_string()).clone(),
+            Value::AggregateCall(call) => column_value(row, &call.name).clone(),
             Value::Case(case) => case.evaluate(row)?,
         })
     }
@@ -896,24 +1007,29 @@ impl Value {
             | Value::ExtractYear(operand)
             | Value::Upper(operand)
             | Value::Lower(operand)
-            | Value::CharLength(operand) => vec![Expression::Value(operand)],
-            Value::Add(left, right)
-            | Value::Sub(left, right)
-            | Value::Mul(left, right)
-            | Value::Div(left, right)
-            | Value::Trim(left, right)
-            | Value::LTrim(left, right)
-            | Value::RTrim(left, right)
-            | Value::Position(left, right)
-            | Value::Concat(left, right)
-            | Value::Substring(left, right, None) => {
-                vec![Expression::Value(left), Expression::Value(right)]
-            }
-            Value::Substring(operand, start, Some(length)) => vec![
-                Expression::Value(operand),
-                Expression::Value(start),
-                Expression::Value(length),
+            | Value::CharLength(operand) => vec![Expression::Value(&operand.operand)],
+            Value::Add(operands)
+            | Value::Sub(operands)
+            | Value::Mul(operands)
+            | Value::Div(operands)
+            | Value::Concat(operands) => vec![
+                Expression::Value(&operands.left),
+                Expression::Value(&operands.right),
             ],
+            Value::Trim(arguments) | Value::LTrim(arguments) | Value::RTrim(arguments) => vec![
+                Expression::Value(&arguments.operand),
+                Expression::Value(&arguments.characters),
+            ],
+            Value::Position(position) => vec![
+                Expression::Value(&position.needle),
+                Expression::Value(&position.haystack),
+            ],
+            Value::Substring(substring) => [Some(&substring.operand), Some(&substring.start)]
+                .into_iter()
+                .chain([substring.length.as_ref()])
+                .flatten()
+                .map(|part| Expression::Value(part))
+                .collect(),
             Value::AggregateCall(call) => {
                 call.argument().map(Expression::Value).into_iter().collect()
             }
@@ -934,7 +1050,7 @@ impl Value {
         match self {
             Value::Column(name) => BTreeSet::from([name.clone()]),
             Value::QualifiedColumn(column) => BTreeSet::from([column.name.clone()]),
-            Value::AggregateCall(call) => BTreeSet::from([call.to_string()]),
+            Value::AggregateCall(call) => BTreeSet::from([call.name.clone()]),
             _ => columns_of(&self.children()),
         }
     }
@@ -943,7 +1059,7 @@ impl Value {
     fn is_arithmetic(&self) -> bool {
         matches!(
             self,
-            Value::Add(..) | Value::Sub(..) | Value::Mul(..) | Value::Div(..) | Value::Neg(_)
+            Value::Add(_) | Value::Sub(_) | Value::Mul(_) | Value::Div(_) | Value::Neg(_)
         )
     }
 
@@ -954,24 +1070,47 @@ impl Value {
             Value::QualifiedColumn(_) => "QualifiedColumn",
             Value::Constant(_) => "Constant",
             Value::Null => "Null",
-            Value::Add(..) => "Add",
-            Value::Sub(..) => "Sub",
-            Value::Mul(..) => "Mul",
-            Value::Div(..) => "Div",
+            Value::Add(_) => "Add",
+            Value::Sub(_) => "Sub",
+            Value::Mul(_) => "Mul",
+            Value::Div(_) => "Div",
             Value::Neg(_) => "Neg",
             Value::ExtractYear(_) => "ExtractYear",
             Value::Upper(_) => "Upper",
             Value::Lower(_) => "Lower",
             Value::CharLength(_) => "CharLength",
-            Value::Substring(..) => "Substring",
-            Value::Trim(..) => "Trim",
-            Value::LTrim(..) => "LTrim",
-            Value::RTrim(..) => "RTrim",
-            Value::Position(..) => "Position",
-            Value::Concat(..) => "Concat",
+            Value::Substring(_) => "Substring",
+            Value::Trim(_) => "Trim",
+            Value::LTrim(_) => "LTrim",
+            Value::RTrim(_) => "RTrim",
+            Value::Position(_) => "Position",
+            Value::Concat(_) => "Concat",
             Value::AggregateCall(_) => "AggregateCall",
             Value::Case(_) => "Case",
         }
+    }
+}
+
+/// Checks the two operands of arithmetic, see [`Value::add`].
+///
+/// # Panics
+///
+/// If an operand is a constant that is no number (Python: `TypeError`).
+fn numbers(left: impl Into<Value>, right: impl Into<Value>) -> Operands {
+    Operands {
+        left: Box::new(as_number(left.into())),
+        right: Box::new(as_number(right.into())),
+    }
+}
+
+/// Checks the one operand of a string function, see [`Value::upper`]; `function` is its name, for the message.
+///
+/// # Panics
+///
+/// If the operand is a constant that is no string (Python: `TypeError`).
+fn string_operand(operand: impl Into<Value>, function: &str) -> Operand {
+    Operand {
+        operand: Box::new(as_argument(operand.into(), ArgumentKind::Str, function)),
     }
 }
 
@@ -980,14 +1119,11 @@ impl Value {
 /// # Panics
 ///
 /// If an argument is a constant that is no string (Python: `TypeError`).
-fn trim_arguments(
-    operand: impl Into<Value>,
-    characters: impl Into<Value>,
-) -> (Box<Value>, Box<Value>) {
-    (
-        Box::new(as_argument(operand.into(), ArgumentKind::Str, "trim")),
-        Box::new(as_argument(characters.into(), ArgumentKind::Str, "trim")),
-    )
+fn trim_arguments(operand: impl Into<Value>, characters: impl Into<Value>) -> TrimArguments {
+    TrimArguments {
+        operand: Box::new(as_argument(operand.into(), ArgumentKind::Str, "trim")),
+        characters: Box::new(as_argument(characters.into(), ArgumentKind::Str, "trim")),
+    }
 }
 
 /// Returns the union of the columns of expressions.
@@ -1018,54 +1154,62 @@ impl fmt::Display for Value {
     /// or `extract(year FROM o.order_date)`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         /// Writes `left <symbol> right` with the operands in parentheses where needed.
-        fn binary(
-            f: &mut fmt::Formatter<'_>,
-            left: &Value,
-            symbol: &str,
-            right: &Value,
-        ) -> fmt::Result {
-            write!(f, "{} {symbol} {}", sql_operand(left), sql_operand(right))
+        fn binary(f: &mut fmt::Formatter<'_>, operands: &Operands, symbol: &str) -> fmt::Result {
+            let (left, right): (String, String) =
+                (sql_operand(&operands.left), sql_operand(&operands.right));
+            write!(f, "{left} {symbol} {right}")
+        }
+        /// Writes `trim(side characters FROM operand)`.
+        fn trim(f: &mut fmt::Formatter<'_>, side: &str, arguments: &TrimArguments) -> fmt::Result {
+            write!(
+                f,
+                "trim({side} {} FROM {})",
+                arguments.characters, arguments.operand
+            )
         }
         match self {
             Value::Column(name) => write!(f, "{name}"),
             Value::QualifiedColumn(column) => write!(f, "{}", column.name),
             Value::Constant(constant) => write!(f, "{constant}"),
             Value::Null => write!(f, "NULL"),
-            Value::Add(left, right) => binary(f, left, "+", right),
-            Value::Sub(left, right) => binary(f, left, "-", right),
-            Value::Mul(left, right) => binary(f, left, "*", right),
-            Value::Div(left, right) => binary(f, left, "/", right),
+            Value::Add(operands) => binary(f, operands, "+"),
+            Value::Sub(operands) => binary(f, operands, "-"),
+            Value::Mul(operands) => binary(f, operands, "*"),
+            Value::Div(operands) => binary(f, operands, "/"),
             // the operand is always put in parentheses, so -- (an SQL comment) never appears:
-            Value::Neg(operand) => write!(f, "-({operand})"),
-            Value::ExtractYear(operand) => write!(f, "extract(year FROM {operand})"),
-            Value::Upper(operand) => write!(f, "upper({operand})"),
-            Value::Lower(operand) => write!(f, "lower({operand})"),
+            Value::Neg(operand) => write!(f, "-({})", operand.operand),
+            Value::ExtractYear(operand) => write!(f, "extract(year FROM {})", operand.operand),
+            Value::Upper(operand) => write!(f, "upper({})", operand.operand),
+            Value::Lower(operand) => write!(f, "lower({})", operand.operand),
             // as DuckDB names the function:
-            Value::CharLength(operand) => write!(f, "length({operand})"),
-            Value::Substring(operand, start, None) => {
-                write!(f, "substring({operand} FROM {start})")
+            Value::CharLength(operand) => write!(f, "length({})", operand.operand),
+            Value::Substring(substring) => {
+                write!(
+                    f,
+                    "substring({} FROM {}",
+                    substring.operand, substring.start
+                )?;
+                if let Some(length) = &substring.length {
+                    write!(f, " FOR {length}")?;
+                }
+                write!(f, ")")
             }
-            Value::Substring(operand, start, Some(length)) => {
-                write!(f, "substring({operand} FROM {start} FOR {length})")
+            Value::Trim(arguments) => trim(f, "BOTH", arguments),
+            Value::LTrim(arguments) => trim(f, "LEADING", arguments),
+            Value::RTrim(arguments) => trim(f, "TRAILING", arguments),
+            Value::Position(position) => {
+                write!(f, "position({} IN {})", position.needle, position.haystack)
             }
-            Value::Trim(operand, characters) => write!(f, "trim(BOTH {characters} FROM {operand})"),
-            Value::LTrim(operand, characters) => {
-                write!(f, "trim(LEADING {characters} FROM {operand})")
-            }
-            Value::RTrim(operand, characters) => {
-                write!(f, "trim(TRAILING {characters} FROM {operand})")
-            }
-            Value::Position(needle, haystack) => write!(f, "position({needle} IN {haystack})"),
-            Value::Concat(left, right) => {
+            Value::Concat(operands) => {
                 // a nested concatenation is put in parentheses:
                 let side = |value: &Value| -> String {
-                    if matches!(value, Value::Concat(..)) {
+                    if matches!(value, Value::Concat(_)) {
                         format!("({value})")
                     } else {
                         value.to_string()
                     }
                 };
-                write!(f, "{} || {}", side(left), side(right))
+                write!(f, "{} || {}", side(&operands.left), side(&operands.right))
             }
             Value::AggregateCall(call) => write!(f, "{call}"),
             Value::Case(case) => write!(f, "{case}"),
@@ -1214,6 +1358,8 @@ pub struct Like {
     pattern: Box<Value>,
     /// The escape character, a string constant; `None` for none.
     escape: Option<Box<Value>>,
+    /// The text of the escape character, `""` for none.
+    escape_text: String,
     /// The translation of a constant pattern; `None` for any other pattern (Python: `regex`).
     translated: Option<LikePattern>,
 }
@@ -1241,12 +1387,7 @@ impl Like {
 
     /// Returns the escape character, `""` for none.
     fn escape_text(&self) -> &str {
-        match self.escape.as_deref() {
-            Some(Value::Constant(Constant {
-                value: Scalar::Str(text),
-            })) => text,
-            _ => "",
-        }
+        &self.escape_text
     }
 
     /// Whether the whole value matches the pattern; false if the value or the pattern is `None`.
@@ -1618,6 +1759,7 @@ impl Like {
     ///
     /// As [`Predicate::like_escape`].
     fn new(operand: Value, pattern: Value, escape: Option<Value>) -> Like {
+        let mut escape_text: String = String::new();
         let escape: Option<Box<Value>> = escape.map(|escape| {
             let escape: Value = as_argument(escape, ArgumentKind::Str, "ESCAPE");
             let Value::Constant(Constant {
@@ -1629,12 +1771,14 @@ impl Like {
             if let Err(error) = strings::check_escape(text) {
                 panic!("{error}");
             }
+            escape_text = text.clone();
             Box::new(escape)
         });
         let mut like: Like = Like {
             operand: Box::new(as_argument(operand, ArgumentKind::Str, "LIKE")),
             pattern: Box::new(as_argument(pattern, ArgumentKind::Str, "LIKE")),
             escape,
+            escape_text,
             translated: None,
         };
         if let Value::Constant(Constant {

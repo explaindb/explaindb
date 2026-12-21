@@ -1340,8 +1340,10 @@ fn rebuild(function: &Value, children: Vec<Value>) -> Value {
         Value::Upper(_) => Value::upper(next()),
         Value::Lower(_) => Value::lower(next()),
         Value::CharLength(_) => Value::char_length(next()),
-        Value::Substring(_, _, None) => Value::substring(next(), next()),
-        Value::Substring(_, _, Some(_)) => Value::substring_for(next(), next(), next()),
+        Value::Substring(substring) if substring.length().is_none() => {
+            Value::substring(next(), next())
+        }
+        Value::Substring(_) => Value::substring_for(next(), next(), next()),
         Value::Trim(..) => Value::trim(next(), next()),
         Value::LTrim(..) => Value::ltrim(next(), next()),
         Value::RTrim(..) => Value::rtrim(next(), next()),
@@ -1615,26 +1617,29 @@ fn test_wildcards() {
     }
 }
 
-/// A run of % and _ means the same as its _ followed by one %, and every segment between two % is found once, at its
-/// earliest position, so a long value is rejected at once. Python compares the regular expressions; Rust compares the
-/// translation with that of the rewritten pattern.
+/// A run of % and _ means the same as its _ followed by one %: Python compares the regular expressions, Rust compares
+/// the translation with that of the rewritten pattern. Every pattern, also one without such a run, rejects a long
+/// value without its last literal and accepts it with the pattern appended.
 #[test]
 fn test_regex_without_backtracking() {
     let long: String = "%".repeat(50) + "x";
-    let cases: [(&str, &str); 7] = [
-        ("%%x", "%x"),
-        (&long, "%x"),
-        ("a%%%_%%b", "a_%b"),
-        ("%_%_%_%_%_%_x", "______%x"),
-        ("%a%b%", "%a%b%"),
-        ("%a%a%a%a%a%a%b", "%a%a%a%a%a%a%b"),
-        ("a%_b%_c", "a_%b_%c"),
+    // each pattern with the pattern its runs are rewritten into, none if it has no run to rewrite:
+    let cases: [(&str, Option<&str>); 7] = [
+        ("%%x", Some("%x")),
+        (&long, Some("%x")),
+        ("a%%%_%%b", Some("a_%b")),
+        ("%_%_%_%_%_%_x", Some("______%x")),
+        ("%a%b%", None),
+        ("%a%a%a%a%a%a%b", None),
+        ("a%_b%_c", Some("a_%b_%c")),
     ];
     for (pattern, rewritten) in cases {
         // the translation is that of the rewritten pattern:
         let like: Predicate = Predicate::like(col("s"), pattern);
-        let expected: LikePattern = LikePattern::new(rewritten, "").unwrap();
-        assert_eq!(like_of(&like).translated(), Some(&expected), "{pattern}");
+        if let Some(rewritten) = rewritten {
+            let expected: LikePattern = LikePattern::new(rewritten, "").unwrap();
+            assert_eq!(like_of(&like).translated(), Some(&expected), "{pattern}");
+        }
 
         // a long value without the last literal is rejected; the same value followed by the pattern, with every %
         // left out and every _ written as a, is accepted:

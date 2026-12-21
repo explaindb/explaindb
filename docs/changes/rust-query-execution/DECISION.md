@@ -40,7 +40,8 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
   its bits; all NaNs one key; `0.0` and `-0.0` one key.
 - **Expressions** (`expressions.rs`): a port of `expressions.py` without `compile` and `imports`. Two enums, `Value`
   and `Predicate`, one variant per Python class (the six comparisons one variant with an `Operator`), so a predicate
-  where a value belongs does not compile; building functions check the rest as Python's constructors and panic.
+  where a value belongs does not compile; building functions check the rest as Python's constructors and panic, and
+  every variant with such checks holds a payload with private fields, so it can only be built by its function.
   `evaluate` gives `Result<_, QueryError>`; `evaluate_false` gives the three-valued logic exactly as Python. A constant
   LIKE pattern becomes a `LikePattern` when the predicate is built. A row is `Tuple`, an `IndexMap` of `Scalar`s.
 - **DISTINCT aggregates** fold their values in the order of first sight in Python (MR "DISTINCT aggregates fold their

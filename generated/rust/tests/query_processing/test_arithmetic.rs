@@ -1227,7 +1227,12 @@ fn test_runtime_errors_are_the_same_interpreted_and_compiled() {
     // 100.00 * 1E+37 needs more than 38 digits:
     let too_large: Predicate =
         Predicate::lt(Value::mul(col("price"), Decimal::new(10i128.pow(37), 0)), 0);
-    assert!(too_large.evaluate(&row).is_err());
+    let error: QueryError = too_large.evaluate(&row).unwrap_err();
+    assert!(
+        error.message.contains("more than 38 digits"),
+        "{}",
+        error.message
+    );
 
     // a string is no operand of arithmetic:
     let string: Predicate = Predicate::lt(Value::add(col("label"), 1), 0);

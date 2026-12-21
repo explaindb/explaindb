@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:0437dca03af17cfa",
+      "sha256": "sha256:cccaa2e047362544",
       "sources": [],
       "path": "README.md"
     },
@@ -215,7 +215,7 @@
       "path": "src/query_processing/arithmetic.rs"
     },
     {
-      "sha256": "sha256:e9acb2298be9be0c",
+      "sha256": "sha256:69e24b96811ba8f0",
       "sources": [
         {
           "sha256": "sha256:a0d936c20e7c07e5",
@@ -505,7 +505,7 @@
       "path": "tests/query_processing/strings.rs"
     },
     {
-      "sha256": "sha256:62a3ffa80ed2b65f",
+      "sha256": "sha256:123d990c5c23697a",
       "sources": [
         {
           "sha256": "sha256:397a5dcd9584c318",
@@ -515,7 +515,7 @@
       "path": "tests/query_processing/test_arithmetic.rs"
     },
     {
-      "sha256": "sha256:25727f3a6be54b4e",
+      "sha256": "sha256:22022411b2a570d4",
       "sources": [
         {
           "sha256": "sha256:bcb8f68dde0ea800",
