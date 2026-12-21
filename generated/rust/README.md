@@ -397,7 +397,10 @@ includes the test files of that folder and, where they need them, the shared tes
   first, as `arithmetic::compare` does.
 - `json.rs` reads an integer of JSON into an `i128` and refuses a larger one, where Python's `json` reads any `int`
   (the readers of the plan refuse such an integer anyway). Its messages for broken syntax name the byte where the
-  text breaks and differ from those of Python's `json`; the refusals of `parse_json` have Python's messages.
+  text breaks and differ from those of Python's `json`; the refusals of `parse_json` have Python's messages, but
+  with two faults in one text the reader names the first in the text, where Python may name another, and a key in a
+  message escapes only the control characters, U+00A0 and U+00AD where Python escapes every character that is not
+  printable.
 - `strings.rs` matches a LIKE pattern directly (`LikePattern`: its segments between `%`, each found at its earliest
   position) where Python builds a regular expression (`like_regex`), as the crate has no regular expressions; the
   segments are the same. `upper` and `lower` keep the code points whose case pair Unicode added after version 15.0

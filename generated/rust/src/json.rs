@@ -193,13 +193,17 @@ impl Parser<'_> {
             self.position += 1;
             self.skip_whitespace();
             let value: Json = self.value(depth + 1)?;
-            if object.contains_key(&key) {
-                return Err(JsonError::new(format_args!(
-                    "an object has the key {} twice",
-                    python_repr(&key)
-                )));
+            match object.entry(key) {
+                indexmap::map::Entry::Occupied(entry) => {
+                    return Err(JsonError::new(format_args!(
+                        "an object has the key {} twice",
+                        python_repr(entry.key())
+                    )));
+                }
+                indexmap::map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
             }
-            object.insert(key, value);
             // a comma and the next pair, or the end:
             self.skip_whitespace();
             match self.peek() {
@@ -384,7 +388,8 @@ impl Parser<'_> {
 }
 
 /// A string as Python's `repr` writes it in the messages: in single quotes, unless it holds a single quote and no
-/// double quote; a backslash, the quote and control characters escaped.
+/// double quote; a backslash, the quote, the control characters, U+00A0 and U+00AD escaped. Python escapes every
+/// other character that is not printable too (e.g. U+200B), which the crate cannot tell without Unicode's tables.
 fn python_repr(text: &str) -> String {
     let quote: char = if text.contains('\'') && !text.contains('"') {
         '"'
@@ -402,7 +407,7 @@ fn python_repr(text: &str) -> String {
                 result.push('\\');
                 result.push(c);
             }
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+            c if (c as u32) < 0x20 || ('\u{7f}'..='\u{a0}').contains(&c) || c == '\u{ad}' => {
                 result.push_str(&format!("\\x{:02x}", c as u32));
             }
             c => result.push(c),

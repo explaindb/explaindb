@@ -143,6 +143,18 @@ fn test_parse_json_refuses_what_json_does_not_allow() {
         refusal("[1e500]"),
         "document: a number is beyond the range of a float"
     );
+
+    // a key in a message is written as Python's repr writes it:
+    assert_eq!(
+        refusal(r#"{"it's\n":1,"it's\n":2}"#),
+        "document: an object has the key \"it's\\n\" twice"
+    );
+    assert_eq!(
+        refusal("{\"\u{85}\u{a0}\":1,\"\u{85}\u{a0}\":2}"),
+        "document: an object has the key '\\x85\\xa0' twice"
+    );
+    // a \u escape cut off by a character of several bytes is refused, not a panic:
+    assert!(parse_json("\"\\uaä\"").is_err());
 }
 
 /// Syntax that JSON does not have is refused: leading zeros, a point without digits, single quotes, unescaped control
@@ -185,8 +197,9 @@ fn test_nesting_is_limited() {
         assert!(refusal(&nested(depth)).contains("nested deeper"), "{depth}");
     }
     // objects count as arrays do:
-    let objects: String = "{\"a\":".repeat(MAX_DEPTH) + "1" + &"}".repeat(MAX_DEPTH);
-    assert!(parse_json(&objects).is_ok());
+    let objects = |depth: usize| "{\"a\":".repeat(depth) + "1" + &"}".repeat(depth);
+    assert!(parse_json(&objects(MAX_DEPTH)).is_ok());
+    assert!(refusal(&objects(MAX_DEPTH + 1)).contains("nested deeper"));
 
     // the writer refuses MAX_DEPTH + 1 nested arrays and writes MAX_DEPTH:
     let mut deep: Json = Json::Array(vec![]);
@@ -215,13 +228,15 @@ fn test_dump_json_writes_as_python() {
     assert_eq!(dump_json(&document), Ok("{\"a\":[1,\"ä\\n\"]}".to_string()));
 
     // each case: a value and Python's json.dumps of it:
-    let cases: [(Json, &str); 9] = [
+    let cases: [(Json, &str); 10] = [
         (Json::Null, "null"),
         (Json::Bool(false), "false"),
         (Json::Int(-(1 << 100)), "-1267650600228229401496703205376"),
         (Json::Float(1e16), "1e+16"),
         (Json::Float(-0.0), "-0.0"),
         (Json::Float(0.1), "0.1"),
+        // the exact value 823849900334458.25 lies halfway: Python writes the even digit:
+        (Json::Float(823849900334458.2), "823849900334458.2"),
         (Json::Str("\"\\/".to_string()), r#""\"\\/""#),
         (
             Json::Str("\u{0}\u{8}\u{c}\u{1f}\u{7f}".to_string()),
