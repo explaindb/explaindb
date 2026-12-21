@@ -43,7 +43,8 @@ with a fixed order already runs every select-project-join query whose relations 
    named after its output. A query without such outputs has no `Map`. `SELECT DISTINCT` then gets a `GroupBy` on
    the column of every output and without aggregates, which keeps each different row once: DISTINCT is a grouping by
    all outputs. An aggregate over DISTINCT values, e.g. `sum(DISTINCT o.total)`, is computed by the `GroupBy` of
-   step 5 from the set of the different values of each group.
+   step 5 from the different values of each group, in the order it first saw them, so that a sum of floats is the
+   same in every run.
 7. **Sort and limit.** `ORDER BY` becomes a `Sort` above that `Map`, where every output is a column: a sort key reads
    the column of its output (`o.customer_id`, `sum(o.total)` or the name of a computed output). `LIMIT` becomes a
    `Limit` above the `Sort`, which passes on the first rows of the sorted order.

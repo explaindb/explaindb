@@ -379,7 +379,7 @@ def aggregate_of_distinct(function: str, values: Iterable[Any]) -> Any:
 
     The values are added, compared and counted as ``GroupBy`` does for an aggregate without DISTINCT: a sum by
     :func:`add_to_sum` and :func:`sum_result`, an average by :func:`average`, min and max by :func:`minimum` and
-    :func:`maximum`.
+    :func:`maximum`. The values are folded in the order given; ``GroupBy`` gives them in the order it first saw them.
 
     :param function: One of ``count``, ``sum``, ``avg``, ``min`` and ``max``.
     :param values: The different values of the group, without ``None``, each NaN as :data:`NAN` (see

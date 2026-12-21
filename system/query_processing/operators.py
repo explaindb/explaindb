@@ -1853,13 +1853,16 @@ class Aggregate:
 
         Every aggregate counts the values it has seen in ``<name>_count``; all but ``count`` also keep the value so
         far in ``<name>_value``, ``None`` before the first value (for ``avg`` the sum so far). A distinct aggregate
-        keeps the set of the different values seen in ``<name>_seen`` instead and computes its result from them, see
-        :func:`~system.query_processing.arithmetic.aggregate_of_distinct`.
+        keeps the different values seen in ``<name>_seen`` instead, as the keys of a dict in the order they were first
+        seen, and computes its result from them in that order, see
+        :func:`~system.query_processing.arithmetic.aggregate_of_distinct`. A ``set`` would fold them in the order of
+        their hashes, so a ``float`` sum could depend on it in its last bits; the order of first sight is the same in
+        every run and in the Rust port.
 
         :return: The intermediate values by name.
         """
         if self.distinct:
-            return {f"{self.name}_seen": set()}
+            return {f"{self.name}_seen": {}}
         if self.function == "count":
             return {f"{self.name}_count": 0}
         return {f"{self.name}_value": None, f"{self.name}_count": 0}
@@ -1974,7 +1977,7 @@ class GroupBy(Operator):
                 continue
             if aggregate.distinct:
                 # every NaN becomes the one NaN of the module arithmetic, so all NaNs count once, as in DuckDB:
-                state[f"{aggregate.name}_seen"].add(arithmetic.key_value(new))
+                state[f"{aggregate.name}_seen"].setdefault(arithmetic.key_value(new))
                 continue
             state[count] += 1
             if aggregate.function == "count":
@@ -2026,7 +2029,7 @@ class GroupBy(Operator):
             attribute: str = f"tup[{aggregate.attribute!r}]"
             if aggregate.distinct:
                 seen: str = f"{group}[{aggregate.name + '_seen'!r}]"
-                update += f"if {attribute} is not None:\n    {seen}.add(arithmetic.key_value({attribute}))\n"
+                update += f"if {attribute} is not None:\n    {seen}.setdefault(arithmetic.key_value({attribute}))\n"
                 continue
             update += f"if {attribute} is not None:\n    {count} += 1\n"
             if aggregate.function == "count":

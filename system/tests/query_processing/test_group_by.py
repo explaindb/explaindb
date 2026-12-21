@@ -306,6 +306,25 @@ class GroupByTypesTest(DuckDBRowsTestCase):
         for keys in (["k"], []):
             self._assertSameAsDuckDB("m", empty, keys, aggregates)
 
+    def test_distinct_values_are_folded_in_the_order_of_first_sight(self) -> None:
+        """A float sum over DISTINCT values adds the values in the order the grouping first saw them, in both modes:
+        rounding makes the sum depend on the order, e.g. ``1e100 + -1e100 + 1.0`` is 1.0, ``1e100 + 1.0 + -1e100`` 0.0.
+        """
+        aggregates: list[Aggregate] = [Aggregate("sum", "v", "total", distinct=True)]
+        # each case: the values in the order of the rows, with repetitions, and the sum in the order of first sight:
+        cases: list[tuple[list[float], float]] = [
+            ([1e100, -1e100, 1e100, 1.0], 1.0),
+            ([0.2, 0.3, 0.2, 0.1], 0.6),
+            ([3.0, 1e16, -1e16, 1.0, 3.0], 5.0),
+        ]
+        for values, total in cases:
+            rows: list[dict[str, Any]] = [{"v": value} for value in values]
+            for mode, actual in self.run_both(
+                _grouping("t", [], aggregates), {"t": rows}
+            ):
+                with self.subTest(values=values, mode=mode):
+                    self.assertEqual(actual, [(total,)])
+
     def test_grouping_without_aggregates_keeps_each_key_once(self) -> None:
         """A grouping without aggregates, the plan of SELECT DISTINCT, gives each different key once: NULL once, all
         NaNs once, as DuckDB's DISTINCT."""
@@ -643,7 +662,7 @@ class AggregateTest(unittest.TestCase):
 
     def test_every_aggregate_of_an_attribute_may_be_distinct(self) -> None:
         """A distinct ``count(*)`` is a ValueError; every function of an attribute may be distinct, and its
-        intermediate value is a set."""
+        intermediate value is a dict of the values seen, in the order of first sight."""
         # count(*) counts rows:
         with self.assertRaises(ValueError):
             Aggregate("count", None, "r", distinct=True)
@@ -654,12 +673,12 @@ class AggregateTest(unittest.TestCase):
             with self.subTest(function=function):
                 self.assertEqual(
                     Aggregate(function, "v", "r", distinct=True).state(),
-                    {"r_seen": set()},
+                    {"r_seen": {}},
                 )
 
-        # a distinct count keeps the values seen, and each group gets a set of its own:
+        # a distinct count keeps the values seen, and each group gets a dict of its own:
         counted: Aggregate = Aggregate("count", "v", "c", distinct=True)
-        self.assertEqual(counted.state(), {"c_seen": set()})
+        self.assertEqual(counted.state(), {"c_seen": {}})
         self.assertIsNot(counted.state()["c_seen"], counted.state()["c_seen"])
 
 
