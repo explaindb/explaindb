@@ -600,20 +600,10 @@ impl Operator for Shj {
     }
 }
 
-/// The hash join inside [`SemiJ`] and [`AntiJ`] (Python: `_HashSemiJoin`); only they build one: it keeps or drops each tuple of the left
-/// input, unchanged, depending on whether the right input has a tuple with an equal key.
-///
-/// The right child is the build side: the join collects the keys of its tuples in a set. The left child is the probe
-/// side: each of its tuples is pushed to the parent as it is, never merged with a right tuple, and at most once,
-/// however many right tuples match. Each side has a key of one or more columns, as in [`Shj`]; as in DuckDB, NaN
-/// matches NaN, see [`join_key`]. `None` matches `None`, as in [`Shj`], unlike SQL's NULL in DuckDB; no column of the
-/// catalog can hold NULL yet, and the translation from SQL refuses a key over a column of a derived table that may be
-/// NULL, so SQL never gives such a key.
-///
-/// An optional **residual** is a predicate over a left tuple merged with a right tuple, e.g. `l1.l_suppkey <>
-/// l2.l_suppkey`: a left tuple then matches only a right tuple with an equal key for which the residual is true. With
-/// a residual, the join keeps the right tuples themselves, by key, instead of only their keys.
-pub struct HashSemiJoin {
+/// The hash join inside [`SemiJ`] and [`AntiJ`] (Python: `_HashSemiJoin`): it keeps or drops each tuple of the left
+/// input, unchanged, depending on whether the right input has a tuple with an equal key; see [`SemiJ`] for the
+/// sides, keys, residuals, NaN and `None`.
+struct HashSemiJoin {
     /// Probe-side child operator, whose tuples are kept or dropped.
     left_child: Rc<dyn Operator>,
     /// Build-side child operator.
@@ -761,14 +751,25 @@ impl HashSemiJoin {
 /// join attributes with the second input relation.
 ///
 /// It pushes every tuple of the left child that has at least one tuple of the right child with an equal key (and a true
-/// residual, if any), once and unchanged; see [`HashSemiJoin`] for keys, residuals, NaN and `None`.
+/// residual, if any), once and unchanged.
+///
+/// The right child is the build side: the join collects the keys of its tuples in a set. The left child is the probe
+/// side: each of its tuples is pushed to the parent as it is, never merged with a right tuple, and at most once,
+/// however many right tuples match. Each side has a key of one or more columns, as in [`Shj`]; as in DuckDB, NaN
+/// matches NaN, see [`join_key`]. `None` matches `None`, as in [`Shj`], unlike SQL's NULL in DuckDB; no column of the
+/// catalog can hold NULL yet, and the translation from SQL refuses a key over a column of a derived table that may be
+/// NULL, so SQL never gives such a key.
+///
+/// An optional **residual** is a predicate over a left tuple merged with a right tuple, e.g. `l1.l_suppkey <>
+/// l2.l_suppkey`: a left tuple then matches only a right tuple with an equal key for which the residual is true. With
+/// a residual, the join keeps the right tuples themselves, by key, instead of only their keys.
 pub struct SemiJ(HashSemiJoin);
 
 /// (Left) Anti-join operator, the opposite of [`SemiJ`]: it keeps the tuples of the first input relation that have
 /// no join partner in the second input relation according to the given join attributes.
 ///
 /// It pushes every tuple of the left child that has no tuple of the right child with an equal key (and a true residual,
-/// if any), once and unchanged; see [`HashSemiJoin`] for keys, residuals, NaN and `None`.
+/// if any), once and unchanged; see [`SemiJ`] for the sides, keys, residuals, NaN and `None`.
 pub struct AntiJ(HashSemiJoin);
 
 impl SemiJ {
@@ -835,17 +836,17 @@ impl Operator for SemiJ {
         self.0.parent.set(parent);
     }
 
-    /// See [`Operator::interpret_open`], as [`HashSemiJoin`] describes it.
+    /// See [`Operator::interpret_open`], as [`SemiJ`] describes it.
     fn interpret_open(&self) -> Result<(), QueryError> {
         self.0.interpret_open()
     }
 
-    /// See [`Operator::interpret_next`], as [`HashSemiJoin`] describes it.
+    /// See [`Operator::interpret_next`], as [`SemiJ`] describes it.
     fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
         self.0.interpret_next(tup)
     }
 
-    /// See [`Operator::interpret_close`], as [`HashSemiJoin`] describes it.
+    /// See [`Operator::interpret_close`], as [`SemiJ`] describes it.
     fn interpret_close(&self) {
         self.0.interpret_close();
     }
@@ -862,17 +863,17 @@ impl Operator for AntiJ {
         self.0.parent.set(parent);
     }
 
-    /// See [`Operator::interpret_open`], as [`HashSemiJoin`] describes it.
+    /// See [`Operator::interpret_open`], as [`SemiJ`] describes it.
     fn interpret_open(&self) -> Result<(), QueryError> {
         self.0.interpret_open()
     }
 
-    /// See [`Operator::interpret_next`], as [`HashSemiJoin`] describes it.
+    /// See [`Operator::interpret_next`], as [`SemiJ`] describes it.
     fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
         self.0.interpret_next(tup)
     }
 
-    /// See [`Operator::interpret_close`], as [`HashSemiJoin`] describes it.
+    /// See [`Operator::interpret_close`], as [`SemiJ`] describes it.
     fn interpret_close(&self) {
         self.0.interpret_close();
     }

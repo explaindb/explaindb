@@ -25,6 +25,7 @@
 mod common;
 
 mod arithmetic;
+mod operators;
 mod strings;
 mod test_arithmetic;
 mod test_code_gen;

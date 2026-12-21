@@ -59,7 +59,7 @@ The port is built in steps (see
 | 6 | radix trie (`RadixTrie`) and Christmas tree (`ChristmasTree`) | done |
 | 7 | layer of a storage hierarchy (`StorageLayer`) with address conversion | done |
 | 8 | bit sequences, bitmap indexes and Bloom filter | in progress: the integer, the list and the WAH bit sequence (`IntegerBitSequence`, `BitListBitSequence`, `WahBitSequence`); the bitmap indexes and the Bloom filter follow |
-| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`), DuckDB's arithmetic (`arithmetic.rs`), the string functions of SQL (`strings.rs`) the expressions of plans with three-valued logic (`expressions.rs`) and the first part of the interpreted operators (`operators.rs`: relation, table scan, filter, the hash joins, projection, map, collect); the other operators, the plan reader and the query program follow |
+| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`), DuckDB's arithmetic (`arithmetic.rs`), the string functions of SQL (`strings.rs`), the expressions of plans with three-valued logic (`expressions.rs`) and the first part of the interpreted operators (`operators.rs`: relation, table scan, filter, the hash joins, projection, map, collect); the other operators, the plan reader and the query program follow |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -194,6 +194,7 @@ committed results.
 | [`system/tests/query_processing/test_table_scan.py`](../../system/tests/query_processing/test_table_scan.py) | [`tests/query_processing/test_table_scan.rs`](tests/query_processing/test_table_scan.rs) |
 | [`system/tests/query_processing/test_arithmetic.py`](../../system/tests/query_processing/test_arithmetic.py) (the tests of `FunctionsTest` and `ExpressionsTest`) | [`tests/query_processing/test_arithmetic.rs`](tests/query_processing/test_arithmetic.rs) |
 | (no Python test file; tests of [`system/query_processing/arithmetic.py`](../../system/query_processing/arithmetic.py) and of the values) | [`tests/query_processing/arithmetic.rs`](tests/query_processing/arithmetic.rs): the text of floats and decimals as Python writes it, dates, integers beyond 128 bits, exact decimals whose operand at the common scale exceeds 128 bits, correctly rounded averages, the keys of hash tables across number types, Python's comparisons across number types, the equality of scalars by representation |
+| (no Python test file; tests of [`system/query_processing/operators.py`](../../system/query_processing/operators.py)) | [`tests/query_processing/operators.rs`](tests/query_processing/operators.rs): a `QueryError` under a join returned to the root with the rows collected before it, the panic of a table scan in a committed transaction, a join plan opened twice |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
 | [`system/tests/stores/test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/stores/test_store_anomalies.rs`](tests/stores/test_store_anomalies.rs) |
 | [`system/tests/stores/test_table_reads.py`](../../system/tests/stores/test_table_reads.py) | [`tests/stores/test_table_reads.rs`](tests/stores/test_table_reads.rs) |
@@ -401,7 +402,8 @@ includes the test files of that folder and, where they need them, the shared tes
 - The operators panic where Python raises a `KeyError`, `ValueError` or `TypeError` that is no error of a query:
   a missing column, a map whose new column exists, a bad key of a join, a bad name of a table scan; an error DuckDB
   reports (an expression's `QueryError`) is returned. A table scan also panics if the store refuses the read (a
-  transaction that does not exist or has committed, a stopped store), where Python raises the store's error.
+  transaction that does not exist or has committed, a stopped store), where Python raises the store's error: these
+  are errors of the caller, which keeps the transaction open, and the store of the query program never stops.
   `TableScan` checks the names with the rule `[a-z_][a-z0-9_]*` of `check_name` in `system/catalog/schema.py`, which
   `operators.rs` writes out, as the catalog is not ported; the panic shows a name with Rust's double quotes.
 - `FullOuterJ` remembers the keys a probe found in a set and skips them at the end, where Python removes them from a
