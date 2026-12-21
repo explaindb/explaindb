@@ -23,8 +23,9 @@
 //! store, an indexed transactional store, the object ids of the rows of tables in a store, a B+-tree index, an
 //! adaptive radix tree, a radix trie, a Christmas tree, a layer of a storage hierarchy and bit sequences, also compressed;
 //! the values, the arithmetic with DuckDB's types, the string functions, the expressions and the interpreted
-//! operators of query processing; and a reader and writer of JSON.
+//! operators of query processing; a reader and writer of JSON; and the types of the columns of a table.
 
+pub mod catalog;
 pub mod error;
 pub mod indexes;
 pub mod interfaces;

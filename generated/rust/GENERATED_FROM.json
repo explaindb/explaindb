@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:6ca986240eac31be",
+      "sha256": "sha256:06eab3a2c9218339",
       "sources": [],
       "path": "README.md"
     },
@@ -33,6 +33,25 @@
       "sha256": "sha256:e3ef2c7ad58ae133",
       "sources": [],
       "path": "rust-toolchain.toml"
+    },
+    {
+      "sha256": "sha256:b289c172cca1b9f5",
+      "sources": [],
+      "path": "src/catalog.rs"
+    },
+    {
+      "sha256": "sha256:68c388f4e23dea44",
+      "sources": [
+        {
+          "sha256": "sha256:7a60a0a628cdaea3",
+          "path": "system/catalog/types.py"
+        },
+        {
+          "sha256": "sha256:3e612ffaea13db11",
+          "path": "system/catalog/records.py"
+        }
+      ],
+      "path": "src/catalog/types.rs"
     },
     {
       "sha256": "sha256:8fbd73ff82777d16",
@@ -220,12 +239,12 @@
       "path": "src/interfaces/query_processing/readable_store.rs"
     },
     {
-      "sha256": "sha256:d4ed691bef602698",
+      "sha256": "sha256:319e256ccfbb424e",
       "sources": [],
       "path": "src/json.rs"
     },
     {
-      "sha256": "sha256:f5eb625664fe63c9",
+      "sha256": "sha256:832286f954975559",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -363,6 +382,21 @@
         }
       ],
       "path": "src/stores/versioned_key_value_store.rs"
+    },
+    {
+      "sha256": "sha256:cc4002d187bdcdfc",
+      "sources": [],
+      "path": "tests/catalog/main.rs"
+    },
+    {
+      "sha256": "sha256:e769ea8f02cb4f9c",
+      "sources": [
+        {
+          "sha256": "sha256:11adeda078e41aab",
+          "path": "system/tests/catalog/test_types.py"
+        }
+      ],
+      "path": "tests/catalog/test_types.rs"
     },
     {
       "sha256": "sha256:11c0ee6d2e6030fc",

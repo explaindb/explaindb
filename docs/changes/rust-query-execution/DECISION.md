@@ -38,6 +38,8 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
 - **JSON** (`src/json.rs`): a recursive-descent reader and a compact writer of their own (no `serde`; the crate
   allows only `indexmap` and `sha2`), strict as Python's `parse_json` (duplicate keys, `NaN`/`Infinity`, lone
   surrogates, numbers beyond a float, nesting deeper than 256) and writing as `dump_json`.
+- **Column types** (`src/catalog/types.rs`): the port of `ColumnType` with its record form, which the plan JSON and
+  the row file use for types; the rest of the catalog stays in Python.
 - **Hash keys**: `HashKey` (`key_value`) has Python's dict equality: every number that equals a decimal of the port is
   that decimal with as few digits after the point as possible (`1`, `1.0`, `Decimal("1.00")` one key), any other float
   its bits; all NaNs one key; `0.0` and `-0.0` one key.

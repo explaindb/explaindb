@@ -387,10 +387,36 @@ impl Parser<'_> {
     }
 }
 
+impl Json {
+    /// The value as Python's `repr` writes the value that `json.loads` gives for it, for messages: e.g. `None`,
+    /// `True`, `15`, `15.0`, `'INT'`, `['INT']` or `{'kind': 1}`.
+    pub fn python_repr(&self) -> String {
+        match self {
+            Json::Null => "None".to_string(),
+            Json::Bool(true) => "True".to_string(),
+            Json::Bool(false) => "False".to_string(),
+            Json::Int(number) => number.to_string(),
+            Json::Float(number) => python_float_text(*number),
+            Json::Str(text) => python_repr(text),
+            Json::Array(items) => {
+                let items: Vec<String> = items.iter().map(Json::python_repr).collect();
+                format!("[{}]", items.join(", "))
+            }
+            Json::Object(pairs) => {
+                let pairs: Vec<String> = pairs
+                    .iter()
+                    .map(|(key, value)| format!("{}: {}", python_repr(key), value.python_repr()))
+                    .collect();
+                format!("{{{}}}", pairs.join(", "))
+            }
+        }
+    }
+}
+
 /// A string as Python's `repr` writes it in the messages: in single quotes, unless it holds a single quote and no
 /// double quote; a backslash, the quote, the control characters, U+00A0 and U+00AD escaped. Python escapes every
 /// other character that is not printable too (e.g. U+200B), which the crate cannot tell without Unicode's tables.
-fn python_repr(text: &str) -> String {
+pub fn python_repr(text: &str) -> String {
     let quote: char = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
