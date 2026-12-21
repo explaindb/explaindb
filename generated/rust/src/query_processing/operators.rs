@@ -307,7 +307,8 @@ impl Operator for TableScan {
             .borrow_mut()
             .read_objects(self.ta_id, &self.prefix)
             .unwrap_or_else(|error| panic!("a table scan cannot read: {error}"));
-        // the qualified names of the columns of the last row, which the next rows of a table mostly share:
+        // the pairs (name, qualified name) of the columns of the rows so far, by position; the rows of a table mostly
+        // have the same columns, and a pair is reused only for the same name at its position:
         let mut qualified: Vec<(String, String)> = Vec::new();
         for (_, row) in rows {
             match &self.relation {

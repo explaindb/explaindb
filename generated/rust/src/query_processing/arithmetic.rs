@@ -640,7 +640,7 @@ fn integer_overflow(text: &str) -> QueryError {
 /// # Errors
 ///
 /// If the result needs more than 38 digits, or more than 38 digits after the point.
-fn normalized(result: &Exact, text: impl Fn() -> String) -> Result<Decimal, QueryError> {
+fn normalized(result: &Exact, text: impl FnOnce() -> String) -> Result<Decimal, QueryError> {
     // the 38 digits are checked first, as Python's decimal context does while it computes:
     let digits: Option<i128> = result
         .magnitude

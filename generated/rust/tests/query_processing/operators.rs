@@ -28,10 +28,9 @@
 //! (`system/query_processing/operators.py`).
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use explaindb::Scalar;
-use explaindb::interfaces::query_processing::operators::Operator;
+use explaindb::interfaces::query_processing::operators::{Operator, indent_};
 use explaindb::query_processing::arithmetic::QueryError;
 use explaindb::query_processing::expressions::{AggregateFunction, Tuple, Value};
 use explaindb::query_processing::operators::{
@@ -39,6 +38,7 @@ use explaindb::query_processing::operators::{
 };
 use explaindb::query_processing::predicates::Decimal;
 use explaindb::stores::mvcc::{TransactionalKeyValueStore, TransactionalStore};
+use explaindb::{KeyPart, Scalar, object_id};
 
 /// Builds a tuple from its columns, in order.
 fn row(cells: &[(&str, Scalar)]) -> Tuple {
@@ -113,6 +113,97 @@ fn test_table_scan_in_a_committed_transaction_panics() {
     let shared: Rc<RefCell<TransactionalKeyValueStore<Tuple>>> = Rc::new(RefCell::new(store));
     let plan: Rc<Collect> = Collect::new(TableScan::new(shared, "shop", "orders", ta_id, None));
     let _ = plan.interpret_open();
+}
+
+/// A sink that keeps every row pushed to it as the tuple it is, to check the column names of a scan.
+struct RowRecorder {
+    /// The operator whose rows are kept.
+    child: Rc<dyn Operator>,
+    /// The rows of the last run.
+    rows: RefCell<Vec<Tuple>>,
+}
+
+impl Operator for RowRecorder {
+    /// See [`Operator::set_parent`]: a sink pushes nothing, so it keeps no parent.
+    fn set_parent(&self, _parent: Weak<dyn Operator>) {}
+
+    /// See [`Operator::interpret_open`]: forgets the rows of a former run and opens the child.
+    fn interpret_open(&self) -> Result<(), QueryError> {
+        self.rows.borrow_mut().clear();
+        self.child.interpret_open()
+    }
+
+    /// See [`Operator::interpret_next`]: keeps the row.
+    fn interpret_next(&self, tup: &Tuple) -> Result<(), QueryError> {
+        self.rows.borrow_mut().push(tup.clone());
+        Ok(())
+    }
+
+    /// See [`Operator::interpret_close`]: closes the child.
+    fn interpret_close(&self) {
+        self.child.interpret_close();
+    }
+
+    /// See [`Operator::write_dump`].
+    fn write_dump(&self, indent: usize, out: &mut String) {
+        out.push_str(&format!("{}RowRecorder\n", indent_(indent)));
+        self.child.write_dump(indent + 2, out);
+    }
+}
+
+/// A scan with a relation keys every column of every row by the relation, in the order of the stored row, also when
+/// the rows of a table have different columns: other names, another order, fewer or more columns, none at all.
+#[test]
+fn test_a_scan_with_a_relation_qualifies_rows_of_different_columns() {
+    let shapes: Vec<Vec<&str>> = vec![
+        vec!["id", "a", "b"],
+        vec!["id", "a", "b"],
+        vec!["id", "b", "a"],
+        vec!["id", "a"],
+        vec!["id", "a", "b", "c"],
+        vec![],
+        vec!["x"],
+        vec!["id", "a", "b"],
+    ];
+
+    // write one row of each shape under the keys 1 to 8, in an open transaction:
+    let mut store: TransactionalKeyValueStore<Tuple> = TransactionalKeyValueStore::new();
+    let ta_id: u64 = store.begin_transaction().unwrap();
+    for (key, names) in shapes.iter().enumerate() {
+        let tup: Tuple = names
+            .iter()
+            .map(|name| (name.to_string(), Scalar::Int(key as i128)))
+            .collect();
+        let id: String = object_id("shop", "t", &[KeyPart::Int(key as i64 + 1)]).unwrap();
+        store.insert_object(&id, tup, ta_id).unwrap();
+    }
+
+    // scan the table with the relation r and keep the rows as tuples, twice:
+    let shared: Rc<RefCell<TransactionalKeyValueStore<Tuple>>> = Rc::new(RefCell::new(store));
+    let recorder: Rc<RowRecorder> = Rc::new(RowRecorder {
+        child: TableScan::new(shared, "shop", "t", ta_id, Some("r")),
+        rows: RefCell::new(Vec::new()),
+    });
+    recorder
+        .child
+        .set_parent(Rc::downgrade(&recorder) as Weak<dyn Operator>);
+    for _ in 0..2 {
+        recorder.interpret_open().expect("no query error");
+        recorder.interpret_close();
+
+        // every row has the names of its own shape, qualified, in order:
+        let keys: Vec<Vec<String>> = recorder
+            .rows
+            .borrow()
+            .iter()
+            .map(|tup| tup.keys().cloned().collect())
+            .collect();
+        let expected: Vec<Vec<String>> = shapes
+            .iter()
+            .map(|names| names.iter().map(|name| format!("r.{name}")).collect())
+            .collect();
+        assert_eq!(keys, expected);
+    }
 }
 
 /// A join plan opened twice gives the same rows: each run starts with an empty hash table and an empty result.
