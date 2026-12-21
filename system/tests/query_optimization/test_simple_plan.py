@@ -3036,6 +3036,672 @@ class ShopDistinctSimplePlanTest(ShopDuckDBTestCase):
         )
 
 
+class ShopSetOperationSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of set operations (UNION, EXCEPT, INTERSECT, each with and without ALL) return DuckDB's rows, types
+    and column names in every mode.
+
+    Each query runs interpreted and compiled, each without and with the semi-join reduction. DuckDB returns the rows of
+    a set operation in no particular order, so rows are compared as multisets, unless ORDER BY determines their order
+    (see :attr:`ORDERED_QUERIES`). The sample rows repeat c.nation_id (1, 2, 1, 3, 2, 3) and o.customer_id
+    (1, 1, 2, 3, 4, 2, 4); customers 5 and 6 have no order, so a LEFT JOIN of customer and orders gives NULLs.
+    """
+
+    #: the queries over nation n, customer c and orders o whose rows are compared as multisets, each with the
+    #: tolerance of its floats:
+    QUERIES: list[tuple[str, float]] = [
+        # every operator, with and without ALL, over repeated values on both sides:
+        (
+            "SELECT c.nation_id FROM customer c UNION SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c UNION ALL SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM orders o EXCEPT SELECT c.nation_id FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM orders o EXCEPT ALL SELECT c.nation_id FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c EXCEPT ALL SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c INTERSECT SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c INTERSECT ALL SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM orders o INTERSECT ALL SELECT c.nation_id FROM customer c",
+            0.0,
+        ),
+        # a table with itself: UNION removes, UNION ALL doubles, EXCEPT ALL empties, INTERSECT ALL keeps the rows:
+        (
+            "SELECT o.customer_id FROM orders o UNION SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM orders o UNION ALL SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM orders o EXCEPT ALL SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM orders o INTERSECT ALL SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        # several columns, a row equal only in all of them:
+        (
+            "SELECT c.nation_id, c.id FROM customer c EXCEPT SELECT o.customer_id, o.id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id AS a, o.customer_id AS b FROM orders o INTERSECT ALL "
+            "SELECT c.nation_id, c.nation_id FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT n.id, n.name FROM nation n UNION SELECT c.nation_id, c.name FROM customer c",
+            0.0,
+        ),
+        # NULLs of an outer join, which equal each other in every set operation:
+        (
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id UNION "
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id EXCEPT "
+            "SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id EXCEPT ALL "
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND o.id < 3",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id INTERSECT ALL "
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND o.id > 4",
+            0.0,
+        ),
+        (
+            "SELECT c.name, o.total FROM customer c LEFT JOIN orders o ON c.id = o.customer_id INTERSECT "
+            "SELECT c.name, o.total FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND o.total > 5",
+            0.0,
+        ),
+        # empty sides: left, right and both:
+        (
+            "SELECT o.id FROM orders o WHERE o.id > 100 UNION SELECT c.id FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT o.id FROM orders o UNION ALL SELECT c.id FROM customer c WHERE c.id > 100",
+            0.0,
+        ),
+        (
+            "SELECT o.id FROM orders o EXCEPT SELECT c.id FROM customer c WHERE c.id > 100",
+            0.0,
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE o.id > 100 EXCEPT ALL SELECT c.id FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT o.id FROM orders o INTERSECT SELECT c.id FROM customer c WHERE c.id > 100",
+            0.0,
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE o.id > 100 INTERSECT ALL SELECT c.id FROM customer c WHERE c.id > 100",
+            0.0,
+        ),
+        # three SELECTs: INTERSECT binds tighter, UNION and EXCEPT go from left to right, parentheses group:
+        (
+            "SELECT c.id FROM customer c UNION SELECT o.id FROM orders o INTERSECT SELECT n.id FROM nation n",
+            0.0,
+        ),
+        (
+            "(SELECT c.id FROM customer c UNION SELECT o.id FROM orders o) INTERSECT SELECT n.id FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT c.id FROM customer c EXCEPT SELECT o.id FROM orders o UNION SELECT n.id FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT c.id FROM customer c EXCEPT (SELECT o.id FROM orders o UNION SELECT n.id FROM nation n)",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c UNION ALL SELECT n.id FROM nation n EXCEPT SELECT o.id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c UNION ALL SELECT n.id FROM nation n EXCEPT ALL "
+            "SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c INTERSECT ALL SELECT o.customer_id FROM orders o "
+            "EXCEPT ALL SELECT n.id FROM nation n WHERE n.id = 1",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c UNION ALL SELECT o.customer_id FROM orders o INTERSECT ALL "
+            "SELECT o.customer_id FROM orders o",
+            0.0,
+        ),
+        # four SELECTs with nested parentheses:
+        (
+            "(SELECT c.id FROM customer c EXCEPT SELECT o.id FROM orders o) UNION ALL "
+            "(SELECT n.id FROM nation n INTERSECT SELECT o.customer_id FROM orders o)",
+            0.0,
+        ),
+        # the common type of a column: INTEGER and DECIMAL(15,2), DECIMAL scales, DOUBLE, count, sum, avg:
+        ("SELECT o.total FROM orders o UNION SELECT c.id FROM customer c", 0.0),
+        ("SELECT c.id FROM customer c UNION ALL SELECT o.total FROM orders o", 0.0),
+        (
+            "SELECT o.total * o.total AS sq FROM orders o UNION SELECT o.total FROM orders o",
+            0.0,
+        ),
+        ("SELECT o.total FROM orders o UNION SELECT 1.5 FROM nation n", 0.0),
+        ("SELECT o.total FROM orders o EXCEPT SELECT 1.5 FROM nation n", 0.0),
+        (
+            "SELECT o.total FROM orders o UNION ALL SELECT o.total * 1e0 FROM orders o",
+            REL_TOL,
+        ),
+        ("SELECT o.id FROM orders o UNION SELECT o.id / 2 FROM orders o", REL_TOL),
+        (
+            "SELECT count(*) AS k FROM orders o UNION ALL SELECT sum(o.total) FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT avg(o.id) AS a FROM orders o UNION ALL SELECT o.total FROM orders o",
+            REL_TOL,
+        ),
+        (
+            "SELECT o.customer_id, count(*) AS k FROM orders o GROUP BY o.customer_id UNION "
+            "SELECT c.id, 0 FROM customer c",
+            0.0,
+        ),
+        # each set operation has the type of its own two sides: the EXCEPT compares exact integers below the DOUBLE
+        # of the UNION ALL, the UNION and the DISTINCT keep two integers that are one DOUBLE:
+        (
+            "(SELECT 9007199254740993 AS b FROM nation n EXCEPT SELECT 9007199254740992 FROM nation n) "
+            "UNION ALL SELECT 0.5e0 FROM nation n",
+            0.0,
+        ),
+        (
+            "(SELECT 9007199254740993 AS b FROM nation n UNION SELECT 9007199254740992 FROM nation n) "
+            "UNION ALL SELECT 0.5e0 FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT o.id + 9007199254740992 AS b FROM orders o UNION ALL SELECT 0.5e0 FROM nation n",
+            0.0,
+        ),
+        (
+            "(SELECT o.total FROM orders o INTERSECT SELECT 0.25 FROM nation n) UNION SELECT c.id FROM customer c",
+            0.0,
+        ),
+        # strings and dates, also as constants:
+        ("SELECT n.name FROM nation n UNION SELECT c.name FROM customer c", 0.0),
+        (
+            "SELECT n.name FROM nation n UNION SELECT 'SPAIN' FROM nation n EXCEPT SELECT c.name FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT o.order_date FROM orders o UNION SELECT DATE '2024-01-01' FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT o.order_date FROM orders o INTERSECT SELECT DATE '2024-01-01' FROM nation n",
+            0.0,
+        ),
+        # SELECTs with joins, WHERE, GROUP BY with HAVING, DISTINCT, CASE, arithmetic, semi joins and IN:
+        (
+            "SELECT n.name FROM nation n, customer c WHERE n.id = c.nation_id AND c.id < 3 "
+            "UNION ALL SELECT n.name FROM nation n, customer c, orders o "
+            "WHERE n.id = c.nation_id AND c.id = o.customer_id AND o.total > 5",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id, count(*) AS k FROM customer c GROUP BY c.nation_id HAVING count(*) > 1 "
+            "INTERSECT SELECT o.customer_id, count(*) FROM orders o GROUP BY o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT o.customer_id FROM orders o UNION ALL SELECT DISTINCT c.nation_id FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT CASE WHEN o.total > 5 THEN 'big' ELSE 'small' END AS size FROM orders o "
+            "EXCEPT ALL SELECT 'small' FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT o.id * 2 AS x FROM orders o INTERSECT SELECT c.id + c.nation_id FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id "
+            "EXCEPT SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > 5)",
+            0.0,
+        ),
+        (
+            "SELECT extract(year FROM o.order_date) AS y FROM orders o UNION SELECT 2023 FROM nation n",
+            0.0,
+        ),
+        # * in a SELECT, and computed outputs without a name in later SELECTs:
+        ("SELECT * FROM nation n UNION ALL SELECT c.id, c.name FROM customer c", 0.0),
+        ("SELECT n.id AS a FROM nation n UNION SELECT count(*) FROM orders o", 0.0),
+        # set operations in derived tables, also with column aliases, joined with a table and aggregated over:
+        (
+            "SELECT t.x FROM (SELECT c.id AS x FROM customer c EXCEPT SELECT o.customer_id FROM orders o) t",
+            0.0,
+        ),
+        (
+            "SELECT t.a, t.b FROM (SELECT c.id, c.name FROM customer c UNION SELECT n.id, n.name FROM nation n) "
+            "AS t(a, b) WHERE t.a > 1",
+            0.0,
+        ),
+        (
+            "SELECT c.name, t.k FROM customer c, (SELECT o.customer_id AS k FROM orders o "
+            "INTERSECT SELECT n.id FROM nation n) t WHERE c.id = t.k",
+            0.0,
+        ),
+        (
+            "SELECT count(*) AS n, sum(t.k) AS s FROM (SELECT o.customer_id AS k FROM orders o UNION ALL "
+            "SELECT c.nation_id FROM customer c) t",
+            0.0,
+        ),
+        (
+            "SELECT t.k, count(*) AS n FROM (SELECT o.customer_id AS k FROM orders o UNION ALL "
+            "SELECT c.nation_id FROM customer c) t GROUP BY t.k",
+            0.0,
+        ),
+        (
+            "SELECT t.v FROM (SELECT c.id AS v FROM customer c UNION SELECT o.total FROM orders o) t "
+            "WHERE t.v > 2",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT t.k FROM (SELECT o.customer_id AS k FROM orders o UNION ALL "
+            "SELECT o.customer_id FROM orders o) t",
+            0.0,
+        ),
+        # a set operation of computed outputs named by the column aliases of its derived table:
+        (
+            "SELECT t.n FROM (SELECT count(*) FROM orders o UNION ALL SELECT count(*) FROM customer c) AS t(n)",
+            0.0,
+        ),
+        # WITH, also read twice:
+        (
+            "WITH r AS (SELECT o.customer_id AS k FROM orders o UNION ALL SELECT c.id FROM customer c) "
+            "SELECT r.k, count(*) AS n FROM r GROUP BY r.k",
+            0.0,
+        ),
+        (
+            "WITH r AS (SELECT o.customer_id AS k FROM orders o EXCEPT SELECT 4 FROM nation n) "
+            "SELECT r.k, a.k AS m FROM r, r AS a WHERE r.k = a.k",
+            0.0,
+        ),
+        (
+            "WITH r AS (SELECT n.id FROM nation n), s AS (SELECT c.nation_id FROM customer c) "
+            "SELECT r.id FROM r INTERSECT ALL SELECT s.nation_id FROM s",
+            0.0,
+        ),
+        # IN, NOT IN and scalar subqueries:
+        (
+            "SELECT c.name FROM customer c WHERE c.id IN "
+            "(SELECT o.customer_id FROM orders o INTERSECT SELECT n.id FROM nation n)",
+            0.0,
+        ),
+        (
+            "SELECT c.name FROM customer c WHERE c.id NOT IN "
+            "(SELECT o.customer_id FROM orders o EXCEPT ALL SELECT n.id FROM nation n)",
+            0.0,
+        ),
+        (
+            "SELECT n.id FROM nation n WHERE n.id IN "
+            "(SELECT o.customer_id + 0 FROM orders o UNION SELECT c.nation_id FROM customer c WHERE c.id = 6)",
+            0.0,
+        ),
+        (
+            "SELECT (SELECT max(o.id) FROM orders o UNION SELECT 8 FROM nation n WHERE n.id = 1) AS m FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT n.name FROM nation n WHERE n.id = "
+            "(SELECT o.customer_id FROM orders o WHERE o.id = 3 INTERSECT SELECT c.nation_id FROM customer c)",
+            0.0,
+        ),
+        (
+            "SELECT n.name FROM nation n WHERE n.id < "
+            "(SELECT o.customer_id FROM orders o WHERE o.id > 100 UNION SELECT 3 FROM nation x WHERE x.id > 100)",
+            0.0,
+        ),
+        # with the features of the steps before: COALESCE and NULLIF over an outer join, string functions and LIKE,
+        # WHERE over the padded table of a LEFT JOIN, an inner JOIN … ON and a CROSS JOIN, IS NOT DISTINCT FROM:
+        (
+            "SELECT coalesce(o.id, 0) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "EXCEPT SELECT n.id FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT nullif(c.nation_id, 1) AS k FROM customer c "
+            "INTERSECT ALL SELECT nullif(o.customer_id, 1) FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT upper(c.name) AS u FROM customer c UNION SELECT lower(n.name) FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT c.name FROM customer c WHERE c.name LIKE '%a%' EXCEPT SELECT n.name FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.id IS NULL "
+            "UNION ALL SELECT n.id FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT c.id FROM customer c JOIN orders o ON c.id = o.customer_id "
+            "INTERSECT SELECT n.id FROM nation n CROSS JOIN customer x WHERE x.nation_id = n.id",
+            0.0,
+        ),
+        (
+            "SELECT c.id, CASE WHEN c.id IS NOT DISTINCT FROM NULL THEN 1 ELSE 0 END AS z FROM customer c "
+            "EXCEPT SELECT n.id, 0 FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT t.x FROM (SELECT c.name || '!' AS x FROM customer c UNION SELECT trim(n.name) FROM nation n) t "
+            "WHERE t.x IS NOT NULL",
+            0.0,
+        ),
+        (
+            "SELECT CASE WHEN n.id > 1 THEN NULL ELSE 'x' END AS s FROM nation n UNION SELECT c.name FROM customer c",
+            0.0,
+        ),
+    ]
+
+    #: the set operations whose ORDER BY determines the order of their rows, compared in that order:
+    ORDERED_QUERIES: list[tuple[str, float]] = [
+        (
+            "SELECT n.name FROM nation n UNION SELECT c.name FROM customer c ORDER BY 1",
+            0.0,
+        ),
+        (
+            "SELECT n.name FROM nation n UNION SELECT c.name FROM customer c ORDER BY name DESC LIMIT 3",
+            0.0,
+        ),
+        (
+            "SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY x DESC",
+            0.0,
+        ),
+        (
+            "SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY X LIMIT 4",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id, c.name FROM customer c UNION ALL SELECT n.id, n.name FROM nation n "
+            "ORDER BY 1 DESC, 2",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id FROM customer c EXCEPT ALL SELECT n.id FROM nation n ORDER BY 1",
+            0.0,
+        ),
+        (
+            "SELECT o.total FROM orders o INTERSECT SELECT c.id FROM customer c ORDER BY total",
+            0.0,
+        ),
+        # the ORDER BY and LIMIT on the parentheses around the set operation:
+        (
+            "(SELECT n.name FROM nation n UNION SELECT c.name FROM customer c) ORDER BY 1 DESC LIMIT 2",
+            0.0,
+        ),
+        # the ORDER BY inside the parentheses around the set operation, also with a LIMIT after them, and both in
+        # nested parentheses:
+        (
+            "(SELECT o.id FROM orders o UNION SELECT c.id FROM customer c ORDER BY 1)",
+            0.0,
+        ),
+        (
+            "(SELECT o.id FROM orders o UNION SELECT c.id FROM customer c ORDER BY 1 DESC) LIMIT 2",
+            0.0,
+        ),
+        (
+            "((SELECT o.id FROM orders o UNION SELECT c.id FROM customer c) ORDER BY 1) LIMIT 2",
+            0.0,
+        ),
+        # NULL last:
+        (
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id UNION "
+            "SELECT n.id FROM nation n ORDER BY 1 DESC",
+            0.0,
+        ),
+        # the first SELECT's computed output, sorted by its number:
+        (
+            "SELECT count(*) FROM orders o UNION ALL SELECT n.id FROM nation n ORDER BY 1",
+            0.0,
+        ),
+    ]
+
+    #: queries with LIMIT but no ORDER BY, whose rows DuckDB may choose differently; only their number is compared:
+    LIMITED_QUERIES: list[str] = [
+        "SELECT o.id FROM orders o UNION ALL SELECT c.id FROM customer c LIMIT 3",
+        "SELECT o.customer_id FROM orders o UNION SELECT c.nation_id FROM customer c LIMIT 2",
+        "((SELECT o.id FROM orders o) UNION ALL (SELECT c.id FROM customer c)) LIMIT 30",
+    ]
+
+    def rows_in_every_mode(
+        self, graph: QueryGraph
+    ) -> list[tuple[str, list[tuple[Any, ...]]]]:
+        """The rows of a graph interpreted and compiled, each without and with the semi-join reduction.
+
+        :param graph: The query graph.
+        :return: The rows of each mode, with the name of the mode.
+        """
+        return [
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+            (
+                "interpreted, reduced",
+                run_simple_plan(
+                    graph, self.store, self.TA_id, semi_join_reduction=True
+                ),
+            ),
+            (
+                "compiled, reduced",
+                query_rows_compiled(
+                    graph, self.store, self.TA_id, semi_join_reduction=True
+                ),
+            ),
+        ]
+
+    def test_plans_return_the_rows_of_duckdb_in_every_mode(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows with DuckDB's types in every mode, and the result
+        has DuckDB's column names."""
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows and column names:
+                result: duckdb.DuckDBPyConnection = self.connection.execute(sql)
+                expected: list[tuple[Any, ...]] = result.fetchall()
+                names: list[str] = [
+                    column[0] for column in cast(list[Any], result.description)
+                ]
+
+                # the rows of every mode, and the names of the outputs:
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertEqual(
+                    [output.column_name for output in graph.outputs], names
+                )
+                for mode, rows in self.rows_in_every_mode(graph):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInAnyOrder(rows, expected, rel_tol)
+
+    def test_ordered_plans_return_the_rows_of_duckdb_in_order_in_every_mode(
+        self,
+    ) -> None:
+        """For every ordered query, the simple plan returns DuckDB's rows in DuckDB's order in every mode."""
+        for sql, rel_tol in self.ORDERED_QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows, with and without the LIMIT:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                unlimited: list[tuple[Any, ...]] = self.connection.execute(
+                    without_limit(sql)
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in self.rows_in_every_mode(graph):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows,
+                            expected,
+                            sort_positions(graph),
+                            graph.limit,
+                            rel_tol,
+                            unlimited,
+                        )
+
+    def test_a_limit_without_order_takes_as_many_rows_as_duckdb(self) -> None:
+        """A LIMIT after a set operation without ORDER BY takes as many rows as DuckDB, each a row of the set
+        operation without the LIMIT."""
+        for sql in self.LIMITED_QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's number of rows, and all rows without the LIMIT:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                unlimited: set[tuple[Any, ...]] = set(
+                    self.connection.execute(without_limit(sql)).fetchall()
+                )
+                for mode, rows in self.rows_in_every_mode(self.graph_of(sql)):
+                    with self.subTest(mode=mode):
+                        self.assertEqual(len(rows), len(expected))
+                        self.assertLessEqual(set(rows), unlimited)
+
+    def test_a_scalar_subquery_of_a_set_operation_with_two_rows_is_an_error(
+        self,
+    ) -> None:
+        """A scalar subquery whose set operation gives more than one row is an error in both modes, as in DuckDB."""
+        sql: str = (
+            "SELECT (SELECT o.id FROM orders o WHERE o.id < 3 UNION SELECT 1 FROM nation n) AS v FROM nation n"
+        )
+        # DuckDB rejects it when it runs:
+        with self.assertRaisesRegex(duckdb.Error, "More than one row"):
+            self.connection.execute(sql).fetchall()
+
+        # the plans, too:
+        graph: QueryGraph = self.graph_of(sql)
+        for run in (run_simple_plan, query_rows_compiled):
+            with self.subTest(run=run.__name__):
+                with self.assertRaisesRegex(ValueError, "More than one row"):
+                    run(graph, self.store, self.TA_id)
+
+    def test_the_plans_of_set_operations(self) -> None:
+        """UNION is a grouping over UNION ALL; EXCEPT and INTERSECT are the counting operators over a grouping of
+        their left side; a side of another type is converted in the map that renames its columns, an inner set
+        operation of another type in a map of its own."""
+        cases: list[tuple[str, list[str]]] = [
+            (
+                "SELECT o.id FROM orders o UNION SELECT c.id FROM customer c",
+                [
+                    "Collect",
+                    "  Project on `unnamed_subquery.id`",
+                    "    GroupBy `unnamed_subquery.id` computing ``",
+                    "      UnionAll",
+                    "        Project on `unnamed_subquery.id`",
+                    "          Map computing `unnamed_subquery.id = o.id`",
+                    "            TableScan(shop.orders AS o)",
+                    "        Project on `unnamed_subquery.id`",
+                    "          Map computing `unnamed_subquery.id = c.id`",
+                    "            TableScan(shop.customer AS c)",
+                ],
+            ),
+            (
+                "SELECT o.id FROM orders o EXCEPT SELECT c.id FROM customer c",
+                [
+                    "Collect",
+                    "  Project on `unnamed_subquery.id`",
+                    "    ExceptAll on `unnamed_subquery.id`",
+                    "      GroupBy `unnamed_subquery.id` computing ``",
+                    "        Project on `unnamed_subquery.id`",
+                    "          Map computing `unnamed_subquery.id = o.id`",
+                    "            TableScan(shop.orders AS o)",
+                    "      Project on `unnamed_subquery.id`",
+                    "        Map computing `unnamed_subquery.id = c.id`",
+                    "          TableScan(shop.customer AS c)",
+                ],
+            ),
+            (
+                "SELECT o.total FROM orders o INTERSECT ALL SELECT c.id FROM customer c",
+                [
+                    "Collect",
+                    "  Project on `unnamed_subquery.total`",
+                    "    IntersectAll on `unnamed_subquery.total`",
+                    "      Project on `unnamed_subquery.total`",
+                    "        Map computing `unnamed_subquery.total = o.total`",
+                    "          TableScan(shop.orders AS o)",
+                    "      Project on `unnamed_subquery.total`",
+                    "        Map computing `unnamed_subquery.total = c.id + 0.00`",
+                    "          TableScan(shop.customer AS c)",
+                ],
+            ),
+            (
+                "(SELECT o.id FROM orders o UNION ALL SELECT c.id FROM customer c) UNION ALL "
+                "SELECT n.id * 1e0 FROM nation n",
+                [
+                    "Collect",
+                    "  Project on `unnamed_subquery.id`",
+                    "    UnionAll",
+                    "      Project on `unnamed_subquery.id`",
+                    "        Map computing `unnamed_subquery.id = unnamed_subquery.id# + 0.0`",
+                    "          UnionAll",
+                    "            Project on `unnamed_subquery.id#`",
+                    "              Map computing `unnamed_subquery.id# = o.id`",
+                    "                TableScan(shop.orders AS o)",
+                    "            Project on `unnamed_subquery.id#`",
+                    "              Map computing `unnamed_subquery.id# = c.id`",
+                    "                TableScan(shop.customer AS c)",
+                    "      Project on `unnamed_subquery.id`",
+                    "        Map computing `unnamed_subquery.id = _col_0`",
+                    "          Map computing `_col_0 = n.id * 1.0`",
+                    "            TableScan(shop.nation AS n)",
+                ],
+            ),
+        ]
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                plan: Collect = simple_plan(self.graph_of(sql), self.store, self.TA_id)
+                self.assertEqual(dump_of(plan).splitlines(), expected)
+
+    def test_query_json_of_a_set_operation_gives_the_rows_of_the_plan(self) -> None:
+        """The query document of a set operation runs to the rows of its simple plan."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT o.customer_id FROM orders o EXCEPT ALL SELECT c.nation_id FROM customer c "
+            "UNION SELECT n.id FROM nation n ORDER BY 1"
+        )
+        document: dict[str, Any] = query_to_json(graph, self.store, self.TA_id)
+        self.assertEqual(
+            run_query_json(document, self.store, self.TA_id),
+            run_simple_plan(graph, self.store, self.TA_id),
+        )
+
+
 class ShopNullSimplePlanTest(ShopDuckDBTestCase):
     """Simple plans of queries with NULL, IS [NOT] NULL and NOT over values that may be NULL return DuckDB's rows,
     interpreted and compiled, with and without the reduction by Bloom filters: SQL's three-valued logic.

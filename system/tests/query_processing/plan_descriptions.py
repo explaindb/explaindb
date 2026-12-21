@@ -33,7 +33,7 @@ import pickle
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from system.interfaces.query_processing.operators import Operator
 from system.interfaces.query_processing.readable_store import ReadableStore
@@ -43,9 +43,11 @@ from system.query_processing.operators import (
     SHJ,
     AntiJ,
     Collect,
+    ExceptAll,
     Filter,
     FullOuterJ,
     GroupBy,
+    IntersectAll,
     LeftOuterJ,
     Limit,
     Map,
@@ -54,6 +56,7 @@ from system.query_processing.operators import (
     SemiJ,
     Sort,
     TableScan,
+    UnionAll,
 )
 from system.query_processing.vectorized_operators import (
     VectorizedCollect,
@@ -237,6 +240,9 @@ _COMPILABLE: tuple[type[Operator], ...] = (
     FullOuterJ,
     SemiJ,
     AntiJ,
+    UnionAll,
+    ExceptAll,
+    IntersectAll,
 )
 """The operators that :func:`_rebuild` copies, by their exact class."""
 
@@ -337,6 +343,17 @@ def _rebuild(
             operator.left_attrs,
             operator.right_attrs,
             operator.residual,
+        )
+    if type(operator) is UnionAll:  # pylint: disable=unidiomatic-typecheck
+        return UnionAll(children[0], children[1])
+    if type(operator) in (ExceptAll, IntersectAll):
+        counting: type[ExceptAll] | type[IntersectAll] = type(
+            cast(ExceptAll | IntersectAll, operator)
+        )
+        return counting(
+            children[0],
+            children[1],
+            list(cast(ExceptAll | IntersectAll, operator).attributes),
         )
     if type(operator) is AntiJ:  # pylint: disable=unidiomatic-typecheck
         return AntiJ(

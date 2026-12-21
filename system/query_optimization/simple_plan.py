@@ -32,11 +32,14 @@ from system.query_optimization.query_graph import (
     Node,
     OutputColumn,
     QueryGraph,
+    SetOperation,
 )
 from system.query_processing.expressions import (
+    Add,
     AggregateCall,
     And,
     Column,
+    Constant,
     Predicate,
     QualifiedColumn,
     Value,
@@ -47,9 +50,11 @@ from system.query_processing.operators import (
     Aggregate,
     AntiJ,
     Collect,
+    ExceptAll,
     Filter,
     FullOuterJ,
     GroupBy,
+    IntersectAll,
     LeftOuterJ,
     Limit,
     Map,
@@ -58,6 +63,7 @@ from system.query_processing.operators import (
     Sort,
     SortKey,
     TableScan,
+    UnionAll,
 )
 from system.query_processing.plan_json import query_body, query_document
 
@@ -233,7 +239,8 @@ def simple_plan(
     of the query.
 
     A derived table is planned like a relation: the plan of its query (see :func:`_derived_scan`) takes the place of
-    the scan.
+    the scan. The query of a derived table may be a set operation (UNION, EXCEPT, INTERSECT), whose plan combines the
+    plans of its SELECTs, see :func:`_set_operation_plan`.
 
     With ``semi_join_reduction``, the plan of an acyclic query (see :meth:`QueryGraph.join_tree`, rooted at the first
     relation) reduces its relations by semi-joins as in the first pass of Yannakakis' algorithm, with Bloom filters
@@ -680,19 +687,101 @@ def _derived_scan(
     volume``, and a :class:`Project` on these names. Relation names are unique in the whole query, so the new names
     cannot clash with the attributes of the inner plan.
 
+    A set operation as the query gives these names to the columns of each of its SELECTs, see
+    :func:`_set_operation_plan`.
+
     :param node: The node of the derived table.
     :param store: The store holding the tables of its query.
     :param TA_id: The id of the open transaction that the scans read in.
     :param semi_join_reduction: Whether the plan of its query reduces its relations, see :func:`simple_plan`.
-    :return: The projection.
+    :return: The projection, or the topmost operator of the set operation.
     :raises ValueError: If the query needs a cross product, see :func:`simple_plan`.
     """
-    names: dict[str, Value] = {
-        QualifiedColumn(node.name, column).name: Column(attribute_of(output))
-        for column, output in zip(node.columns, node.query.outputs, strict=True)
-    }
-    plan: Operator = Map(_rows(node.query, store, TA_id, semi_join_reduction), names)
-    return Project(plan, list(names))
+    columns: list[str] = [
+        QualifiedColumn(node.name, column).name for column in node.columns
+    ]
+    return _set_operation_plan(node.query, columns, store, TA_id, semi_join_reduction)
+
+
+def _set_operation_plan(
+    query: QueryGraph | SetOperation,
+    columns: list[str],
+    store: ReadableStore,
+    TA_id: int,
+    semi_join_reduction: bool,
+    zeros: tuple[Any, ...] = (),
+) -> Operator:
+    """The plan of a query or of a set operation whose rows hold given column names.
+
+    A query is the plan of its graph (without the projection), followed by a :class:`Map` that copies the attribute of
+    every output into the column of its position, maybe converted by adding a zero (see
+    :attr:`SetOperation.left_zeros`), e.g. ``t.total = o.id + 0.00``, and a :class:`Project` on the columns. A set
+    operation combines the plans of its two sides, whose rows then have the same columns, each side converted to the
+    types of the columns:
+
+    - ``UNION ALL`` is a :class:`UnionAll`, which pushes the rows of both sides; ``UNION`` a :class:`GroupBy` on all
+      columns without aggregates above it, which keeps each different row once;
+    - ``EXCEPT ALL`` and ``INTERSECT ALL`` are an :class:`ExceptAll` and an :class:`IntersectAll`, which count the rows
+      of the right side and let each row of the left side take one count; ``EXCEPT`` and ``INTERSECT`` the same over
+      a :class:`GroupBy` on the left side, so each different left row is kept once, if the right side has no equal
+      row or if it has one.
+
+    :param query: The graph of a query or a set operation.
+    :param columns: The names of the columns, one per output, e.g. qualified names of a derived table such as
+        ``t.total``; no attribute of the plans of the queries has such a name.
+    :param store: The store holding the tables of the queries.
+    :param TA_id: The id of the open transaction that the scans read in.
+    :param semi_join_reduction: Whether the plan of each query reduces its relations, see :func:`simple_plan`.
+    :param zeros: The zero added to each column to convert it, None for a column that is not converted; empty if no
+        column is.
+    :return: The topmost operator.
+    :raises ValueError: If a query needs a cross product, see :func:`simple_plan`.
+    """
+    converts: list[Any] = list(zeros) or [None] * len(columns)
+    if isinstance(query, QueryGraph):
+        names: dict[str, Value] = {
+            column: _plus(Column(attribute_of(output)), zero)
+            for column, output, zero in zip(
+                columns, query.outputs, converts, strict=True
+            )
+        }
+        plan: Operator = Map(_rows(query, store, TA_id, semi_join_reduction), names)
+        return Project(plan, columns)
+    if any(zero is not None for zero in converts):
+        # the rows of the set operation under names of their own, e.g. t.total#, then converted:
+        unconverted: list[str] = [f"{column}#" for column in columns]
+        inner: Operator = _set_operation_plan(
+            query, unconverted, store, TA_id, semi_join_reduction
+        )
+        conversions: dict[str, Value] = {
+            column: _plus(Column(name), zero)
+            for column, name, zero in zip(columns, unconverted, converts, strict=True)
+        }
+        return Project(Map(inner, conversions), columns)
+    left: Operator = _set_operation_plan(
+        query.left, columns, store, TA_id, semi_join_reduction, query.left_zeros
+    )
+    right: Operator = _set_operation_plan(
+        query.right, columns, store, TA_id, semi_join_reduction, query.right_zeros
+    )
+    if query.operator == "union":
+        union: Operator = UnionAll(left, right)
+        return union if query.all else GroupBy(union, columns, [])
+    if not query.all:
+        left = GroupBy(left, columns, [])
+    if query.operator == "except":
+        return ExceptAll(left, right, columns)
+    return IntersectAll(left, right, columns)
+
+
+def _plus(value: Value, zero: Any) -> Value:
+    """A value converted to another type by adding a zero of that type.
+
+    :param value: The value.
+    :param zero: The zero, e.g. ``Decimal("0.00")`` or ``0.0``; None for no conversion.
+    :return: ``Add(value, Constant(zero))``, or the value itself for None.
+    """
+    return value if zero is None else Add(value, Constant(zero))
 
 
 def _join_key(edges: tuple[JoinEdge, ...], new: str) -> tuple[list[str], list[str]]:

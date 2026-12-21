@@ -17,8 +17,8 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 #
-"""The query graph: relations, filters, joins, grouping, output columns, order, limit and scalar subqueries; factories
-for chain, star, cycle and clique queries."""
+"""The query graph: relations, filters, joins, grouping, output columns, order, limit and scalar subqueries, and set
+operations of query graphs; factories for chain, star, cycle and clique queries."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Deque, Literal, cast, get_args
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from system.catalog.schema import TableSchema, check_name
 from system.query_optimization.problems import Problem
@@ -301,22 +302,165 @@ class RelationNode:
         self.schema.column(column)
 
 
+#: the operator of a set operation, as SQL writes it in lower case:
+type SetOperator = Literal["union", "except", "intersect"]
+
+
+@dataclass(frozen=True)
+class SetOperation:
+    """A set operation of two queries: ``left UNION right``, ``left EXCEPT right`` or ``left INTERSECT right``, each
+    with ``ALL`` or without, e.g. the query of the derived table ``(SELECT … UNION SELECT …) AS t``.
+
+    Each side is the query graph of a SELECT or another set operation; all SELECTs have the same number of outputs, and
+    the outputs of the first SELECT name the columns of the result. Without ``ALL`` the result holds each different row
+    once; with ``ALL`` a row that the left side gives ``l`` times and the right side ``r`` times comes ``l + r`` times
+    out of a union, ``max(0, l - r)`` times out of a difference and ``min(l, r)`` times out of an intersection. Two
+    rows are equal if their values are equal column by column, NULL equal to NULL, as in SQL.
+    """
+
+    #: ``"union"``, ``"except"`` or ``"intersect"``:
+    operator: SetOperator
+    #: whether the operation keeps repeated rows (``UNION ALL``, …) instead of each different row once:
+    all: bool
+    #: the left side:
+    left: QueryGraph | SetOperation
+    #: the right side:
+    right: QueryGraph | SetOperation
+    #: per column, the zero whose addition converts the values of the left side to the column's type, e.g.
+    #: ``Decimal("0.00")`` for INTEGER values in a DECIMAL column or ``0.0`` for a DOUBLE column, as DuckDB computes
+    #: ``x + 0.00`` with the larger scale; None where the left side has that type. Empty: no column is converted:
+    left_zeros: tuple[Any, ...] = ()
+    #: the same for the right side:
+    right_zeros: tuple[Any, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Checks the operator, the flag, the two sides and the zeros.
+
+        :raises ValueError: If the operator is unknown, a side is a graph of numbered relations (without relations or
+            outputs), the two sides have different numbers of columns, a relation name occurs in both sides, or the
+            zeros of a side are neither empty nor one per column.
+        :raises TypeError: If ``all`` is no bool, a side is neither a :class:`QueryGraph` nor a
+            :class:`SetOperation`, or a zero is neither None nor a zero of type ``Decimal`` or ``float``.
+        """
+        object.__setattr__(self, "left_zeros", _tuple_of("the zeros", self.left_zeros))
+        object.__setattr__(
+            self, "right_zeros", _tuple_of("the zeros", self.right_zeros)
+        )
+        if self.operator not in get_args(SetOperator.__value__):
+            raise ValueError(f"unknown set operator: {self.operator!r}")
+        if not isinstance(self.all, bool):
+            raise TypeError(f"all is a bool, not {self.all!r}")
+        for side in (self.left, self.right):
+            if not isinstance(side, (QueryGraph, SetOperation)):
+                raise TypeError(
+                    f"a side of a set operation is a QueryGraph or a SetOperation, not {side!r}"
+                )
+            if isinstance(side, QueryGraph) and (not side.nodes or not side.outputs):
+                raise ValueError(
+                    "a side of a set operation is the graph of a query, with relations and outputs"
+                )
+        if len(self.left.outputs) != len(self.right.outputs):
+            raise ValueError(
+                f"the sides of a set operation have {len(self.left.outputs)} and {len(self.right.outputs)} columns"
+            )
+        for zeros in (self.left_zeros, self.right_zeros):
+            if zeros and len(zeros) != len(self.left.outputs):
+                raise ValueError(
+                    f"a set operation of {len(self.left.outputs)} columns has {len(zeros)} zeros for a side"
+                )
+            for zero in zeros:
+                if zero is not None and (
+                    type(zero)  # pylint: disable=unidiomatic-typecheck
+                    not in (Decimal, float)
+                    or zero != 0
+                ):
+                    raise TypeError(
+                        f"a zero of a set operation is a Decimal or float zero or None, not {zero!r}"
+                    )
+        names: list[RelationName] = _relation_names_of_query(self)
+        repeated: list[RelationName] = sorted(
+            {name for name in names if names.count(name) > 1}
+        )
+        if repeated:
+            raise ValueError(
+                f"the relation names {repeated} occur in both sides of a set operation"
+            )
+
+    @property
+    def outputs(self) -> tuple[OutputColumn, ...]:
+        """The outputs of the first SELECT, which name the columns of the result."""
+        return self.left.outputs
+
+    @property
+    def branches(self) -> tuple[QueryGraph, ...]:
+        """The query graphs of all SELECTs, from left to right."""
+        return tuple(
+            branch
+            for side in (self.left, self.right)
+            for branch in (side.branches if isinstance(side, SetOperation) else (side,))
+        )
+
+    def __str__(self) -> str:
+        """The set operation as text: its operator, then each side numbered and indented, with the conversions of its
+        columns, e.g.::
+
+            UNION ALL
+              1:
+                nodes:
+                  0 o: shop.orders AS o
+                …
+              2: (converted: column 1 + 0.00)
+                INTERSECT
+                  1:
+                    …
+        """
+        lines: list[str] = [self.operator.upper() + (" ALL" if self.all else "")]
+        sides = ((self.left, self.left_zeros), (self.right, self.right_zeros))
+        for number, (side, zeros) in enumerate(sides, start=1):
+            # the conversions of the side's columns to the types of the columns, e.g. "column 1 + 0.00":
+            converted: str = ", ".join(
+                f"column {position} + {zero}"
+                for position, zero in enumerate(zeros, start=1)
+                if zero is not None
+            )
+            lines.append(
+                f"  {number}:" + (f" (converted: {converted})" if converted else "")
+            )
+            lines.extend(f"    {line}" for line in str(side).splitlines())
+        return "\n".join(lines)
+
+
+def _relation_names_of_query(query: QueryGraph | SetOperation) -> list[RelationName]:
+    """The names of the relations of a query, a graph or a set operation, at any depth.
+
+    :param query: The query.
+    :return: The names, with repetitions, see :func:`_relation_names_of`.
+    """
+    if isinstance(query, SetOperation):
+        return [
+            name
+            for branch in query.branches
+            for name in _relation_names_of(branch.nodes)
+        ]
+    return _relation_names_of(query.nodes)
+
+
 @dataclass(frozen=True)
 class DerivedTableNode:
     """A derived table: a query in FROM with an alias, e.g. ``(SELECT … ) AS shipping``, with the filters that read
     only it.
 
     The outer query reads it like a table whose columns are the outputs of the inner query, in order; column aliases
-    such as ``AS t(a, b)`` rename the first of them. The inner query is a query graph of its own, whose relation names
-    differ from those of the outer query.
+    such as ``AS t(a, b)`` rename the first of them. The inner query is a query graph of its own, or a set operation of
+    such graphs (``(SELECT … UNION SELECT …) AS t``), whose relation names differ from those of the outer query.
     """
 
     #: the name of the relation, unique in the whole query; qualified columns use it:
     name: RelationName
     #: the alias as written in the query, for display:
     sql_alias: str
-    #: the graph of the inner query:
-    query: QueryGraph
+    #: the graph of the inner query, or its set operation:
+    query: QueryGraph | SetOperation
     #: the names of the columns the outer query reads, one per output of ``query``, in the order of its outputs:
     columns: tuple[str, ...]
     #: the conjuncts of the WHERE clause that read only this relation, e.g. ``shipping.l_year > 1995``:
@@ -329,20 +473,24 @@ class DerivedTableNode:
             relations, its relations include one named as the derived table, the number of columns differs from that
             of its outputs, a column name repeats, or a filter reads no column, a column of another relation or a
             column that the derived table does not have.
-        :raises TypeError: If the inner query is no :class:`QueryGraph`, a filter is no :class:`Predicate`, or a
-            filter reads a plain :class:`Column`.
+        :raises TypeError: If the inner query is neither a :class:`QueryGraph` nor a :class:`SetOperation`, a filter
+            is no :class:`Predicate`, or a filter reads a plain :class:`Column`.
         """
         object.__setattr__(self, "filters", _tuple_of("the filters", self.filters))
         object.__setattr__(self, "columns", _tuple_of("the columns", self.columns))
         check_name("relation", self.name)
         check_name("alias", self.sql_alias)
-        if not isinstance(self.query, QueryGraph):
-            raise TypeError(f"the inner query is a QueryGraph, not {self.query!r}")
-        if not self.query.nodes or not self.query.outputs:
+        if not isinstance(self.query, (QueryGraph, SetOperation)):
+            raise TypeError(
+                f"the inner query is a QueryGraph or a SetOperation, not {self.query!r}"
+            )
+        if isinstance(self.query, QueryGraph) and (
+            not self.query.nodes or not self.query.outputs
+        ):
             raise ValueError(
                 "the inner query is the graph of a query, with relations and outputs"
             )
-        if self.name in _relation_names_of(self.query.nodes):
+        if self.name in _relation_names_of_query(self.query):
             raise ValueError(
                 f"the inner query of the derived table {self.name} has a relation of the same name"
             )
@@ -385,7 +533,7 @@ def _relation_names_of(nodes: Iterable[Node]) -> list[RelationName]:
     for node in nodes:
         names.append(node.name)
         if isinstance(node, DerivedTableNode):
-            names.extend(_relation_names_of(node.query.nodes))
+            names.extend(_relation_names_of_query(node.query))
     return names
 
 
@@ -1573,7 +1721,8 @@ class QueryGraph:
         An output written without a name shows DuckDB's name after its internal one, e.g.
         ``sum(l.l_quantity) AS _col_5 (shown as sum(l_quantity))``.
 
-        A derived table shows its columns and, indented below ``subquery:``, the graph of its query, e.g.::
+        A derived table shows its columns and, indented below ``subquery:``, the graph of its query (or its set
+        operation, see :meth:`SetOperation.__str__`), e.g.::
 
             nodes:
               0 t: (subquery) AS t(customer_id, s)

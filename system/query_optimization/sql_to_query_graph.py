@@ -20,7 +20,8 @@
 """From SQL text to a query graph, for select-project-join queries with grouping, order and limit: ``SELECT outputs
 FROM tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs LIMIT n``; a table in FROM may be a
 derived table, ``(SELECT …) AS name``, which is translated into a query graph of its own. ``WITH r AS (SELECT …)``
-at the start of the query names a query, and every reference to ``r`` is translated as a derived table.
+at the start of the query names a query, and every reference to ``r`` is translated as a derived table. A set
+operation (``UNION``, ``EXCEPT``, ``INTERSECT``, each with or without ``ALL``) is the query of a derived table, too.
 
 sqlglot parses the text, lower-cases the identifiers (as DuckDB does) and resolves every column to its table; the
 translation into a :class:`QueryGraph` is done here. Every sqlglot node type that is not listed here is refused, so
@@ -83,6 +84,8 @@ from system.query_optimization.query_graph import (
     RelationNames,
     RelationNode,
     ScalarSubquery,
+    SetOperation,
+    SetOperator,
     columns_outside_aggregates,
     relations_of,
 )
@@ -327,6 +330,20 @@ _DERIVED_NAMESPACE: str = "derived table"
 #: the construct of the refusal of a derived table that reads a relation of an enclosing FROM:
 _LATERAL: str = "a correlated derived table (LATERAL)"
 
+# the key in the meta data of sqlglot's node of a SELECT that _wrap_set_operations puts around a set operation:
+# "statement" around the set operation of the statement, "subquery" around one of a scalar or IN subquery:
+_WRAPPED: str = "wrapped_set_operation"
+
+# the operators of sqlglot's set operations:
+_SET_OPERATORS: dict[type[exp.Expr], SetOperator] = {
+    exp.Union: "union",
+    exp.Except: "except",
+    exp.Intersect: "intersect",
+}
+
+# the clauses that a set operation or its parentheses may carry, which apply to the whole set operation, by key:
+_MODIFIERS: dict[str, str] = {"order": "ORDER BY", "limit": "LIMIT", "offset": "OFFSET"}
+
 # the units of extract that DuckDB reads as the year, in lower case:
 _YEAR_UNITS: frozenset[str] = frozenset({"year", "years", "y", "yr", "yrs"})
 
@@ -409,8 +426,8 @@ class _DerivedSchema:
     namespace: str
     #: the name of the relation, also the name of its placeholder table:
     name: RelationName
-    #: the graph of the query of the derived table:
-    query: QueryGraph
+    #: the graph of the query of the derived table, or its set operation:
+    query: QueryGraph | SetOperation
     #: the columns, one per output of the query:
     columns: tuple[_DerivedColumn, ...]
 
@@ -581,6 +598,11 @@ def sql_to_query_graph(
     subquery or in another common table expression, is translated as the derived table ``(SELECT …) AS r``, see
     :func:`_inline_common_table_expressions`.
 
+    A set operation, ``A UNION [ALL] B``, ``EXCEPT [ALL]`` or ``INTERSECT [ALL]``, is the query of a derived table
+    (a :class:`SetOperation`); a statement that is one, and one in ``x IN (…)`` or in a scalar subquery, is first
+    rewritten to ``SELECT * FROM (…) AS unnamed_subquery``, see :func:`_wrap_set_operations`. Each set operation
+    converts a side to the common number type of its two sides, as DuckDB does.
+
     :param sql: The query, in DuckDB's dialect.
     :param store: The store whose catalog has the tables.
     :param TA_id: The transaction the tables are looked up in; None reads in a transaction of its own, which needs
@@ -604,7 +626,8 @@ def sql_to_query_graph(
         table, ``count`` with two arguments, a GROUP BY or ORDER BY number out of range, a literal in ORDER
         BY that is no integer, a LIMIT that DuckDB rejects (negative or beyond a BIGINT, also after rounding, a column,
         an aggregate), in a query that groups its rows a column (also of ORDER BY) that is neither a group key nor
-        inside an aggregate, or a subquery of more than one column.
+        inside an aggregate, a subquery of more than one column, the sides of a set operation with different numbers
+        of columns or with a number next to a date, or ``UNION CORRESPONDING``.
     """
     check_name("namespace", namespace)
     if namespace == CATALOG_NAMESPACE:
@@ -634,12 +657,13 @@ def _translate(
     :return: The query graph.
     :raises RecursionError: If an expression is nested too deeply.
     """
-    # refuse what cannot be translated, also in the subqueries and derived tables, before any lookup in the catalog:
-    tree: exp.Expr = _inline_common_table_expressions(_parse(sql))
+    # refuse what cannot be translated, also in the subqueries and derived tables, before any lookup in the catalog;
+    # every set operation becomes the query of a derived table first:
+    tree: exp.Expr = _wrap_set_operations(_inline_common_table_expressions(_parse(sql)))
     _refuse_functions_duckdb_lacks(sql)
     prepared: _Prepared = _prepare(tree, sql, is_subquery=False)
     graph, _ = _translate_prepared(prepared, store, TA_id, namespace, ())
-    return graph
+    return _with_labels_of_set_operation(graph, tree)
 
 
 def _refuse_functions_duckdb_lacks(sql: str) -> None:
@@ -719,20 +743,29 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
     select: exp.Select = _refuse_unsupported(tree, is_subquery)
     # DuckDB's name of each computed output of the query without a name, kept in the node of its value, which
     # normalize_identifiers and qualify keep, while * may move it to another position; _outputs reads it. sqlglot
-    # drops a unary plus and writes .5 as 0.5, which DuckDB's name shows, so the tokens of the text are read:
+    # drops a unary plus and writes .5 as 0.5, which DuckDB's name shows, so the tokens of the text are read. The
+    # outputs of a set operation of the statement are named by its first SELECT:
     if not is_subquery:
+        named: exp.Select = _first_select_of_statement(select)
         hidden: list[bool] = _select_items_with_hidden_tokens(sql)
+        # the first SELECT of a set operation is not the first SELECT outside of any parentheses that the tokens show
+        # if it stands in parentheses or the set operation does; its items are then told apart only if the text has
+        # no unary plus and no .5 at all:
+        if named is not select and (
+            _in_parentheses(named) or len(hidden) != len(named.expressions)
+        ):
+            hidden = [] if _has_hidden_tokens(sql) else [False] * len(named.expressions)
         # if the tokens are split into other items than sqlglot's, any output may hold a unary plus, so every
         # output without a name is refused, also a column:
-        if len(hidden) != len(select.expressions):
-            for expression in select.expressions:
+        if len(hidden) != len(named.expressions):
+            for expression in named.expressions:
                 if not isinstance(_unwrap(expression), (exp.Alias, exp.Star)):
                     raise UnsupportedSQLError(
                         "an output without a name",
                         f"{_sql(expression)}: name it with AS, its tokens in the SQL text are not told apart",
                     )
-            hidden = [False] * len(select.expressions)
-        for expression, is_hidden in zip(select.expressions, hidden, strict=True):
+            hidden = [False] * len(named.expressions)
+        for expression, is_hidden in zip(named.expressions, hidden, strict=True):
             value: exp.Expr = _unwrap(expression)
             if isinstance(value, exp.Alias):
                 continue
@@ -773,9 +806,12 @@ def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
     )
     for inner in selects[1:]:
         if not _is_derived_table(inner) and all(inner is not s for s in in_selects):
-            raise UnsupportedSQLError(
-                "a scalar subquery inside a derived table", _sql(inner)
+            place: str = (
+                "a derived table"
+                if all(_set_operation_of(each) is None for each in selects)
+                else "a derived table or a set operation"
             )
+            raise UnsupportedSQLError(f"a scalar subquery inside {place}", _sql(inner))
     for each in selects:
         _check_structure(each)
         _check_aggregate_places(each)
@@ -1024,6 +1060,44 @@ def _translate_select(
     return graph, relations, written_kinds
 
 
+def _with_labels_of_set_operation(graph: QueryGraph, tree: exp.Expr) -> QueryGraph:
+    """The graph of the statement with DuckDB's names of the outputs of the first SELECT of its set operation.
+
+    The statement's set operation is the derived table of ``SELECT * FROM (…) AS unnamed_subquery``, see
+    :func:`_wrap_set_operations`; an output of its first SELECT without a name, e.g. ``count(*)``, has an internal
+    name and DuckDB's name as its label (see :func:`_outputs`), which the output of the statement shows, too.
+
+    :param graph: The graph of the statement.
+    :param tree: The statement.
+    :return: The graph with the labels; the graph itself if the statement is no set operation or no output of its
+        first SELECT has a label.
+    """
+    if tree.meta.get(_WRAPPED) != "statement":
+        return graph
+    node: Node = graph.nodes[0]
+    assert isinstance(node, DerivedTableNode)
+    labels: dict[str, str | None] = {
+        column: output.label
+        for column, output in zip(node.columns, node.query.outputs, strict=True)
+    }
+    if not any(labels.values()):
+        return graph
+    outputs: list[OutputColumn] = [
+        dataclasses.replace(
+            output, label=labels[cast(QualifiedColumn, output.value).column]
+        )
+        for output in graph.outputs
+    ]
+    return QueryGraph.of_query(
+        graph.nodes,
+        graph.edges,
+        graph.join_predicates,
+        outputs,
+        order_by=graph.order_by,
+        limit=graph.limit,
+    )
+
+
 def _qualified(select: exp.Select, schema: dict[str, object]) -> exp.Expr:
     """Lets sqlglot resolve every column of a SELECT to its table, expand ``*`` and name every output.
 
@@ -1044,7 +1118,7 @@ def _qualified(select: exp.Select, schema: dict[str, object]) -> exp.Expr:
 
 
 def _parse(sql: str) -> exp.Expr:
-    """Parses exactly one SELECT statement, or a set operation, which a later check refuses.
+    """Parses exactly one SELECT statement, or a set operation of SELECTs.
 
     :param sql: The SQL text.
     :return: The tree of the statement.
@@ -1065,7 +1139,13 @@ def _parse(sql: str) -> exp.Expr:
         raise ValueError(
             f"the SQL text holds {len(statements)} statements instead of one"
         )
-    if not isinstance(statements[0], (exp.Select, exp.SetOperation)):
+    # a set operation may stand in parentheses, see _wrap_set_operations:
+    inner: exp.Expr = statements[0]
+    while isinstance(inner, exp.Subquery):
+        inner = inner.this
+    if not isinstance(statements[0], (exp.Select, exp.SetOperation)) and not isinstance(
+        inner, exp.SetOperation
+    ):
         raise ValueError(f"the statement is no query but {statements[0].key.upper()}")
     # sqlglot accepts SELECT FROM t, which DuckDB refuses:
     for select in statements[0].find_all(exp.Select):
@@ -1254,6 +1334,237 @@ def _derived_table(table: exp.Table, cte: exp.CTE, query: exp.Expr) -> exp.Subqu
     )
 
 
+def _wrap_set_operations(tree: exp.Expr) -> exp.Expr:
+    """Makes every set operation (UNION, EXCEPT, INTERSECT) the query of a derived table, which is translated as a
+    set operation of query graphs, see :func:`_set_operation`.
+
+    The set operation of the statement, ``A UNION B ORDER BY 1 LIMIT 5`` (also in parentheses, which may carry the
+    ORDER BY and the LIMIT), becomes ``SELECT * FROM (A UNION B) AS unnamed_subquery ORDER BY 1 LIMIT 5``; so does the
+    set operation of a scalar subquery or of ``x IN (…)``, whose ORDER BY and LIMIT the checks of subqueries then
+    refuse. The alias is DuckDB's name for a derived table without one, with ``_1``, ``_2``, … appended if the
+    statement has it already. A set operation that is the query of a derived table, also of an inlined common table
+    expression, or a side of another set operation stays as it is, and so does one inside EXISTS, which
+    :func:`_refuse_unsupported` refuses.
+
+    :param tree: The statement, without WITH, changed in place.
+    :return: The statement, a SELECT unless it is no query (a later check refuses it).
+    :raises UnsupportedSQLError: For an ORDER BY of the statement's set operation that reads a column by a qualified
+        name or by a name that no output of the first SELECT has, or an expression, which DuckDB may resolve in any
+        SELECT of the set operation.
+    """
+    # the parentheses around the statement's set operation: their ORDER BY, LIMIT and OFFSET apply to it:
+    while isinstance(tree, exp.Subquery) and isinstance(
+        tree.this, (exp.Subquery, exp.SetOperation)
+    ):
+        inner: exp.Expr = tree.this
+        for key in _MODIFIERS:
+            if tree.args.get(key) is not None and inner.args.get(key) is None:
+                inner.set(key, tree.args[key].pop())
+        if set(_set_arguments(tree)) != {"this"}:
+            raise UnsupportedSQLError(
+                "ORDER BY or LIMIT inside and outside of the parentheses of a set operation"
+            )
+        tree = inner.pop()
+    for operation in list(tree.find_all(exp.SetOperation)):
+        # the parentheses around the set operation, and what holds them:
+        top: exp.Expr = operation
+        while isinstance(top.parent, exp.Subquery):
+            top = top.parent
+        if isinstance(top.parent, (exp.SetOperation, exp.From, exp.Join)) or isinstance(
+            operation.find_ancestor(exp.Exists, exp.Select), exp.Exists
+        ):
+            continue
+        is_statement: bool = operation is tree
+        if is_statement and operation.args.get("order") is not None:
+            _check_order_of_set_operation(operation)
+        derived: exp.Subquery = exp.Subquery(
+            alias=exp.TableAlias(this=exp.to_identifier(_fresh_alias(tree)))
+        )
+        wrapper: exp.Select = exp.select("*").from_(derived)
+        wrapper.meta[_WRAPPED] = "statement" if is_statement else "subquery"
+        for key in _MODIFIERS:
+            if operation.args.get(key) is not None:
+                wrapper.set(key, operation.args[key].pop())
+        if is_statement:
+            tree = wrapper
+        else:
+            operation.replace(wrapper)
+        derived.set("this", operation)
+    _name_unread_outputs(tree)
+    return tree
+
+
+def _name_unread_outputs(tree: exp.Expr) -> None:
+    """Gives an internal name to every output of a SELECT of a set operation whose name no one reads and that has no
+    name of its own or the name of an earlier output: the outputs of every SELECT but the first, and of the first of a
+    set operation of a scalar or IN subquery.
+
+    The name is ``_col_<position>``, with ``_`` appended until it is no name written in the statement; a ``*`` keeps
+    its names.
+
+    :param tree: The statement, after the set operations have been wrapped, changed in place.
+    """
+    taken: set[str] = {
+        identifier.name.lower() for identifier in tree.find_all(exp.Identifier)
+    }
+    for select in list(tree.find_all(exp.Select)):
+        operation: exp.SetOperation | None = _set_operation_of(select)
+        if operation is None or (
+            _first_select(operation) is select and _wrapped(operation) != "subquery"
+        ):
+            continue
+        seen: set[str] = set()
+        for position, expression in enumerate(list(select.expressions)):
+            value: exp.Expr = _unwrap(expression)
+            if isinstance(value, exp.Star) or (
+                isinstance(value, exp.Column) and isinstance(value.this, exp.Star)
+            ):
+                continue
+            name: str | None = (
+                value.alias_or_name.lower()
+                if isinstance(value, (exp.Alias, exp.Column))
+                else None
+            )
+            if name is not None and name not in seen:
+                seen.add(name)
+                continue
+            internal: str = f"_col_{position}"
+            while internal in taken:
+                internal += "_"
+            taken.add(internal)
+            seen.add(internal)
+            plain: exp.Expr = value.this if isinstance(value, exp.Alias) else value
+            expression.replace(exp.alias_(plain.copy(), internal))
+
+
+def _check_order_of_set_operation(operation: exp.SetOperation) -> None:
+    """Refuses an item of the ORDER BY of the statement's set operation other than a number or the name of a column
+    of its result, which its first SELECT names.
+
+    DuckDB also reads the name of an output of a later SELECT and a column under an alias of any SELECT, e.g. ``ORDER
+    BY t.i`` after ``SELECT i AS a FROM t UNION …``, and an expression that every SELECT has.
+
+    :param operation: The set operation of the statement, with ORDER BY.
+    :raises UnsupportedSQLError: For a qualified column, a name that no output of the first SELECT has (if its SELECT
+        list has a ``*``, which stands for unknown columns: a name of an output of a later SELECT), or an expression
+        other than a number.
+    """
+    first: exp.Select = _first_select(operation)
+    names: set[str] | None = set()
+    # the names of the outputs of the later SELECTs, which DuckDB reads, too:
+    later: set[str] = {
+        _unwrap(expression).alias_or_name.lower()
+        for select in operation.find_all(exp.Select)
+        if select is not first and _set_operation_of(select) is operation
+        for expression in select.expressions
+        if isinstance(_unwrap(expression), (exp.Alias, exp.Column))
+    }
+    for expression in first.expressions:
+        value: exp.Expr = _unwrap(expression)
+        if isinstance(value, exp.Star) or (
+            isinstance(value, exp.Column) and isinstance(value.this, exp.Star)
+        ):
+            names = None
+            break
+        if isinstance(value, (exp.Alias, exp.Column)):
+            names.add(value.alias_or_name.lower())
+    for ordered in operation.args["order"].expressions:
+        item: exp.Expr = _unwrap(ordered.this)
+        literal: exp.Expr = _unwrap(item.this) if isinstance(item, exp.Neg) else item
+        if isinstance(literal, (exp.Literal, exp.Null)):
+            continue
+        if (
+            isinstance(item, exp.Column)
+            and not item.table
+            and not isinstance(item.this, exp.Star)
+            and (
+                item.name.lower() in names
+                if names is not None
+                else item.name.lower() not in later
+            )
+        ):
+            continue
+        raise UnsupportedSQLError(
+            f"ORDER BY {_sql(item)} after a set operation",
+            "sort by the number or the name of a column of the result, which the first SELECT names",
+        )
+
+
+def _fresh_alias(tree: exp.Expr) -> str:
+    """DuckDB's name for a derived table without a name, ``unnamed_subquery``, with ``_1``, ``_2``, … appended if a
+    table or an alias of the statement has it.
+
+    :param tree: The statement.
+    :return: The alias.
+    """
+    taken: set[str] = {
+        node.name.lower() for node in tree.find_all(exp.Table, exp.TableAlias)
+    } | {table.alias.lower() for table in tree.find_all(exp.Table)}
+    alias: str = "unnamed_subquery"
+    number: int = 0
+    while alias in taken:
+        number += 1
+        alias = f"unnamed_subquery_{number}"
+    return alias
+
+
+def _first_select(operation: exp.Expr) -> exp.Select:
+    """The first SELECT of a set operation, whose outputs name the columns of its result.
+
+    :param operation: The set operation, maybe in parentheses.
+    :return: The SELECT on its far left.
+    """
+    node: exp.Expr = operation
+    while isinstance(node, (exp.Subquery, exp.SetOperation)):
+        node = node.this
+    return cast(exp.Select, node)
+
+
+def _set_operation_of(select: exp.Select) -> exp.SetOperation | None:
+    """The outermost set operation that a SELECT is a side of, maybe in parentheses.
+
+    :param select: A SELECT of the statement.
+    :return: The set operation; None for a SELECT that is no side of a set operation.
+    """
+    operation: exp.SetOperation | None = None
+    node: exp.Expr = select
+    while isinstance(node.parent, exp.SetOperation) or (
+        isinstance(node.parent, exp.Subquery) and node.parent.args.get("alias") is None
+    ):
+        node = node.parent
+        if isinstance(node, exp.SetOperation):
+            operation = node
+    return operation
+
+
+def _wrapped(operation: exp.SetOperation) -> str | None:
+    """How :func:`_wrap_set_operations` has wrapped a set operation.
+
+    :param operation: The outermost set operation of a derived table.
+    :return: ``"statement"`` or ``"subquery"``, see :data:`_WRAPPED`; None for the query of a derived table that the
+        statement writes.
+    """
+    holder: exp.Expr | None = operation.parent
+    while isinstance(holder, exp.Subquery) and holder.args.get("alias") is None:
+        holder = holder.parent
+    select: exp.Expr | None = (
+        None if holder is None or holder.parent is None else holder.parent.parent
+    )
+    return select.meta.get(_WRAPPED) if isinstance(select, exp.Select) else None
+
+
+def _first_select_of_statement(select: exp.Select) -> exp.Select:
+    """The SELECT whose outputs name the columns of the statement's result.
+
+    :param select: The SELECT of the statement.
+    :return: The first SELECT of the set operation of the statement if :func:`_wrap_set_operations` has put the
+        SELECT around one, else the SELECT itself.
+    """
+    if select.meta.get(_WRAPPED) != "statement":
+        return select
+    return _first_select(select.args["from_"].this.this)
+
+
 def _expression_around_star(star: exp.Star) -> exp.Expr | None:
     """The expression that ``*`` or ``a.*`` stands in, e.g. ``(o.*) + 1``, which DuckDB refuses.
 
@@ -1277,24 +1588,28 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     """Refuses the first construct that cannot be translated yet, searching the whole tree, also inside subqueries.
 
     The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH inside a
-    subquery (:func:`_inline_common_table_expressions` has taken the one at the start of the statement out), set
-    operations, explicit JOIN other than ``[INNER] JOIN … ON``, ``CROSS JOIN``, ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``,
-    ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS,
-    ``GROUP BY ()``, window functions, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH,
-    LIMIT … PERCENT; DISTINCT ON; LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in
-    FROM), scalar subqueries (see :func:`_is_scalar_subquery`), ``x [NOT] IN (SELECT …)`` as a conjunct of WHERE of the
-    query, of a derived table or of a scalar subquery, and EXISTS; then the forms of such an IN that are not translated
-    (see :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT … FROM t WHERE …)`` of
-    the WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a derived table; parameters;
+    subquery (:func:`_inline_common_table_expressions` has taken the one at the start of the statement out), the forms
+    of set operations that are not translated (see :func:`_check_set_operation`), explicit JOIN other than
+    ``[INNER] JOIN … ON``, ``CROSS JOIN``, ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and
+    ``ANTI JOIN … ON`` (see :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window
+    functions, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT ON;
+    LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM), scalar subqueries (see
+    :func:`_is_scalar_subquery`), ``x [NOT] IN (SELECT …)`` as a conjunct of WHERE of the query, of a derived table or
+    of a scalar subquery, and EXISTS; then the forms of such an IN that are not translated (see
+    :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT … FROM t WHERE …)`` of the
+    WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a derived table; parameters;
     ILIKE, functions other than CASE, COALESCE, NULLIF, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max``,
     ``extract`` of the year and the string functions of :data:`_STRING_FUNCTION_ARGUMENTS`; in the SELECT list and in
     that of every derived table, ``*`` with a name and a computed output (no column) without a name, unless a column
     alias of its derived table names it or, in the SELECT list of the query, :func:`_duckdb_name` gives DuckDB's name
-    for it.
+    for it. A SELECT of a set operation is checked as the query of a derived table, see :func:`_is_derived_table`; only
+    the first one names the columns of the set operation, and its computed outputs need no name in the set operation of
+    a scalar or IN subquery and get DuckDB's name in that of the statement.
 
-    :param tree: The tree of the statement.
+    :param tree: The tree of the statement, whose set operations :func:`_wrap_set_operations` has made the queries of
+        derived tables.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
-    :return: The tree, which is a SELECT: a set operation is refused.
+    :return: The tree, which is a SELECT.
     :raises UnsupportedSQLError: For the first construct found.
     """
     selects: list[exp.Select] = list(tree.find_all(exp.Select))
@@ -1304,9 +1619,10 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         raise UnsupportedSQLError(
             "WITH inside a subquery", "write the WITH at the start of the query"
         )
-    # _parse returns a SELECT or a set operation, so a tree that is no SELECT is a set operation:
-    if not isinstance(tree, exp.Select) or tree.find(exp.SetOperation) is not None:
-        raise UnsupportedSQLError("a set operation (UNION, INTERSECT, EXCEPT)")
+    # _wrap_set_operations has made every set operation outside of EXISTS the query of a derived table:
+    for operation in tree.find_all(exp.SetOperation):
+        _check_set_operation(operation)
+    tree = cast(exp.Select, tree)
     for join in tree.find_all(exp.Join):
         _check_join(join)
 
@@ -1343,14 +1659,22 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         in_subquery_of_parent: _InSubquery | None = next(
             (each for each in _in_subqueries(parent) if each.select is select), None
         )
+        # the derived table of the set operation of an IN subquery, see _wrap_set_operations:
+        if parent.meta.get(_WRAPPED) == "subquery" and _is_derived_table(select):
+            is_inside_translated = True
         if is_inside_translated and _is_derived_table(select):
             # DuckDB keeps no order of a derived table, and a LIMIT without order keeps any rows:
+            place: str = (
+                "a derived table"
+                if _set_operation_of(select) is None
+                else "a SELECT of a set operation"
+            )
             if select.args.get("order") is not None:
                 raise UnsupportedSQLError(
-                    "ORDER BY in a derived table", "sort the rows of the outer query"
+                    f"ORDER BY in {place}", "sort the rows of the outer query"
                 )
             if select.args.get("limit") is not None:
-                raise UnsupportedSQLError("LIMIT in a derived table")
+                raise UnsupportedSQLError(f"LIMIT in {place}")
         elif is_inside_translated and in_subquery_of_parent is not None:
             in_subqueries.append(in_subquery_of_parent)
         elif not (is_inside_translated and _is_scalar_subquery(select)):
@@ -1412,8 +1736,18 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     for select in selects:
         if select is not tree and not _is_derived_table(select):
             continue
+        # only the first SELECT of a set operation names its columns; those of a scalar or IN subquery are not read:
+        operation: exp.SetOperation | None = _set_operation_of(select)
+        if operation is not None and (
+            _first_select(operation) is not select or _wrapped(operation) == "subquery"
+        ):
+            continue
+        # DuckDB's name of an output of the statement, also of the first SELECT of its set operation, is shown:
+        shown: bool = select is tree or (
+            operation is not None and _wrapped(operation) == "statement"
+        )
         # the outputs that a column alias names, counted up to the first *, which stands for an unknown number:
-        aliased: int = _column_alias_count(select) if select is not tree else 0
+        aliased: int = _column_alias_count(select) if not shown else 0
         for position, expression in enumerate(select.expressions):
             named: bool = isinstance(expression, exp.Alias)
             value: exp.Expr = _unwrap(expression.this if named else expression)
@@ -1429,7 +1763,7 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
                 and not (is_subquery and select is tree)
                 and position >= aliased
                 and not isinstance(value, (exp.Column, exp.Star))
-                and not (select is tree and _duckdb_name(value) is not None)
+                and not (shown and _duckdb_name(value) is not None)
             ):
                 raise UnsupportedSQLError(
                     "a computed output without a name",
@@ -1524,28 +1858,80 @@ def _refuse_unsupported_exists(tree: exp.Select) -> None:
 def _is_derived_table(select: exp.Select) -> bool:
     """Whether a SELECT is the query of a derived table: in parentheses, maybe several, as an item of FROM.
 
+    A SELECT of a set operation that is the query of a derived table counts as one, too.
+
     :param select: A SELECT inside the statement.
-    :return: True for e.g. the inner SELECT of ``FROM (SELECT …) AS t`` or ``FROM orders o, ((SELECT …)) t``.
+    :return: True for e.g. the inner SELECT of ``FROM (SELECT …) AS t`` or ``FROM orders o, ((SELECT …)) t``, and for
+        both SELECTs of ``FROM (SELECT … UNION SELECT …) AS t``.
     """
     node: exp.Expr | None = select.parent
-    if not isinstance(node, exp.Subquery):
+    if not isinstance(node, (exp.Subquery, exp.SetOperation)):
         return False
-    while isinstance(node, exp.Subquery):
+    while isinstance(node, (exp.Subquery, exp.SetOperation)):
         node = node.parent
     return isinstance(node, (exp.From, exp.Join))
+
+
+def _check_set_operation(operation: exp.SetOperation) -> None:
+    """Refuses a set operation outside of a derived table and the forms of set operations that are not translated.
+
+    :param operation: A set operation of the statement, after :func:`_wrap_set_operations`.
+    :raises ValueError: For ``UNION CORRESPONDING`` (also after EXCEPT and INTERSECT) and a side or kind of a set
+        operation, e.g. ``INNER UNION``, which DuckDB's parser rejects; sqlglot reads CORRESPONDING as ``BY NAME`` of
+        the kind ``INNER``.
+    :raises UnsupportedSQLError: For a set operation inside EXISTS, ``UNION BY NAME``, and ORDER BY, LIMIT or OFFSET
+        of a set operation inside a derived table or another set operation, or on parentheses around a SELECT or a
+        set operation inside one; DuckDB accepts them all.
+    """
+    words: str = _SET_OPERATORS[type(operation)].upper()
+    if any(operation.args.get(key) for key in ("kind", "side", "on")):
+        raise ValueError(
+            f"DuckDB has no {words} CORRESPONDING or {words} of a side or kind: match the columns by their order"
+        )
+    if operation.args.get("by_name"):
+        raise UnsupportedSQLError(
+            f"{words} BY NAME", "match the columns by their order"
+        )
+    top: exp.Expr = operation
+    while isinstance(top.parent, exp.Subquery) and top.parent.args.get("alias") is None:
+        top = top.parent
+    if not isinstance(top.parent, (exp.SetOperation, exp.Subquery)):
+        if operation.find_ancestor(exp.Exists) is not None:
+            raise UnsupportedSQLError(
+                f"{words} inside EXISTS", "EXISTS reads the rows of one table"
+            )
+        # e.g. a derived table without a name, which the checks of derived tables refuse:
+        return
+    # the clauses of the set operation, of its sides in parentheses and of the parentheses around it:
+    nodes: list[exp.Expr] = [operation]
+    for side in (operation.this, operation.expression):
+        while isinstance(side, exp.Subquery):
+            nodes.append(side)
+            side = side.this
+    for node in nodes:
+        for key, clause in _MODIFIERS.items():
+            if node.args.get(key) is not None:
+                raise UnsupportedSQLError(
+                    f"{clause} inside a set operation or of a set operation inside a derived table",
+                    "sort and limit the rows of the outer query",
+                )
+    for key in _set_arguments(operation):
+        if key not in {"this", "expression", "distinct"}:
+            raise UnsupportedSQLError(_ARGUMENT_WORDS.get(key, key.upper()))
 
 
 def _column_alias_count(select: exp.Select) -> int:
     """The number of column aliases of a derived table, e.g. 2 for ``(SELECT …) AS t(a, b)``.
 
-    :param select: The query of a derived table, see :func:`_is_derived_table`.
+    :param select: The query of a derived table, see :func:`_is_derived_table`, or its first SELECT if it is a set
+        operation.
     :return: The number; 0 without column aliases, also for a derived table without a name, which
         :func:`_check_derived_table` refuses later.
     """
     subquery: exp.Expr | None = select.parent
     # the outermost of several pairs of parentheses carries the name, which _check_derived_table refuses:
-    while isinstance(subquery, exp.Subquery) and isinstance(
-        subquery.parent, exp.Subquery
+    while isinstance(subquery, (exp.Subquery, exp.SetOperation)) and isinstance(
+        subquery.parent, (exp.Subquery, exp.SetOperation)
     ):
         subquery = subquery.parent
     alias: exp.Expr | None = cast(exp.Subquery, subquery).args.get("alias")
@@ -2047,33 +2433,47 @@ def _check_order_numbers(select: exp.Select, sql: str) -> None:
 def _unary_plus_items(sql: str) -> list[bool]:
     """Whether a unary plus stands at the start of each item of ORDER BY, maybe after parentheses and minus signs.
 
-    sqlglot drops a unary plus from the tree, so the tokens of the SQL text are read: the items follow the ORDER BY
-    outside of any parentheses up to LIMIT, OFFSET, FETCH, ``;`` or the end and are separated by the commas outside
-    of any parentheses. :func:`_refuse_unsupported` has refused every other ORDER BY, e.g. one inside an aggregate.
+    sqlglot drops a unary plus from the tree, so the tokens of the SQL text are read: the items follow the ORDER BY of
+    the statement up to LIMIT, OFFSET, FETCH, ``;`` or the closing parenthesis or end that ends it and are separated
+    by the commas at its depth. The ORDER BY of the statement is the last one outside of any parentheses but those
+    that open the text, which may enclose a set operation with its ORDER BY, e.g. ``((A UNION B) ORDER BY 1) LIMIT
+    2``. :func:`_refuse_unsupported` has refused every other ORDER BY, e.g. one inside an aggregate.
 
-    :param sql: The SQL text of a SELECT statement.
+    :param sql: The SQL text of a SELECT statement or of a set operation.
     :return: One flag per item of ORDER BY, in order: True for e.g. ``+1``, ``+total``, ``(+ o.id)`` or ``- +1``;
         False for ``1``, ``(total)``, ``-1`` or ``o.id + +1``. Empty without ORDER BY.
     """
     flags: list[bool] = []
-    in_order: bool = False
+    # the depth of the ORDER BY whose items are read, None outside of them:
+    order_depth: int | None = None
     # whether the tokens read so far of the current item are all (, - or +:
     at_start: bool = False
-    depth: int = 0
+    # per open parenthesis, whether it opens the text (only opening parentheses stand before it):
+    opens_text: list[bool] = []
+    only_openings: bool = True
     for token in sqlglot.tokenize(sql, read="duckdb"):
         kind: TokenType = token.token_type
-        if depth == 0 and (
-            kind == TokenType.ORDER_BY or (in_order and kind == TokenType.COMMA)
-        ):
-            in_order, at_start = True, True
-            flags.append(False)
+        depth: int = len(opens_text)
+        if kind == TokenType.ORDER_BY and all(opens_text):
+            # a later ORDER BY of the statement replaces one of a SELECT in the parentheses that open the text:
+            order_depth, at_start, flags = depth, True, [False]
+            only_openings = False
             continue
-        if in_order and depth == 0 and kind in _ORDER_BY_ENDS:
-            break
+        if order_depth == depth:
+            if kind == TokenType.COMMA:
+                at_start = True
+                flags.append(False)
+                continue
+            if kind in _ORDER_BY_ENDS or kind in _CLOSING:
+                order_depth = None
         at_start = at_start and kind in _SIGNS
-        if at_start and kind == TokenType.PLUS:
+        if order_depth is not None and at_start and kind == TokenType.PLUS:
             flags[-1] = True
-        depth += (kind in _OPENING) - (kind in _CLOSING)
+        if kind in _OPENING:
+            opens_text.append(only_openings)
+        elif kind in _CLOSING and opens_text:
+            opens_text.pop()
+        only_openings = only_openings and kind in _OPENING
     return flags
 
 
@@ -2122,6 +2522,40 @@ def _select_items_with_hidden_tokens(sql: str) -> list[bool]:
         depth += (kind in _OPENING) - (kind in _CLOSING)
         previous = kind
     return flags
+
+
+def _has_hidden_tokens(sql: str) -> bool:
+    """Whether the SQL text holds a unary plus or a number with a leading point anywhere, the tokens that
+    :func:`_select_items_with_hidden_tokens` looks for in the SELECT list.
+
+    :param sql: The SQL text.
+    :return: True if a plus follows a token after which it is unary, or a number follows a point.
+    """
+    previous: TokenType | None = None
+    for token in sqlglot.tokenize(sql, read="duckdb"):
+        kind: TokenType = token.token_type
+        if (kind == TokenType.PLUS and previous in _BEFORE_UNARY_PLUS) or (
+            kind == TokenType.NUMBER and previous == TokenType.DOT
+        ):
+            return True
+        previous = kind
+    return False
+
+
+def _in_parentheses(select: exp.Select) -> bool:
+    """Whether a SELECT of a set operation stands in parentheses, also as a part of a set operation in parentheses.
+
+    :param select: A SELECT of a set operation.
+    :return: True for ``A`` in ``(A) UNION B`` and in ``(A UNION B) INTERSECT C``.
+    """
+    node: exp.Expr = select
+    while isinstance(node.parent, exp.SetOperation) or (
+        isinstance(node.parent, exp.Subquery) and node.parent.args.get("alias") is None
+    ):
+        node = node.parent
+        if isinstance(node, exp.Subquery):
+            return True
+    return False
 
 
 def _limit(select: exp.Select) -> int | None:
@@ -2283,7 +2717,7 @@ def _check_structure(select: exp.Select) -> None:
     clauses.extend(order.expressions if order is not None else [])
     for source in list(nodes[1:]):
         if isinstance(source.this, exp.Subquery) and isinstance(
-            source.this.this, exp.Select
+            source.this.this, (exp.Select, exp.SetOperation)
         ):
             _check_derived_table(source.this)
             continue
@@ -2583,7 +3017,7 @@ def _derived_schema(
     """Translates the query of a derived table and gives its columns their names and types.
 
     The columns are the outputs of the query, in order; column aliases, e.g. ``AS t(a, b)``, rename the first of
-    them, as in DuckDB.
+    them, as in DuckDB. A query that is a set operation is translated by :func:`_set_operation`.
 
     :param subquery: The derived table, with lower-case identifiers.
     :param name: The name of its relation.
@@ -2602,22 +3036,16 @@ def _derived_schema(
         ``[a-z_][a-z0-9_]*``.
     """
     alias: exp.Expr = subquery.args["alias"]
-    query, relations, written_kinds = _translate_select(
-        _Prepared(cast(exp.Select, subquery.this).copy(), None, ()),
-        store,
-        TA_id,
-        namespace,
-        relation_names,
-        outer,
-        around,
+    side: _SetSide = _set_operation(
+        subquery.this, store, TA_id, namespace, relation_names, outer, around
     )
     renamed: list[str] = [column.name for column in alias.args.get("columns") or []]
-    if len(renamed) > len(query.outputs):
+    if len(renamed) > len(side.columns):
         raise ValueError(
-            f'table "{alias.name}" has {len(query.outputs)} columns available but {len(renamed)} columns specified'
+            f'table "{alias.name}" has {len(side.columns)} columns available but {len(renamed)} columns specified'
         )
     columns: list[str] = renamed + [
-        output.name for output in query.outputs[len(renamed) :]
+        column.name for column in side.columns[len(renamed) :]
     ]
     for column in renamed:
         try:
@@ -2635,8 +3063,8 @@ def _derived_schema(
             )
     # DuckDB keeps the type NULL of such a column in the outer query, where it fits every kind, which a column of a
     # derived table does not here:
-    for column, output in zip(columns, query.outputs, strict=True):
-        if _kind(output.value, relations) == "null":
+    for column, kind in zip(columns, side.kinds, strict=True):
+        if kind == "null":
             raise UnsupportedSQLError(
                 f"the column {column} of the derived table {alias.name}, which is always NULL",
                 "a column of a derived table has a type other than NULL",
@@ -2644,25 +3072,195 @@ def _derived_schema(
     return _DerivedSchema(
         _DERIVED_NAMESPACE,
         name,
-        query,
+        side.query,
         tuple(
-            _DerivedColumn(
-                column,
-                _output_type(output.value, relations),
-                _derived_operand_kind(kind, output.value, relations),
-                _derived_number_type(output.value, relations),
-                _may_be_null(
-                    output.value,
-                    bool(query.group_by),
-                    query.nullable_relations,
-                    _null_columns(relations),
-                ),
-            )
-            for column, output, kind in zip(
-                columns, query.outputs, written_kinds, strict=True
-            )
+            dataclasses.replace(typed, name=column)
+            for column, typed in zip(columns, side.columns, strict=True)
         ),
     )
+
+
+@dataclass(frozen=True)
+class _SetSide:
+    """The translated query of a derived table, a SELECT or a set operation, with what its columns are."""
+
+    #: the graph of the SELECT, or the set operation:
+    query: QueryGraph | SetOperation
+    #: the columns, named after the outputs of the (first) SELECT:
+    columns: tuple[_DerivedColumn, ...]
+    #: the kind of each column, see :func:`_kind`:
+    kinds: tuple[str, ...]
+    #: DuckDB's type of each column that is a number, see :func:`_number_type`; None for another kind:
+    number_types: tuple[_NumberType | None, ...]
+
+
+def _set_operation(
+    tree: exp.Expr,
+    store: SchemaCheckingStore,
+    TA_id: int | None,
+    namespace: str,
+    relation_names: RelationNames,
+    outer: _Scopes,
+    around: tuple[_Relations, ...],
+) -> _SetSide:
+    """Translates the query of a derived table: a SELECT, or a set operation of SELECTs, each translated as the query
+    of a derived table, from left to right.
+
+    As in DuckDB, each set operation has as many columns as each of its sides, and gives each column the common type
+    of its two sides: numbers DuckDB's common number type (see :func:`_common_number_type`), which the plan reaches by
+    adding a zero of that type to the column of a side of another type, as for CASE; strings and dates stay what they
+    are. The columns are named by the first SELECT; a column of a set operation may be NULL if one of its rows may:
+    a row of either side of a union, of the left side of a difference, of both sides of an intersection.
+
+    :param tree: The query, maybe in parentheses.
+    :param store: The store whose catalog has the tables.
+    :param TA_id: The transaction the tables are looked up in.
+    :param namespace: The namespace of a table that is written without one.
+    :param relation_names: The names given to the relations of the whole query so far.
+    :param outer: The relations of the enclosing SELECTs, see :func:`_derived_schema`.
+    :param around: The relations of the queries around the scalar subquery that holds the derived table.
+    :return: The translated query with its columns.
+    :raises ValueError: For sides with different numbers of columns, a number next to a date in one column, which
+        DuckDB cannot convert, and as :func:`_translate_select`.
+    :raises UnsupportedSQLError: For a string next to a number or a date in one column, which DuckDB casts to VARCHAR,
+        a column that is always NULL on one side, and as :func:`_translate_select`.
+    """
+    while isinstance(tree, exp.Subquery):
+        tree = tree.this
+    if not isinstance(tree, exp.SetOperation):
+        query, relations, written_kinds = _translate_select(
+            _Prepared(cast(exp.Select, tree).copy(), None, ()),
+            store,
+            TA_id,
+            namespace,
+            relation_names,
+            outer,
+            around,
+        )
+        kinds: tuple[str, ...] = tuple(
+            _kind(output.value, relations) for output in query.outputs
+        )
+        return _SetSide(
+            query,
+            tuple(
+                _DerivedColumn(
+                    output.name,
+                    _output_type(output.value, relations),
+                    _derived_operand_kind(kind, output.value, relations),
+                    _derived_number_type(output.value, relations),
+                    _may_be_null(
+                        output.value,
+                        bool(query.group_by),
+                        query.nullable_relations,
+                        _null_columns(relations),
+                    ),
+                )
+                for output, kind in zip(query.outputs, written_kinds, strict=True)
+            ),
+            kinds,
+            tuple(
+                _number_type(output.value, relations) if kind == "number" else None
+                for output, kind in zip(query.outputs, kinds, strict=True)
+            ),
+        )
+    operator: SetOperator = _SET_OPERATORS[type(tree)]
+    left: _SetSide = _set_operation(
+        tree.this, store, TA_id, namespace, relation_names, outer, around
+    )
+    right: _SetSide = _set_operation(
+        tree.expression, store, TA_id, namespace, relation_names, outer, around
+    )
+    if len(left.columns) != len(right.columns):
+        raise ValueError(
+            "Set operations can only apply to expressions with the same number of result columns: "
+            f"{len(left.columns)} and {len(right.columns)} in {_sql(tree)}"
+        )
+    columns: list[_DerivedColumn] = []
+    number_types: list[_NumberType | None] = []
+    left_zeros: list[Number | None] = []
+    right_zeros: list[Number | None] = []
+    for position, (mine, theirs) in enumerate(zip(left.columns, right.columns)):
+        kinds_of_column: set[str] = {left.kinds[position], right.kinds[position]}
+        # a side whose column is always NULL (DuckDB's type NULL) takes the type of the other side in DuckDB:
+        if "null" in kinds_of_column:
+            raise UnsupportedSQLError(
+                f"a column that is always NULL on one side, column {position + 1} of a set operation",
+                "DuckDB gives it the type of the other side, which is not translated yet",
+            )
+        if "string" in kinds_of_column and len(kinds_of_column) > 1:
+            raise UnsupportedSQLError(
+                f"a string next to {_with_article(sorted(kinds_of_column - {'string'})[0])} in column "
+                f"{position + 1} of a set operation",
+                "DuckDB casts both to VARCHAR",
+            )
+        if len(kinds_of_column) > 1:
+            raise ValueError(
+                f"DuckDB cannot convert a number to a DATE in column {position + 1} of the set operation "
+                f"{_sql(tree)}"
+            )
+        common: _NumberType | None = None
+        if left.kinds[position] == "number":
+            sides: tuple[_NumberType, _NumberType] = cast(
+                tuple[_NumberType, _NumberType],
+                (left.number_types[position], right.number_types[position]),
+            )
+            common = _common_number_type(list(sides))
+            left_zeros.append(_zero_to_convert(sides[0], common))
+            right_zeros.append(_zero_to_convert(sides[1], common))
+        else:
+            left_zeros.append(None)
+            right_zeros.append(None)
+        number_types.append(common)
+        same_type: bool = mine.type == theirs.type
+        column_type: ColumnType | None = (
+            mine.type
+            if same_type
+            else {"string": VARCHAR, "date": DATE}.get(left.kinds[position])
+        )
+        may_be_null: bool = {
+            "union": mine.may_be_null or theirs.may_be_null,
+            "except": mine.may_be_null,
+            "intersect": mine.may_be_null and theirs.may_be_null,
+        }[operator]
+        columns.append(
+            _DerivedColumn(
+                mine.name,
+                column_type,
+                (
+                    mine.operand_kind
+                    if mine.operand_kind == theirs.operand_kind
+                    else "other"
+                ),
+                common if column_type is None else None,
+                may_be_null,
+            )
+        )
+    return _SetSide(
+        SetOperation(
+            operator,
+            not tree.args.get("distinct"),
+            left.query,
+            right.query,
+            tuple(left_zeros),
+            tuple(right_zeros),
+        ),
+        tuple(columns),
+        left.kinds,
+        tuple(number_types),
+    )
+
+
+def _zero_to_convert(number_type: _NumberType, target: _NumberType) -> Number | None:
+    """The zero whose addition converts a number to a type, as DuckDB computes ``x + 0.00`` with the larger scale and
+    ``x + 0.0`` as a DOUBLE, see :func:`_converted`.
+
+    :param number_type: The type of the number.
+    :param target: The type to convert to, at least as wide.
+    :return: The zero of the target type; None if the number has that type already, or both are integers.
+    """
+    if number_type == target:
+        return None
+    return 0.0 if target.kind == "double" else Decimal(0).scaleb(-target.scale)
 
 
 def _derived_number_type(value: Value, relations: _Relations) -> _NumberType | None:

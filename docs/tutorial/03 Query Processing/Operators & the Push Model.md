@@ -137,6 +137,41 @@ Collect
 [(1, 'Ada', 10, 1), (2, 'Bob', None, None), (None, None, 11, 9)]
 ```
 
+The **set operations** of SQL combine two inputs with the same columns. `UnionAll` is `UNION ALL`: it pushes every
+tuple of its left input, then every tuple of its right input. `ExceptAll` and `IntersectAll` first count each
+different tuple of their right input in a hash table, keyed by the attributes they name; then each tuple of the left
+input takes one count of an equal tuple if one is left. `ExceptAll` pushes the left tuples that find none,
+`IntersectAll` those that take one: a tuple that the left input has `l` times and the right input `r` times comes
+`max(0, l - r)` times out of `EXCEPT ALL` and `min(l, r)` times out of `INTERSECT ALL`. As in SQL's set operations,
+`None` equals `None` there. `UNION`, `EXCEPT` and `INTERSECT` without `ALL` keep each different row once: `UNION` is a
+`GroupBy` on all attributes without aggregates above `UnionAll`, `EXCEPT` and `INTERSECT` are the operators above such
+a `GroupBy` of their left input:
+
+```python
+from system.query_processing.operators import Collect, ExceptAll, Relation, UnionAll
+
+left = Relation("left", [{"x": 1}, {"x": 1}, {"x": 2}, {"x": None}])
+right = Relation("right", [{"x": 1}, {"x": None}])
+plan = Collect(ExceptAll(UnionAll(left, right), right, ["x"]))
+plan.dump()
+plan.interpret_open()
+print(plan.result)
+plan.interpret_close()
+```
+
+```
+Collect
+  ExceptAll on `x`
+    UnionAll
+      Relation(left)
+      Relation(right)
+    Relation(right)
+[(1,), (2,), (1,), (None,)]
+```
+
+The `UnionAll` gives `1, 1, 2, None, 1, None`; the `ExceptAll` takes the one `1` and the one `None` of its right input
+from the first equal tuples and pushes the others.
+
 A limit (`Limit`) pushes only the first `n` tuples it receives, like SQL's `LIMIT`; above a sort these are the first
 rows in the sorted order. It does not stop its child: in the push model the child drives the loop and the limit only
 reacts to each tuple, so the child still produces every tuple, and the limit drops all after the first `n`.
@@ -212,8 +247,8 @@ joins with a Bloom filter are not part of the format yet.
 
 - **Implementation:** [`system/query_processing/operators.py`](../../../system/query_processing/operators.py)
   (`Relation`, `Scan`, `TableScan`, `Filter`, `SHJ`, `SemiJ`, `AntiJ`, `LeftOuterJ`, `Project`, `Map`, `Sort`,
-  `Limit`, `GroupBy`, `Print`, `Collect`, `Count`; the semi-join `SemiJ` and the anti-join `AntiJ` push each row of
-  their left input once and unchanged if the right input has a row with an equal key, or has none, and with a
+  `Limit`, `GroupBy`, `UnionAll`, `ExceptAll`, `IntersectAll`, `Print`, `Collect`, `Count`; the semi-join `SemiJ`
+  and the anti-join `AntiJ` push each row of their left input once and unchanged if the right input has a row with an equal key, or has none, and with a
   residual predicate only rows of equal key for which it holds on the merged row count); the predicates of a `Filter`
   and the expressions of a `Map` are expression trees from
   [`system/query_processing/expressions.py`](../../../system/query_processing/expressions.py) (see [Code
@@ -237,7 +272,8 @@ joins with a Bloom filter are not part of the format yet.
   [`system/tests/query_processing/test_code_gen.py`](../../../system/tests/query_processing/test_code_gen.py),
   [`system/tests/query_processing/test_join_filters.py`](../../../system/tests/query_processing/test_join_filters.py),
   [`system/tests/query_processing/test_limit.py`](../../../system/tests/query_processing/test_limit.py),
-  [`system/tests/query_processing/test_plan_json.py`](../../../system/tests/query_processing/test_plan_json.py).
+  [`system/tests/query_processing/test_plan_json.py`](../../../system/tests/query_processing/test_plan_json.py),
+  [`system/tests/query_processing/test_set_operations.py`](../../../system/tests/query_processing/test_set_operations.py).
 
 ## The idea in one picture
 

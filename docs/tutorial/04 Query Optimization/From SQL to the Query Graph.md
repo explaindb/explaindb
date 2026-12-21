@@ -119,6 +119,19 @@ DuckDB, the name hides a table of that name unless the namespace is written (`sh
 `WITH r(a, b) AS …` rename the first columns, a common table expression may read the others of its `WITH`, and one
 that is never read is not translated. `WITH RECURSIVE` and a `WITH` inside a subquery are refused.
 
+The **set operations** `UNION`, `EXCEPT` and `INTERSECT` combine the rows of two queries with the same number of
+columns; without `ALL` (or with `DISTINCT`) each different row comes out once, with `ALL` a row that the left side
+has `l` times and the right side `r` times comes out `l + r`, `max(0, l - r)` or `min(l, r)` times. As in DuckDB,
+`INTERSECT` binds tighter than `UNION` and `EXCEPT`, which go from left to right, and parentheses group; NULL equals
+NULL. A set operation is the query of a derived table: in `FROM` and in `WITH` it already is one, and a statement that
+is a set operation becomes `SELECT * FROM (…) AS unnamed_subquery`, as does one in `x IN (…)` or in a scalar
+subquery. Its graph shows the operator and its numbered sides below `subquery:`. The first `SELECT` names the columns.
+Each set operation gives a column the common number type of its two sides, e.g. a DECIMAL(15,2) for an INTEGER and a
+DECIMAL(15,2), and converts the other side by adding a zero of that type, shown as `(converted: column 1 + 0.00)`.
+`ORDER BY` and `LIMIT` after the last `SELECT` sort and limit the whole result; `ORDER BY` reads a column by its
+number or by the name that the first `SELECT` gives it. Sides with different numbers of columns, a number next to a
+date and `UNION CORRESPONDING` are a `ValueError`, as in DuckDB.
+
 A **scalar subquery** is a query in parentheses that gives one value, e.g.
 `o.total > (SELECT avg(x.total) FROM orders x)`. If it reads no column of the outer query (it is **uncorrelated**),
 its value is the same for every row, so it runs once, before the outer query. It gets a query graph of its own, and
@@ -262,7 +275,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-inner-join-on/DECISION.md`](../../changes/sql-inner-join-on/DECISION.md), for COALESCE and NULLIF
   [`docs/changes/sql-coalesce-nullif/DECISION.md`](../../changes/sql-coalesce-nullif/DECISION.md), for
   WHERE over nullable relations
-  [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md).
+  [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md), for set
+  operations [`docs/changes/sql-set-operations/DECISION.md`](../../changes/sql-set-operations/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -275,7 +289,10 @@ nested (`a JOIN b JOIN c ON … ON …`), a
 `SEMI JOIN` or `ANTI JOIN` after another join of its `FROM` item, `GROUP BY ALL`, `ROLLUP`
 and the like, window functions, `ORDER BY ALL`, `NULLS FIRST`,
 `ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT ON`,
-`WITH RECURSIVE`, `WITH` inside a subquery,
+`WITH RECURSIVE`, `WITH` inside a subquery, `UNION BY NAME`, a set operation inside `EXISTS`, `ORDER BY`, `LIMIT` or
+`OFFSET` inside a set operation or of one inside a derived table, an `ORDER BY` after a set operation that is no
+number and no name of the first `SELECT`, a string next to a number or date in a column of a set operation (DuckDB
+casts both to VARCHAR), a column of a set operation that is always NULL on one side,
 `LATERAL`, subqueries other than derived tables, scalar subqueries, `x [NOT] IN (SELECT …)` as a conjunct of `WHERE`
 (also under `OR`, after `ANY` or `ALL`) and `EXISTS`, the forms of such an `IN` that are not translated, `EXISTS`
 outside a conjunct of the `WHERE` of the query and with a subquery of several tables, grouping, order or limit, a

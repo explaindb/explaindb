@@ -56,11 +56,13 @@ from system.query_optimization.query_graph import (
     QueryGraph,
     RelationNode,
     ScalarSubquery,
+    SetOperation,
 )
 from system.query_optimization.sql_to_query_graph import (
     UnsupportedSQLError,
     _like,
     _Relations,
+    _unary_plus_items,
     sql_to_query_graph,
 )
 from system.query_processing.expressions import (
@@ -157,6 +159,16 @@ def graph_holds(graph: QueryGraph, row: dict[str, Any]) -> bool:
     )
     predicates.extend(join.predicate for join in graph.join_predicates)
     return all(predicate.evaluate(row) for predicate in predicates)
+
+
+def inner_graph(node: DerivedTableNode) -> QueryGraph:
+    """The query graph of a derived table whose query is a SELECT, not a set operation.
+
+    :param node: The derived table.
+    :return: Its query, checked to be a graph.
+    """
+    assert isinstance(node.query, QueryGraph), node.query
+    return node.query
 
 
 class ShopTestCase(unittest.TestCase):
@@ -2493,7 +2505,7 @@ class DistinctTest(ShopTestCase):
             "SELECT t.k FROM (SELECT DISTINCT o.customer_id AS k FROM orders o) t"
         )
         self.assertFalse(graph.distinct)
-        self.assertTrue(self.derived(graph, "t").query.distinct)
+        self.assertTrue(inner_graph(self.derived(graph, "t")).distinct)
 
         # a common table expression with DISTINCT, read by a query with DISTINCT:
         graph = self.translate(
@@ -2501,7 +2513,7 @@ class DistinctTest(ShopTestCase):
             "SELECT DISTINCT r.n FROM r"
         )
         self.assertTrue(graph.distinct)
-        self.assertTrue(self.derived(graph, "r").query.distinct)
+        self.assertTrue(inner_graph(self.derived(graph, "r")).distinct)
 
         # a scalar subquery with DISTINCT:
         graph = self.translate(
@@ -2540,7 +2552,7 @@ class DistinctTest(ShopTestCase):
             "(SELECT DISTINCT o.customer_id FROM orders o, customer d WHERE d.id = o.customer_id)"
         )
         self.assertFalse(graph.distinct)
-        self.assertTrue(self.derived(graph, "unnamed_subquery").query.distinct)
+        self.assertTrue(inner_graph(self.derived(graph, "unnamed_subquery")).distinct)
         self.assertEqual(graph.edges[0].kind, "semi")
 
     def test_aggregates_over_distinct_values(self) -> None:
@@ -2697,7 +2709,7 @@ class DerivedTableTest(ShopTestCase):
             [(output.name, output.value) for output in node.query.outputs],
             [("c", col("o", "customer_id")), ("s", Mul(col("o", "total"), 2))],
         )
-        self.assertEqual(node.query.node("o").filters, (Gt(col("o", "id"), 1),))
+        self.assertEqual(inner_graph(node).node("o").filters, (Gt(col("o", "id"), 1),))
 
         # the outer query reads the columns of the derived table:
         self.assertEqual(graph.group_by, (col("t", "c"),))
@@ -2796,7 +2808,10 @@ class DerivedTableTest(ShopTestCase):
 
         # the two queries read orders under two names, as relation names are unique in the whole query:
         self.assertEqual(
-            [self.derived(graph, name).query.nodes[0].name for name in ("t", "u")],
+            [
+                inner_graph(self.derived(graph, name)).nodes[0].name
+                for name in ("t", "u")
+            ],
             ["o", "o_1"],
         )
 
@@ -2808,8 +2823,8 @@ class DerivedTableTest(ShopTestCase):
             "SELECT t.id FROM (SELECT t.id FROM nation t) t"
         )
         node: DerivedTableNode = self.derived(graph, "t")
-        self.assertEqual(node.query.nodes[0].name, "t_1")
-        self.assertEqual(node.query.nodes[0].sql_alias, "t")
+        self.assertEqual(inner_graph(node).nodes[0].name, "t_1")
+        self.assertEqual(inner_graph(node).nodes[0].sql_alias, "t")
         self.assertEqual(node.query.outputs[0].value, col("t_1", "id"))
 
     def test_output_names_in_group_by_and_having_are_no_outer_columns(self) -> None:
@@ -2820,15 +2835,17 @@ class DerivedTableTest(ShopTestCase):
             "GROUP BY customer_id HAVING customer_id > 1) t WHERE o.customer_id = t.n"
         )
         node: DerivedTableNode = self.derived(graph, "t")
-        self.assertEqual(node.query.group_by, (col("c", "nation_id"),))
-        self.assertEqual(node.query.having, (Gt(col("c", "nation_id"), 1),))
+        self.assertEqual(inner_graph(node).group_by, (col("c", "nation_id"),))
+        self.assertEqual(inner_graph(node).having, (Gt(col("c", "nation_id"), 1),))
 
     def test_nested_derived_tables(self) -> None:
         """A derived table may read a derived table."""
         graph: QueryGraph = self.translate(
             "SELECT * FROM (SELECT a.id FROM (SELECT o.id FROM orders o) a) b"
         )
-        inner: DerivedTableNode = self.derived(self.derived(graph, "b").query, "a")
+        inner: DerivedTableNode = self.derived(
+            inner_graph(self.derived(graph, "b")), "a"
+        )
         self.assertEqual(inner.query.outputs[0].value, col("o", "id"))
         self.assertEqual(graph.outputs[0].value, col("b", "id"))
 
@@ -2923,7 +2940,8 @@ class CommonTableExpressionTest(ShopTestCase):
             AggregateCall("max", col("revenue", "total_revenue")),
         )
         self.assertEqual(
-            self.derived(subquery, "revenue").query.group_by, (col("o", "customer_id"),)
+            inner_graph(self.derived(subquery, "revenue")).group_by,
+            (col("o", "customer_id"),),
         )
 
     def test_column_aliases_of_the_definition_and_of_the_reference(self) -> None:
@@ -2965,9 +2983,9 @@ class CommonTableExpressionTest(ShopTestCase):
             with self.subTest(sql=sql):
                 graph: QueryGraph = self.translate(sql)
                 inner: DerivedTableNode = self.derived(
-                    self.derived(graph, "s").query, "r"
+                    inner_graph(self.derived(graph, "s")), "r"
                 )
-                self.assertEqual(inner.query.outputs[0].value, col("o", "id"))
+                self.assertEqual(inner_graph(inner).outputs[0].value, col("o", "id"))
                 self.assertEqual(inner.filters, (Gt(col("r", "id"), 1),))
 
     def test_name_hides_a_table_unless_written_with_its_namespace(self) -> None:
@@ -2976,7 +2994,7 @@ class CommonTableExpressionTest(ShopTestCase):
         hidden: QueryGraph = self.translate(
             'WITH "NATION" AS (SELECT o.id FROM orders o) SELECT n.id FROM Nation n'
         )
-        self.assertEqual(self.derived(hidden, "n").query.nodes[0].name, "o")
+        self.assertEqual(inner_graph(self.derived(hidden, "n")).nodes[0].name, "o")
         table: QueryGraph = self.translate(
             "WITH nation AS (SELECT o.id FROM orders o) SELECT n.id FROM shop.nation n"
         )
@@ -3086,6 +3104,295 @@ class CommonTableExpressionTest(ShopTestCase):
                 with self.assertRaisesRegex(ValueError, re.escape(message)) as raised:
                     self.translate(sql)
                 self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+
+
+class SetOperationTest(ShopTestCase):
+    """A set operation (UNION, EXCEPT, INTERSECT, each with and without ALL) is the query of a derived table; the
+    statement's set operation is that of ``SELECT * FROM (…) AS unnamed_subquery``."""
+
+    def set_operation(self, graph: QueryGraph, name: str) -> SetOperation:
+        """The set operation of a derived table.
+
+        :param graph: The query graph.
+        :param name: The name of the relation of the derived table.
+        :return: The set operation, checked to be the query of a derived table.
+        """
+        node: object = graph.node(name)
+        self.assertIsInstance(node, DerivedTableNode)
+        query: object = cast(DerivedTableNode, node).query
+        self.assertIsInstance(query, SetOperation)
+        return cast(SetOperation, query)
+
+    def test_the_statement_is_a_derived_table_of_its_set_operation(self) -> None:
+        """The graph of a statement that is a set operation reads every column of the derived table
+        ``unnamed_subquery``, whose query is the set operation; the first SELECT names the columns.
+        """
+        graph: QueryGraph = self.translate(
+            "SELECT o.customer_id, o.total AS t FROM orders o UNION ALL SELECT c.nation_id, c.id FROM customer c"
+        )
+
+        # one derived table, read column by column:
+        self.assertEqual(len(graph.nodes), 1)
+        self.assertEqual(
+            [(output.name, output.value) for output in graph.outputs],
+            [
+                ("customer_id", col("unnamed_subquery", "customer_id")),
+                ("t", col("unnamed_subquery", "t")),
+            ],
+        )
+
+        # its query is a UNION ALL of the two SELECTs; the INTEGER c.id is converted to the DECIMAL of o.total:
+        operation: SetOperation = self.set_operation(graph, "unnamed_subquery")
+        self.assertEqual((operation.operator, operation.all), ("union", True))
+        self.assertEqual(operation.left_zeros, (None, None))
+        self.assertEqual(operation.right_zeros, (None, Decimal("0.00")))
+        self.assertIsInstance(operation.left, QueryGraph)
+        self.assertEqual(
+            [output.value for output in cast(QueryGraph, operation.right).outputs],
+            [col("c", "nation_id"), col("c", "id")],
+        )
+
+    def test_every_operator_with_and_without_all(self) -> None:
+        """UNION, EXCEPT and INTERSECT are the operators of the set operation, ALL makes it a bag operation."""
+        for keyword, operator in (
+            ("UNION", "union"),
+            ("EXCEPT", "except"),
+            ("INTERSECT", "intersect"),
+        ):
+            for suffix, is_all in (("", False), (" ALL", True), (" DISTINCT", False)):
+                with self.subTest(operation=keyword + suffix):
+                    graph: QueryGraph = self.translate(
+                        f"SELECT o.id FROM orders o {keyword}{suffix} SELECT c.id FROM customer c"
+                    )
+                    operation: SetOperation = self.set_operation(
+                        graph, "unnamed_subquery"
+                    )
+                    self.assertEqual(
+                        (operation.operator, operation.all), (operator, is_all)
+                    )
+
+    def test_intersect_binds_tighter_and_parentheses_group(self) -> None:
+        """INTERSECT binds tighter than UNION and EXCEPT, which go from left to right; parentheses group."""
+        cases: list[tuple[str, str]] = [
+            # A UNION B INTERSECT C is A UNION (B INTERSECT C):
+            (
+                "SELECT o.id FROM orders o UNION SELECT c.id FROM customer c INTERSECT SELECT n.id FROM nation n",
+                "union(o, intersect(c, n))",
+            ),
+            # A INTERSECT B UNION C is (A INTERSECT B) UNION C:
+            (
+                "SELECT o.id FROM orders o INTERSECT SELECT c.id FROM customer c UNION SELECT n.id FROM nation n",
+                "union(intersect(o, c), n)",
+            ),
+            # A EXCEPT B UNION C is (A EXCEPT B) UNION C:
+            (
+                "SELECT o.id FROM orders o EXCEPT SELECT c.id FROM customer c UNION SELECT n.id FROM nation n",
+                "union(except(o, c), n)",
+            ),
+            # parentheses around the right side:
+            (
+                "SELECT o.id FROM orders o EXCEPT (SELECT c.id FROM customer c UNION SELECT n.id FROM nation n)",
+                "except(o, union(c, n))",
+            ),
+            # parentheses around single SELECTs and around the whole statement:
+            (
+                "((SELECT o.id FROM orders o) UNION ALL (SELECT c.id FROM customer c))",
+                "union(o, c)",
+            ),
+        ]
+
+        def shape(query: QueryGraph | SetOperation) -> str:
+            """The operators of a set operation and the relations of its SELECTs, e.g. ``union(o, c)``.
+
+            :param query: A side of a set operation.
+            :return: The shape.
+            """
+            if isinstance(query, QueryGraph):
+                return ", ".join(node.name for node in query.nodes)
+            return f"{query.operator}({shape(query.left)}, {shape(query.right)})"
+
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    shape(self.set_operation(graph, "unnamed_subquery")), expected
+                )
+
+    def test_order_by_and_limit_apply_to_the_whole_set_operation(self) -> None:
+        """ORDER BY and LIMIT after the last SELECT, or inside or after parentheses around the set operation, sort and
+        limit the result; ORDER BY reads a column by its number or by the first SELECT's name of it, in any case.
+        """
+        for sql in (
+            "SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY x DESC LIMIT 2",
+            "SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY X DESC LIMIT 2",
+            "SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY 1 DESC LIMIT 2",
+            "(SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c) ORDER BY 1 DESC LIMIT 2",
+            "(SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY 1 DESC) LIMIT 2",
+            "((SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c) ORDER BY 1 DESC) LIMIT 2",
+            "((SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c) ORDER BY 1 DESC LIMIT 2)",
+        ):
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    [(key.attribute, key.descending) for key in graph.order_by],
+                    [("x", True)],
+                )
+                self.assertEqual(graph.limit, 2)
+
+    def test_the_items_of_order_by_are_read_in_the_parentheses_around_the_statement(
+        self,
+    ) -> None:
+        """The tokens of the ORDER BY of the statement are read also inside the parentheses that open the text, and
+        the last such ORDER BY counts; one inside other parentheses does not."""
+        cases: list[tuple[str, list[bool]]] = [
+            ("SELECT o.id FROM orders o ORDER BY 1, +o.id", [False, True]),
+            ("(SELECT a FROM t UNION SELECT b FROM u ORDER BY +1, 2)", [True, False]),
+            (
+                "((SELECT a FROM t UNION SELECT b FROM u) ORDER BY 1, +2) LIMIT 2",
+                [False, True],
+            ),
+            # the ORDER BY of a SELECT in the parentheses that open the text, then the statement's:
+            ("(SELECT a FROM t ORDER BY +1) UNION SELECT b FROM u ORDER BY 1", [False]),
+            # an ORDER BY in parentheses after another token:
+            ("SELECT t.a FROM (SELECT a FROM t ORDER BY +1) t", []),
+            ("SELECT a FROM t UNION (SELECT b FROM u ORDER BY +1)", []),
+        ]
+        for sql, flags in cases:
+            with self.subTest(sql=sql):
+                self.assertEqual(_unary_plus_items(sql), flags)
+
+    def test_types_of_the_sides_are_unified_per_set_operation(self) -> None:
+        """Each set operation converts a side to the common number type of its own two sides: an INTEGER next to a
+        DECIMAL(15,2) gets the zero 0.00, a DECIMAL next to a DOUBLE the zero 0.0, a side of that type none.
+        """
+        graph: QueryGraph = self.translate(
+            "(SELECT o.id FROM orders o UNION SELECT o.total FROM orders o) "
+            "UNION ALL SELECT o.total * 1e0 FROM orders o"
+        )
+
+        # the outer UNION ALL converts its DECIMAL left side to DOUBLE:
+        outer: SetOperation = self.set_operation(graph, "unnamed_subquery")
+        self.assertEqual(outer.left_zeros, (0.0,))
+        self.assertEqual(outer.right_zeros, (None,))
+
+        # the inner UNION converts the INTEGER o.id to DECIMAL:
+        inner: SetOperation = cast(SetOperation, outer.left)
+        self.assertEqual(inner.left_zeros, (Decimal("0.00"),))
+        self.assertEqual(inner.right_zeros, (None,))
+
+    def test_set_operations_inside_derived_tables_with_in_and_scalar_subqueries(
+        self,
+    ) -> None:
+        """A set operation in a derived table, in a common table expression, in ``x IN (…)`` and in a scalar
+        subquery is the query of a derived table there."""
+        # a derived table with column aliases:
+        derived: QueryGraph = self.translate(
+            "SELECT t.a FROM (SELECT o.id FROM orders o EXCEPT SELECT c.id FROM customer c) AS t(a)"
+        )
+        self.assertEqual(self.set_operation(derived, "t").operator, "except")
+        self.assertEqual(cast(DerivedTableNode, derived.node("t")).columns, ("a",))
+
+        # a common table expression:
+        with_graph: QueryGraph = self.translate(
+            "WITH r AS (SELECT o.id FROM orders o INTERSECT ALL SELECT c.id FROM customer c) SELECT r.id FROM r"
+        )
+        self.assertEqual(self.set_operation(with_graph, "r").operator, "intersect")
+
+        # IN: a semi join with the derived table of the set operation:
+        in_graph: QueryGraph = self.translate(
+            "SELECT n.id FROM nation n WHERE n.id IN (SELECT o.customer_id FROM orders o UNION "
+            "SELECT c.id FROM customer c)"
+        )
+        self.assertEqual(
+            [type(node).__name__ for node in in_graph.nodes],
+            ["RelationNode", "DerivedTableNode"],
+        )
+        self.assertIsInstance(
+            cast(DerivedTableNode, in_graph.nodes[1]).query, SetOperation
+        )
+
+        # a scalar subquery reads the derived table of its set operation:
+        scalar: QueryGraph = self.translate(
+            "SELECT (SELECT max(o.id) FROM orders o UNION SELECT 8 FROM nation x WHERE x.id = 1) AS m "
+            "FROM nation n"
+        )
+        (subquery,) = scalar.subqueries
+        self.assertIsInstance(
+            cast(DerivedTableNode, subquery.nodes[0]).query, SetOperation
+        )
+
+    def test_names_of_the_columns_come_from_the_first_select(self) -> None:
+        """The first SELECT names the columns, also of a computed output by DuckDB's name; outputs of later
+        SELECTs may repeat a name or have none."""
+        graph: QueryGraph = self.translate(
+            "SELECT count(*), o.customer_id AS k FROM orders o GROUP BY o.customer_id "
+            "UNION SELECT 1, 2 FROM nation n UNION SELECT c.id, c.id FROM customer c"
+        )
+        self.assertEqual(
+            [output.column_name for output in graph.outputs], ["count_star()", "k"]
+        )
+
+    def test_nullable_columns_follow_the_operator(self) -> None:
+        """A column may be NULL if UNION's either side, EXCEPT's left side or both of INTERSECT's sides may be
+        NULL there; joining on it is refused only then."""
+        outer_join: str = (
+            "SELECT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id"
+        )
+        plain: str = "SELECT n.id FROM nation n"
+        for operation, may_be_null in (
+            (f"{plain} UNION {outer_join}", True),
+            (f"{outer_join} EXCEPT {plain}", True),
+            (f"{plain} EXCEPT {outer_join}", False),
+            (f"{plain} INTERSECT {outer_join}", False),
+            (f"{outer_join} INTERSECT ALL {outer_join}", True),
+        ):
+            with self.subTest(operation=operation):
+                sql: str = (
+                    f"SELECT n.name FROM nation n, ({operation}) AS t(k) WHERE n.id = t.k"
+                )
+                if may_be_null:
+                    with self.assertRaises(UnsupportedSQLError):
+                        self.translate(sql)
+                else:
+                    self.translate(sql)
+
+    def test_the_text_of_the_graph_shows_the_set_operation(self) -> None:
+        """The text of the graph shows the operator, its numbered sides and the conversion of a side."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.total FROM orders o EXCEPT ALL SELECT c.id FROM customer c"
+        )
+        self.assertEqual(
+            str(graph),
+            textwrap.dedent("""\
+                nodes:
+                  0 unnamed_subquery: (subquery) AS unnamed_subquery(total)
+                    subquery:
+                      EXCEPT ALL
+                        1:
+                          nodes:
+                            0 o: shop.orders AS o
+                          edges:
+                            (none)
+                          join predicates:
+                            (none)
+                          outputs:
+                            o.total AS total
+                        2: (converted: column 1 + 0.00)
+                          nodes:
+                            0 c: shop.customer AS c
+                          edges:
+                            (none)
+                          join predicates:
+                            (none)
+                          outputs:
+                            c.id AS id
+                edges:
+                  (none)
+                join predicates:
+                  (none)
+                outputs:
+                  unnamed_subquery.total AS total"""),
+        )
 
 
 class ExtractYearTest(ShopTestCase):
@@ -4339,7 +4646,7 @@ class PostJoinFilterTest(ShopTestCase):
         node: Node = graph.node("t")
         assert isinstance(node, DerivedTableNode)
         self.assertEqual(
-            [str(f) for f in node.query.post_join_filters], ["o.id IS NULL"]
+            [str(f) for f in inner_graph(node).post_join_filters], ["o.id IS NULL"]
         )
         self.assertEqual(graph.post_join_filters, ())
 
@@ -4355,13 +4662,79 @@ class RefusalTest(ShopTestCase):
             "SELECT * FROM (WITH x AS (SELECT id FROM nation) SELECT id FROM x) t",
             "WITH inside a subquery",
         ),
+        # set operations that DuckDB accepts:
         (
-            "SELECT id FROM nation UNION SELECT id FROM customer",
-            "a set operation (UNION, INTERSECT, EXCEPT)",
+            "SELECT id FROM nation UNION BY NAME SELECT id FROM customer",
+            "UNION BY NAME",
         ),
         (
-            "SELECT id FROM nation INTERSECT SELECT id FROM customer",
-            "a set operation (UNION, INTERSECT, EXCEPT)",
+            "SELECT id FROM nation UNION ALL BY NAME SELECT id FROM customer",
+            "UNION BY NAME",
+        ),
+        (
+            "SELECT c.id FROM customer c WHERE EXISTS (SELECT o.id FROM orders o WHERE o.customer_id = c.id "
+            "UNION SELECT n.id FROM nation n)",
+            "UNION inside EXISTS",
+        ),
+        (
+            "(SELECT o.id FROM orders o ORDER BY o.id LIMIT 1) UNION ALL SELECT c.id FROM customer c",
+            "ORDER BY in a SELECT of a set operation",
+        ),
+        (
+            "SELECT o.id FROM orders o UNION ALL (SELECT c.id FROM customer c LIMIT 1)",
+            "LIMIT in a SELECT of a set operation",
+        ),
+        (
+            "SELECT t.x FROM (SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY 1 LIMIT 2) t",
+            "ORDER BY inside a set operation or of a set operation inside a derived table",
+        ),
+        (
+            "SELECT o.id FROM orders o UNION SELECT c.id FROM customer c OFFSET 1",
+            "OFFSET",
+        ),
+        (
+            "SELECT o.id AS x FROM orders o UNION SELECT c.id AS y FROM customer c ORDER BY y",
+            "ORDER BY y after a set operation",
+        ),
+        (
+            "SELECT o.id AS x FROM orders o UNION SELECT c.id FROM customer c ORDER BY o.id",
+            "ORDER BY o.id after a set operation",
+        ),
+        (
+            "SELECT * FROM nation n UNION SELECT c.id AS cid, c.name FROM customer c ORDER BY cid",
+            "ORDER BY cid after a set operation",
+        ),
+        (
+            "(SELECT o.id FROM orders o UNION SELECT c.id FROM customer c ORDER BY 1) ORDER BY 1 DESC",
+            "ORDER BY or LIMIT inside and outside of the parentheses of a set operation",
+        ),
+        (
+            "SELECT * FROM (SELECT o.id FROM orders o UNION SELECT c.id FROM customer c)",
+            "a derived table without a name",
+        ),
+        (
+            "SELECT o.id FROM orders o UNION SELECT n.name FROM nation n",
+            "a string next to a number in column 1 of a set operation",
+        ),
+        (
+            "SELECT o.order_date FROM orders o UNION SELECT '2024-01-01' FROM nation n",
+            "a string next to a date in column 1 of a set operation",
+        ),
+        (
+            "SELECT o.id FROM orders o UNION SELECT NULL FROM nation n",
+            "a column that is always NULL on one side, column 1 of a set operation",
+        ),
+        (
+            "SELECT NULL AS x FROM nation n EXCEPT SELECT o.id FROM orders o",
+            "a column that is always NULL on one side, column 1 of a set operation",
+        ),
+        (
+            "SELECT o.id FROM orders o UNION SELECT (SELECT max(c.id) FROM customer c) FROM nation n",
+            "a scalar subquery inside a derived table or a set operation",
+        ),
+        (
+            "SELECT o.id, o.id FROM orders o UNION SELECT 1, 2 FROM nation n",
+            "the output name id for two columns",
         ),
         ("SELECT n.id FROM nation n JOIN customer c USING (id)", "JOIN … USING"),
         ("SELECT n.id FROM nation n LEFT JOIN customer c USING (id)", "JOIN … USING"),
@@ -5572,9 +5945,13 @@ class InSubqueryTest(ShopTestCase):
         self.assertEqual(node.columns, ("customer_id",))
 
         # the subquery's own orders o is the relation o_1, which its WHERE filters and its GROUP BY groups:
-        self.assertEqual(node.query.node("o_1").filters, (Gt(col("o_1", "total"), 1),))
-        self.assertEqual(node.query.group_by, (col("o_1", "customer_id"),))
-        self.assertEqual(node.query.having, (Gt(AggregateCall("count", None), 1),))
+        self.assertEqual(
+            inner_graph(node).node("o_1").filters, (Gt(col("o_1", "total"), 1),)
+        )
+        self.assertEqual(inner_graph(node).group_by, (col("o_1", "customer_id"),))
+        self.assertEqual(
+            inner_graph(node).having, (Gt(AggregateCall("count", None), 1),)
+        )
 
     def test_forms_of_a_grouped_subquery(self) -> None:
         """NOT IN gives an anti edge; GROUP BY alone, HAVING over a group key, GROUP BY an output name or a number are
@@ -5669,7 +6046,7 @@ class InSubqueryTest(ShopTestCase):
         # the derived table groups o and computes the aggregate as _col_0:
         node: DerivedTableNode = cast(DerivedTableNode, graph.node("unnamed_subquery"))
         self.assertEqual(node.columns, ("_col_0",))
-        self.assertEqual(node.query.group_by, (col("o", "customer_id"),))
+        self.assertEqual(inner_graph(node).group_by, (col("o", "customer_id"),))
         self.assertEqual(
             node.query.outputs[0].value, AggregateCall("max", col("o", "id"))
         )
@@ -5718,13 +6095,13 @@ class InSubqueryTest(ShopTestCase):
 
         # the subquery's customer c is the relation c_1, joined with o and filtered by the subquery's WHERE:
         node: DerivedTableNode = cast(DerivedTableNode, graph.node("unnamed_subquery"))
-        self.assertEqual([each.name for each in node.query.nodes], ["o", "c_1"])
+        self.assertEqual([each.name for each in inner_graph(node).nodes], ["o", "c_1"])
         self.assertEqual(
-            node.query.edges,
+            inner_graph(node).edges,
             (JoinEdge("o", "c_1", ((col("o", "customer_id"), col("c_1", "id")),)),),
         )
         self.assertEqual(
-            node.query.node("c_1").filters, (Gt(col("c_1", "nation_id"), 1),)
+            inner_graph(node).node("c_1").filters, (Gt(col("c_1", "nation_id"), 1),)
         )
 
     def test_what_duckdb_rejects_is_a_value_error(self) -> None:
@@ -6519,6 +6896,46 @@ class InvalidSQLTest(ShopTestCase):
         (
             "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND count(*) > 1",
             "WHERE cannot contain aggregates",
+        ),
+        # set operations that DuckDB rejects: different numbers of columns, also behind * or in an inner set
+        # operation, a number next to a date, CORRESPONDING, a column number out of range:
+        (
+            "SELECT o.id FROM orders o UNION SELECT o.id, o.id FROM orders o",
+            "Set operations can only apply to expressions with the same number of result columns: 1 and 2",
+        ),
+        (
+            "SELECT * FROM orders o EXCEPT SELECT o.id FROM orders o",
+            "Set operations can only apply to expressions with the same number of result columns: 4 and 1",
+        ),
+        (
+            "SELECT o.id FROM orders o UNION (SELECT c.id, c.name FROM customer c INTERSECT SELECT n.id, n.name "
+            "FROM nation n)",
+            "Set operations can only apply to expressions with the same number of result columns: 1 and 2",
+        ),
+        (
+            "SELECT t.a FROM (SELECT o.id AS a FROM orders o UNION SELECT 1, 2 FROM nation n) t",
+            "Set operations can only apply to expressions with the same number of result columns",
+        ),
+        (
+            "SELECT o.order_date FROM orders o UNION SELECT o.id FROM orders o",
+            "DuckDB cannot convert a number to a DATE in column 1",
+        ),
+        (
+            "SELECT o.id FROM orders o UNION CORRESPONDING SELECT o.id FROM orders o",
+            "DuckDB has no UNION CORRESPONDING",
+        ),
+        (
+            "SELECT n.id FROM nation n UNION SELECT c.id FROM customer c ORDER BY 2",
+            "Unknown output column: 2",
+        ),
+        (
+            "SELECT c.name FROM customer c WHERE c.id IN (SELECT o.id, o.id FROM orders o UNION SELECT 1, 2 "
+            "FROM nation n)",
+            "Subquery returns 2 columns - expected 1",
+        ),
+        (
+            "WITH r AS (SELECT n.id FROM nation n UNION ALL SELECT r.id + 1 FROM r) SELECT r.id FROM r",
+            "circular reference",
         ),
     ]
 
@@ -7605,7 +8022,7 @@ class TpchTest(unittest.TestCase):
             graphs: list[QueryGraph] = [graph]
             for inner in graphs:
                 graphs.extend(
-                    node.query
+                    inner_graph(node)
                     for node in inner.nodes
                     if isinstance(node, DerivedTableNode)
                 )

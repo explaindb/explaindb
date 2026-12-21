@@ -47,6 +47,7 @@ from system.query_optimization.query_graph import (
     RelationNames,
     RelationNode,
     ScalarSubquery,
+    SetOperation,
     relations_of,
     subqueries_in,
 )
@@ -2302,6 +2303,288 @@ class TestDerivedTableNode(unittest.TestCase):
             QueryGraph.of_query(
                 (derived,), (), (), (OutputColumn("x", col("t", "customer_id")),)
             )
+
+
+def ids_of(name: str, schema: TableSchema, output: str = "id") -> QueryGraph:
+    """The graph of ``SELECT name.id AS output FROM schema AS name``, a side of a set operation.
+
+    :param name: The name of the relation.
+    :param schema: The table.
+    :param output: The name of the output.
+    :return: The query graph.
+    """
+    return QueryGraph.of_query(
+        (RelationNode(name, name, schema),),
+        (),
+        (),
+        (OutputColumn(output, col(name, "id")),),
+    )
+
+
+class TestSetOperation(unittest.TestCase):
+    """A set operation combines the query graphs of SELECTs, or other set operations, with UNION, EXCEPT or
+    INTERSECT."""
+
+    def test_outputs_and_branches(self) -> None:
+        """The outputs of a set operation are those of its first SELECT, at any depth; its branches are the graphs of
+        all SELECTs from left to right."""
+        n: QueryGraph = ids_of("n", NATION, "nation_id")
+        c: QueryGraph = ids_of("c", CUSTOMER, "customer_id")
+        o: QueryGraph = ids_of("o", ORDERS, "order_id")
+        n2: QueryGraph = ids_of("n2", NATION, "other_id")
+
+        # (n EXCEPT c) UNION ALL (o INTERSECT n2):
+        left: SetOperation = SetOperation("except", False, n, c)
+        right: SetOperation = SetOperation("intersect", False, o, n2)
+        union: SetOperation = SetOperation("union", True, left, right)
+        self.assertEqual(union.outputs, n.outputs)
+        self.assertEqual(union.branches, (n, c, o, n2))
+
+        # a set operation as right side does not give the outputs:
+        self.assertEqual(SetOperation("union", False, o, left).outputs, o.outputs)
+
+    def test_zeros_are_kept_as_a_tuple(self) -> None:
+        """Zeros given as a list are kept as a tuple; a Decimal zero, a float zero, a negative zero and None are
+        zeros."""
+        n: QueryGraph = QueryGraph.of_query(
+            (RelationNode("n", "n", NATION),),
+            (),
+            (),
+            (OutputColumn("a", col("n", "id")), OutputColumn("b", col("n", "id"))),
+        )
+        c: QueryGraph = QueryGraph.of_query(
+            (RelationNode("c", "c", CUSTOMER),),
+            (),
+            (),
+            (OutputColumn("a", col("c", "id")), OutputColumn("b", col("c", "id"))),
+        )
+        zeros: Any = [Decimal("0.00"), None]
+        union: SetOperation = SetOperation(
+            "union", True, n, c, zeros, (-0.0, Decimal("-0.0"))
+        )
+        self.assertEqual(union.left_zeros, (Decimal("0.00"), None))
+        self.assertEqual(union.right_zeros, (-0.0, Decimal("-0.0")))
+
+    def test_text_of_a_set_operation(self) -> None:
+        """The text shows the operator, then each side numbered and indented, with the conversions of its columns;
+        a nested set operation is indented as a side."""
+        right: SetOperation = SetOperation(
+            "intersect",
+            False,
+            ids_of("c", CUSTOMER),
+            ids_of("o", ORDERS),
+            left_zeros=(0.0,),
+        )
+        union: SetOperation = SetOperation(
+            "union", True, ids_of("n", NATION), right, right_zeros=(Decimal("0.00"),)
+        )
+        self.assertEqual(
+            str(union).splitlines(),
+            [
+                "UNION ALL",
+                "  1:",
+                "    nodes:",
+                "      0 n: shop.nation AS n",
+                "    edges:",
+                "      (none)",
+                "    join predicates:",
+                "      (none)",
+                "    outputs:",
+                "      n.id AS id",
+                "  2: (converted: column 1 + 0.00)",
+                "    INTERSECT",
+                "      1: (converted: column 1 + 0.0)",
+                "        nodes:",
+                "          0 c: shop.customer AS c",
+                "        edges:",
+                "          (none)",
+                "        join predicates:",
+                "          (none)",
+                "        outputs:",
+                "          c.id AS id",
+                "      2:",
+                "        nodes:",
+                "          0 o: shop.orders AS o",
+                "        edges:",
+                "          (none)",
+                "        join predicates:",
+                "          (none)",
+                "        outputs:",
+                "          o.id AS id",
+            ],
+        )
+
+    def test_text_names_only_converted_columns(self) -> None:
+        """The conversions of a side list only the columns whose zero is not None, numbered from 1, and none at all
+        if every zero is None."""
+        two: Callable[[str, TableSchema], QueryGraph] = lambda name, schema: (
+            QueryGraph.of_query(
+                (RelationNode(name, name, schema),),
+                (),
+                (),
+                (
+                    OutputColumn("a", col(name, "id")),
+                    OutputColumn("b", col(name, "id")),
+                ),
+            )
+        )
+        except_: SetOperation = SetOperation(
+            "except",
+            False,
+            two("n", NATION),
+            two("c", CUSTOMER),
+            (None, Decimal("0.00")),
+            (None, None),
+        )
+        lines: list[str] = str(except_).splitlines()
+        self.assertEqual(lines[0], "EXCEPT")
+        self.assertEqual(lines[1], "  1: (converted: column 2 + 0.00)")
+        self.assertIn("  2:", lines)
+
+    def test_derived_table_over_a_set_operation(self) -> None:
+        """A derived table reads a set operation like a query graph: its columns are the outputs of the first SELECT,
+        and the text shows the set operation below ``subquery:``."""
+        union: SetOperation = SetOperation(
+            "union", False, ids_of("n", NATION), ids_of("c", CUSTOMER, "other")
+        )
+        derived: DerivedTableNode = DerivedTableNode("t", "t", union, ("id",))
+        graph: QueryGraph = QueryGraph.of_query(
+            (derived,), (), (), (OutputColumn("id", col("t", "id")),)
+        )
+        lines: list[str] = str(graph).splitlines()
+        self.assertEqual(
+            lines[:4],
+            ["nodes:", "  0 t: (subquery) AS t(id)", "    subquery:", "      UNION"],
+        )
+        self.assertEqual(lines[4], "        1:")
+
+    def test_refusals(self) -> None:
+        """A set operation needs a known operator, a bool for ALL, two sides of the same number of columns that are
+        graphs of queries or set operations without a common relation name, and per side no zeros or one zero per
+        column."""
+        n: QueryGraph = ids_of("n", NATION)
+        c: QueryGraph = ids_of("c", CUSTOMER)
+        two: QueryGraph = QueryGraph.of_query(
+            (RelationNode("o", "o", ORDERS),),
+            (),
+            (),
+            (OutputColumn("a", col("o", "id")), OutputColumn("b", col("o", "id"))),
+        )
+        # values of the wrong type:
+        operator: Any = "UNION"
+        unknown: Any = "minus"
+        flag: Any = 1
+        text: Any = "SELECT 1"
+        cases: list[tuple[Callable[[], Any], type[Exception], str]] = [
+            (
+                lambda: SetOperation(unknown, False, n, c),
+                ValueError,
+                "unknown set operator",
+            ),
+            (
+                lambda: SetOperation(operator, False, n, c),
+                ValueError,
+                "unknown set operator",
+            ),
+            (lambda: SetOperation("union", flag, n, c), TypeError, "all is a bool"),
+            (
+                lambda: SetOperation("union", False, n, text),
+                TypeError,
+                "a QueryGraph or a SetOperation",
+            ),
+            (
+                lambda: SetOperation("union", False, QueryGraph(1), c),
+                ValueError,
+                "with relations and outputs",
+            ),
+            (
+                lambda: SetOperation("union", False, n, two),
+                ValueError,
+                "have 1 and 2 columns",
+            ),
+            (
+                lambda: SetOperation("union", False, n, n),
+                ValueError,
+                "the relation names ['n'] occur in both sides",
+            ),
+            (
+                lambda: SetOperation(
+                    "union",
+                    False,
+                    n,
+                    SetOperation("except", False, c, ids_of("n", NATION)),
+                ),
+                ValueError,
+                "the relation names ['n'] occur in both sides",
+            ),
+            (
+                lambda: SetOperation("union", False, n, c, (None, None)),
+                ValueError,
+                "has 2 zeros",
+            ),
+            (
+                lambda: SetOperation("union", False, n, c, (), (0.0, 0.0)),
+                ValueError,
+                "has 2 zeros",
+            ),
+            (
+                lambda: SetOperation("union", False, n, c, text),
+                TypeError,
+                "not the string",
+            ),
+        ]
+        # a zero that is no zero or not of type Decimal or float:
+        for zero in (Decimal("1"), 1.0, 0, True, "0", float("nan"), Decimal("NaN")):
+            cases.append(
+                (
+                    lambda z=zero: SetOperation("union", False, n, c, (z,)),
+                    TypeError,
+                    "a Decimal or float zero or None",
+                )
+            )
+        for build, error, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaises(error) as raised:
+                    build()
+                self.assertIn(message, str(raised.exception))
+
+    def test_refusals_of_a_derived_table_over_a_set_operation(self) -> None:
+        """A derived table over a set operation has one column per output of the first SELECT, and neither it nor a
+        relation of the outer query may have the name of a relation of a branch."""
+        union: SetOperation = SetOperation(
+            "union", False, ids_of("n", NATION), ids_of("c", CUSTOMER)
+        )
+
+        # the derived table has the name of a relation of the left or the right branch, or too many columns:
+        for build, message in (
+            (
+                lambda: DerivedTableNode("n", "n", union, ("id",)),
+                "has a relation of the same name",
+            ),
+            (
+                lambda: DerivedTableNode("c", "c", union, ("id",)),
+                "has a relation of the same name",
+            ),
+            (
+                lambda: DerivedTableNode("t", "t", union, ("a", "b")),
+                "has 2 columns for 1 outputs",
+            ),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaises(ValueError) as raised:
+                    build()
+                self.assertIn(message, str(raised.exception))
+
+        # a relation of the outer query has the name of a relation of the right branch:
+        derived: DerivedTableNode = DerivedTableNode("t", "t", union, ("id",))
+        with self.assertRaises(ValueError) as raised:
+            QueryGraph.of_query(
+                (derived, RelationNode("c", "c", CUSTOMER)),
+                (JoinEdge("t", "c", ((col("t", "id"), col("c", "id")),)),),
+                (),
+                (OutputColumn("id", col("t", "id")),),
+            )
+        self.assertIn("a relation name occurs twice", str(raised.exception))
 
 
 class TestJoinsOfQueryGraph(unittest.TestCase):

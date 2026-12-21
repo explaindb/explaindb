@@ -101,9 +101,11 @@ from system.query_processing.operators import (
     Aggregate,
     AntiJ,
     Collect,
+    ExceptAll,
     Filter,
     FullOuterJ,
     GroupBy,
+    IntersectAll,
     LeftOuterJ,
     Limit,
     Map,
@@ -112,6 +114,7 @@ from system.query_processing.operators import (
     Sort,
     SortKey,
     TableScan,
+    UnionAll,
 )
 
 #: the name of the format, the value of ``"format"`` in a query document:
@@ -887,6 +890,8 @@ def plan_to_json(root: Collect) -> dict[str, Any]:
         {"op": "Limit", "child": O, "count": 10}
         {"op": "GroupBy", "child": O, "group_attributes": [...],
          "aggregates": [{"function": "sum", "attribute": "x" or null, "name": "sum(x)", "distinct": false}, ...]}
+        {"op": "UnionAll", "left": O, "right": O}
+        {"op": "ExceptAll", "probe": O, "build": O, "attributes": [...]}     also IntersectAll
 
     The children of a join are named by their role, build or probe, so a reader cannot swap them, whatever the order
     of the arguments of the Python constructor. A table scan is written without its store and transaction, which the
@@ -1018,6 +1023,22 @@ def _operator_to_json(operator: Operator) -> dict[str, Any]:
                 for aggregate in operator.aggregates
             ],
         }
+    if type(operator) is UnionAll:  # pylint: disable=unidiomatic-typecheck
+        return {
+            "op": op,
+            "left": _operator_to_json(children[0]),
+            "right": _operator_to_json(children[1]),
+        }
+    if type(operator) in (  # pylint: disable=unidiomatic-typecheck
+        ExceptAll,
+        IntersectAll,
+    ):
+        return {
+            "op": op,
+            "probe": _operator_to_json(children[0]),
+            "build": _operator_to_json(children[1]),
+            "attributes": list(cast(ExceptAll | IntersectAll, operator).attributes),
+        }
     if type(operator) is Collect:  # pylint: disable=unidiomatic-typecheck
         raise ValueError("a Collect stands only at the root of a plan in JSON")
     raise TypeError(f"the operator {op} cannot be written as plan JSON")
@@ -1096,7 +1117,37 @@ def _operator(data: Any, path: str, reader: _Reader, depth: int) -> Operator:
         return _join(data, path, op, reader, depth)
     if op in ("Filter", "Project", "Map", "Sort", "Limit", "GroupBy"):
         return _unary(data, path, op, reader, depth)
+    if op in ("UnionAll", "ExceptAll", "IntersectAll"):
+        return _set_operation(data, path, op, reader, depth)
     raise ValueError(f"{path}: unknown operator {op!r}")
+
+
+def _set_operation(
+    data: Any, path: str, op: str, reader: _Reader, depth: int
+) -> Operator:
+    """Read a set operation: a union, a difference or an intersection.
+
+    :param data: The JSON, an object whose ``"op"`` is ``op``.
+    :param path: Where the operator is, for the message.
+    :param op: The tag of the operator.
+    :param reader: The store, the transaction and the scope of subqueries.
+    :param depth: The number of operators around this one.
+    :return: The operator, with its children in the order of its constructor.
+    :raises ValueError: As :func:`plan_from_json`.
+    """
+    if op == "UnionAll":
+        fields: dict[str, Any] = _fields(data, path, {"op", "left", "right"})
+        left: Operator = _operator(fields["left"], f"{path}.left", reader, depth + 1)
+        right: Operator = _operator(fields["right"], f"{path}.right", reader, depth + 1)
+        return _built(path, lambda: UnionAll(left, right))
+    fields = _fields(data, path, {"op", "probe", "build", "attributes"})
+    probe: Operator = _operator(fields["probe"], f"{path}.probe", reader, depth + 1)
+    build: Operator = _operator(fields["build"], f"{path}.build", reader, depth + 1)
+    attributes: list[str] = _names(fields["attributes"], f"{path}.attributes", 1)
+    counting: type[ExceptAll] | type[IntersectAll] = (
+        ExceptAll if op == "ExceptAll" else IntersectAll
+    )
+    return _built(path, lambda: counting(probe, build, attributes))
 
 
 def _join(data: Any, path: str, op: str, reader: _Reader, depth: int) -> Operator:

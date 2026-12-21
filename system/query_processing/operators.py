@@ -19,7 +19,8 @@
 #
 
 """Concrete query-processing operators: scan, table scan, filter, simple hash join, semi-join, anti-join, left outer
-join, projection, map, sort, limit, grouping, print, collect, count."""
+join, union, difference and intersection, projection, map, sort, limit, grouping, print, collect, count.
+"""
 
 import itertools
 import math
@@ -1190,6 +1191,232 @@ class FullOuterJ(LeftOuterJ):
         self.children[1].dump(indent + 2)
 
 
+class UnionAll(Operator):
+    """
+    Union operator of SQL's ``UNION ALL``: it pushes every tuple of the left child, then every tuple of the right
+    child, unchanged, so a tuple that both children push comes out twice.
+
+    Both children must push tuples with the same attributes in the same order, e.g. each a :class:`Project` on the
+    same names. ``UNION`` without ALL is a :class:`GroupBy` without aggregates on all attributes above this operator,
+    which keeps each different tuple once.
+    """
+
+    # the list with the left and the right child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    def __init__(self, left_child: Operator, right_child: Operator):
+        """Create a union over a left and a right child.
+
+        :param left_child: The child whose tuples come first.
+        :param right_child: The child whose tuples follow.
+        """
+        super().__init__(None, [left_child, right_child])
+        left_child.set_parent(self)
+        right_child.set_parent(self)
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Opens the left child, then the right child; each pushes its tuples through this operator.
+        """
+        self.children[0].interpret_open()
+        self.children[1].interpret_open()
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        Pushes the tuple, from either child, as it is.
+        """
+        # the operator pushes to its parent, so it cannot be the root of the QEP:
+        assert self.parent is not None
+        self.parent.interpret_next(tup)
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Closes both child operators.
+        """
+        self.children[0].interpret_close()
+        self.children[1].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits the code of the left child followed by the code of the right child, each running the parent's code for
+        its tuples, so the parent's code stands twice. That is safe, as no generated code leaves a loop early (see
+        :class:`Limit`): both copies run in turn and share the variables of the parent, e.g. its hash table.
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        return self.children[0].compile(emit) + "\n" + self.children[1].compile(emit)
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        print(self.indent_(indent) + "UnionAll")
+        self.children[0].dump(indent + 2)
+        self.children[1].dump(indent + 2)
+
+
+class _CountingSetOperation(Operator):
+    """
+    The operator behind :class:`ExceptAll` and :class:`IntersectAll`: it counts the tuples of the right child in a hash
+    table, then lets each tuple of the left child take one count of an equal tuple.
+
+    Two tuples are equal if they are equal in every attribute of ``attributes``; as in SQL's set operations and in
+    DuckDB, ``None`` (NULL) equals ``None``, and every NaN equals every NaN: the key of a tuple holds
+    :data:`~system.query_processing.arithmetic.NAN` for a NaN, as the key of a group of :class:`GroupBy` does. Both
+    children must push tuples with these attributes, e.g. each a :class:`Project` on the same names.
+
+    The right child is the build side, the left child the probe side, as for :class:`SemiJ`. A left tuple that finds a
+    count above zero takes it (the count drops by one) and is a match; it is pushed unchanged if it is a match
+    (``INTERSECT ALL``) or if it is none (``EXCEPT ALL``). So a tuple that the left child pushes ``l`` times and the
+    right child ``r`` times comes out ``min(l, r)`` times from an intersection and ``max(0, l - r)`` times from a
+    difference, as in SQL. ``INTERSECT`` and ``EXCEPT`` without ALL are this operator over a :class:`GroupBy` without
+    aggregates on the left child, which keeps each different left tuple once.
+    """
+
+    # the list with the left and the right child operator, never None as __init__ always sets it:
+    children: list[Operator]
+
+    #: whether a left tuple is pushed if it takes a count (intersection) or if it finds none (difference):
+    _keeps_matches: bool
+
+    #: the name of the operator in its dump:
+    _name: str
+
+    def __init__(
+        self, left_child: Operator, right_child: Operator, attributes: list[str]
+    ):
+        """Create the set operation over a left (probe) and a right (build) child.
+
+        :param left_child: Probe-side child operator, whose tuples are kept or dropped.
+        :param right_child: Build-side child operator, whose tuples are counted.
+        :param attributes: The attributes of the tuples of both children, which decide whether two tuples are equal.
+        :raises TypeError: If an attribute is not exactly a str.
+        :raises ValueError: If there is no attribute or an attribute repeats.
+        """
+        names: list[Any] = list(attributes)
+        if not names:
+            raise ValueError("a set operation compares at least one attribute")
+        for name in names:
+            # a str subclass could change how the name compares and hashes, so only an exact str passes:
+            if type(name) is not str:  # pylint: disable=unidiomatic-typecheck
+                raise TypeError(f"an attribute must be a str, not {name!r}")
+        if len(set(names)) != len(names):
+            raise ValueError(f"the attributes of a set operation repeat: {names}")
+        super().__init__(None, [left_child, right_child])
+        self.attributes: tuple[str, ...] = tuple(names)
+        left_child.set_parent(self)
+        right_child.set_parent(self)
+
+    def interpret_open(self):
+        """See :meth:`Operator.interpret_open`.
+
+        Counts the tuples of the RIGHT child, then probes the counts with the LEFT child.
+        """
+        # a fresh hash table of the count of every right tuple, by its key:
+        self.counts: dict[tuple[Any, ...], int] = {}
+        self.is_build_phase = True
+        self.children[1].interpret_open()
+        self.is_build_phase = False
+        self.children[0].interpret_open()
+
+    def interpret_next(self, tup):
+        """See :meth:`Operator.interpret_next`.
+
+        In the build phase counts the right tuple; in the probe phase lets the left tuple take a count of an equal
+        tuple, if one is left, and pushes it if it took one (intersection) or found none (difference).
+        """
+        # every NaN becomes the one NaN of the module arithmetic:
+        key: tuple[Any, ...] = tuple(
+            arithmetic.key_value(tup[a]) for a in self.attributes
+        )
+        if self.is_build_phase:
+            self.counts[key] = self.counts.get(key, 0) + 1
+            return
+        matches: bool = self.counts.get(key, 0) > 0
+        if matches:
+            self.counts[key] -= 1
+        if matches == self._keeps_matches:
+            # the operator pushes to its parent, so it cannot be the root of the QEP:
+            assert self.parent is not None
+            self.parent.interpret_next(tup)
+
+    def interpret_close(self):
+        """See :meth:`Operator.interpret_close`.
+
+        Frees the counts and closes both child operators.
+        """
+        self.counts = {}
+        self.children[0].interpret_close()
+        self.children[1].interpret_close()
+
+    def compile(self, emit: str | None = None) -> str:
+        """See :meth:`Operator.compile`.
+
+        Emits the build loop over the right child, which counts every key in a dict of its own (``counts_1``, ...,
+        so that a set operation nested in this one does not overwrite it), followed by the probe loop over the left
+        child, which takes a count (``match_1``) and emits the parent's code under ``if match_1:`` (intersection) or
+        ``if not match_1:`` (difference).
+        """
+        # only a sink at the root of the QEP compiles without code to emit:
+        assert emit is not None
+        # draw the number before compiling the children, so the operators are numbered from the root down:
+        number: int = _variable_numbers.next()
+        counts: str = f"counts_{number}"
+        key: str = f"key_{number}"
+        match: str = f"match_{number}"
+        # every NaN becomes the one NaN of the module arithmetic:
+        key_tuple: str = "".join(
+            f"arithmetic.key_value(tup[{a!r}]), " for a in self.attributes
+        )
+        test: str = match if self._keeps_matches else f"not {match}"
+        build: str = self.children[1].compile(
+            f"{key} = ({key_tuple})\n{counts}[{key}] = {counts}.get({key}, 0) + 1"
+        )
+        probe: str = self.children[0].compile(
+            f"{key} = ({key_tuple})\n"
+            f"{match} = {counts}.get({key}, 0) > 0\n"
+            f"if {match}:\n"
+            f"    {counts}[{key}] -= 1\n"
+            f"if {test}:\n"
+            f"    {self.indent_emit_(emit)}"
+        )
+        return f"{counts} = dict()\n" + build + "\n" + probe
+
+    def dump(self, indent: int = 0) -> None:
+        """See :meth:`Operator.dump`."""
+        print(self.indent_(indent) + f"{self._name} on `{', '.join(self.attributes)}`")
+        self.children[0].dump(indent + 2)
+        self.children[1].dump(indent + 2)
+
+
+class ExceptAll(_CountingSetOperation):
+    """
+    Difference operator of SQL's ``EXCEPT ALL``: it pushes the tuples of the left child that are left over once every
+    tuple of the right child has removed one equal left tuple.
+
+    A tuple that the left child pushes ``l`` times and the right child ``r`` times comes out ``max(0, l - r)`` times;
+    see :class:`_CountingSetOperation` for the counts, NULL and NaN.
+    """
+
+    _keeps_matches = False
+    _name = "ExceptAll"
+
+
+class IntersectAll(_CountingSetOperation):
+    """
+    Intersection operator of SQL's ``INTERSECT ALL``: it pushes each tuple of the left child that finds an equal tuple
+    of the right child not taken by an earlier left tuple.
+
+    A tuple that the left child pushes ``l`` times and the right child ``r`` times comes out ``min(l, r)`` times; see
+    :class:`_CountingSetOperation` for the counts, NULL and NaN.
+    """
+
+    _keeps_matches = True
+    _name = "IntersectAll"
+
+
 class Project(Operator):
     """
     Projection operator to keep only the given attributes of each tuple, in the given order.
@@ -1870,9 +2097,10 @@ def _imports_of(operator: Operator) -> frozenset[str]:
 
     :param operator: The root of the plan.
     :return: The import lines of the predicates of all filters, the expressions of all maps and the module
-        ``arithmetic`` for every hash join, semi-join, anti-join and left outer join and every grouping of the plan
-        with grouping attributes or an aggregate other than count; for a semi-join or anti-join with a residual also
-        the import lines of the residual, for a hash join with a Bloom filter also the module ``join_filters``.
+        ``arithmetic`` for every hash join, semi-join, anti-join, left outer join, difference and intersection and
+        every grouping of the plan with grouping attributes or an aggregate other than count; for a semi-join or
+        anti-join with a residual also the import lines of the residual, for a hash join with a Bloom filter also the
+        module ``join_filters``.
     """
     own: frozenset[str] = frozenset()
     if isinstance(operator, Filter):
@@ -1883,7 +2111,9 @@ def _imports_of(operator: Operator) -> frozenset[str]:
         own = operator.residual.imports() | {arithmetic.ARITHMETIC_IMPORT}
     elif isinstance(operator, SHJ) and operator.join_filter is not None:
         own = frozenset({arithmetic.ARITHMETIC_IMPORT, JOIN_FILTERS_IMPORT})
-    elif isinstance(operator, (SHJ, _HashSemiJoin, LeftOuterJ)) or (
+    elif isinstance(
+        operator, (SHJ, _HashSemiJoin, LeftOuterJ, _CountingSetOperation)
+    ) or (
         isinstance(operator, GroupBy)
         and (
             operator.group_attributes

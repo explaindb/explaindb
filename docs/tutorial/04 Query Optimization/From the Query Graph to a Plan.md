@@ -54,6 +54,14 @@ that copies every output into a column named after the derived table, e.g. `ship
 `per.customers = count(*)`, and a `Project` on these columns. Its filters stand above it, and it is joined like any
 relation: it probes if it comes first in `FROM`, else it builds a hash table, which then holds the rows of its query.
 
+A derived table whose query is a **set operation** plans each `SELECT` as above, with the `Map` that names its
+columns after the derived table, and combines the plans: `UNION ALL` is a `UnionAll` of the two plans, `UNION` a
+`GroupBy` on all columns without aggregates above it, `EXCEPT ALL` and `INTERSECT ALL` are an `ExceptAll` or an
+`IntersectAll` whose right plan fills the hash table of counts, and `EXCEPT` and `INTERSECT` the same over a `GroupBy`
+of the left plan. A side of another number type is converted in its `Map`, e.g. `unnamed_subquery.total = c.id +
+0.00`, or, for an inner set operation, in a `Map` above it, so that the inner one still compares the values of its
+own type.
+
 A **scalar subquery** that reads no column of the outer query has the same value for every row, so it is no part of
 the plan of the outer query: `run_simple_plan` first runs the plan of each subquery, takes its single value (NULL if it
 has no row; more than one row is an error, as in DuckDB) and puts it into the graph as a constant
@@ -142,7 +150,8 @@ all dimension tables of a star join at the scan of the fact table; here the same
   semi and anti joins [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md),
   for their residuals [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md),
   for post-join filters
-  [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md).
+  [`docs/changes/sql-post-join-filters/DECISION.md`](../../changes/sql-post-join-filters/DECISION.md), for set
+  operations [`docs/changes/sql-set-operations/DECISION.md`](../../changes/sql-set-operations/DECISION.md).
 
 Read the graph and run its plan in the **same open transaction**, so the catalog and the rows come from one snapshot.
 A relation without a join edge to the others is refused with a `ValueError`: that would need a cross product, which

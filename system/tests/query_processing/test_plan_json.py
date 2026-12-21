@@ -90,13 +90,16 @@ from system.query_processing.operators import (
     SHJ,
     Aggregate,
     Collect,
+    ExceptAll,
     Filter,
     GroupBy,
+    IntersectAll,
     Limit,
     Map,
     Project,
     Relation,
     TableScan,
+    UnionAll,
 )
 from system.query_processing.plan_json import (
     FORMAT,
@@ -1091,6 +1094,130 @@ class ShopPlanJsonTest(test_simple_plan.ShopDuckDBTestCase):
                 }
                 with self.assertRaisesRegex(ValueError, f"^{re.escape(path)}"):
                     plan_from_json(plan, self.store, self.TA_id)
+
+
+class SetOperationPlanJsonTest(test_simple_plan.ShopDuckDBTestCase):
+    """Plans with a union, a difference and an intersection are written and read back."""
+
+    def ids(self, table: str) -> Project:
+        """The ids of a shop table, read without a relation name, so that every table pushes the attribute ``id``.
+
+        :param table: The name of the table.
+        :return: The projection on ``id`` of a table scan.
+        """
+        return Project(TableScan(self.store, "shop", table, self.TA_id), ["id"])
+
+    def plan(self) -> Collect:
+        """The plan of ``(customer ids UNION ALL nation ids) EXCEPT ALL (nation ids INTERSECT ALL customer ids)``.
+
+        :return: The plan.
+        """
+        return Collect(
+            Project(
+                ExceptAll(
+                    UnionAll(self.ids("customer"), self.ids("nation")),
+                    IntersectAll(self.ids("nation"), self.ids("customer"), ["id"]),
+                    ["id"],
+                ),
+                ["id"],
+            )
+        )
+
+    def test_a_plan_with_set_operations_round_trips_with_the_same_rows_in_both_modes(
+        self,
+    ) -> None:
+        """The plan read back dumps like the plan and gives the same rows in the same order, interpreted and
+        compiled."""
+        plan: Collect = self.plan()
+        back: Collect = round_trip(plan, self.store, self.TA_id)
+
+        # the same operators, with the same children in the same roles:
+        self.assertEqual(dump_of(back), dump_of(plan))
+
+        # the customer ids 1 to 6 and the nation ids 1 to 3, less the ids 1 to 3 once:
+        expected: list[Any] = interpreted(plan)
+        self.assertCountEqual(expected, [(1,), (2,), (3,), (4,), (5,), (6,)])
+        self.assertEqual(typed_rows(interpreted(back)), typed_rows(expected))
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(
+                typed_rows(run_compiled_plan(back, self.store, self.TA_id, folder)),
+                typed_rows(expected),
+            )
+
+    def test_the_json_of_set_operations(self) -> None:
+        """A union names its children left and right; a difference and an intersection name them by role, probe and
+        build, and list their attributes."""
+        document: dict[str, Any] = plan_to_json(self.plan())
+
+        # the ids of a table, as JSON:
+        def ids(table: str) -> dict[str, Any]:
+            """The JSON of :meth:`ids` of the table."""
+            return {
+                "op": "Project",
+                "child": {
+                    "op": "TableScan",
+                    "namespace": "shop",
+                    "table": table,
+                    "relation": None,
+                },
+                "attributes": ["id"],
+            }
+
+        self.assertEqual(
+            document["child"]["child"],
+            {
+                "op": "ExceptAll",
+                "probe": {
+                    "op": "UnionAll",
+                    "left": ids("customer"),
+                    "right": ids("nation"),
+                },
+                "build": {
+                    "op": "IntersectAll",
+                    "probe": ids("nation"),
+                    "build": ids("customer"),
+                    "attributes": ["id"],
+                },
+                "attributes": ["id"],
+            },
+        )
+
+    def test_the_reader_refuses_wrong_set_operations(self) -> None:
+        """A missing or an extra key, an empty list of attributes and a repeated attribute are each a ValueError whose
+        message starts with its path."""
+        plan: dict[str, Any] = plan_to_json(self.plan())
+        # the path of the difference and of its children, the union and the intersection:
+        difference: str = "plan.child.child"
+        union: str = f"{difference}.probe"
+        intersection: str = f"{difference}.build"
+        for change, path in (
+            (lambda p: p["child"]["child"]["probe"].pop("right"), union),
+            (lambda p: p["child"]["child"]["probe"].update(attributes=["id"]), union),
+            (lambda p: p["child"]["child"].pop("attributes"), difference),
+            (
+                lambda p: p["child"]["child"].update(left=p["child"]["child"]["probe"]),
+                difference,
+            ),
+            (
+                lambda p: p["child"]["child"].update(attributes=[]),
+                f"{difference}.attributes",
+            ),
+            (lambda p: p["child"]["child"].update(attributes=["id", "id"]), difference),
+            (lambda p: p["child"]["child"]["build"].pop("build"), intersection),
+            (
+                lambda p: p["child"]["child"]["build"].update(attributes=[]),
+                f"{intersection}.attributes",
+            ),
+            (
+                lambda p: p["child"]["child"]["build"].update(attributes=["id", "id"]),
+                intersection,
+            ),
+        ):
+            with self.subTest(path=path):
+                wrong: dict[str, Any] = copy.deepcopy(plan)
+                change(wrong)
+                with self.assertRaisesRegex(ValueError, f"^{re.escape(path)}: "):
+                    plan_from_json(wrong, self.store, self.TA_id)
 
 
 class QueryDocumentTest(test_simple_plan.ShopDuckDBTestCase):
