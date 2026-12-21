@@ -26,8 +26,7 @@ YouTube: [Database Systems 2024/25](https://www.youtube.com/playlist?list=PLC4UZ
 and ORDER BY and its result box, EXPLAIN of a join showing its query graph and plan, then the same kind of query with
 the compiled engine and Bloom filters](docs/images/sql-shell.svg)
 
-Try the SQL shell yourself: it runs queries over three small sample tables, shows their rows and, with `EXPLAIN`,
-their query graph and plan (`.quit` or Ctrl-D leaves it; to install uv, see
+Try the SQL shell yourself (see [SQL Shell](#sql-shell); to install uv, see
 [Setting Up the Environment with uv](#setting-up-the-environment-with-uv)):
 
 ```sh
@@ -65,14 +64,8 @@ A small DBMS written for reading, not for speed. Interfaces in
   whose flushed entries survive a crash; the MVCC store uses it as the file of its log.
 - **Query optimization** ([`query_optimization/`](system/query_optimization)): join graphs (chain,
   star, cycle, clique), cardinality estimation, the C_out cost function, plan tables and the
-  dynamic-programming join-order enumeration algorithms DPsize, DPsub and DPccp. A translator from SQL (Structured
-  Query Language, parsed with [sqlglot](https://github.com/tobymao/sqlglot)) to a query graph covers joins (also
-  `JOIN … ON`), `LEFT`, `RIGHT` and `FULL OUTER JOIN`, `SEMI` and `ANTI JOIN`, `SELECT DISTINCT`, `GROUP BY`,
-  aggregates (also over `DISTINCT` values) and `HAVING`, `ORDER BY` and `LIMIT`, `CASE`, `COALESCE` and `NULLIF`,
-  derived tables, `WITH`, uncorrelated scalar and `IN` subqueries, and `EXISTS` subqueries correlated by an equality
-  with one table of the query; `IN` and `EXISTS` become semi and anti joins. What it does not translate yet it refuses
-  with `UnsupportedSQLError`. A simple plan runs the graph with the joins in the order of `FROM`, interpreted or
-  compiled to Python code; the tests compare its rows with DuckDB's.
+  dynamic-programming join-order enumeration algorithms DPsize, DPsub and DPccp; also the translator from SQL to a
+  query graph and the simple plans that run it, see [SQL](#sql).
 
 [`DBMS.py`](system/DBMS.py) ties these parts together: it manages stores, prepared queries and query
 optimization. Unit tests for all of this live in [`system/tests/`](system/tests).
@@ -85,24 +78,87 @@ and Q21. Not yet translated are Q2 and Q17 with their correlated scalar subqueri
 another and Q22 with a `NOT EXISTS` inside a derived table. The tests also run these queries with other constants,
 as TPC-H does, a nightly CI job compares them with DuckDB at scale factor 0.1 with new constants each night (see
 [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-nightly)), and `uv run python -m system.benchmarks.tpch` times them
-interpreted, compiled and in DuckDB (see [Running the Tests](#running-the-tests)). The tutorial pages
-[From SQL to the Query Graph](<docs/tutorial/04 Query Optimization/From SQL to the Query Graph.md>) and
-[From the Query Graph to a Plan](<docs/tutorial/04 Query Optimization/From the Query Graph to a Plan.md>) explain
-the translation and the plans. This workload is derived from the TPC-H Benchmark and is not comparable to published
-TPC-H Benchmark results, as this implementation does not comply with all requirements of the TPC-H Benchmark.
+interpreted, compiled and in DuckDB (see [Running the Tests](#running-the-tests)). This workload is derived from the
+TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this implementation does not comply
+with all requirements of the TPC-H Benchmark.
 
-**SQL shell**: [`shell.py`](system/shell.py) is a small shell modelled on the DuckDB CLI: type a query and see its
-rows, or `EXPLAIN` it to see its query graph and plan. `.engine` runs the plans interpreted or compiled, `.bloom` turns
-the semi-join reduction by Bloom filters on or off, and `.help` lists all commands. With `--shop` it loads three small
-sample tables ([`datasets/shop.py`](system/datasets/shop.py)), with `--tpch SF` TPC-H at that scale factor; `-c` runs
-statements without the interactive prompt (see [Running the Tests](#running-the-tests)). The animation at the top is a
-recording of the shell, made by [`tools/record_shell_demo.py`](tools/record_shell_demo.py).
+**SQL shell**: [`shell.py`](system/shell.py), see [SQL Shell](#sql-shell).
 
 An AI-generated port of the store core to Rust, in progress, lives in [`generated/rust/`](generated/rust): a language
 model generates it from the Python code (change the Python, then regenerate), with the Python names where Rust's
 naming rules allow and Rust versions of the Python tests of the ported parts; see
 [`generated/rust/README.md`](generated/rust/README.md), which also explains the benchmarks that compare both stores
 ([`benchmarks/`](benchmarks)).
+
+## SQL
+
+ExplainDB translates a query written in SQL (Structured Query Language, parsed with
+[sqlglot](https://github.com/tobymao/sqlglot)) into a query graph
+([`sql_to_query_graph.py`](system/query_optimization/sql_to_query_graph.py)). A simple plan runs the graph with the
+joins in the order of `FROM`, interpreted or compiled to Python code. The tests compare its rows with those of DuckDB
+1.1.3. The tutorial pages
+[From SQL to the Query Graph](<docs/tutorial/04 Query Optimization/From SQL to the Query Graph.md>) and
+[From the Query Graph to a Plan](<docs/tutorial/04 Query Optimization/From the Query Graph to a Plan.md>) explain
+the translation and the plans.
+
+**TPC-H: 18 of the 22 queries run in full** and give the same rows as DuckDB (Q1, Q3 to Q16, Q18, Q19 and Q21).
+Q2, Q17, Q20 and Q22 need correlated subqueries, which are not translated yet; the TPC-H paragraph in
+[What's Inside](#whats-inside-the-system-package) says how they are loaded, tested and timed.
+
+What it translates:
+
+- **Queries**: `SELECT [DISTINCT] … FROM … WHERE … GROUP BY columns HAVING … ORDER BY outputs LIMIT n`, `WITH`,
+  derived tables `(SELECT …) AS t`, and `UNION`, `EXCEPT` and `INTERSECT`, each with or without `ALL`. An output
+  that is a function, `CASE` or subquery needs a name (`AS`), and two outputs need different names.
+- **Joins**: tables separated by commas, `[INNER] JOIN … ON`, `LEFT`, `RIGHT` and `FULL [OUTER] JOIN … ON`, `SEMI
+  JOIN` and `ANTI JOIN … ON`, and `CROSS JOIN` with the join condition in `WHERE`. Every table needs an equality of
+  two columns that links it to the other tables.
+- **Subqueries** that read no column of the outer query: scalar subqueries `(SELECT one value …)` in `SELECT`,
+  `WHERE` and `HAVING` of the outermost query, and `column [NOT] IN (SELECT …)` as an `AND` part of `WHERE`. Also
+  `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE`, linked to one table of the query
+  by an equality of columns. `IN` and `EXISTS` become semi and anti joins.
+- **Expressions**: comparisons, `AND`, `OR` and `NOT` with SQL's three-valued logic (true, false, unknown),
+  `BETWEEN`, `IN (list)`, `LIKE … [ESCAPE …]`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `CASE`, `COALESCE`,
+  `NULLIF`; arithmetic `+ - * /` with DuckDB's types; the string functions `substring`, `trim`, `upper`, `lower`,
+  `position`, `length` (`char_length`) and `||`; dates as `DATE '2024-03-15'` or `CAST('2024-03-15' AS DATE)`, and
+  only the year of a date, `extract(year FROM …)`; the aggregates `count`, `sum`, `avg`, `min` and `max`, also over
+  `DISTINCT` values.
+
+What it does not translate yet, among others: correlated scalar and `IN` subqueries, subqueries inside an `IN`
+subquery or a derived table, `EXISTS` under `OR` or with an aggregate; cross products, joins only by `<` or `OR`, and
+conditions over three or more tables; `JOIN … USING` and `NATURAL JOIN`; `GROUP BY` an expression, `ORDER BY` a
+column that is no output; window functions (`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`; `OFFSET` and `NULLS
+FIRST`; `WITH RECURSIVE`; `SELECT` without `FROM`; date arithmetic (`INTERVAL`), `CAST` to other types and further
+functions such as `abs`. Only queries run: `CREATE`, `INSERT` and other statements are refused. A query that cannot
+run yet ends in an error, mostly an `UnsupportedSQLError` that names the construct and often how to write it instead.
+
+## SQL Shell
+
+[`shell.py`](system/shell.py) is a small shell modelled on the DuckDB CLI: type a query and see its rows, or
+`EXPLAIN` it to see its query graph and plan. A statement ends with a semicolon and may span several lines; each runs
+in a transaction of its own that only reads.
+
+```sh
+uv run python -m system.shell --shop                                # the three sample tables
+uv run python -m system.shell --tpch 0.01                           # TPC-H at scale factor 0.01
+uv run python -m system.shell --shop -c "SELECT name FROM nation;"  # run statements, then exit
+```
+
+`--shop` loads three small sample tables, `nation`, `customer` and `orders`
+([`datasets/shop.py`](system/datasets/shop.py)); `--tpch SF` loads TPC-H at scale factor `SF`, generated by DuckDB at
+run time; without either the shell has no tables. `-c` runs statements and commands without the interactive prompt,
+`--no-banner` skips the animated banner. Commands start with a dot:
+
+| Command                          | What it does                                                                |
+|----------------------------------|-----------------------------------------------------------------------------|
+| `.tables`                        | list the tables                                                             |
+| `.engine interpreted\|compiled`  | run the plans interpreted or compiled to Python code                        |
+| `.bloom on\|off`                 | reduce the tables of acyclic queries by Bloom filters (semi-join reduction) |
+| `.help`                          | list all commands                                                           |
+| `.exit` or `.quit` (or Ctrl-D)   | leave the shell                                                             |
+
+`.engine` and `.bloom` without an argument show the current setting. The animation at the top is a recording of the
+shell, made by [`tools/record_shell_demo.py`](tools/record_shell_demo.py).
 
 ## Visualizations
 
@@ -392,13 +448,6 @@ uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-benchmark) for its options and for comparing two runs.
-
-The SQL shell starts with TPC-H at scale factor 0.01 like this, or with `--shop` with the sample tables (`.quit` or
-Ctrl-D leaves it):
-
-```sh
-uv run python -m system.shell --tpch 0.01
-```
 
 ## API Documentation
 
