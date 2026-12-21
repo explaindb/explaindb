@@ -1902,6 +1902,38 @@ class GroupByTest(ShopTestCase):
                 "SELECT count(*) AS c, sum(c) AS s FROM orders o",
                 'Referenced column "c" not found in FROM clause',
             ),
+            # in HAVING, a name that is neither a column nor an output name, outside and inside an aggregate:
+            (
+                "SELECT count(*) AS c FROM nation n GROUP BY n.id HAVING zzz > 1",
+                "column zzz must appear in the GROUP BY clause or be used in an aggregate function",
+            ),
+            (
+                "SELECT count(*) AS c FROM nation n HAVING NOT (zzz > 1)",
+                "column zzz must appear in the GROUP BY clause or be used in an aggregate function",
+            ),
+            (
+                "SELECT count(*) AS c FROM nation n GROUP BY n.id HAVING sum(zzz) > 1",
+                'Referenced column "zzz" not found in FROM clause',
+            ),
+            # in a scalar subquery, which could also read the columns around it, the name is not found; in a derived
+            # table or a common table expression it must appear in the GROUP BY, and so in an IN subquery, whose
+            # grouped rows are read from a derived table (DuckDB says there that the name is not found):
+            (
+                "SELECT n.id FROM nation n WHERE n.id > (SELECT count(*) FROM orders o HAVING zzz > 1)",
+                'Referenced column "zzz" not found in FROM clause',
+            ),
+            (
+                "SELECT n.id FROM nation n WHERE n.id IN (SELECT o.id FROM orders o GROUP BY o.id HAVING zzz > 1)",
+                "column zzz must appear in the GROUP BY clause or be used in an aggregate function",
+            ),
+            (
+                "SELECT * FROM (SELECT o.id FROM orders o GROUP BY o.id HAVING zzz > 1) AS d",
+                "column zzz must appear in the GROUP BY clause or be used in an aggregate function",
+            ),
+            (
+                "WITH w AS (SELECT o.id FROM orders o GROUP BY o.id HAVING zzz > 1) SELECT * FROM w",
+                "column zzz must appear in the GROUP BY clause or be used in an aggregate function",
+            ),
         ]
         connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
         self.addCleanup(connection.close)

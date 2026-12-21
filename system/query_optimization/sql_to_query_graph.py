@@ -775,6 +775,7 @@ def _translate_select(
     # which sees its two tables only:
     _name_unnamed_outputs(tree, relations)
     tree = cast(exp.Select, _qualified(tree, sqlglot_schema))
+    _reject_unknown_having_columns(tree, bool(around) and not outer)
     ons: list[exp.Expr] = [
         _qualified(
             exp.select("1")
@@ -2639,6 +2640,41 @@ def _qualify_having_columns(select: exp.Select, relations: _Relations) -> None:
             )
         if aliases:
             column.set("table", exp.to_identifier(aliases[0]))
+
+
+def _reject_unknown_having_columns(select: exp.Select, is_subquery: bool) -> None:
+    """Rejects a column of HAVING that sqlglot has resolved to no table, as DuckDB does.
+
+    sqlglot's ``qualify`` does not check HAVING, where a name may be an output name, so a name that is neither a column
+    nor an output name stays without a table, e.g. ``zzz`` in ``SELECT count(*) AS c FROM nation n HAVING zzz > 1``.
+
+    :param select: The qualified SELECT statement.
+    :param is_subquery: Whether the SELECT is a scalar subquery, which could also read the columns of the queries
+        around it.
+    :raises ValueError: For such a column, with DuckDB's message and a hint: inside an aggregate or a scalar subquery
+        the column is not found, else it must appear in the GROUP BY. The SELECT of an IN subquery with GROUP BY or
+        HAVING is translated as a derived table (see :func:`_read_grouped_rows_from_derived_table`), so it gets the
+        GROUP BY message, where DuckDB says that the column is not found.
+    """
+    having: exp.Expr | None = select.args.get("having")
+    for column in having.find_all(exp.Column) if having is not None else []:
+        if column.table or isinstance(column.this, exp.Star):
+            continue
+        hint: str = (
+            f"{column.name} is neither a column of the FROM clause nor an output name"
+        )
+        aggregate: exp.AggFunc | None = column.find_ancestor(exp.AggFunc)
+        if aggregate is not None:
+            raise ValueError(
+                f'Referenced column "{column.name}" not found in FROM clause: {_sql(aggregate)}'
+            )
+        if is_subquery:
+            raise ValueError(
+                f'Referenced column "{column.name}" not found in FROM clause ({hint})'
+            )
+        raise ValueError(
+            f"column {column.name} must appear in the GROUP BY clause or be used in an aggregate function ({hint})"
+        )
 
 
 def _refuse_output_names_in_aggregates(
