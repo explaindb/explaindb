@@ -2243,6 +2243,15 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
         "SEMI JOIN nation n ON o.id = n.id)",
         "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
         "LEFT JOIN nation n ON o.id = n.id WHERE o.total > 5)",
+        # a derived table as a table of the subquery, alone, next to a table, a set operation and a query of WITH:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.a FROM (SELECT o.customer_id AS a FROM orders o "
+        "WHERE o.total > 10) AS t)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.a FROM (SELECT o.customer_id AS a FROM orders o) AS t, "
+        "nation n WHERE n.id = t.a)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT t.a FROM (SELECT o.customer_id AS a FROM orders o "
+        "UNION SELECT n.id FROM nation n) AS t)",
+        "WITH big AS (SELECT o.customer_id AS k FROM orders o WHERE o.total > 20) "
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT big.k FROM big)",
     ]
 
     #: IN subqueries correlated with the table of the left side, compared with and without the semi-join reduction:
@@ -2267,6 +2276,9 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
         "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > c.id) "
         "AND c.id < (SELECT max(o2.total) FROM orders o2 WHERE o2.customer_id = c.id) "
         "AND EXISTS (SELECT * FROM nation n WHERE n.id = c.nation_id)",
+        # over a derived table, grouped:
+        "SELECT c.id FROM customer c WHERE c.nation_id NOT IN (SELECT t.n FROM (SELECT o.customer_id AS k, "
+        "count(*) AS n FROM orders o GROUP BY o.customer_id) t WHERE t.k = c.id)",
         # next to an outer join, inside a derived table, a WITH query and an unnested scalar subquery, and grouped:
         "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON o.customer_id = c.id "
         "WHERE c.nation_id IN (SELECT n.id FROM nation n WHERE n.id < c.id)",
@@ -2453,6 +2465,13 @@ class ShopExistsSimplePlanTest(ShopDuckDBTestCase):
         "WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.id <> c.nation_id)",
         "SELECT c.id FROM customer c SEMI JOIN orders o ON c.id = o.customer_id AND o.id <> c.nation_id "
         "WHERE NOT EXISTS (SELECT * FROM nation n WHERE n.id = c.nation_id AND n.id > 1)",
+        # a derived table as the table of the subquery, grouped, a set operation, and a query of WITH:
+        "SELECT c.name FROM customer c WHERE EXISTS (SELECT * FROM (SELECT o.customer_id AS k, sum(o.total) AS s "
+        "FROM orders o GROUP BY o.customer_id) t WHERE t.k = c.id AND t.s > 20)",
+        "SELECT c.name FROM customer c WHERE NOT EXISTS (SELECT * FROM (SELECT o.customer_id AS k FROM orders o "
+        "UNION SELECT n.id FROM nation n) t WHERE t.k = c.id)",
+        "WITH big AS (SELECT o.customer_id AS k FROM orders o WHERE o.total > 20) "
+        "SELECT c.name FROM customer c WHERE EXISTS (SELECT * FROM big WHERE big.k = c.id)",
     ]
 
     def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:

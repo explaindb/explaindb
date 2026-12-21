@@ -216,7 +216,9 @@ derived table: `x IN (SELECT y FROM t GROUP BY y HAVING …)` becomes
 table of `x` to the derived table `unnamed_subquery` (DuckDB's name for a derived table without one), and the plan
 groups the rows of `t` before the semi join reads them. So is a subquery over several tables or with a computed
 output, e.g. `x IN (SELECT max(o.id) FROM orders o GROUP BY o.customer_id)`; an output without a name is the column
-`_col_0` of the derived table. A column of a derived table that may be `NULL` (an aggregate without `GROUP BY`, a
+`_col_0` of the derived table. The subquery may read a derived table of its own, also a query of `WITH`, e.g.
+`x IN (SELECT t.k FROM (SELECT … GROUP BY …) AS t WHERE …)`; then the semi edge goes to `t`. A column of a derived
+table that may be `NULL` (an aggregate without `GROUP BY`, a
 `CASE` without `ELSE`, a column of the padded side of an outer join) is refused as the key of the semi or anti join.
 A subquery that reads a column of the table of `x` (**correlated**), e.g.
 `c.nation_id IN (SELECT o.id FROM orders o WHERE o.customer_id = c.id)`, puts its condition into the same `ON`: the
@@ -236,7 +238,8 @@ WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id AND o.total 
 
 gives the anti edge `c ▷ o: c.id = o.customer_id` and the filter `o.total > 5` of `o`, as `c ANTI JOIN orders o ON
 …` would. Inside the subquery, a name that its table has is that table's column, any other a column of the query. The
-`EXISTS` must be a conjunct of `WHERE` (maybe with `NOT`), its subquery must read one table, and its condition must
+`EXISTS` must be a conjunct of `WHERE` (maybe with `NOT`), its subquery must read one table or derived table (also a
+query of `WITH`), and its condition must
 read exactly one table of the query, with an equality of a column of each; the `SELECT` list of the subquery is not
 read.
 
@@ -334,6 +337,9 @@ enumeration algorithms can use.
   IN subqueries with a computed output or several tables
   [`docs/changes/sql-in-subquery-grouped-general/DECISION.md`](../../changes/sql-in-subquery-grouped-general/DECISION.md),
   for EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
+  derived tables inside IN and EXISTS subqueries
+  [`docs/changes/sql-subqueries-over-derived-tables/DECISION.md`](../../changes/sql-subqueries-over-derived-tables/DECISION.md),
+  for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for LIKE
   [`docs/changes/sql-like/DECISION.md`](../../changes/sql-like/DECISION.md), for arithmetic in the outputs
   [`docs/changes/sql-computed-outputs/DECISION.md`](../../changes/sql-computed-outputs/DECISION.md), for the names of

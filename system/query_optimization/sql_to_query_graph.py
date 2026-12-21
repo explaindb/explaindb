@@ -1638,7 +1638,8 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     ``[INNER] JOIN … ON``, ``CROSS JOIN``, ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and
     ``ANTI JOIN … ON`` (see :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window
     functions, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH, LIMIT … PERCENT; DISTINCT ON;
-    LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM), scalar subqueries (see
+    LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in FROM, also in an IN or EXISTS
+    subquery), scalar subqueries (see
     :func:`_is_scalar_subquery`), ``x [NOT] IN (SELECT …)`` as a conjunct of WHERE of the query, of a derived table or
     of a scalar subquery, and EXISTS; then the forms of such an IN that are not translated (see
     :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT … FROM t WHERE …)`` of the
@@ -1704,8 +1705,13 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         in_subquery_of_parent: _InSubquery | None = next(
             (each for each in _in_subqueries(parent) if each.select is select), None
         )
-        # the derived table of the set operation of an IN subquery, see _wrap_set_operations:
-        if parent.meta.get(_WRAPPED) == "subquery" and _is_derived_table(select):
+        # the derived table of the set operation of an IN subquery, see _wrap_set_operations, and a derived table that
+        # an IN or EXISTS subquery reads:
+        if _is_derived_table(select) and (
+            parent.meta.get(_WRAPPED) == "subquery"
+            or any(parent is in_subquery.select for in_subquery in in_subqueries)
+            or any(parent is inner for inner in exists_selects)
+        ):
             is_inside_translated = True
         if is_inside_translated and _is_derived_table(select):
             # DuckDB keeps no order of a derived table, and a LIMIT without order keeps any rows:

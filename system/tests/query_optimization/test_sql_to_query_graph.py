@@ -3056,7 +3056,7 @@ class CommonTableExpressionTest(ShopTestCase):
             ),
             (
                 "WITH r AS (SELECT o.id FROM nation n) SELECT o.id FROM orders o WHERE EXISTS (SELECT * FROM r)",
-                "subquery",
+                "a correlated derived table (LATERAL)",
             ),
             (
                 "WITH r AS (SELECT n.id FROM nation n ORDER BY n.id) SELECT * FROM r",
@@ -6426,6 +6426,18 @@ class InSubqueryTest(ShopTestCase):
                 self.assertIn(message, str(raised.exception))
                 self.assertFalse(SemiAntiJoinTest.duckdb_accepts(sql))
 
+    def test_the_semi_edge_goes_to_a_derived_table_of_the_subquery(self) -> None:
+        """A derived table that the subquery reads is the right end of the semi or anti edge."""
+        for keyword, kind in (("IN", "semi"), ("NOT IN", "anti")):
+            with self.subTest(keyword=keyword):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.id FROM customer c WHERE c.id {keyword} (SELECT t.a FROM (SELECT o.customer_id AS a "
+                    "FROM orders o GROUP BY o.customer_id) AS t)"
+                )
+                (edge,) = graph.edges
+                self.assertEqual((edge.left, edge.right, edge.kind), ("c", "t", kind))
+                self.assertEqual(edge.column_pairs, ((col("c", "id"), col("t", "a")),))
+
     def test_a_correlated_subquery_adds_a_pair_and_a_residual(self) -> None:
         """A subquery correlated with the table of x puts its condition into the ON: the equality is a second column
         pair of the semi or anti edge, the other condition a residual."""
@@ -6618,10 +6630,32 @@ class InSubqueryTest(ShopTestCase):
                 "AND c.nation_id NOT IN (SELECT id FROM orders)",
                 "the alias orders twice in the query, the second time for the table of an IN subquery",
             ),
-            # a subquery inside an IN subquery, also a derived table or a scalar subquery:
+            # a scalar subquery inside an IN subquery, also inside a derived table there, and a derived table that reads
+            # the query:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.cid FROM (SELECT o.customer_id AS cid "
-                "FROM orders o) t)",
+                "FROM orders o WHERE o.total > (SELECT avg(total) FROM orders)) t)",
+                "subquery",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.cid FROM (SELECT o.customer_id AS cid "
+                "FROM orders o WHERE o.id = c.nation_id) t)",
+                "a correlated subquery",
+            ),
+            # ORDER BY or LIMIT in a derived table of an IN or EXISTS subquery, and an IN directly inside one:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.a FROM (SELECT o.customer_id AS a FROM orders o "
+                "LIMIT 2) t)",
+                "LIMIT in a derived table",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM (SELECT o.customer_id AS k FROM orders o "
+                "ORDER BY o.id) t WHERE t.k = c.id)",
+                "ORDER BY in a derived table",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.a FROM (SELECT n.id AS a FROM nation n) t "
+                "WHERE t.a IN (SELECT o.id FROM orders o))",
                 "subquery",
             ),
             (
