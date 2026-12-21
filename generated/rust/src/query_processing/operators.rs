@@ -1817,6 +1817,7 @@ fn sort_order(left: &Scalar, right: &Scalar, descending: bool) -> Ordering {
         (false, false) => left
             .as_scalar_ref()
             .order(ComparisonOperator::Lt, right.as_scalar_ref())
+            // `order` gives `None` only for a NaN, which the arms above handle:
             .unwrap_or(Ordering::Equal),
     };
     if descending { order.reverse() } else { order }

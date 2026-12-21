@@ -377,7 +377,8 @@ includes the test files of that folder and, where they need them, the shared tes
 - Python's unused parameters `persistence_layer` (of the store) and `_object` (of `delete`) are dropped.
 - Integers are `i128` (`Scalar::Int`), the size of DuckDB's HUGEINT; Python's have no size limit, so an integer
   result of the arithmetic beyond 128 bits is a `QueryError` where Python computes it exactly (DuckDB already fails
-  beyond 64 bits). Python also accepts `True` as an integer constant; Rust has no truth value among its scalars.
+  beyond 64 bits); this includes the running sum of `sum` and `avg`. Python also accepts `True` as an integer
+  constant; Rust has no truth value among its scalars.
 - `==` of `Scalar` and `ScalarRef` compares type and representation: the decimals `1.0` and `1.00` differ, `0.0` and
   `-0.0` differ, a NaN equals every NaN; so scalars can be keys of an index and tests check the scale of a decimal.
   Python's `==` across types (`1 == 1.0 == Decimal("1.00")`) is `ScalarRef::compare`, and the key of a hash table of a
