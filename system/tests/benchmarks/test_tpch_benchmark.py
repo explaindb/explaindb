@@ -34,11 +34,17 @@ from unittest import mock
 import duckdb
 
 from system.benchmarks import tpch
-from system.benchmarks.rust_engine import CargoNotFoundError, QueryAnswer, RustEngine
+from system.benchmarks.rust_engine import (
+    CargoNotFoundError,
+    QueryAnswer,
+    RustEngine,
+    RustQueryError,
+)
 from system.benchmarks.tpch import Refusal, ScaleFactorRun, Timing
 from system.tests.datasets.test_tpch import skip_unless_tpch_loads
 
-#: whether the test of the real Rust program runs (the CI job of the Rust plans sets it):
+#: whether the test of the real Rust program runs; it runs only with EXPLAINDB_RUST=1, which the proposed CI job of the
+#: Rust plans will set:
 RUST_REQUIRED: bool = os.environ.get("EXPLAINDB_RUST") == "1"
 
 
@@ -57,35 +63,42 @@ def example_run(scale_factor: float, interpreted: list[float]) -> ScaleFactorRun
 
 
 def example_rust_run(scale_factor: float) -> ScaleFactorRun:
-    """A run of Q6 in the mode rust, with its two parts, and in DuckDB, plus Q1 that the mode rust refused."""
+    """A run of Q6 in the mode rust, with its two parts, and in DuckDB, plus Q1 that the mode rust refused and Q3
+    that it failed."""
     return ScaleFactorRun(
         scale_factor,
         load_seconds=1.5,
         peak_memory_bytes=300 * 2**20,
         timings=[
             Timing(1, "duckdb", [0.002], 4),
+            Timing(3, "duckdb", [0.003], 10),
             Timing(6, "rust", [0.25, 0.75], 1, [0.2, 0.5], [0.05, 0.25]),
             Timing(6, "duckdb", [0.001, 0.001], 1),
         ],
         rust_load_seconds=0.7,
-        refused=[Refusal(1, "rust")],
+        refused=[Refusal(1, "rust"), Refusal(3, "rust", "failed")],
     )
 
 
 class FakeRustEngine:
-    """Stands in for the Rust program: answers every request with one run of fixed seconds and one row."""
+    """Stands in for the Rust program: answers every request with one run of fixed seconds and one row, or with an
+    error."""
 
-    def __init__(self, row_count: int = 1) -> None:
-        """Creates the stand-in, answering `row_count` rows."""
+    def __init__(self, row_count: int = 1, fails: bool = False) -> None:
+        """Creates the stand-in, answering `row_count` rows, or an error to every query if `fails`."""
         self.row_count: int = row_count
+        self.fails: bool = fails
         #: the request lines, in order:
         self.requests: list[str] = []
         #: whether the benchmark closed it:
         self.closed: bool = False
 
     def send(self, line: str) -> QueryAnswer:
-        """Records the request and answers 0.25 seconds of Rust."""
+        """Records the request and answers 0.25 seconds of Rust, or raises RustQueryError as the client does for an
+        error answer."""
         self.requests.append(line)
+        if self.fails:
+            raise RustQueryError("DECIMAL overflow")
         return QueryAnswer((0.25,), self.row_count, None)
 
     def __enter__(self) -> "FakeRustEngine":
@@ -168,13 +181,20 @@ class ResultsFileTest(unittest.TestCase):
         self.assertEqual(ScaleFactorRun.from_json(data), run)
 
         # the parts are in the file beside the totals:
-        rust: dict[str, Any] = data["timings"][1]
+        rust: dict[str, Any] = data["timings"][2]
         self.assertEqual(rust["seconds"], [0.25, 0.75])
         self.assertEqual(rust["front_end_seconds"], [0.2, 0.5])
         self.assertEqual(rust["rust_seconds"], [0.05, 0.25])
         self.assertIsNone(data["timings"][0]["rust_seconds"])
         self.assertEqual(data["rust_load_seconds"], 0.7)
-        self.assertEqual(data["refused"], [{"query": 1, "mode": "rust"}])
+        self.assertEqual(
+            data["refused"],
+            [
+                {"query": 1, "mode": "rust", "kind": "refused"},
+                {"query": 3, "mode": "rust", "kind": "failed"},
+            ],
+        )
+        self.assertFalse(data["rust_skipped"])
 
     def test_a_file_from_before_the_mode_rust_reads(self) -> None:
         """A run without the fields of the mode rust, as earlier files have it, reads with none of them."""
@@ -188,6 +208,13 @@ class ResultsFileTest(unittest.TestCase):
         self.assertEqual(run.timings, [Timing(6, "compiled", [0.8], 1)])
         self.assertIsNone(run.rust_load_seconds)
         self.assertEqual(run.refused, [])
+        self.assertFalse(run.rust_skipped)
+
+        # a refusal written before the kinds existed reads as refused:
+        data["refused"] = [{"query": 1, "mode": "rust"}]
+        self.assertEqual(
+            ScaleFactorRun.from_json(data).refused, [Refusal(1, "rust", "refused")]
+        )
 
     def test_results_carry_the_disclaimer_and_the_repetitions(self) -> None:
         """The contents of a results file start with the TPC-H disclaimer and name the repetitions."""
@@ -280,8 +307,9 @@ class FormatTableTest(unittest.TestCase):
         )
 
     def test_rust_shows_the_total_its_load_and_its_refusals(self) -> None:
-        """The column rust shows the median of the totals, ``refused`` for a refused query, the header the load into
-        Rust, and a footnote says what the total is."""
+        """The column rust shows the median of the totals, ``refused`` or ``failed`` for a query without a timing,
+        the header the load into Rust, and a footnote says what the total is and leaves out.
+        """
         table: str = tpch.format_table([example_rust_run(0.01)])
         lines: list[str] = table.splitlines()
         self.assertEqual(
@@ -292,10 +320,12 @@ class FormatTableTest(unittest.TestCase):
             lines[1].split(), ["query", "rows", "rust", "[s]", "duckdb", "[s]"]
         )
 
-        # Q1 refused in Rust; Q6 has the median 0.5 of the totals 0.25 and 0.75:
+        # Q1 refused and Q3 failed in Rust; Q6 has the median 0.5 of the totals 0.25 and 0.75:
         self.assertEqual(lines[2].split(), ["Q1", "4", "refused", "0.0020"])
-        self.assertEqual(lines[3].split(), ["Q6", "1", "0.5000", "0.0010"])
+        self.assertEqual(lines[3].split(), ["Q3", "10", "failed", "0.0030"])
+        self.assertEqual(lines[4].split(), ["Q6", "1", "0.5000", "0.0010"])
         self.assertIn("rust: the sum of the Python front end", table)
+        self.assertIn("It leaves out the pipe", table)
 
         # without the mode rust, neither the load into Rust nor the footnote:
         other: str = tpch.format_table([example_run(0.01, [0.2])])
@@ -307,6 +337,15 @@ class FormatTableTest(unittest.TestCase):
         self.assertEqual(tpch.comparison_warnings(new, dict(new), (3, 3)), [])
         warnings: list[str] = tpch.comparison_warnings(new, {**new, "cpu": "B"}, (3, 7))
         self.assertEqual(len(warnings), 2)
+
+
+class ProvenanceTest(unittest.TestCase):
+    """The provenance names the Rust compiler, or None where it is not installed."""
+
+    def test_rustc_is_none_without_rust(self) -> None:
+        """Without rustc on the path, the provenance holds ``rustc: None``."""
+        with mock.patch.object(tpch.shutil, "which", return_value=None):
+            self.assertIsNone(tpch.provenance()["rustc"])
 
 
 class TimeScaleFactorTest(unittest.TestCase):
@@ -407,8 +446,9 @@ class TimeScaleFactorTest(unittest.TestCase):
         return run, errors.getvalue()
 
     def test_rust_times_the_front_end_and_rust_of_each_repetition(self) -> None:
-        """The mode rust gives totals of the front end and the 0.25 s of Rust per repetition, keeps both parts, is
-        timed after the modes in Python and before DuckDB, and closes the program."""
+        """The mode rust gives totals of the front end and the 0.25 s of Rust per repetition and keeps both parts; its
+        timing stands after the modes in Python and before DuckDB, in the order of MODES; the program is closed.
+        """
         engine: FakeRustEngine = FakeRustEngine()
         run, errors = self.fake_rust_benchmark(engine, lambda text, store, TA_id: "{}")
         self.assertEqual(errors, "")
@@ -432,12 +472,27 @@ class TimeScaleFactorTest(unittest.TestCase):
         self.assertEqual(run.refused, [])
 
     def test_rust_with_another_row_count_than_duckdb_fails_the_run(self) -> None:
-        """The mode rust must return DuckDB's row count, as the other modes."""
+        """The mode rust must return DuckDB's row count, as the other modes; the program is closed all the same."""
+        engine: FakeRustEngine = FakeRustEngine(row_count=0)
         with self.assertRaises(ValueError) as raised:
-            self.fake_rust_benchmark(
-                FakeRustEngine(row_count=0), lambda text, store, TA_id: "{}"
-            )
+            self.fake_rust_benchmark(engine, lambda text, store, TA_id: "{}")
         self.assertIn("Q6 rust: 0 rows instead of DuckDB's 1", str(raised.exception))
+        self.assertTrue(engine.closed)
+
+    def test_a_query_that_fails_in_rust_is_listed_not_timed(self) -> None:
+        """A query that the program answers with an error gives a failure and a warning without the error's text; the
+        run goes on and the other modes run."""
+        engine: FakeRustEngine = FakeRustEngine(fails=True)
+        run, errors = self.fake_rust_benchmark(engine, lambda text, store, TA_id: "{}")
+        self.assertEqual(run.refused, [Refusal(6, "rust", "failed")])
+        self.assertEqual(
+            [timing.mode for timing in run.timings], ["interpreted", "duckdb"]
+        )
+
+        # the warning names the query, not what the program answered:
+        self.assertIn("Q6 rust: failed", errors)
+        self.assertNotIn("DECIMAL overflow", errors)
+        self.assertTrue(engine.closed)
 
     def test_a_query_the_rust_mode_refuses_is_listed_not_timed(self) -> None:
         """A query without a plan document gives a refusal and a warning, no timing in Rust; the other modes run."""
@@ -448,7 +503,7 @@ class TimeScaleFactorTest(unittest.TestCase):
 
         engine: FakeRustEngine = FakeRustEngine()
         run, errors = self.fake_rust_benchmark(engine, refuse)
-        self.assertEqual(run.refused, [Refusal(6, "rust")])
+        self.assertEqual(run.refused, [Refusal(6, "rust", "refused")])
         self.assertEqual(
             [timing.mode for timing in run.timings], ["interpreted", "duckdb"]
         )
@@ -465,6 +520,13 @@ class TimeScaleFactorTest(unittest.TestCase):
             [timing.mode for timing in run.timings], ["interpreted", "duckdb"]
         )
         self.assertIsNone(run.rust_load_seconds)
+
+        # the results and the table say that the mode was skipped:
+        self.assertTrue(run.rust_skipped)
+        self.assertIn(
+            "rust skipped: cargo is not installed",
+            tpch.format_table([run]).splitlines()[0],
+        )
 
     @unittest.skipUnless(RUST_REQUIRED, "set EXPLAINDB_RUST=1 to run the Rust program")
     def test_q6_runs_in_rust(self) -> None:

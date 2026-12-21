@@ -669,8 +669,8 @@ EXPLAINDB_NIGHTLY=1 uv run python -m unittest -v system.tests.stores.test_mvcc_s
 
 ## TPC-H benchmark
 
-`system/benchmarks/tpch.py` times every TPC-H query that ExplainDB runs in full (`TpchTest.FULL_QUERIES`, 18 of
-the 22): its simple plan interpreted and compiled, and DuckDB on the same data with one thread. It is the yardstick
+`system/benchmarks/tpch.py` times every TPC-H query that ExplainDB runs in full (`TpchTest.FULL_QUERIES`): its
+simple plan interpreted and compiled, and DuckDB on the same data with one thread. It is the yardstick
 for optimizer steps: run it before and after a change and compare. `--modes` chooses the modes of ExplainDB; besides
 `interpreted` and `compiled` (the default) there are `interpreted+bloom` and `compiled+bloom`, the same plans with
 the semi-join reduction, and `rust`, the plan of `interpreted` run by the Rust query program
@@ -697,8 +697,12 @@ The mode `rust` needs `cargo` (see `generated/rust/README.md`) and is skipped wi
 the program once per scale factor (not timed), then starts it and writes the rows of the store into it; the table
 shows that load beside the load of the store. Each repetition of a query has two parts: the Python front end, from
 the query text over the query graph to the plan document as JSON text, and the run in Rust, timed by the program;
-the table shows their sum, the results file also both parts (`front_end_seconds`, `rust_seconds`). A query whose
-plan `query_to_json` does not cover yet shows `refused`. The peak memory does not include the Rust program.
+the table shows their sum, the results file also both parts (`front_end_seconds`, `rust_seconds`). The Rust time
+leaves out the pipe, Rust's parsing of the request line and the answer back to Python, under 1 % of a query at
+scale factor 0.01. A query whose plan `query_to_json` does not cover yet shows `refused`, one that Rust answers with
+an error `failed` (the warning names the query only; `test_rust_plans.py` shows the error). Without `cargo` the
+results file records `rust_skipped`, and the provenance records `rustc`. The peak memory does not include the Rust
+program.
 
 This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this
 implementation does not comply with all requirements of the TPC-H Benchmark.

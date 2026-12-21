@@ -32,9 +32,10 @@ an earlier run beside them. The files hold times and row counts only, no TPC-H d
 The mode ``rust`` builds the query program with ``cargo`` once per scale factor (not timed), starts it and writes the
 rows of the store into it (timed as ``rust_load_seconds``). Each repetition then has two parts: the Python front end,
 from the query text over the query graph to the plan document as JSON text (``front_end_seconds``), and the run in
-Rust, timed by the program itself (``rust_seconds``); the time of the repetition is their sum, the pipe and the
-reading of the answer are not counted. A query whose plan has no document yet is listed as refused. Without
-``cargo`` the mode is skipped with a warning.
+Rust, timed by the program itself (``rust_seconds``); the time of the repetition is their sum. The pipe, Rust's
+parsing of the request line and the answer back to Python are not counted; at scale factor 0.01 they are under 1 %
+of a query. A query whose plan has no document yet is listed as refused, one that Rust answers with an error as
+failed. Without ``cargo`` the mode is skipped with a warning, and the results say so.
 
 This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as
 this implementation does not comply with all requirements of the TPC-H Benchmark.
@@ -49,6 +50,7 @@ import gc
 import json
 import os
 import platform
+import shutil
 import statistics
 import sys
 import tempfile
@@ -61,11 +63,12 @@ from typing import Any
 
 import duckdb
 
-from system.benchmarks.run import ROOT, cpu_model, run_command
+from system.benchmarks.run import RUST_FOLDER, ROOT, cpu_model, run_command
 from system.benchmarks.rust_engine import (
     CargoNotFoundError,
     QueryAnswer,
     RustEngine,
+    RustQueryError,
     build_program,
 )
 from system.catalog.schema_checking_store import SchemaCheckingStore
@@ -165,12 +168,15 @@ class Timing:
 
 @dataclass(frozen=True)
 class Refusal:
-    """A query that a mode could not run; the reason goes to the terminal only, as it may quote the query."""
+    """A query that a mode could not run; the reason goes to the terminal only, as it may quote the query or its
+    data."""
 
     # the number of the TPC-H query:
     query: int
     # one of MODES:
     mode: str
+    # "refused": the plan has no query document; "failed": the Rust program answered the query with an error:
+    kind: str = "refused"
 
 
 @dataclass(frozen=True)
@@ -185,8 +191,10 @@ class ScaleFactorRun:
     timings: list[Timing]
     # the seconds to start the Rust program and write the rows of the store into it; None without the mode rust:
     rust_load_seconds: float | None = None
-    # the queries that a mode refused, without a timing:
+    # the queries that a mode refused or failed, without a timing:
     refused: list[Refusal] = field(default_factory=list)
+    # whether the mode rust was chosen but skipped, as cargo is not installed:
+    rust_skipped: bool = False
 
     def to_json(self) -> dict[str, Any]:
         """Returns the run as JSON values, with the median of each timing added for the reader of the file."""
@@ -220,9 +228,14 @@ class ScaleFactorRun:
                 else float(data["rust_load_seconds"])
             ),
             refused=[
-                Refusal(int(entry["query"]), str(entry["mode"]))
+                Refusal(
+                    int(entry["query"]),
+                    str(entry["mode"]),
+                    str(entry.get("kind", "refused")),
+                )
                 for entry in data.get("refused", [])
             ],
+            rust_skipped=bool(data.get("rust_skipped", False)),
         )
 
 
@@ -365,7 +378,47 @@ def start_rust_engine(
     return engine, time.perf_counter() - start
 
 
-def time_scale_factor(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+def time_in_rust(
+    number: int, front_end: FrontEnd, engine: RustEngine, repetitions: int
+) -> Timing | Refusal:
+    """Times a query in the mode rust with :func:`time_rust_runs`.
+
+    A plan without a document gives a refusal of the kind ``refused``, an error answer of the program one of the kind
+    ``failed``; each prints a warning, which names the query but shows neither its text nor rows.
+
+    :param number: The number of the TPC-H query.
+    :param front_end: Makes its plan document, e.g. :func:`rust_front_end` with the text of the query.
+    :param engine: The running Rust program.
+    :param repetitions: The number of timed runs, at least 1.
+    :return: The timing, whose row count is not checked yet, or the refusal.
+    :raises ValueError: If the runs return different numbers of rows.
+    :raises RustEngineError: If the program ended or broke the protocol.
+    """
+    try:
+        front_end_seconds, rust_seconds, rows = time_rust_runs(
+            front_end, engine, repetitions
+        )
+    except QueryRefusedError as error:
+        print(f"warning: Q{number} rust: refused: {error}", file=sys.stderr)
+        return Refusal(number, RUST_MODE, "refused")
+    except RustQueryError:
+        # the message of the program may quote values of the data, so it is not shown:
+        print(
+            f"warning: Q{number} rust: failed: the program answered with an error",
+            file=sys.stderr,
+        )
+        return Refusal(number, RUST_MODE, "failed")
+    return Timing(
+        number,
+        RUST_MODE,
+        [a + b for a, b in zip(front_end_seconds, rust_seconds)],
+        rows,
+        front_end_seconds,
+        rust_seconds,
+    )
+
+
+def time_scale_factor(  # pylint: disable=too-many-locals
     scale_factor: float,
     queries: Sequence[int],
     repetitions: int,
@@ -380,7 +433,7 @@ def time_scale_factor(  # pylint: disable=too-many-locals,too-many-branches,too-
     untimed run that warms up its caches; ExplainDB's modes get no untimed run, so their first timed run also pays any
     one-off cost of the process, which the median of several repetitions hides. Each mode must return as many rows as
     DuckDB; that the rows are the same is checked by the tests of the simple plan and of the Rust plans. A query that
-    the mode rust refuses gets a :class:`Refusal` instead of a timing, its reason goes to the error output.
+    the mode rust refuses or fails gets a :class:`Refusal` instead of a timing, see :func:`time_in_rust`.
 
     :param scale_factor: The scale factor of ``dbgen``.
     :param queries: The numbers of the queries, each one of ``TpchTest.FULL_QUERIES``.
@@ -390,7 +443,7 @@ def time_scale_factor(  # pylint: disable=too-many-locals,too-many-branches,too-
     :return: The timings in the order of ``MODES``, with the load times and the peak memory of this process.
     :raises ValueError: If `repetitions` is less than 1, a query is not one of ``TpchTest.FULL_QUERIES``, a mode is
         not one of ``EXPLAINDB_MODES``, or a mode returns another number of rows than DuckDB.
-    :raises RustQueryError: If the Rust program answers a query with an error.
+    :raises RustEngineError: If the Rust program ended or broke the protocol.
     """
     if repetitions < 1:
         raise ValueError("at least one repetition is needed")
@@ -413,13 +466,12 @@ def time_scale_factor(  # pylint: disable=too-many-locals,too-many-branches,too-
 
     with ExitStack() as cleanup:
         # the Rust program, if the mode rust is chosen and cargo is installed:
-        engine: RustEngine | None = None
-        rust_load_seconds: float | None = None
-        if RUST_MODE in modes:
-            started: tuple[RustEngine, float] | None = start_rust_engine(store, TA_id)
-            if started is not None:
-                engine = cleanup.enter_context(started[0])
-                rust_load_seconds = started[1]
+        started: tuple[RustEngine, float] | None = (
+            start_rust_engine(store, TA_id) if RUST_MODE in modes else None
+        )
+        engine: RustEngine | None = (
+            cleanup.enter_context(started[0]) if started is not None else None
+        )
 
         connection: duckdb.DuckDBPyConnection = generate_tpch(scale_factor)
         cleanup.callback(connection.close)
@@ -433,52 +485,46 @@ def time_scale_factor(  # pylint: disable=too-many-locals,too-many-branches,too-
             # DuckDB first, as its row count is the one the other modes must return:
             in_duckdb: QueryRunner = functools.partial(duckdb_rows, connection, text)
             in_duckdb()
-            measured: dict[str, tuple[list[float], int]] = {
-                "duckdb": time_runs(in_duckdb, repetitions)
+            measured: dict[str, Timing] = {
+                "duckdb": Timing(number, "duckdb", *time_runs(in_duckdb, repetitions))
             }
             for mode in modes:
                 if mode != RUST_MODE:
-                    measured[mode] = time_runs(
-                        functools.partial(ENGINES[mode], text, store, TA_id),
-                        repetitions,
+                    in_mode: QueryRunner = functools.partial(
+                        ENGINES[mode], text, store, TA_id
                     )
-
-            # the mode rust keeps the two parts of each repetition beside their sums:
-            parts: dict[str, tuple[list[float], list[float]]] = {}
+                    measured[mode] = Timing(
+                        number, mode, *time_runs(in_mode, repetitions)
+                    )
             if engine is not None:
-                try:
-                    front_end_seconds, rust_seconds, rust_rows = time_rust_runs(
-                        functools.partial(rust_front_end, text, store, TA_id),
-                        engine,
-                        repetitions,
-                    )
-                except QueryRefusedError as error:
-                    print(f"warning: Q{number} rust: refused: {error}", file=sys.stderr)
-                    refused.append(Refusal(number, RUST_MODE))
+                outcome: Timing | Refusal = time_in_rust(
+                    number,
+                    functools.partial(rust_front_end, text, store, TA_id),
+                    engine,
+                    repetitions,
+                )
+                if isinstance(outcome, Refusal):
+                    refused.append(outcome)
                 else:
-                    parts[RUST_MODE] = (front_end_seconds, rust_seconds)
-                    measured[RUST_MODE] = (
-                        [a + b for a, b in zip(front_end_seconds, rust_seconds)],
-                        rust_rows,
-                    )
+                    measured[RUST_MODE] = outcome
 
             # the row counts agree with DuckDB's:
-            expected: int = measured["duckdb"][1]
+            expected: int = measured["duckdb"].rows
             for mode in (mode for mode in MODES if mode in measured):
-                seconds, rows = measured[mode]
-                if rows != expected:
+                timing: Timing = measured[mode]
+                if timing.rows != expected:
                     raise ValueError(
-                        f"Q{number} {mode}: {rows} rows instead of DuckDB's {expected}"
+                        f"Q{number} {mode}: {timing.rows} rows instead of DuckDB's {expected}"
                     )
-                front_end, rust = parts.get(mode, (None, None))
-                timings.append(Timing(number, mode, seconds, rows, front_end, rust))
+                timings.append(timing)
     return ScaleFactorRun(
         scale_factor,
         load_seconds,
         peak_memory_bytes(),
         timings,
-        rust_load_seconds,
+        started[1] if started is not None else None,
         refused,
+        rust_skipped=RUST_MODE in modes and started is None,
     )
 
 
@@ -537,6 +583,12 @@ def provenance() -> dict[str, Any]:
         "python": platform.python_version(),
         "duckdb": duckdb.__version__,
         "duckdb_threads": DUCKDB_THREADS,
+        # the compiler of the mode rust, None if it is not installed:
+        "rustc": (
+            run_command(["rustc", "--version"], RUST_FOLDER).strip()
+            if shutil.which("rustc") is not None
+            else None
+        ),
         "git_commit": run_command(["git", "rev-parse", "HEAD"], ROOT).strip(),
         "git_dirty": run_command(["git", "status", "--porcelain"], ROOT).strip() != "",
     }
@@ -586,7 +638,8 @@ def format_table(  # pylint: disable=too-many-locals
     runs: list[ScaleFactorRun], baseline: list[ScaleFactorRun] | None = None
 ) -> str:
     """Formats the medians of the runs as one table per scale factor, one line per query and one column per mode
-    that the runs timed; the mode rust shows the sum of its two parts, and ``refused`` for a refused query.
+    that the runs timed; the mode rust shows the sum of its two parts, and ``refused`` or ``failed`` for a query
+    without a timing.
 
     With a baseline, each mode also shows the baseline's median divided by this median (above 1: faster now) where
     both runs have the scale factor, query and mode; ``-`` where the baseline has none.
@@ -621,6 +674,8 @@ def format_table(  # pylint: disable=too-many-locals
             if run.rust_load_seconds is None
             else f", load into Rust {run.rust_load_seconds:.1f} s"
         )
+        if run.rust_skipped:
+            rust_load = ", rust skipped: cargo is not installed"
         lines.append(
             f"scale factor {run.scale_factor}: load {run.load_seconds:.1f} s{rust_load}, "
             f"peak memory {run.peak_memory_bytes / 2**20:.0f} MiB"
@@ -631,8 +686,8 @@ def format_table(  # pylint: disable=too-many-locals
         by_query: dict[int, dict[str, Timing]] = {}
         for timing in run.timings:
             by_query.setdefault(timing.query, {})[timing.mode] = timing
-        refusals: set[tuple[int, str]] = {
-            (refusal.query, refusal.mode) for refusal in run.refused
+        refusals: dict[tuple[int, str], str] = {
+            (refusal.query, refusal.mode): refusal.kind for refusal in run.refused
         }
         for query, timings in by_query.items():
             cells: list[str] = [f"Q{query}", str(next(iter(timings.values())).rows)]
@@ -641,7 +696,7 @@ def format_table(  # pylint: disable=too-many-locals
                 if current is not None:
                     cells.append(f"{current.median:.4f}")
                 else:
-                    cells.append("refused" if (query, mode) in refusals else "-")
+                    cells.append(refusals.get((query, mode), "-"))
                 if baseline is not None:
                     before: float | None = old.get((run.scale_factor, query, mode))
                     cells.append(
@@ -660,8 +715,9 @@ def format_table(  # pylint: disable=too-many-locals
     if RUST_MODE in timed:
         lines.append(
             "rust: the sum of the Python front end (from the text to the plan document as JSON) and the run in Rust; "
-            "the results file keeps both parts. Peak memory does not include the Rust program; refused: the plan "
-            "has no document yet."
+            "the results file keeps both parts. It leaves out the pipe, Rust's parsing of the request line and the "
+            "answer back to Python, under 1 % of a query at scale factor 0.01. Peak memory does not include the Rust "
+            "program; refused: the plan has no document yet; failed: Rust answered with an error."
         )
     lines.append(DISCLAIMER)
     return "\n".join(lines)
