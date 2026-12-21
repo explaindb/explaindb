@@ -640,6 +640,9 @@ py_test:
   extends: .not_in_scheduled_pipelines
   tags:
     - test
+    # arm64 selects the project's runner on a Mac mini, which runs these tests
+    # about three times faster than the shared group runner.
+    - arm64
   parallel: 2
   script:
     # Skip when the merge request only changes Markdown (see detect-docs-only).

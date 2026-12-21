@@ -52,10 +52,13 @@ uv run python -m unittest discover system/tests/
 
 In CI, the job `py_test` runs the tests in two parallel jobs: `.ci/assign_tests.py` spreads the test modules over
 them by their run times in `.ci/test_weights.tsv`, and the job `py_test_coverage` combines the coverage of the two
-jobs into the total that GitLab shows. A new test module needs no line in `.ci/test_weights.tsv`: it counts a default
-run time until the file is measured again. When you rename or remove a test module, remove its line, as
-`system/tests/repo/test_assign_tests.py` fails otherwise. When the two jobs of `py_test` take clearly different
-times, measure the run times again (some minutes: each test module runs on its own under coverage):
+jobs into the total that GitLab shows. Both jobs ask for a runner with the tag `arm64`, the project's runner on a
+Mac mini, which is about three times faster than the shared group runner; while it is offline, they wait (to fall
+back to the shared runner, remove the tag `arm64` from `py_test` in the merge request). A new test module needs no
+line in `.ci/test_weights.tsv`: it counts a default run time until the file is measured again. When you rename or
+remove a test module, remove its line, as `system/tests/repo/test_assign_tests.py` fails otherwise. When the two
+jobs of `py_test` take clearly different times, measure the run times again (some minutes: each test module runs
+on its own under coverage):
 
 ```sh
 uv run python .ci/assign_tests.py --measure > .ci/test_weights.tsv

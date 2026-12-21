@@ -909,6 +909,20 @@ class PinnedImageTest(unittest.TestCase):
         )
 
 
+class Arm64RunnerTest(unittest.TestCase):
+    """Checks that the job py_test asks for a runner tagged ``arm64``.
+
+    The project's arm64 runner on a Mac mini runs the tests about three times faster than the shared group runner, and
+    py_test is the longest job of a merge request pipeline.
+    """
+
+    def test_py_test_asks_for_arm64(self) -> None:
+        """py_test in .gitlab-ci.yml carries the tags ``test`` and ``arm64``."""
+        config: dict[str, Any] = load_ci_config()
+        self.assertIn("py_test", config)
+        self.assertEqual(["test", "arm64"], config["py_test"]["tags"])
+
+
 class NoCacheTest(unittest.TestCase):
     """Checks that nothing can give the audit jobs a cache.
 
