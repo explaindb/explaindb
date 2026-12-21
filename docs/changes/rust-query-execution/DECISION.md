@@ -35,6 +35,9 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
   `like_regex`. Rust's case tables are of a newer Unicode version than Python 3.12's (15.0): the code points whose
   case pair came later are kept unchanged, as in Python and DuckDB 1.1.3 (found by comparing Python and Rust over
   all code points; a test over all code points guards it).
+- **JSON** (`src/json.rs`): a recursive-descent reader and a compact writer of their own (no `serde`; the crate
+  allows only `indexmap` and `sha2`), strict as Python's `parse_json` (duplicate keys, `NaN`/`Infinity`, lone
+  surrogates, numbers beyond a float, nesting deeper than 256) and writing as `dump_json`.
 - **Hash keys**: `HashKey` (`key_value`) has Python's dict equality: every number that equals a decimal of the port is
   that decimal with as few digits after the point as possible (`1`, `1.0`, `Decimal("1.00")` one key), any other float
   its bits; all NaNs one key; `0.0` and `-0.0` one key.

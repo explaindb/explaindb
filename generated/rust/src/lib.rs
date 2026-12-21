@@ -22,12 +22,13 @@
 //! The store core of ExplainDB in Rust: WHERE-clause predicates, a versioned key-value store, a transactional (MVCC)
 //! store, an indexed transactional store, the object ids of the rows of tables in a store, a B+-tree index, an
 //! adaptive radix tree, a radix trie, a Christmas tree, a layer of a storage hierarchy and bit sequences, also compressed;
-//! and the values, the arithmetic with DuckDB's types, the string functions, the expressions and the interpreted
-//! operators of query processing.
+//! the values, the arithmetic with DuckDB's types, the string functions, the expressions and the interpreted
+//! operators of query processing; and a reader and writer of JSON.
 
 pub mod error;
 pub mod indexes;
 pub mod interfaces;
+pub mod json;
 pub mod query_processing;
 pub mod storage;
 pub mod stores;
