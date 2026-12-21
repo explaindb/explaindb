@@ -2870,6 +2870,32 @@ class ShopCorrelatedSubquerySimplePlanTest(ShopDuckDBTestCase):
         "SELECT t.id FROM (SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n "
         "WHERE o.id = n.id AND o.customer_id = c.id) UNION SELECT n.id FROM nation n WHERE NOT EXISTS "
         "(SELECT * FROM customer c WHERE c.nation_id = n.id)) t",
+        # in the SELECT list: counted, summed and sorted by, in arithmetic, under DISTINCT, next to *, two of them,
+        # after a LEFT JOIN, and in a derived table:
+        "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c",
+        "SELECT c.id, (SELECT sum(o.total) FROM orders o WHERE o.customer_id = c.id) AS s FROM customer c "
+        "ORDER BY s, c.id",
+        "SELECT c.name, c.id + (SELECT count(*) FROM orders o WHERE o.customer_id = c.id AND o.total > 20) AS k "
+        "FROM customer c WHERE c.id > 1",
+        "SELECT DISTINCT (SELECT max(o.total) FROM orders o WHERE o.customer_id = c.id) AS m FROM customer c",
+        "SELECT *, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c",
+        "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n, "
+        "(SELECT max(o.total) FROM orders o WHERE o.customer_id = c.id) AS m FROM customer c",
+        "SELECT c.id, o.id AS oid, (SELECT count(*) FROM nation n WHERE n.id = o.customer_id) AS k "
+        "FROM customer c LEFT JOIN orders o ON o.customer_id = c.id",
+        "SELECT n.name, t.k FROM nation n, (SELECT c.nation_id, (SELECT count(*) FROM orders o "
+        "WHERE o.customer_id = c.id) AS k FROM customer c) t WHERE t.nation_id = n.id",
+        # in a side of a set operation, inside CASE and COALESCE, next to the same subquery in WHERE, and with output
+        # names like the derived table's:
+        "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c "
+        "UNION ALL SELECT n.id, 0 FROM nation n",
+        "SELECT c.id, CASE WHEN (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) > 1 THEN 'many' "
+        "ELSE 'few' END AS k, COALESCE((SELECT max(o.total) FROM orders o WHERE o.customer_id = c.id), 0) AS m "
+        "FROM customer c",
+        "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c "
+        "WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) > 0",
+        "SELECT c.id AS key_1, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS value_1 "
+        "FROM customer c",
         # an EXISTS and an IN next to a correlated scalar subquery:
         "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
         "AND o.customer_id = c.id) AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.customer_id = c.id "

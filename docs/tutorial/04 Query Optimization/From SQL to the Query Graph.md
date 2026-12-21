@@ -141,8 +141,8 @@ outer one. When the outer query runs, the subquery runs first and its value beco
 column; one without a row gives NULL, and one with more than one row is an error when it runs. Subqueries stand in
 `WHERE`, `HAVING` and the `SELECT` list, also of a derived table, whose graph then holds them, numbered there; they
 run before the query, too (TPC-H Q22). One that reads a table around the derived table makes it `LATERAL`, which is
-refused. A **correlated** subquery, which reads a column of the outer query, is unnested in `WHERE` (see below) and
-refused elsewhere.
+refused. A **correlated** subquery, which reads a column of the outer query, is unnested in `WHERE` and in the
+`SELECT` list (see below) and refused elsewhere.
 
 `a [INNER] JOIN r ON condition` is `a, r` with the condition in `WHERE`: both have the same graph, so the same plans
 and rows. Its `ON` may read `r` and every table before it, also one before a comma, as in DuckDB. `a CROSS JOIN r` is
@@ -295,12 +295,14 @@ WHERE (COALESCE(unnested_1.value_1, 0)) = 0
 
 The rewrite is done on the SQL text before the translation
 ([`system/query_optimization/unnesting.py`](../../../system/query_optimization/unnesting.py)), innermost subquery
-first, so a subquery inside a subquery works, too. Unnested are scalar subqueries in `WHERE` whose output computes
+first, so a subquery inside a subquery works, too. Unnested are scalar subqueries in `WHERE`, and in the `SELECT`
+list of a query that does not group its rows, by a `LEFT JOIN` as every row stays, whose output computes
 with the aggregates `count`, `sum`, `avg`, `min` and `max` and whose conjuncts that read the query are equalities of a
 column of the subquery with a column of the query; a column of the query may also stand in the output outside the
 aggregates, e.g. `count(*) + c.nation_id`. Any other correlated subquery is refused, with the reason: a correlation
 like `o.customer_id < c.id` needs a cross product, a subquery without an aggregate may return several rows (an error
-in SQL that only running it shows), and a correlated subquery in the `SELECT` list or in `HAVING` is not unnested yet.
+in SQL that only running it shows), and a correlated subquery in `HAVING` or in the `SELECT` list of a grouping query
+is not unnested yet (the joined value would be no group key).
 TPC-H Q2 and Q17 are unnested this way, and so is the scalar subquery inside the `IN` subquery of Q20: the derived
 table joins the tables of the `IN` subquery, which is then read from a derived table of its own, as any `IN`
 subquery over several tables; an `IN` subquery inside it that reads one table and outputs a column of it, as Q20's
@@ -370,6 +372,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-exists-in-derived-tables/DECISION.md`](../../changes/sql-exists-in-derived-tables/DECISION.md),
   for scalar subqueries in derived tables
   [`docs/changes/sql-subqueries-inside-derived-tables/DECISION.md`](../../changes/sql-subqueries-inside-derived-tables/DECISION.md),
+  for correlated subqueries in the SELECT list
+  [`docs/changes/sql-correlated-subqueries-in-select/DECISION.md`](../../changes/sql-correlated-subqueries-in-select/DECISION.md),
   for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for LIKE
   [`docs/changes/sql-like/DECISION.md`](../../changes/sql-like/DECISION.md), for arithmetic in the outputs

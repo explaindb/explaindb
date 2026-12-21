@@ -113,13 +113,14 @@ What it translates:
   two columns that links it to the other tables.
 - **Subqueries** that read no column of the outer query: scalar subqueries `(SELECT one value …)` in `SELECT`, `WHERE`
   and `HAVING` of the outermost query and of derived tables, and `column [NOT] IN (SELECT …)` as an `AND` part of
-  `WHERE`. Correlated scalar subqueries in `WHERE` whose value is computed from aggregates and which read the query only
-  by equalities, e.g. `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id = c.id)`: they are unnested into
-  a grouped derived table, following Neumann and Kemper (BTW 2015). An `IN` subquery may also read the table of its left
-  side. Also `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE` or of a derived table,
-  linked to one table of the query by an equality of columns; `t` may also be a derived table or a query of `WITH`. A
-  correlated `EXISTS` or `IN` over several tables or with `GROUP BY` is unnested, too: its body becomes a derived table
-  and its correlation is pulled above it. `IN` and `EXISTS` become semi and anti joins.
+  `WHERE`. Correlated scalar subqueries in `WHERE` and in the `SELECT` list of a query without grouping whose value is
+  computed from aggregates and which read the query only by equalities, e.g.
+  `o.total > (SELECT avg(x.total) FROM orders x WHERE x.customer_id = c.id)`: they are unnested into a grouped derived
+  table, following Neumann and Kemper (BTW 2015). An `IN` subquery may also read the table of its left side. Also
+  `[NOT] EXISTS (SELECT … FROM t WHERE …)` as an `AND` part of the outermost `WHERE` or of a derived table, linked to
+  one table of the query by an equality of columns; `t` may also be a derived table or a query of `WITH`. A correlated
+  `EXISTS` or `IN` over several tables or with `GROUP BY` is unnested, too: its body becomes a derived table and its
+  correlation is pulled above it. `IN` and `EXISTS` become semi and anti joins.
 - **Expressions**: comparisons, `AND`, `OR` and `NOT` with SQL's three-valued logic (true, false, unknown),
   `BETWEEN`, `IN (list)`, `LIKE … [ESCAPE …]`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `CASE`, `COALESCE`,
   `NULLIF`; arithmetic `+ - * /` with DuckDB's types; the string functions `substring`, `trim`, `upper`, `lower`,

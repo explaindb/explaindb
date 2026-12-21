@@ -47,8 +47,8 @@ followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which
 graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE. A conjunct ``EXISTS (SELECT … FROM t WHERE condition)`` of
 WHERE, whose condition correlates ``t`` with one table of the query by an equality of columns, becomes a semi edge,
 ``NOT EXISTS (…)`` an anti edge: the simple case of unnesting by Neumann and Kemper, "Unnesting Arbitrary Queries"
-(BTW 2015). A correlated scalar subquery in WHERE, correlated by equalities of columns, is unnested before the
-translation into a derived table grouped by its key and joined to the query, see
+(BTW 2015). A correlated scalar subquery in WHERE or in the SELECT list, correlated by equalities of columns, is
+unnested before the translation into a derived table grouped by its key and joined to the query, see
 :func:`~system.query_optimization.unnesting.unnest_correlated_subqueries`.
 """
 

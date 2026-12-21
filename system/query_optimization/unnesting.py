@@ -36,7 +36,8 @@ An aggregate over no row is NULL, except ``count``, which is 0. Where the subque
 conjunct of WHERE and is NULL over no row, a missing group drops the row as the NULL comparison would, and the join is
 an inner join. Anywhere else (``count``, CASE, OR, COALESCE, …) a missing group must still give the value over no row
 (the **count bug** of earlier unnesting rules): the derived table is joined by ``LEFT JOIN … ON``, and each ``count``
-read through ``COALESCE(…, 0)``.
+read through ``COALESCE(…, 0)``. So is a subquery in the SELECT list of a query that does not group its rows, e.g.
+``SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c``.
 
 :func:`unnest_correlated_subqueries` rewrites sqlglot's tree before the translation into a query graph, which sees
 only derived tables and joins. A correlated subquery that it cannot unnest stays in the tree, with the reason in the
@@ -123,7 +124,8 @@ def unnest_correlated_subqueries(
 ) -> exp.Expr:
     """Unnests every correlated subquery of the tree that simple unnesting covers, innermost first.
 
-    A scalar subquery ``(SELECT f(aggregates) FROM … WHERE condition)`` in the WHERE of a SELECT is unnested if every
+    A scalar subquery ``(SELECT f(aggregates) FROM … WHERE condition)`` in the WHERE of a SELECT, or in its SELECT
+    list if it does not group its rows, is unnested if every
     conjunct of its condition that reads a column of a query around it is an equality of a column of its own tables
     with a value over such columns only, and it has no GROUP BY, HAVING, DISTINCT, ORDER BY or LIMIT; see the module
     docstring for the rewrite. A correlated ``[NOT] EXISTS`` or ``x [NOT] IN`` subquery over several tables or with
@@ -462,13 +464,29 @@ def _unnest(select: exp.Select, resolved: dict[int, str], tree: exp.Expr) -> Non
     assert top is not None
     query: exp.Select | None = top.parent_select
     where: exp.Expr | None = top.find_ancestor(exp.Where, exp.Select)
+    item: exp.Expr | None = _select_item_of(top, query)
     if (
         query is None
-        or not isinstance(where, exp.Where)
-        or where.parent is not query
+        or not (isinstance(where, exp.Where) and where.parent is query)
+        and item is None
         or query.args.get("from_") is None
     ):
-        raise _NotUnnested("only a correlated subquery in WHERE is unnested")
+        raise _NotUnnested(
+            "only a correlated subquery in WHERE or in the SELECT list is unnested"
+        )
+    if item is not None:
+        # the derived table is joined before the query groups its rows, so its value would be no group key:
+        if (
+            query.args.get("group") is not None
+            or query.args.get("having") is not None
+            or any(
+                aggregate.parent_select is query
+                for aggregate in query.find_all(exp.AggFunc)
+            )
+        ):
+            raise _NotUnnested(
+                "a correlated subquery in the SELECT list of a query that groups its rows is not unnested"
+            )
     # a subquery's own scalar subqueries and EXISTS would move into the derived table with it; this is not done yet:
     if (
         any(
@@ -527,8 +545,11 @@ def _unnest(select: exp.Select, resolved: dict[int, str], tree: exp.Expr) -> Non
             "without its correlation, the tables of the subquery are joined by no equality, a cross product"
         )
 
+    # in the SELECT list, every row of the query stays, with NULL for a key without a group:
     inner_join: bool = (
-        _rejects_null(top, where)
+        item is None
+        and isinstance(where, exp.Where)
+        and _rejects_null(top, where)
         and all(isinstance(aggregate, _NULL_OVER_NO_ROW) for aggregate in aggregates)
         and _is_strict(output)
     )
@@ -548,8 +569,13 @@ def _unnest(select: exp.Select, resolved: dict[int, str], tree: exp.Expr) -> Non
         }
         if len(outer_aliases) != 1 or next(iter(outer_aliases)) not in _sources(query):
             raise _NotUnnested(
-                "its value counts or need not be NULL over no row, so it needs a LEFT JOIN, but its correlation reads "
-                "several tables or a table of a query further out"
+                (
+                    "it stands in the SELECT list"
+                    if item is not None
+                    else "its value counts or need not be NULL over no row"
+                )
+                + ", so it needs a LEFT JOIN, but its correlation reads several tables or a table of a query further "
+                "out"
             )
         outer_alias = next(iter(outer_aliases))
     # a column of the query moves into the query, where its alias must still name the same relation:
@@ -1083,6 +1109,21 @@ def is_comma(join: exp.Join) -> bool:
     return [
         key for key, value in join.args.items() if value not in (None, False, [])
     ] == ["this"]
+
+
+def _select_item_of(top: exp.Subquery, query: exp.Select | None) -> exp.Expr | None:
+    """The item of the SELECT list of the query around a subquery that holds the subquery, if it stands there.
+
+    :param top: The outermost parentheses of the subquery.
+    :param query: The SELECT around it.
+    :return: The item, e.g. ``(SELECT …) AS n`` or ``c.id + (SELECT …) AS n``; None if the subquery stands elsewhere.
+    """
+    node: exp.Expr = top
+    while node.parent is not None and node.parent is not query:
+        node = node.parent
+    if node.parent is query and node.arg_key == "expressions":
+        return node
+    return None
 
 
 def _rejects_null(top: exp.Subquery, where: exp.Where) -> bool:

@@ -4496,20 +4496,52 @@ class UnnestingTest(ShopTestCase):
                 self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
                 self.assertIn(message, str(raised.exception))
 
-    def test_correlated_subqueries_outside_where_are_refused(self) -> None:
-        """A correlated subquery in the SELECT list or in HAVING is not unnested yet."""
-        for sql in (
-            "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c",
-            "SELECT c.nation_id FROM customer c GROUP BY c.nation_id "
-            "HAVING count(*) > (SELECT count(*) FROM orders o WHERE o.customer_id = c.nation_id)",
+    def test_a_subquery_in_the_select_list_is_left_joined(self) -> None:
+        """A correlated subquery in the SELECT list becomes a derived table joined by LEFT JOIN, as every row of the
+        query stays, and its count is read through COALESCE."""
+        text: str = unnested(
+            "SELECT c.id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customer c"
+        )
+        self.assertIn(
+            "LEFT JOIN (SELECT o.customer_id AS key_1, COUNT(*) AS value_1 FROM orders AS o "
+            "GROUP BY o.customer_id) AS unnested_1 ON unnested_1.key_1 = c.id",
+            text,
+        )
+        self.assertIn("(COALESCE(unnested_1.value_1, 0)) AS n", text)
+
+    def test_correlated_subqueries_in_having_or_a_grouped_select_list_are_refused(
+        self,
+    ) -> None:
+        """A correlated subquery in HAVING or in the SELECT list of a query that groups its rows is not unnested, nor
+        one in the SELECT list whose correlation reads two tables."""
+        for sql, reason in (
+            (
+                "SELECT c.nation_id FROM customer c GROUP BY c.nation_id "
+                "HAVING count(*) > (SELECT count(*) FROM orders o WHERE o.customer_id = c.nation_id)",
+                "only a correlated subquery in WHERE or in the SELECT list",
+            ),
+            (
+                "SELECT c.nation_id, (SELECT count(*) FROM orders o WHERE o.customer_id = c.nation_id) AS n "
+                "FROM customer c GROUP BY c.nation_id",
+                "the SELECT list of a query that groups its rows",
+            ),
+            (
+                "SELECT count(*) AS k, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n "
+                "FROM customer c",
+                "the SELECT list of a query that groups its rows",
+            ),
+            # a correlation with two tables of the query, which a LEFT JOIN cannot follow:
+            (
+                "SELECT c.id, n.id AS nid, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id AND o.id = n.id) "
+                "AS k FROM customer c JOIN nation n ON c.nation_id = n.id",
+                "it stands in the SELECT list, so it needs a LEFT JOIN",
+            ),
         ):
             with self.subTest(sql=sql):
                 with self.assertRaises(UnsupportedSQLError) as raised:
                     self.translate(sql)
                 self.assertEqual(raised.exception.construct, "a correlated subquery")
-                self.assertIn(
-                    "only a correlated subquery in WHERE", str(raised.exception)
-                )
+                self.assertIn(reason, str(raised.exception))
 
     def test_an_unknown_table_is_reported_as_before(self) -> None:
         """A statement with an unknown table is not unnested; the translation reports the table."""
