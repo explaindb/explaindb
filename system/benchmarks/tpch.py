@@ -18,15 +18,23 @@
 #
 #
 
-"""Times the TPC-H queries that ExplainDB runs in full: the simple plan in four modes, and DuckDB.
+"""Times the TPC-H queries that ExplainDB runs in full: the simple plan in five modes, and DuckDB.
 
-The four modes are the plan interpreted and compiled, each without and with the semi-join reduction; by default
-only the two without it run, ``--modes`` chooses others.
+Four modes run the plan in Python, interpreted and compiled, each without and with the semi-join reduction; the mode
+``rust`` runs the plan of ``interpreted`` in the Rust query program (see :mod:`system.benchmarks.rust_engine`). By
+default only ``interpreted`` and ``compiled`` run, ``--modes`` chooses others.
 
 Run as ``python -m system.benchmarks.tpch``. Each scale factor runs in its own process, which loads TPC-H into a
 store and into DuckDB and times every query in every chosen mode. The results go to a JSON file in
 ``benchmarks/tpch/``, which git ignores, and a table goes to the standard output; ``--compare`` puts the medians of
 an earlier run beside them. The files hold times and row counts only, no TPC-H data, texts or answers.
+
+The mode ``rust`` builds the query program with ``cargo`` once per scale factor (not timed), starts it and writes the
+rows of the store into it (timed as ``rust_load_seconds``). Each repetition then has two parts: the Python front end,
+from the query text over the query graph to the plan document as JSON text (``front_end_seconds``), and the run in
+Rust, timed by the program itself (``rust_seconds``); the time of the repetition is their sum, the pipe and the
+reading of the answer are not counted. A query whose plan has no document yet is listed as refused. Without
+``cargo`` the mode is skipped with a warning.
 
 This workload is derived from the TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as
 this implementation does not comply with all requirements of the TPC-H Benchmark.
@@ -46,17 +54,26 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
 from system.benchmarks.run import ROOT, cpu_model, run_command
+from system.benchmarks.rust_engine import (
+    CargoNotFoundError,
+    QueryAnswer,
+    RustEngine,
+    build_program,
+)
 from system.catalog.schema_checking_store import SchemaCheckingStore
-from system.datasets.tpch import generate_tpch, load_tpch
-from system.query_optimization.simple_plan import run_simple_plan
+from system.datasets.tpch import TPCH_TABLES, generate_tpch, load_tpch
+from system.query_optimization.query_graph import QueryGraph
+from system.query_optimization.simple_plan import query_to_json, run_simple_plan
 from system.query_optimization.sql_to_query_graph import sql_to_query_graph
+from system.query_processing.plan_json import dump_json
 from system.stores.IndexedMVCC import IndexedTransactionalKeyValueStore
 from system.tests.query_optimization.test_sql_to_query_graph import (
     TpchTest,
@@ -96,8 +113,12 @@ ENGINES: dict[str, Engine] = {
         compiled=True,
     ),
 }
+# the plan of "interpreted", run in the Rust query program; timed apart from ENGINES, see time_rust_runs:
+RUST_MODE: str = "rust"
+# the modes of ExplainDB that --modes chooses from:
+EXPLAINDB_MODES: tuple[str, ...] = (*ENGINES, RUST_MODE)
 # the modes in the order of the table: ExplainDB's engines, then DuckDB on the same data:
-MODES: tuple[str, ...] = (*ENGINES, "duckdb")
+MODES: tuple[str, ...] = (*EXPLAINDB_MODES, "duckdb")
 # the engines timed without --modes: those without the semi-join reduction, which doubles the run time:
 DEFAULT_MODES: tuple[str, ...] = ("interpreted", "compiled")
 DEFAULT_SCALE_FACTORS: tuple[float, ...] = (0.01, 0.1)
@@ -111,6 +132,12 @@ COMPARABLE_FIELDS: tuple[str, ...] = ("cpu", "machine", "duckdb_threads")
 
 # runs a query in one mode and returns its rows:
 QueryRunner = Callable[[], list[tuple[Any, ...]]]
+# makes the plan document of a query and returns it as JSON text:
+FrontEnd = Callable[[], str]
+
+
+class QueryRefusedError(ValueError):
+    """The plan of a query has no query document, e.g. as :func:`query_to_json` does not cover it yet."""
 
 
 @dataclass(frozen=True)
@@ -121,15 +148,29 @@ class Timing:
     query: int
     # one of MODES:
     mode: str
-    # the seconds of each repetition:
+    # the seconds of each repetition; in the mode rust the sum of the two parts below:
     seconds: list[float]
     # the number of rows the query returned, the same in every mode:
     rows: int
+    # only in the mode rust: the seconds of the Python front end of each repetition:
+    front_end_seconds: list[float] | None = None
+    # only in the mode rust: the seconds of the run in Rust of each repetition:
+    rust_seconds: list[float] | None = None
 
     @property
     def median(self) -> float:
         """The median seconds of the repetitions."""
         return statistics.median(self.seconds)
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """A query that a mode could not run; the reason goes to the terminal only, as it may quote the query."""
+
+    # the number of the TPC-H query:
+    query: int
+    # one of MODES:
+    mode: str
 
 
 @dataclass(frozen=True)
@@ -139,9 +180,13 @@ class ScaleFactorRun:
     scale_factor: float
     # the seconds to load TPC-H into the store with load_tpch (dbgen in DuckDB included):
     load_seconds: float
-    # the peak resident memory of the whole process (store, DuckDB), in bytes:
+    # the peak resident memory of the whole process (store, DuckDB, not the Rust program), in bytes:
     peak_memory_bytes: int
     timings: list[Timing]
+    # the seconds to start the Rust program and write the rows of the store into it; None without the mode rust:
+    rust_load_seconds: float | None = None
+    # the queries that a mode refused, without a timing:
+    refused: list[Refusal] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         """Returns the run as JSON values, with the median of each timing added for the reader of the file."""
@@ -152,7 +197,8 @@ class ScaleFactorRun:
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> ScaleFactorRun:
-        """Reads a run written by :meth:`to_json`; the medians are computed again, not read."""
+        """Reads a run written by :meth:`to_json`; the medians are computed again, not read. A file written before
+        the mode rust existed lacks its fields, which then are None or empty."""
         return ScaleFactorRun(
             scale_factor=float(data["scale_factor"]),
             load_seconds=float(data["load_seconds"]),
@@ -163,10 +209,30 @@ class ScaleFactorRun:
                     str(entry["mode"]),
                     [float(second) for second in entry["seconds"]],
                     int(entry["rows"]),
+                    _seconds_or_none(entry.get("front_end_seconds")),
+                    _seconds_or_none(entry.get("rust_seconds")),
                 )
                 for entry in data["timings"]
             ],
+            rust_load_seconds=(
+                None
+                if data.get("rust_load_seconds") is None
+                else float(data["rust_load_seconds"])
+            ),
+            refused=[
+                Refusal(int(entry["query"]), str(entry["mode"]))
+                for entry in data.get("refused", [])
+            ],
         )
+
+
+def _seconds_or_none(data: Any) -> list[float] | None:
+    """Reads a list of seconds of a results file, or None if the file has none.
+
+    :param data: The JSON list of numbers, or None.
+    :return: The seconds as floats, or None.
+    """
+    return None if data is None else [float(second) for second in data]
 
 
 def peak_memory_bytes() -> int:
@@ -213,7 +279,93 @@ def time_runs(run: QueryRunner, repetitions: int) -> tuple[list[float], int]:
     return seconds, counts.pop()
 
 
-def time_scale_factor(  # pylint: disable=too-many-locals
+def rust_front_end(text: str, store: SchemaCheckingStore, TA_id: int) -> str:
+    """The Python part of the mode rust: translates a query text of the namespace tpch into its query graph, plans it
+    and returns its query document as JSON text, ready for the Rust program.
+
+    :param text: The query text.
+    :param store: The store holding the tables of TPC-H.
+    :param TA_id: The id of the open transaction.
+    :return: The document of :func:`query_to_json`, as one line of JSON.
+    :raises QueryRefusedError: If :func:`query_to_json` or :func:`dump_json` refuses the plan.
+    """
+    graph: QueryGraph = sql_to_query_graph(text, store, TA_id, "tpch")
+    try:
+        return dump_json(query_to_json(graph, store, TA_id))
+    except ValueError as error:
+        raise QueryRefusedError(str(error)) from error
+
+
+def rust_request(document: str) -> str:
+    """The request line that runs a query document once in the Rust program, answered with the row count only.
+
+    :param document: The document as JSON text, e.g. of :func:`rust_front_end`.
+    :return: The line, without a line end.
+    """
+    return f'{{"query":{document},"repetitions":1,"rows":false}}'
+
+
+def time_rust_runs(
+    front_end: FrontEnd, engine: RustEngine, repetitions: int
+) -> tuple[list[float], list[float], int]:
+    """Times `repetitions` runs of a query in the mode rust, each in two parts: the front end in Python, with the
+    garbage collector off as in :func:`time_runs`, and one run in Rust, timed by the program.
+
+    Each repetition sends its own document in a request with one repetition, so that the front end and the Rust run
+    of a repetition belong together; the pipe and the reading of the answer are not counted.
+
+    :param front_end: Makes the plan document of the query as JSON text, e.g. :func:`rust_front_end`.
+    :param engine: The running Rust program, holding the rows of the store.
+    :param repetitions: The number of timed runs, at least 1.
+    :return: The seconds of the front end and of Rust of each run, and the number of rows the runs returned.
+    :raises QueryRefusedError: As `front_end`.
+    :raises ValueError: If the runs return different numbers of rows.
+    :raises RustQueryError: If the program answers with an error.
+    :raises RustEngineError: If the program ended or broke the protocol.
+    """
+    front_end_seconds: list[float] = []
+    rust_seconds: list[float] = []
+    counts: set[int] = set()
+    for _ in range(repetitions):
+        gc.collect()
+        gc.disable()
+        try:
+            start: float = time.perf_counter()
+            document: str = front_end()
+            front_end_seconds.append(time.perf_counter() - start)
+        finally:
+            gc.enable()
+        answer: QueryAnswer = engine.send(rust_request(document))
+        rust_seconds.append(answer.seconds[0])
+        counts.add(answer.row_count)
+    if len(counts) != 1:
+        raise ValueError(f"the runs returned different numbers of rows: {counts}")
+    return front_end_seconds, rust_seconds, counts.pop()
+
+
+def start_rust_engine(
+    store: SchemaCheckingStore, TA_id: int
+) -> tuple[RustEngine, float] | None:
+    """Builds the Rust program (not timed), starts it and writes the TPC-H tables of the store into it (timed).
+
+    :param store: The store holding the tables of TPC-H.
+    :param TA_id: The id of the open transaction that the rows are read in.
+    :return: The running program and the seconds it took to start and load it, or None if ``cargo`` is not installed,
+        after a warning on the error output.
+    """
+    try:
+        program: Path = build_program()
+    except CargoNotFoundError as error:
+        print(f"warning: the mode rust is skipped: {error}", file=sys.stderr)
+        return None
+    start: float = time.perf_counter()
+    engine: RustEngine = RustEngine.start(
+        program, store, TA_id, "tpch", [table.name for table in TPCH_TABLES]
+    )
+    return engine, time.perf_counter() - start
+
+
+def time_scale_factor(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     scale_factor: float,
     queries: Sequence[int],
     repetitions: int,
@@ -223,23 +375,26 @@ def time_scale_factor(  # pylint: disable=too-many-locals
     """Loads TPC-H at one scale factor into a store and into DuckDB, and times each query in the given modes and in
     DuckDB.
 
-    Every mode is timed from the query text to the rows. DuckDB runs on one thread, after one untimed run that warms
-    up its caches; ExplainDB's modes get no untimed run, so their first timed run also pays any one-off cost of
-    the process, which the median of several repetitions hides. Each mode must return as many rows as DuckDB; that
-    the rows are the same is checked by the tests of the simple plan.
+    Every mode is timed from the query text to the rows; the mode rust as described in :func:`time_rust_runs`, after
+    :func:`start_rust_engine`, and without it if ``cargo`` is not installed. DuckDB runs on one thread, after one
+    untimed run that warms up its caches; ExplainDB's modes get no untimed run, so their first timed run also pays any
+    one-off cost of the process, which the median of several repetitions hides. Each mode must return as many rows as
+    DuckDB; that the rows are the same is checked by the tests of the simple plan and of the Rust plans. A query that
+    the mode rust refuses gets a :class:`Refusal` instead of a timing, its reason goes to the error output.
 
     :param scale_factor: The scale factor of ``dbgen``.
     :param queries: The numbers of the queries, each one of ``TpchTest.FULL_QUERIES``.
     :param repetitions: The timed runs per query and mode, at least 1.
     :param progress: Called with a line of text before each query.
-    :param modes: The modes of ExplainDB to time, each a key of ``ENGINES``.
-    :return: The timings in the order of ``MODES``, with the load time and the peak memory of this process.
+    :param modes: The modes of ExplainDB to time, each one of ``EXPLAINDB_MODES``.
+    :return: The timings in the order of ``MODES``, with the load times and the peak memory of this process.
     :raises ValueError: If `repetitions` is less than 1, a query is not one of ``TpchTest.FULL_QUERIES``, a mode is
-        not a key of ``ENGINES``, or a mode returns another number of rows than DuckDB.
+        not one of ``EXPLAINDB_MODES``, or a mode returns another number of rows than DuckDB.
+    :raises RustQueryError: If the Rust program answers a query with an error.
     """
     if repetitions < 1:
         raise ValueError("at least one repetition is needed")
-    unknown_modes: list[str] = [mode for mode in modes if mode not in ENGINES]
+    unknown_modes: list[str] = [mode for mode in modes if mode not in EXPLAINDB_MODES]
     if unknown_modes:
         raise ValueError(f"the modes {unknown_modes} do not exist")
     unknown: list[int] = [q for q in queries if q not in TpchTest.FULL_QUERIES]
@@ -256,10 +411,21 @@ def time_scale_factor(  # pylint: disable=too-many-locals
     load_tpch(store, TA_id, scale_factor=scale_factor)
     load_seconds: float = time.perf_counter() - start
 
-    connection: duckdb.DuckDBPyConnection = generate_tpch(scale_factor)
-    try:
+    with ExitStack() as cleanup:
+        # the Rust program, if the mode rust is chosen and cargo is installed:
+        engine: RustEngine | None = None
+        rust_load_seconds: float | None = None
+        if RUST_MODE in modes:
+            started: tuple[RustEngine, float] | None = start_rust_engine(store, TA_id)
+            if started is not None:
+                engine = cleanup.enter_context(started[0])
+                rust_load_seconds = started[1]
+
+        connection: duckdb.DuckDBPyConnection = generate_tpch(scale_factor)
+        cleanup.callback(connection.close)
         connection.execute(f"SET threads = {DUCKDB_THREADS}")
         timings: list[Timing] = []
+        refused: list[Refusal] = []
         for number in queries:
             progress(f"scale factor {scale_factor}: Q{number}")
             text: str = texts[number]
@@ -271,9 +437,30 @@ def time_scale_factor(  # pylint: disable=too-many-locals
                 "duckdb": time_runs(in_duckdb, repetitions)
             }
             for mode in modes:
-                measured[mode] = time_runs(
-                    functools.partial(ENGINES[mode], text, store, TA_id), repetitions
-                )
+                if mode != RUST_MODE:
+                    measured[mode] = time_runs(
+                        functools.partial(ENGINES[mode], text, store, TA_id),
+                        repetitions,
+                    )
+
+            # the mode rust keeps the two parts of each repetition beside their sums:
+            parts: dict[str, tuple[list[float], list[float]]] = {}
+            if engine is not None:
+                try:
+                    front_end_seconds, rust_seconds, rust_rows = time_rust_runs(
+                        functools.partial(rust_front_end, text, store, TA_id),
+                        engine,
+                        repetitions,
+                    )
+                except QueryRefusedError as error:
+                    print(f"warning: Q{number} rust: refused: {error}", file=sys.stderr)
+                    refused.append(Refusal(number, RUST_MODE))
+                else:
+                    parts[RUST_MODE] = (front_end_seconds, rust_seconds)
+                    measured[RUST_MODE] = (
+                        [a + b for a, b in zip(front_end_seconds, rust_seconds)],
+                        rust_rows,
+                    )
 
             # the row counts agree with DuckDB's:
             expected: int = measured["duckdb"][1]
@@ -283,10 +470,16 @@ def time_scale_factor(  # pylint: disable=too-many-locals
                     raise ValueError(
                         f"Q{number} {mode}: {rows} rows instead of DuckDB's {expected}"
                     )
-                timings.append(Timing(number, mode, seconds, rows))
-    finally:
-        connection.close()
-    return ScaleFactorRun(scale_factor, load_seconds, peak_memory_bytes(), timings)
+                front_end, rust = parts.get(mode, (None, None))
+                timings.append(Timing(number, mode, seconds, rows, front_end, rust))
+    return ScaleFactorRun(
+        scale_factor,
+        load_seconds,
+        peak_memory_bytes(),
+        timings,
+        rust_load_seconds,
+        refused,
+    )
 
 
 def run_in_process(
@@ -389,11 +582,11 @@ def comparison_warnings(
     return warnings
 
 
-def format_table(
+def format_table(  # pylint: disable=too-many-locals
     runs: list[ScaleFactorRun], baseline: list[ScaleFactorRun] | None = None
 ) -> str:
     """Formats the medians of the runs as one table per scale factor, one line per query and one column per mode
-    that the runs timed.
+    that the runs timed; the mode rust shows the sum of its two parts, and ``refused`` for a refused query.
 
     With a baseline, each mode also shows the baseline's median divided by this median (above 1: faster now) where
     both runs have the scale factor, query and mode; ``-`` where the baseline has none.
@@ -407,11 +600,12 @@ def format_table(
         for run in baseline or []
         for timing in run.timings
     }
-    # the modes the runs timed, in the order of MODES:
+    # the modes the runs timed or refused, in the order of MODES:
     timed: list[str] = [
         mode
         for mode in MODES
         if any(timing.mode == mode for run in runs for timing in run.timings)
+        or any(refusal.mode == mode for run in runs for refusal in run.refused)
     ]
     columns: list[str] = ["query", "rows"]
     for mode in timed:
@@ -422,8 +616,13 @@ def format_table(
     widths: list[int] = [max(16, len(column) + 1) for column in columns]
     lines: list[str] = []
     for run in runs:
+        rust_load: str = (
+            ""
+            if run.rust_load_seconds is None
+            else f", load into Rust {run.rust_load_seconds:.1f} s"
+        )
         lines.append(
-            f"scale factor {run.scale_factor}: load {run.load_seconds:.1f} s, "
+            f"scale factor {run.scale_factor}: load {run.load_seconds:.1f} s{rust_load}, "
             f"peak memory {run.peak_memory_bytes / 2**20:.0f} MiB"
         )
         lines.append(
@@ -432,11 +631,17 @@ def format_table(
         by_query: dict[int, dict[str, Timing]] = {}
         for timing in run.timings:
             by_query.setdefault(timing.query, {})[timing.mode] = timing
+        refusals: set[tuple[int, str]] = {
+            (refusal.query, refusal.mode) for refusal in run.refused
+        }
         for query, timings in by_query.items():
             cells: list[str] = [f"Q{query}", str(next(iter(timings.values())).rows)]
             for mode in timed:
                 current: Timing | None = timings.get(mode)
-                cells.append("-" if current is None else f"{current.median:.4f}")
+                if current is not None:
+                    cells.append(f"{current.median:.4f}")
+                else:
+                    cells.append("refused" if (query, mode) in refusals else "-")
                 if baseline is not None:
                     before: float | None = old.get((run.scale_factor, query, mode))
                     cells.append(
@@ -452,6 +657,12 @@ def format_table(
         "Medians from the query text to the rows; compiled includes generating the code of the plan. "
         "Peak memory is that of the whole process, DuckDB's copy of the data included."
     )
+    if RUST_MODE in timed:
+        lines.append(
+            "rust: the sum of the Python front end (from the text to the plan document as JSON) and the run in Rust; "
+            "the results file keeps both parts. Peak memory does not include the Rust program; refused: the plan "
+            "has no document yet."
+        )
     lines.append(DISCLAIMER)
     return "\n".join(lines)
 
@@ -461,7 +672,7 @@ def main(arguments: list[str]) -> None:
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         prog="python -m system.benchmarks.tpch",
         description="Times the TPC-H queries ExplainDB runs in full, interpreted and compiled, each without and with "
-        "the semi-join reduction (--modes), and in DuckDB. " + DISCLAIMER,
+        "the semi-join reduction, and in Rust (--modes), and in DuckDB. " + DISCLAIMER,
     )
     parser.add_argument(
         "--scale-factors",
@@ -486,7 +697,7 @@ def main(arguments: list[str]) -> None:
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=list(ENGINES),
+        choices=list(EXPLAINDB_MODES),
         default=list(DEFAULT_MODES),
         help="the modes of ExplainDB to time; DuckDB always runs (default: "
         + " ".join(DEFAULT_MODES)

@@ -447,11 +447,13 @@ Alternatively, you may run the notebooks in an IDE like
 uv run python -m unittest discover system/tests/
 ```
 
-The TPC-H benchmark times every TPC-H query that runs in full, its simple plan interpreted and compiled and DuckDB on
-the same data, at the scale factors 0.01 and 0.1 (about 15 minutes); a run at 0.01 alone is quicker:
+The TPC-H benchmark times the 18 TPC-H queries that run in full, their simple plans interpreted and compiled and
+DuckDB on the same data, at the scale factors 0.01 and 0.1 (about 15 minutes); a run at 0.01 alone is quicker. The
+mode `rust` runs the same plans in Rust (it needs `cargo`, see [generated/rust](generated/rust/README.md)):
 
 ```sh
 uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1
+uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1 --modes interpreted compiled rust
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-benchmark) for its options and for comparing two runs.

@@ -59,7 +59,7 @@ The port is built in steps (see
 | 6 | radix trie (`RadixTrie`) and Christmas tree (`ChristmasTree`) | done |
 | 7 | layer of a storage hierarchy (`StorageLayer`) with address conversion | done |
 | 8 | bit sequences, bitmap indexes and Bloom filter | in progress: the integer, the list and the WAH bit sequence (`IntegerBitSequence`, `BitListBitSequence`, `WahBitSequence`); the bitmap indexes and the Bloom filter follow |
-| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`), DuckDB's arithmetic (`arithmetic.rs`), the string functions of SQL (`strings.rs`), the expressions of plans with three-valued logic (`expressions.rs`), the interpreted operators (`operators.rs`: relation, table scan, filter, the hash joins, union, difference, intersection, projection, map, sort, limit, grouping, collect), the reader of the row file (`row_file.rs`) and the reader of the plan JSON with the runner of query documents (`plan_json.rs`) and the query program (`examples/queries/run_queries.rs`), which runs Python's plans over the rows of Python's tables; the benchmark mode follows |
+| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`), DuckDB's arithmetic (`arithmetic.rs`), the string functions of SQL (`strings.rs`), the expressions of plans with three-valued logic (`expressions.rs`), the interpreted operators (`operators.rs`: relation, table scan, filter, the hash joins, union, difference, intersection, projection, map, sort, limit, grouping, collect), the reader of the row file (`row_file.rs`) and the reader of the plan JSON with the runner of query documents (`plan_json.rs`) and the query program (`examples/queries/run_queries.rs`), which runs Python's plans over the rows of Python's tables, and the mode `rust` of the TPC-H benchmark |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -201,6 +201,19 @@ variable `EXPLAINDB_RUST` is `1`:
 ```sh
 EXPLAINDB_RUST=1 uv run python -m unittest -v system.tests.query_optimization.test_rust_plans
 ```
+
+The TPC-H benchmark [`system/benchmarks/tpch.py`](../../system/benchmarks/tpch.py) times the plans in Rust with the
+mode `rust`, beside the modes in Python and DuckDB (see the section TPC-H benchmark of
+[`CONTRIBUTING.md`](../../CONTRIBUTING.md#tpc-h-benchmark)):
+
+```sh
+uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1 --modes rust interpreted
+```
+
+It builds the program once per scale factor, starts it and writes the TPC-H tables of the store into it; that load
+is shown apart from the queries. Each repetition of a query is the Python front end (from the query text over the
+query graph to the plan document as JSON text) plus the run in Rust; the table shows the sum, the results file both
+parts. Without `cargo` the mode is skipped with a warning.
 
 ## Where to find what
 

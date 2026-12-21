@@ -20,20 +20,26 @@
 
 """Tests for the TPC-H benchmark: timing, results files, the table and a short run in its own process."""
 
+import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import duckdb
 
 from system.benchmarks import tpch
-from system.benchmarks.tpch import ScaleFactorRun, Timing
+from system.benchmarks.rust_engine import CargoNotFoundError, QueryAnswer, RustEngine
+from system.benchmarks.tpch import Refusal, ScaleFactorRun, Timing
 from system.tests.datasets.test_tpch import skip_unless_tpch_loads
+
+#: whether the test of the real Rust program runs (the CI job of the Rust plans sets it):
+RUST_REQUIRED: bool = os.environ.get("EXPLAINDB_RUST") == "1"
 
 
 def example_run(scale_factor: float, interpreted: list[float]) -> ScaleFactorRun:
@@ -48,6 +54,47 @@ def example_run(scale_factor: float, interpreted: list[float]) -> ScaleFactorRun
             Timing(6, "duckdb", [0.001], 1),
         ],
     )
+
+
+def example_rust_run(scale_factor: float) -> ScaleFactorRun:
+    """A run of Q6 in the mode rust, with its two parts, and in DuckDB, plus Q1 that the mode rust refused."""
+    return ScaleFactorRun(
+        scale_factor,
+        load_seconds=1.5,
+        peak_memory_bytes=300 * 2**20,
+        timings=[
+            Timing(1, "duckdb", [0.002], 4),
+            Timing(6, "rust", [0.25, 0.75], 1, [0.2, 0.5], [0.05, 0.25]),
+            Timing(6, "duckdb", [0.001, 0.001], 1),
+        ],
+        rust_load_seconds=0.7,
+        refused=[Refusal(1, "rust")],
+    )
+
+
+class FakeRustEngine:
+    """Stands in for the Rust program: answers every request with one run of fixed seconds and one row."""
+
+    def __init__(self, row_count: int = 1) -> None:
+        """Creates the stand-in, answering `row_count` rows."""
+        self.row_count: int = row_count
+        #: the request lines, in order:
+        self.requests: list[str] = []
+        #: whether the benchmark closed it:
+        self.closed: bool = False
+
+    def send(self, line: str) -> QueryAnswer:
+        """Records the request and answers 0.25 seconds of Rust."""
+        self.requests.append(line)
+        return QueryAnswer((0.25,), self.row_count, None)
+
+    def __enter__(self) -> "FakeRustEngine":
+        """Returns the stand-in itself."""
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Records that the benchmark closed the stand-in."""
+        self.closed = True
 
 
 class TimeRunsTest(unittest.TestCase):
@@ -67,6 +114,40 @@ class TimeRunsTest(unittest.TestCase):
             tpch.time_runs(results.pop, 2)
 
 
+class TimeRustRunsTest(unittest.TestCase):
+    """``time_rust_runs`` times the front end in Python and takes the seconds of each run in Rust from its answer."""
+
+    def test_each_repetition_sends_its_own_document_once(self) -> None:
+        """Two repetitions give two front-end times, Rust's 0.25 s twice and one request per repetition, each with
+        one repetition and without rows."""
+        engine: FakeRustEngine = FakeRustEngine()
+        front_end, rust, rows = tpch.time_rust_runs(
+            lambda: '{"doc":1}', cast(RustEngine, engine), 2
+        )
+        self.assertEqual(len(front_end), 2)
+        self.assertTrue(all(second >= 0 for second in front_end))
+        self.assertEqual(rust, [0.25, 0.25])
+        self.assertEqual(rows, 1)
+
+        # the document goes into the request as it is:
+        self.assertEqual(
+            engine.requests,
+            ['{"query":{"doc":1},"repetitions":1,"rows":false}'] * 2,
+        )
+
+    def test_a_refused_plan_reaches_the_caller(self) -> None:
+        """A front end that refuses the plan raises QueryRefusedError before anything is sent."""
+        engine: FakeRustEngine = FakeRustEngine()
+
+        def refuse() -> str:
+            """Refuses like rust_front_end does for a plan without a document."""
+            raise tpch.QueryRefusedError("no document")
+
+        with self.assertRaises(tpch.QueryRefusedError):
+            tpch.time_rust_runs(refuse, cast(RustEngine, engine), 1)
+        self.assertEqual(engine.requests, [])
+
+
 class ResultsFileTest(unittest.TestCase):
     """Results files hold the runs, the medians and the disclaimer, and can be read back."""
 
@@ -78,6 +159,35 @@ class ResultsFileTest(unittest.TestCase):
         # the median is in the file for the reader, but read back from the seconds:
         self.assertEqual(data["timings"][0]["median_seconds"], 0.2)
         self.assertEqual(ScaleFactorRun.from_json(data), run)
+
+    def test_a_rust_run_keeps_both_parts_and_its_refusals(self) -> None:
+        """A run with the mode rust keeps its front-end and Rust seconds, its load into Rust and its refused queries
+        through JSON; the other modes have no parts."""
+        run: ScaleFactorRun = example_rust_run(0.01)
+        data: dict[str, Any] = json.loads(json.dumps(run.to_json()))
+        self.assertEqual(ScaleFactorRun.from_json(data), run)
+
+        # the parts are in the file beside the totals:
+        rust: dict[str, Any] = data["timings"][1]
+        self.assertEqual(rust["seconds"], [0.25, 0.75])
+        self.assertEqual(rust["front_end_seconds"], [0.2, 0.5])
+        self.assertEqual(rust["rust_seconds"], [0.05, 0.25])
+        self.assertIsNone(data["timings"][0]["rust_seconds"])
+        self.assertEqual(data["rust_load_seconds"], 0.7)
+        self.assertEqual(data["refused"], [{"query": 1, "mode": "rust"}])
+
+    def test_a_file_from_before_the_mode_rust_reads(self) -> None:
+        """A run without the fields of the mode rust, as earlier files have it, reads with none of them."""
+        data: dict[str, Any] = {
+            "scale_factor": 0.01,
+            "load_seconds": 1.5,
+            "peak_memory_bytes": 1,
+            "timings": [{"query": 6, "mode": "compiled", "seconds": [0.8], "rows": 1}],
+        }
+        run: ScaleFactorRun = ScaleFactorRun.from_json(data)
+        self.assertEqual(run.timings, [Timing(6, "compiled", [0.8], 1)])
+        self.assertIsNone(run.rust_load_seconds)
+        self.assertEqual(run.refused, [])
 
     def test_results_carry_the_disclaimer_and_the_repetitions(self) -> None:
         """The contents of a results file start with the TPC-H disclaimer and name the repetitions."""
@@ -169,6 +279,28 @@ class FormatTableTest(unittest.TestCase):
             lines[6].split(), ["Q6", "1", "2.0000", "0.8000", "0.5000", "0.0010"]
         )
 
+    def test_rust_shows_the_total_its_load_and_its_refusals(self) -> None:
+        """The column rust shows the median of the totals, ``refused`` for a refused query, the header the load into
+        Rust, and a footnote says what the total is."""
+        table: str = tpch.format_table([example_rust_run(0.01)])
+        lines: list[str] = table.splitlines()
+        self.assertEqual(
+            lines[0],
+            "scale factor 0.01: load 1.5 s, load into Rust 0.7 s, peak memory 300 MiB",
+        )
+        self.assertEqual(
+            lines[1].split(), ["query", "rows", "rust", "[s]", "duckdb", "[s]"]
+        )
+
+        # Q1 refused in Rust; Q6 has the median 0.5 of the totals 0.25 and 0.75:
+        self.assertEqual(lines[2].split(), ["Q1", "4", "refused", "0.0020"])
+        self.assertEqual(lines[3].split(), ["Q6", "1", "0.5000", "0.0010"])
+        self.assertIn("rust: the sum of the Python front end", table)
+
+        # without the mode rust, neither the load into Rust nor the footnote:
+        other: str = tpch.format_table([example_run(0.01, [0.2])])
+        self.assertNotIn("Rust", other)
+
     def test_comparison_warns_about_other_machines_and_repetitions(self) -> None:
         """Runs on other CPUs or with other repetitions give one warning each; equal runs give none."""
         new: dict[str, Any] = {"cpu": "A", "machine": "arm64", "duckdb_threads": 1}
@@ -238,14 +370,133 @@ class TimeScaleFactorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             tpch.time_scale_factor(0.01, [6], 1, modes=["vectorized"])
 
+    def fake_rust_benchmark(
+        self, engine: FakeRustEngine | None, front_end: Any
+    ) -> tuple[ScaleFactorRun, str]:
+        """Times Q6 with a stand-in text in the modes interpreted and rust, without TPC-H, cargo or Rust.
+
+        :param engine: The stand-in for the Rust program, or None for a machine without cargo.
+        :param front_end: Stands in for rust_front_end.
+        :return: The run and what the benchmark wrote to the error output.
+        """
+        building: dict[str, Any] = (
+            {"return_value": Path("run_queries")}
+            if engine is not None
+            else {"side_effect": CargoNotFoundError("cargo is not installed")}
+        )
+        errors: io.StringIO = io.StringIO()
+        with (
+            mock.patch.object(tpch, "tpch_texts", return_value={6: "SELECT 1"}),
+            mock.patch.object(tpch, "load_tpch"),
+            mock.patch.object(
+                tpch, "generate_tpch", side_effect=lambda scale_factor: duckdb.connect()
+            ),
+            mock.patch.dict(
+                tpch.ENGINES, {"interpreted": lambda text, store, TA_id: [(1,)]}
+            ),
+            mock.patch.object(tpch, "build_program", **building),
+            mock.patch.object(tpch.RustEngine, "start", return_value=engine) as start,
+            mock.patch.object(tpch, "rust_front_end", side_effect=front_end),
+            mock.patch("sys.stderr", errors),
+        ):
+            run: ScaleFactorRun = tpch.time_scale_factor(
+                0.01, [6], 2, modes=["rust", "interpreted"]
+            )
+        # the program is started only if it could be built:
+        self.assertEqual(start.called, engine is not None)
+        return run, errors.getvalue()
+
+    def test_rust_times_the_front_end_and_rust_of_each_repetition(self) -> None:
+        """The mode rust gives totals of the front end and the 0.25 s of Rust per repetition, keeps both parts, is
+        timed after the modes in Python and before DuckDB, and closes the program."""
+        engine: FakeRustEngine = FakeRustEngine()
+        run, errors = self.fake_rust_benchmark(engine, lambda text, store, TA_id: "{}")
+        self.assertEqual(errors, "")
+        self.assertEqual(
+            [timing.mode for timing in run.timings], ["interpreted", "rust", "duckdb"]
+        )
+
+        # each total is its front end plus Rust's 0.25 s, one request per repetition:
+        rust: Timing = run.timings[1]
+        assert rust.front_end_seconds is not None
+        self.assertEqual(rust.rust_seconds, [0.25, 0.25])
+        self.assertEqual(
+            rust.seconds, [front_end + 0.25 for front_end in rust.front_end_seconds]
+        )
+        self.assertEqual(rust.rows, 1)
+        self.assertEqual(len(engine.requests), 2)
+
+        # the load into Rust is measured, and the program is closed at the end:
+        self.assertIsNotNone(run.rust_load_seconds)
+        self.assertTrue(engine.closed)
+        self.assertEqual(run.refused, [])
+
+    def test_rust_with_another_row_count_than_duckdb_fails_the_run(self) -> None:
+        """The mode rust must return DuckDB's row count, as the other modes."""
+        with self.assertRaises(ValueError) as raised:
+            self.fake_rust_benchmark(
+                FakeRustEngine(row_count=0), lambda text, store, TA_id: "{}"
+            )
+        self.assertIn("Q6 rust: 0 rows instead of DuckDB's 1", str(raised.exception))
+
+    def test_a_query_the_rust_mode_refuses_is_listed_not_timed(self) -> None:
+        """A query without a plan document gives a refusal and a warning, no timing in Rust; the other modes run."""
+
+        def refuse(text: str, store: Any, TA_id: int) -> str:
+            """Refuses the plan as query_to_json does for a plan it does not cover."""
+            raise tpch.QueryRefusedError("a scalar subquery in an aggregate")
+
+        engine: FakeRustEngine = FakeRustEngine()
+        run, errors = self.fake_rust_benchmark(engine, refuse)
+        self.assertEqual(run.refused, [Refusal(6, "rust")])
+        self.assertEqual(
+            [timing.mode for timing in run.timings], ["interpreted", "duckdb"]
+        )
+        self.assertIn("Q6 rust: refused: a scalar subquery in an aggregate", errors)
+        self.assertEqual(engine.requests, [])
+
+    def test_without_cargo_the_rust_mode_is_skipped_with_a_warning(self) -> None:
+        """Without cargo the mode rust warns and times nothing; the other modes run."""
+        run, errors = self.fake_rust_benchmark(None, lambda text, store, TA_id: "{}")
+        self.assertIn(
+            "warning: the mode rust is skipped: cargo is not installed", errors
+        )
+        self.assertEqual(
+            [timing.mode for timing in run.timings], ["interpreted", "duckdb"]
+        )
+        self.assertIsNone(run.rust_load_seconds)
+
+    @unittest.skipUnless(RUST_REQUIRED, "set EXPLAINDB_RUST=1 to run the Rust program")
+    def test_q6_runs_in_rust(self) -> None:
+        """Q6, derived from TPC-H, timed once in the real Rust program, returns DuckDB's single row, with both parts
+        and the load into Rust measured."""
+        skip_unless_tpch_loads()
+        run: ScaleFactorRun = tpch.time_scale_factor(0.01, [6], 1, modes=["rust"])
+
+        # one timing in Rust and one in DuckDB, each with one row:
+        self.assertEqual([timing.mode for timing in run.timings], ["rust", "duckdb"])
+        rust: Timing = run.timings[0]
+        self.assertEqual(rust.rows, 1)
+        assert rust.front_end_seconds is not None and rust.rust_seconds is not None
+        self.assertGreater(rust.front_end_seconds[0], 0)
+        self.assertGreater(rust.rust_seconds[0], 0)
+        self.assertEqual(
+            rust.seconds, [rust.front_end_seconds[0] + rust.rust_seconds[0]]
+        )
+        assert run.rust_load_seconds is not None
+        self.assertGreater(run.rust_load_seconds, 0)
+
     def test_q6_runs_in_every_mode_in_its_own_process(self) -> None:
-        """Q6, derived from TPC-H, timed once per mode in a worker process, returns one row in every mode."""
+        """Q6, derived from TPC-H, timed once per mode of Python in a worker process, returns one row in every
+        mode."""
         skip_unless_tpch_loads()
         run: ScaleFactorRun = tpch.run_in_process(0.01, [6], 1, list(tpch.ENGINES))
 
         # one timing per mode, each with one repetition and DuckDB's single row:
         self.assertEqual(run.scale_factor, 0.01)
-        self.assertEqual([timing.mode for timing in run.timings], list(tpch.MODES))
+        self.assertEqual(
+            [timing.mode for timing in run.timings], [*tpch.ENGINES, "duckdb"]
+        )
         for timing in run.timings:
             self.assertEqual(timing.query, 6)
             self.assertEqual(len(timing.seconds), 1)
