@@ -49,7 +49,10 @@ from system.query_optimization.simple_plan import (
     simple_plan,
     with_subquery_values,
 )
-from system.query_optimization.sql_to_query_graph import sql_to_query_graph
+from system.query_optimization.sql_to_query_graph import (
+    UnsupportedSQLError,
+    sql_to_query_graph,
+)
 from system.query_processing.expressions import Case, Mul, Neg, QualifiedColumn
 from system.query_processing.plan_json import dump_json, run_query_json
 from system.query_processing.operators import (
@@ -3779,6 +3782,145 @@ class ShopPostJoinFilterSimplePlanTest(ShopDuckDBTestCase):
         )
 
 
+class ShopStringFunctionSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with string functions, ``||`` and LIKE return the rows of DuckDB in both modes, with
+    and without the semi-join reduction.
+
+    The shop tables get more customers: an empty name, a padded one, names with non-ASCII code points (an emoji, a
+    combining accent) and with the characters %, _ and ! that LIKE treats specially. Every start of a substring lies
+    inside the names it reads, as DuckDB's path for ASCII strings differs for a start outside of the string (see
+    :mod:`~system.query_processing.strings`).
+    """
+
+    #: the extra customers, as SQL values (id, name, nation_id):
+    CUSTOMERS: list[str] = [
+        "(11, '', 1)",
+        "(12, '  pad  ', 2)",
+        "(13, 'Ñandú', 3)",
+        "(14, 'straße😀', 1)",
+        "(15, 'a%b_c!', 2)",
+        "(16, 'éxé', 3)",
+    ]
+
+    #: the queries over nation n, customer c and orders o that are compared:
+    QUERIES: list[str] = [
+        # every function in the outputs, over every name:
+        "SELECT c.id, upper(c.name) AS u, lower(c.name) AS l, length(c.name) AS n, char_length(c.name) AS m, "
+        "c.name || '|' || c.name AS b, '<' || c.name AS a FROM customer c",
+        "SELECT c.id, substring(c.name FROM 1 FOR 2) AS a, substring(c.name, 2) AS b, substr(c.name, 2, 3) AS c, "
+        "substring(c.name, 3, 0) AS d, substring(c.name, 2, -1) AS e, substring(c.name, 1, length(c.name) - 1) AS f "
+        "FROM customer c",
+        "SELECT c.id, trim(c.name) AS a, trim(LEADING ' ' FROM c.name) AS b, trim(TRAILING 'p !' FROM c.name) AS c, "
+        "trim(BOTH 'Ñú' FROM c.name) AS d, ltrim(c.name, 'As') AS e, rtrim(c.name, '😀e') AS f FROM customer c",
+        "SELECT c.id, position('a' IN c.name) AS a, position('' IN c.name) AS b, position('ú' IN c.name) AS c, "
+        "strpos(c.name, '😀') AS d, instr(lower(c.name), 'e') AS e FROM customer c",
+        # in WHERE, also with LIKE over a function and with _ over non-ASCII code points:
+        "SELECT c.id FROM customer c WHERE upper(c.name) LIKE '%A%' AND length(c.name) > 2",
+        "SELECT c.id FROM customer c WHERE c.name LIKE '_and_' OR c.name LIKE 'stra_e_'",
+        "SELECT c.id FROM customer c WHERE trim(c.name) = 'pad' OR position('!' IN c.name) > 0",
+        # LIKE with ESCAPE: an escaped %, an escaped _, the escape itself:
+        "SELECT c.id FROM customer c WHERE c.name LIKE '%!%%' ESCAPE '!' OR c.name LIKE 'O''%'",
+        "SELECT c.id FROM customer c WHERE c.name LIKE '%!_c##' ESCAPE '#' OR c.name LIKE 'A#\\B' ESCAPE '#'",
+        "SELECT c.id FROM customer c WHERE c.name NOT LIKE '%a%' ESCAPE '!'",
+        # LIKE with a pattern built from another relation, a join predicate next to the edge:
+        "SELECT c.id, n.id AS nid FROM customer c, nation n WHERE c.nation_id = n.id "
+        "AND upper(n.name) LIKE '%' || upper(substring(c.name, 1, 1)) || '%'",
+        "SELECT c.id, n.id AS nid FROM customer c, nation n WHERE c.nation_id = n.id "
+        "AND lower(n.name) NOT LIKE lower(substring(c.name, 1, 1)) || '%'",
+        # functions over two relations in the outputs and as a join predicate:
+        "SELECT c.id, n.name || ': ' || c.name AS x, position(substring(n.name, 1, 1) IN upper(c.name)) AS p "
+        "FROM customer c, nation n WHERE c.nation_id = n.id AND length(c.name) < length(n.name)",
+        # grouping: aggregates of functions, functions of aggregates, HAVING over a function:
+        "SELECT c.nation_id, max(upper(c.name)) AS m, min(length(c.name)) AS l, "
+        "count(DISTINCT lower(substring(c.name, 1, 1))) AS k, sum(position('a' IN c.name)) AS p "
+        "FROM customer c GROUP BY c.nation_id HAVING max(length(c.name)) > 3",
+        "SELECT c.nation_id, upper(min(c.name)) || '!' AS u, length(max(c.name)) AS l FROM customer c "
+        "GROUP BY c.nation_id",
+        # ORDER BY outputs that are functions:
+        "SELECT c.id, lower(c.name) AS l FROM customer c ORDER BY l, c.id",
+        "SELECT c.id, length(c.name) AS n FROM customer c ORDER BY n DESC, c.id LIMIT 4",
+        # a derived table grouped by a substring, as in TPC-H Q22:
+        "SELECT t.k, count(*) AS n FROM (SELECT substring(c.name FROM 1 FOR 1) AS k FROM customer c) t "
+        "GROUP BY t.k ORDER BY t.k",
+        # subqueries: a scalar subquery of a length, one of a string, IN and EXISTS next to a function:
+        "SELECT c.id FROM customer c WHERE length(c.name) > (SELECT avg(length(n.name)) FROM nation n)",
+        "SELECT c.id FROM customer c WHERE upper(c.name) >= (SELECT min(substring(n.name, 1, 1)) FROM nation n)",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.total > 1) "
+        "AND upper(c.name) <> 'BOB'",
+        "SELECT c.id, upper(c.name) AS u FROM customer c "
+        "WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id) AND lower(c.name) LIKE '%e%'",
+        # CASE over functions and functions over CASE:
+        "SELECT c.id, CASE WHEN length(c.name) > 3 THEN upper(c.name) ELSE lower(c.name) || '?' END AS x, "
+        "length(CASE WHEN c.id > 10 THEN c.name ELSE 'short' END) AS y FROM customer c",
+        # NULL from an outer join and from a CASE without ELSE: every function gives NULL:
+        "SELECT n.id, upper(c.name) AS u, length(c.name) AS l, c.name || 'x' AS x, substring(c.name, 1, 1) AS s, "
+        "position('a' IN c.name) AS p FROM nation n LEFT JOIN customer c ON c.nation_id = n.id AND c.id > 100",
+        "SELECT c.id, upper(CASE WHEN c.id > 12 THEN c.name END) AS u, "
+        "trim(CASE WHEN c.id = 12 THEN c.name END) AS t FROM customer c",
+        # functions over constants, folded:
+        "SELECT c.id, upper('abc') AS a, 'x' || 'y' AS b, length('héllo') AS l FROM customer c WHERE c.id < 3",
+        # LIKE over NULL is UNKNOWN, also under NOT: a value from an outer join, a pattern from a CASE without ELSE
+        # (matched per row) and from a scalar subquery without a row and with one:
+        "SELECT n.id, CASE WHEN c.name NOT LIKE '%a%' THEN 'F' WHEN c.name LIKE '%a%' THEN 'T' ELSE 'U' END AS v "
+        "FROM nation n LEFT JOIN customer c ON c.nation_id = n.id AND c.id > 100",
+        "SELECT c.id, CASE WHEN c.name NOT LIKE CASE WHEN c.id > 3 THEN '%a%' END THEN 'F' "
+        "WHEN c.name LIKE CASE WHEN c.id > 3 THEN '%a%' END THEN 'T' ELSE 'U' END AS v FROM customer c",
+        "SELECT c.id FROM customer c WHERE c.name NOT LIKE (SELECT max(n.name) FROM nation n WHERE n.id > 100) "
+        "OR c.id = 1",
+        "SELECT c.id FROM customer c WHERE c.name NOT LIKE (SELECT min(n.name) FROM nation n)",
+        # with WHERE over an outer join, COALESCE and NULLIF, and SELECT DISTINCT:
+        "SELECT n.id FROM nation n LEFT JOIN customer c ON c.nation_id = n.id "
+        "WHERE upper(c.name) NOT LIKE 'A%' OR c.id IS NULL",
+        "SELECT c.id, coalesce(nullif(trim(c.name), ''), '?') AS t FROM customer c",
+        "SELECT DISTINCT upper(substring(c.name, 1, 1)) AS f FROM customer c",
+    ]
+
+    def setUp(self) -> None:
+        """Adds the extra customers to DuckDB and to the store."""
+        super().setUp()
+        self.connection.execute(
+            f"INSERT INTO customer VALUES {', '.join(self.CUSTOMERS)}"
+        )
+        for row in test_sql_to_query_graph.EvaluationTest.rows_of(
+            self.connection, "customer"
+        ):
+            if row["id"] > 10:
+                self.store.insert_object(
+                    object_id("shop", "customer", CUSTOMER.primary_key.key_of(row)),
+                    row,
+                    self.TA_id,
+                )
+
+    def test_string_functions_return_the_rows_of_duckdb(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, interpreted and compiled, with and without the
+        semi-join reduction; a query with ORDER BY in DuckDB's order. DuckDB 1.1.3 lacks SQL-92's char_length, so it
+        runs the query with length instead."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                duckdb_sql: str = re.sub(r"\bchar_length\(", "length(", sql)
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    duckdb_sql
+                ).fetchall()
+                self.assertGreater(len(expected), 0)
+                graph: QueryGraph = self.graph_of(sql)
+                for reduction in (False, True):
+                    for mode, run in (
+                        ("interpreted", run_simple_plan),
+                        ("compiled", query_rows_compiled),
+                    ):
+                        with self.subTest(mode=mode, semi_join_reduction=reduction):
+                            rows: list[tuple[Any, ...]] = run(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            )
+                            if "ORDER BY" in sql:
+                                self.assertEqual(typed_rows(rows), typed_rows(expected))
+                            else:
+                                self.assertSameRowsInAnyOrder(rows, expected, 0.0)
+
+
 class TpchSimplePlanTest(DuckDBRowsTestCase):
     """Simple plans of the select-project-join parts of TPC-H queries select the same rows as DuckDB.
 
@@ -3915,6 +4057,41 @@ class TpchSimplePlanTest(DuckDBRowsTestCase):
                     # "from None" drops the original error, whose message shows the values:
                     raise self.failureException("the rows differ") from None
         return expected
+
+    def test_q22_without_its_subqueries_returns_the_rows_of_duckdb(self) -> None:
+        """TPC-H Q22 groups by ``substring(c_phone FROM 1 FOR 2)``. It is refused for its NOT EXISTS inside a
+        derived table; without it, for the scalar subquery inside the derived table; without both, its plan returns
+        DuckDB's rows in DuckDB's order, in both modes and with and without the semi-join reduction.
+
+        The parts are cut out of DuckDB's text at run time; the texts are not printed.
+        """
+        text: str = self.texts[22]
+
+        # without the NOT EXISTS, the scalar subquery inside the derived table is refused:
+        without_exists, count = re.subn(
+            r"\s+AND NOT EXISTS \(\s*SELECT\s+\*\s+FROM\s+orders\s+WHERE\s+o_custkey = c_custkey\)",
+            "",
+            text,
+        )
+        self.assertEqual(count, 1)
+        with self.assertRaises(UnsupportedSQLError) as raised:
+            sql_to_query_graph(without_exists, self.store, self.TA_id, "tpch")
+        self.assertEqual(
+            raised.exception.construct, "a scalar subquery inside a derived table"
+        )
+
+        # without the scalar subquery too, the substrings group the customers as in DuckDB:
+        without_subqueries, count = re.subn(
+            r"\s+AND c_acctbal > \(\s*SELECT.*?IN \([^)]*\)\)",
+            "",
+            without_exists,
+            flags=re.DOTALL,
+        )
+        self.assertEqual(count, 1)
+        expected: list[tuple[Any, ...]] = self.assertSameRowsAsDuckDBInBothModes(
+            without_subqueries
+        )
+        self.assertGreater(len(expected), 0)
 
     def test_full_queries_return_the_rows_of_duckdb_in_order_in_both_modes(
         self,

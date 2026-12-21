@@ -27,8 +27,21 @@ An output without a name shows DuckDB's name for it in the result, e.g. `(o.tota
 Q18): DuckDB writes the expression with lower-case function names, `count_star()` for `count(*)`, every `+ - * /` in
 parentheses and every column as written, in double quotes if it is a keyword such as `name`. Inside the graph, such an
 output gets an internal name, e.g. `_col_5`, that no clause of the query can read, just as no clause can read DuckDB's
-name. Only for columns, constants, arithmetic and aggregates is DuckDB's name derived; any other output without a name
-(e.g. a `CASE`, a date or a number with an exponent such as `1e2`) needs a name with `AS`.
+name. Only for columns, constants, arithmetic, `||` and aggregates is DuckDB's name derived; any other output without a
+name (e.g. a `CASE`, a string function, a date or a number with an exponent such as `1e2`) needs a name with `AS`.
+
+The SQL-92 **string functions** compute on strings as DuckDB does, counting code points (a character with a
+combining accent counts twice): `substring(s FROM 2 FOR 3)` (also `substring(s, 2, 3)` and `substr`; a negative start
+counts from the end), `trim([LEADING | TRAILING | BOTH] [chars] FROM s)` (also `ltrim`, `rtrim`), `upper(s)`,
+`lower(s)`, `position(x IN s)` (0 if `x` does not occur), `char_length(s)` (also `character_length`, `length`,
+`len`) and `s || t`. They may stand wherever a value may: in the outputs, in `WHERE` as a filter or a join
+predicate, in `HAVING`, in a `CASE` and inside an aggregate; over constants they are computed once. With a NULL
+argument they give NULL. `LIKE` takes any strings on both sides, e.g. `upper(c.name) LIKE n.prefix || '%'`, and an
+escape character: in `c.name LIKE '100!%' ESCAPE '!'` the `!%` matches a `%` only. Where DuckDB 1.1.3 differs: it
+lacks `char_length` and `character_length`, which SQL-92 names and ExplainDB accepts; `ESCAPE '%'` and a constant
+pattern that ends with its escape are refused, as DuckDB's result there depends on the rows; `||` with a number or a
+date (which DuckDB casts to a string) is refused. See
+[`docs/changes/sql-string-functions/DECISION.md`](../../changes/sql-string-functions/DECISION.md).
 
 A **`CASE`** chooses a value per row: `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ELSE d END` gives the value of the first
 true condition, else `d`, or NULL (`None`) without `ELSE`; `CASE x WHEN 1 THEN …` tests `x = 1`. It may stand
@@ -267,10 +280,10 @@ and the like, window functions, `ORDER BY ALL`, `NULLS FIRST`,
 (also under `OR`, after `ANY` or `ALL`) and `EXISTS`, the forms of such an `IN` that are not translated, `EXISTS`
 outside a conjunct of the `WHERE` of the query and with a subquery of several tables, grouping, order or limit, a
 derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`,
-inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`,
-`IS TRUE`, `IS FALSE`, `NULL` as a condition, a condition as a value, `+`, `-` or `*` of a DECIMAL and NULL and a
-column of a derived table that is always NULL (both of DuckDB's type NULL), date arithmetic with a `CASE` of NULLs only,
-functions other than `CASE`, `COALESCE`, `IFNULL`, `NULLIF`, the aggregates and `extract` of the year, computed outputs
+inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `IS TRUE`, `IS FALSE`,
+`NULL` as a condition, a condition as a value, `+`, `-` or `*` of a DECIMAL and NULL and a column of a derived table
+that is always NULL (both of DuckDB's type NULL), date arithmetic with a `CASE` of NULLs only, functions other than
+`CASE`, `COALESCE`, `IFNULL`, `NULLIF`, the aggregates, `extract` of the year and the string functions, computed outputs
 without a name other than columns, constants, arithmetic and aggregates (or with a unary plus or a number such as `.5`,
 which DuckDB shows in its name), and computed outputs without a name inside a derived table unless a column alias names
 them. A correlated derived table, a correlated subquery, a join of a computed number of a derived table (which may be a
@@ -281,13 +294,15 @@ the tables are looked up, and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` with
 table. A correlated `IN` subquery, a subquery table with an alias of the query, an output name left of `IN` that stands
 for an expression, and an `EXISTS` whose condition reads no table of the query or several, has no such equality, or
 whose subquery has an aggregate in its `SELECT` list are refused after the lookup, too. The checks run in a fixed order,
-so a query is always refused for the same reason. A `LIKE` whose left side is a string constant, `NULL` or an
-expression, or whose pattern is no string literal (a column, an expression, `NULL`), is refused only after the tables
-are looked up, as the translation reads the `LIKE` itself. Invalid SQL is a `ValueError`: an unknown table or column, an
-ambiguous column, a repeated alias, arithmetic on a string or a date (`n.name + 1`, `sum(n.name)`), a column that is
-neither a group key nor inside an aggregate, an `ORDER BY` number out of range, a `LIMIT` that DuckDB rejects (`-1`,
-`'abc'`, `o.id`), a comparison of values that cannot be compared, or a `CASE` whose values DuckDB does not mix (a
-VARCHAR column and a number). A date has to be written as a date (with `store` and `t` of "Try it" below):
+so a query is always refused for the same reason. A `LIKE` with constants on both sides or `NULL` on a side, `ESCAPE
+NULL` or `ESCAPE '%'`, `NULL` as an argument of a string function, `||` over a number or a date and a string literal as
+the start of a substring are refused only after the tables are looked up, as the translation reads them itself. Invalid
+SQL is a `ValueError`: an unknown table or column, an ambiguous column, a repeated alias, arithmetic on a string or a
+date (`n.name + 1`, `sum(n.name)`), a number or date where a string function needs a string (`upper(o.id)`), a start of
+a substring that is no integer of at most a BIGINT, an escape of more than one byte, a call of `locate` or `charindex`,
+a column that is neither a group key nor inside an aggregate, an `ORDER BY` number out of range, a `LIMIT` that DuckDB
+rejects (`-1`, `'abc'`, `o.id`), a comparison of values that cannot be compared, or a `CASE` whose values DuckDB does
+not mix (a VARCHAR column and a number). A date has to be written as a date (with `store` and `t` of "Try it" below):
 
 ```python
 sql_to_query_graph("SELECT o.id FROM orders o WHERE o.order_date < '2024-03-15'", store, t, "shop")

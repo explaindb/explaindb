@@ -34,10 +34,13 @@ integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` an
 :class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in HAVING. ``SELECT DISTINCT`` keeps
 each different row once, see :attr:`~system.query_optimization.query_graph.QueryGraph.distinct`. ORDER BY sorts by
 outputs, named by their name, their number or their value; LIMIT takes an integer. ``extract(year FROM date)`` becomes
-:class:`~system.query_processing.expressions.ExtractYear`. A scalar subquery ``(SELECT one value FROM …)`` in the
-SELECT list, WHERE or HAVING that reads no column of the outer query gets a graph of its own and becomes a
-:class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs it before the outer
-query. ``[INNER] JOIN … ON`` and ``CROSS JOIN`` are translated as a comma with the ON condition in WHERE.
+:class:`~system.query_processing.expressions.ExtractYear`. The string functions ``substring``, ``trim``, ``upper``,
+``lower``, ``position``, ``char_length`` (``length``) and ``||`` become the expressions of the same names, e.g.
+:class:`~system.query_processing.expressions.Substring`, and ``LIKE`` takes any strings and an ``ESCAPE``. A scalar
+subquery ``(SELECT one value FROM …)`` in the SELECT list, WHERE or HAVING that reads no column of the outer query gets
+a graph of its own and becomes a :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph,
+which runs it before the outer query. ``[INNER] JOIN … ON`` and ``CROSS JOIN`` are translated as a comma with the ON
+condition in WHERE.
 ``LEFT [OUTER] JOIN … ON`` becomes outer edges, whose right tables may hold NULL. A table of FROM may be
 followed by ``SEMI JOIN t ON condition`` and ``ANTI JOIN t ON condition``, which become semi and anti edges of the
 graph, and so do the conjuncts ``x IN (SELECT …)`` and ``x NOT IN (SELECT …)`` of WHERE. A conjunct ``EXISTS (SELECT … FROM t WHERE condition)`` of
@@ -83,7 +86,7 @@ from system.query_optimization.query_graph import (
     columns_outside_aggregates,
     relations_of,
 )
-from system.query_processing import arithmetic
+from system.query_processing import arithmetic, strings
 from system.query_processing.arithmetic import DECIMAL_DIGITS, Number
 from system.query_processing.expressions import (
     Add,
@@ -91,6 +94,8 @@ from system.query_processing.expressions import (
     AggregateFunction,
     And,
     Case,
+    CharLength,
+    Concat,
     Constant,
     Div,
     Eq,
@@ -100,17 +105,24 @@ from system.query_processing.expressions import (
     Gte,
     IsNull,
     Like,
+    Lower,
     Lt,
     Lte,
+    LTrim,
     Mul,
     Ne,
     Neg,
     Not,
     Null,
     Or,
+    Position,
     Predicate,
     QualifiedColumn,
+    RTrim,
     Sub,
+    Substring,
+    Trim,
+    Upper,
     Value,
     aggregates_in,
 )
@@ -317,6 +329,40 @@ _LATERAL: str = "a correlated derived table (LATERAL)"
 
 # the units of extract that DuckDB reads as the year, in lower case:
 _YEAR_UNITS: frozenset[str] = frozenset({"year", "years", "y", "yr", "yrs"})
+
+# the string functions of sqlglot that are translated, with the arguments each may have; sqlglot reads
+# substring/substr, trim/ltrim/rtrim, upper/ucase, lower/lcase, position/strpos/instr and
+# length/len/char_length/character_length into them, and ``||`` into DPipe:
+_STRING_FUNCTION_ARGUMENTS: dict[type[exp.Expr], frozenset[str]] = {
+    exp.Substring: frozenset({"this", "start", "length"}),
+    exp.Trim: frozenset({"this", "expression", "position"}),
+    exp.Upper: frozenset({"this"}),
+    exp.Lower: frozenset({"this"}),
+    exp.StrPosition: frozenset({"this", "substr"}),
+    exp.Length: frozenset({"this"}),
+    exp.DPipe: frozenset({"this", "expression", "safe"}),
+}
+
+# the expressions of the string functions whose value is a string, and those whose value is an integer (a BIGINT):
+_STRING_VALUES: tuple[type[Value], ...] = (
+    Substring,
+    Trim,
+    LTrim,
+    RTrim,
+    Upper,
+    Lower,
+    Concat,
+)
+_STRING_INTEGERS: tuple[type[Value], ...] = (CharLength, Position)
+
+# the functions that sqlglot reads as a string function, but DuckDB does not have:
+_FUNCTIONS_DUCKDB_LACKS: dict[str, str] = {
+    "locate": "write position(x IN s)",
+    "charindex": "write position(x IN s)",
+}
+
+# the largest integer that DuckDB's BIGINT holds, the type of the start and length of substring:
+_LARGEST_BIGINT: int = 2**63 - 1
 
 
 class UnsupportedSQLError(ValueError):
@@ -549,7 +595,9 @@ def sql_to_query_graph(
         subquery), an invalid SEMI or ANTI JOIN, an IN subquery with more than one output, an aggregate over columns
         of the query only in the SELECT list of EXISTS,
         an ambiguous column, a duplicate or malformed alias, the namespace ``catalog``, ``*`` inside an expression, a
-        literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``), an invalid date, an
+        literal or column of the wrong type (e.g. a VARCHAR column in arithmetic or in ``sum``, a number in ``upper``,
+        a DECIMAL as the start of ``substring``), an escape of LIKE of more than one byte, a call of ``locate``, an
+        invalid date, an
         integer too large for a ``float`` in a computation with a ``float``, an aggregate in WHERE, ON or GROUP BY or
         inside another aggregate, a join without the condition it needs (``a LEFT JOIN r``, ``a JOIN r``), an ON
         condition of an outer join that reads a table outside its FROM item, one of an inner join that reads a later
@@ -588,9 +636,72 @@ def _translate(
     """
     # refuse what cannot be translated, also in the subqueries and derived tables, before any lookup in the catalog:
     tree: exp.Expr = _inline_common_table_expressions(_parse(sql))
+    _refuse_functions_duckdb_lacks(sql)
     prepared: _Prepared = _prepare(tree, sql, is_subquery=False)
     graph, _ = _translate_prepared(prepared, store, TA_id, namespace, ())
     return graph
+
+
+def _refuse_functions_duckdb_lacks(sql: str) -> None:
+    """Refuses a call of a function that sqlglot reads as a string function, but DuckDB does not have, e.g.
+    ``locate``, ``position(x, s)``, which DuckDB only takes as ``position(x IN s)``, and ``ltrim`` or ``rtrim`` with
+    more than two arguments, of which sqlglot drops the third.
+
+    sqlglot's tree no longer shows how the function was written, so the tokens of the SQL text are read. A name
+    followed by an opening parenthesis is a call unless it names a table with a list of column names: after ``AS``,
+    ``WITH``, a name or a closing parenthesis (``(SELECT …) locate(x)``), or before ``AS (`` (a ``WITH`` query).
+
+    :param sql: The SQL text.
+    :raises ValueError: For a call of a name of :data:`_FUNCTIONS_DUCKDB_LACKS`, of ``position`` with a comma
+        between its arguments, or of ``ltrim`` or ``rtrim`` with more than two arguments.
+    """
+    tokens: list[Any] = list(sqlglot.tokenize(sql, read="duckdb"))
+    no_call_after: set[TokenType] = {
+        TokenType.ALIAS,
+        TokenType.WITH,
+        TokenType.VAR,
+        TokenType.R_PAREN,
+    }
+    for index, token in enumerate(tokens[:-1]):
+        name: str = token.text.lower()
+        if name not in _FUNCTIONS_DUCKDB_LACKS and name not in (
+            "position",
+            "ltrim",
+            "rtrim",
+        ):
+            continue
+        if tokens[index + 1].token_type != TokenType.L_PAREN or (
+            index > 0 and tokens[index - 1].token_type in no_call_after
+        ):
+            continue
+        # the tokens up to the matching closing parenthesis, and whether a comma or IN separates the arguments:
+        depth: int = 0
+        separators: list[TokenType] = []
+        end: int = index + 1
+        for end in range(index + 1, len(tokens)):
+            kind: TokenType = tokens[end].token_type
+            depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(kind, 0)
+            if depth == 0:
+                break
+            if depth == 1 and kind in (TokenType.COMMA, TokenType.IN):
+                separators.append(kind)
+        if [t.token_type for t in tokens[end + 1 : end + 3]] == [
+            TokenType.ALIAS,
+            TokenType.L_PAREN,
+        ]:
+            continue
+        if name in _FUNCTIONS_DUCKDB_LACKS:
+            raise ValueError(
+                f"DuckDB has no function {name}: {_FUNCTIONS_DUCKDB_LACKS[name]}"
+            )
+        if name in ("ltrim", "rtrim") and separators.count(TokenType.COMMA) > 1:
+            raise ValueError(
+                f"DuckDB has no {name} of more than two arguments: write {name}(s, characters)"
+            )
+        if name == "position" and set(separators) == {TokenType.COMMA}:
+            raise ValueError(
+                "DuckDB has no position(x, s): write position(x IN s) or strpos(s, x)"
+            )
 
 
 def _prepare(tree: exp.Expr, sql: str, is_subquery: bool) -> _Prepared:
@@ -1175,10 +1286,11 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     query, of a derived table or of a scalar subquery, and EXISTS; then the forms of such an IN that are not translated
     (see :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT … FROM t WHERE …)`` of
     the WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a derived table; parameters;
-    ILIKE, LIKE … ESCAPE, functions other than CASE, COALESCE, NULLIF, the aggregates ``count``, ``sum``, ``avg``,
-    ``min`` and ``max`` and ``extract`` of the year; in the SELECT list and in that of every derived table, ``*`` with a
-    name and a computed output (no column) without a name, unless a column alias of its derived table names it or, in
-    the SELECT list of the query, :func:`_duckdb_name` gives DuckDB's name for it.
+    ILIKE, functions other than CASE, COALESCE, NULLIF, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max``,
+    ``extract`` of the year and the string functions of :data:`_STRING_FUNCTION_ARGUMENTS`; in the SELECT list and in
+    that of every derived table, ``*`` with a name and a computed output (no column) without a name, unless a column
+    alias of its derived table names it or, in the SELECT list of the query, :func:`_duckdb_name` gives DuckDB's name
+    for it.
 
     :param tree: The tree of the statement.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
@@ -1259,8 +1371,6 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     # is checked above:
     if tree.find(exp.ILike) is not None:
         raise UnsupportedSQLError("ILIKE", "write LIKE, which is case-sensitive")
-    if tree.find(exp.Escape) is not None:
-        raise UnsupportedSQLError("LIKE … ESCAPE")
     for function in tree.find_all(exp.Func):
         # sqlglot takes CASE and each of its branches (an If) for functions:
         if (
@@ -1275,6 +1385,7 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
             )
             or _is_date_literal(function)
             or type(function) in _AGGREGATES
+            or type(function) in _STRING_FUNCTION_ARGUMENTS
         ):
             continue
         if isinstance(function, exp.Extract):
@@ -1288,8 +1399,9 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
         )
         raise UnsupportedSQLError(
             f"the function {name}",
-            "only CASE, COALESCE, NULLIF, CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd', extract(year FROM …) and "
-            "the aggregates count, sum, avg, min and max are translated",
+            "only CASE, COALESCE, NULLIF, CAST('yyyy-mm-dd' AS DATE), DATE 'yyyy-mm-dd', extract(year FROM …), the "
+            "string functions substring, trim, upper, lower, position and length (char_length) and the aggregates "
+            "count, sum, avg, min and max are translated",
         )
 
     # the SELECT list of the query and of every derived table (a scalar subquery's when it is prepared): * and a.*
@@ -2963,6 +3075,14 @@ def _duckdb_name(expression: exp.Expr) -> str | None:
         return None if inner is None else f"-({inner})"
     if type(value) in _AGGREGATES:
         return _duckdb_aggregate_name(value)
+    # DuckDB writes || as it writes + - * /; sqlglot reads the other string functions under one name for several
+    # spellings (substr and substring), which DuckDB's name shows, so they have no name here:
+    if isinstance(value, exp.DPipe):
+        left_name: str | None = _duckdb_name(value.this)
+        right_name: str | None = _duckdb_name(value.expression)
+        if left_name is None or right_name is None:
+            return None
+        return f"({left_name} || {right_name})"
     operator: str | None = _operator(value)
     if operator is not None:
         left: str | None = _duckdb_name(value.this)
@@ -3712,6 +3832,12 @@ def _predicate(expression: exp.Expr, relations: _Relations) -> Predicate:
         return equalities[0] if len(equalities) == 1 else Or(*equalities)
     if isinstance(expression, exp.Like):
         return _like(expression, relations)
+    # ESCAPE wraps its LIKE; ILIKE is refused before:
+    if isinstance(expression, exp.Escape):
+        like: exp.Expr = _unwrap(expression.this)
+        if not isinstance(like, exp.Like):
+            raise UnsupportedSQLError(f"the condition {_sql(expression)} (Escape)")
+        return _like(like, relations, expression.expression)
     if isinstance(expression, exp.Boolean):
         raise UnsupportedSQLError(
             f"the condition {_sql(expression)}",
@@ -3771,20 +3897,26 @@ def _not_distinct(left: Value, right: Value, relations: _Relations) -> Predicate
     return Or(And(IsNull(left), IsNull(right)), equal_values)
 
 
-def _like(expression: exp.Like, relations: _Relations) -> Predicate:
-    """Translates ``column LIKE 'pattern'`` into :class:`Like`, and ``NOT LIKE`` into its negation.
+def _like(
+    expression: exp.Like, relations: _Relations, escape: exp.Expr | None = None
+) -> Predicate:
+    """Translates ``value LIKE pattern [ESCAPE 'c']`` into :class:`Like`, and ``NOT LIKE`` into its negation.
 
-    The checks follow DuckDB: a quantifier (``ANY``, ``ALL``) first, then the operand, then the pattern; invalid SQL
-    on either side is a ValueError before a form that is valid but not translated is refused.
+    The operand and the pattern may be any strings: columns, constants, string functions, ``||``, a CASE or a scalar
+    subquery, but not both constants. The checks follow DuckDB: a quantifier (``ANY``, ``ALL``) first, then the
+    operand, then the pattern, then the escape; invalid SQL is a ValueError before a form that is valid but not
+    translated is refused.
 
     :param expression: The LIKE, also written ``~~``; ``NOT LIKE`` and ``!~~`` set its argument ``negate``.
     :param relations: The relations of the query.
+    :param escape: The escape of ``ESCAPE``; None without one.
     :return: The predicate, e.g. ``Like(n.name, 'A%')`` or ``Not(Like(n.name, 'A%'))``.
-    :raises UnsupportedSQLError: For a string constant, ``NULL`` or an expression on the left, a pattern that is no
-        string literal (a column, an expression, ``NULL``), or an argument of sqlglot's LIKE other than the operand,
-        the pattern and the negation.
-    :raises ValueError: For a column of another type or a literal that is no string on the left, a pattern that is a
-        number or a date, or ``LIKE ANY (…)`` and ``LIKE ALL (…)``, which DuckDB rejects.
+    :raises UnsupportedSQLError: For constants on both sides, ``NULL`` on a side or as the escape, an escape that is
+        no constant, ``ESCAPE '%'`` (DuckDB takes a ``%`` at the end of the pattern for a wildcard), a constant
+        pattern that ends with its escape (DuckDB fails only for rows that reach it), an expression the translation
+        does not know, or an argument of sqlglot's LIKE other than the operand, the pattern and the negation.
+    :raises ValueError: For a side or an escape that is a number or a date, an escape of more than one byte, or
+        ``LIKE ANY (…)`` and ``LIKE ALL (…)``, which DuckDB rejects.
     """
     others: list[str] = sorted(
         set(_set_arguments(expression)) - {"this", "expression", "negate"}
@@ -3803,43 +3935,156 @@ def _like(expression: exp.Like, relations: _Relations) -> Predicate:
             f"DuckDB has no {like_word} {_sql(pattern)}: write {connective} of {like_word}s"
         )
 
-    # each side is either fine, invalid (a ValueError at once, as DuckDB rejects it), or valid but not expressible by
-    # Like (an UnsupportedSQLError raised only after both sides are checked, so invalid SQL is always a ValueError):
-    operand: exp.Expr = _unwrap(expression.this)
-    column: QualifiedColumn | None = None
+    # each side is either fine, invalid (a ValueError at once, as DuckDB rejects it), or valid but not translated
+    # (an UnsupportedSQLError raised only after both sides are checked, so invalid SQL is always a ValueError):
     unsupported: list[UnsupportedSQLError] = []
-    if isinstance(operand, exp.Column):
-        column = _column(operand, relations)
-        _check_string_column(column, "", relations)
-    else:
-        operand_value: _ConstantValue | None = _like_constant(
-            operand, "", unsupported, relations
-        )
-        if operand_value is not None:
-            unsupported.append(
-                UnsupportedSQLError(
-                    f"LIKE with the constant {Constant(operand_value)} on the left",
-                    "LIKE matches a column",
-                )
-            )
-
-    # the pattern: a string literal:
-    pattern_value: _ConstantValue | None = None
-    if isinstance(pattern, exp.Column):
-        _check_string_column(_column(pattern, relations), "the pattern ", relations)
+    operand: Value | None = _like_side(
+        _unwrap(expression.this), "", unsupported, relations
+    )
+    pattern_value: Value | None = _like_side(
+        pattern, "the pattern ", unsupported, relations
+    )
+    escape_value: str | None = (
+        None if escape is None else _like_escape(_unwrap(escape), unsupported)
+    )
+    if (
+        isinstance(operand, Constant)
+        and isinstance(pattern_value, Constant)
+        and not unsupported
+    ):
         unsupported.append(
             UnsupportedSQLError(
-                f"the LIKE pattern {_sql(pattern)}", "write the pattern as a string"
+                f"LIKE with the constant {operand} on the left",
+                "LIKE matches a column or an expression over one",
             )
         )
-    else:
-        pattern_value = _like_constant(pattern, "the pattern ", unsupported, relations)
-
+    # a constant pattern that ends with its escape: DuckDB fails only for a row whose match reaches the end:
+    if (
+        isinstance(pattern_value, Constant)
+        and escape_value
+        and not unsupported
+        and _ends_with_escape(cast(str, pattern_value.value), escape_value)
+    ):
+        unsupported.append(
+            UnsupportedSQLError(
+                f"the LIKE pattern {pattern_value}, which ends with its escape {escape_value}",
+                "DuckDB fails only for a row whose match reaches the end of the pattern",
+            )
+        )
     if unsupported:
         raise unsupported[0]
-    assert column is not None and isinstance(pattern_value, str)
-    like: Like = Like(column, pattern_value)
+    assert operand is not None and pattern_value is not None
+    like: Like = Like(operand, pattern_value, escape_value or None)
     return Not(like) if expression.args.get("negate") else like
+
+
+def _ends_with_escape(pattern: str, escape: str) -> bool:
+    """Whether a LIKE pattern ends with an escape character that escapes nothing.
+
+    :param pattern: The pattern.
+    :param escape: The escape character, one character.
+    :return: True if the escape characters at the end of the pattern are odd in number.
+    """
+    count: int = len(pattern) - len(pattern.rstrip(escape))
+    return count % 2 == 1
+
+
+def _like_side(
+    side: exp.Expr,
+    role: str,
+    unsupported: list[UnsupportedSQLError],
+    relations: _Relations,
+) -> Value | None:
+    """The operand or the pattern of a LIKE, refusing a value that is no string.
+
+    :param side: The side, unwrapped.
+    :param role: ``""`` for the operand, ``"the pattern "`` for the pattern, the start of the message.
+    :param unsupported: Collects the refusal of a side that is valid SQL but not translated.
+    :param relations: The relations of the query.
+    :return: The value, a :class:`Constant` for a constant; None if the side was collected in ``unsupported``.
+    :raises ValueError: For a column, a constant or an expression that is no string; an expression that is always
+        NULL is collected in ``unsupported``.
+    """
+    if isinstance(side, exp.Column):
+        column: QualifiedColumn = _column(side, relations)
+        _check_string_column(column, role, relations)
+        return column
+    if (
+        isinstance(side, exp.Null)
+        or side.find(exp.Column, exp.AggFunc, exp.Case, exp.Placeholder) is None
+    ):
+        value: _ConstantValue | None = _like_constant(
+            side, role, unsupported, relations
+        )
+        return None if value is None else Constant(value)
+    try:
+        translated: Value = _expression(side, relations)
+    except UnsupportedSQLError as error:
+        unsupported.append(error)
+        return None
+    kind: str = _kind(translated, relations)
+    # a side that is always NULL, e.g. a CASE of NULLs only, fits every type in DuckDB, which gives UNKNOWN:
+    if kind == "null":
+        where: str = "pattern" if role else "operand"
+        unsupported.append(
+            UnsupportedSQLError(
+                f"NULL as the LIKE {where}",
+                f"{translated} is always NULL; LIKE with NULL selects no row",
+            )
+        )
+        return None
+    if kind != "string":
+        raise ValueError(
+            f"{role}{translated} is {_with_article(kind)}: LIKE needs a string"
+        )
+    return translated
+
+
+def _like_escape(
+    escape: exp.Expr, unsupported: list[UnsupportedSQLError]
+) -> str | None:
+    """The escape character of a LIKE, checked as DuckDB checks it.
+
+    :param escape: The escape of ``ESCAPE``, unwrapped.
+    :param unsupported: Collects the refusal of an escape that is valid SQL but not translated.
+    :return: The escape, ``''`` for none; None if the escape was collected in ``unsupported``.
+    :raises ValueError: For an escape that is no string, or of more than one byte in UTF-8, as DuckDB.
+    """
+    if isinstance(escape, exp.Null):
+        unsupported.append(
+            UnsupportedSQLError(
+                "ESCAPE NULL", "LIKE with an escape NULL selects no row"
+            )
+        )
+        return None
+    if escape.find(exp.Column, exp.AggFunc, exp.Case, exp.Placeholder) is not None:
+        unsupported.append(
+            UnsupportedSQLError(
+                f"the ESCAPE {_sql(escape)}", "write the escape as a string literal"
+            )
+        )
+        return None
+    try:
+        value: _ConstantValue = _constant(escape)
+    except UnsupportedSQLError as error:
+        unsupported.append(error)
+        return None
+    if not isinstance(value, str):
+        literal: Constant = Constant(value)
+        raise ValueError(
+            f"the ESCAPE {literal} is {_with_article(_argument_kind(literal, None))}: "
+            "ESCAPE needs a string"
+        )
+    strings.check_escape(value)
+    if value == "%":
+        unsupported.append(
+            UnsupportedSQLError(
+                "ESCAPE '%'",
+                "DuckDB takes a % at the end of the pattern for a wildcard; choose another escape",
+            )
+        )
+        return None
+    return value
 
 
 def _check_string_column(
@@ -3947,6 +4192,8 @@ def _expression(expression: exp.Expr, relations: _Relations) -> Value:
         return Constant(_constant(expression))
     if isinstance(expression, exp.Extract):
         return _extract_year(expression, relations)
+    if type(expression) in _STRING_FUNCTION_ARGUMENTS:
+        return _string_function(expression, relations)
     if isinstance(expression, exp.Neg):
         operand: Value = _expression(expression.this, relations)
         _check_number(operand, expression, relations)
@@ -4006,6 +4253,218 @@ def _extract_year(expression: exp.Extract, relations: _Relations) -> ExtractYear
             f"extract needs a date, not {_with_article(kind)}: {_sql(expression)}"
         )
     return ExtractYear(operand)
+
+
+def _refuse_null_argument(kind: str, call: exp.Expr) -> None:
+    """Refuses an argument of a string function whose value is always NULL, e.g. ``upper(NULL)``; DuckDB gives NULL.
+
+    :param kind: The kind of the argument, see :func:`_kind`.
+    :param call: The call of the string function.
+    :raises UnsupportedSQLError: If the kind is ``null``.
+    """
+    if kind == "null":
+        raise UnsupportedSQLError(
+            "NULL as an argument of a string function",
+            f"{_sql(call)}: DuckDB gives NULL, which is not translated yet",
+        )
+
+
+def _string_function(expression: exp.Expr, relations: _Relations | None) -> Value:
+    """Translates a string function or ``||`` into its expression, e.g. ``substring(c.phone FROM 1 FOR 2)`` into
+    :class:`Substring`; over constants only, it is computed into a constant.
+
+    The arguments are checked as DuckDB checks them: a string where a string is needed (a number or a date is a
+    ValueError, but for ``||``, which DuckDB casts to a VARCHAR), and as the start and length of a substring an
+    integer of at most a BIGINT, see :func:`_check_integer_argument`.
+
+    :param expression: The call, a node of :data:`_STRING_FUNCTION_ARGUMENTS`.
+    :param relations: The relations of the query; None for a call over constants, whose arguments are folded.
+    :return: The expression, or a :class:`Constant` if all its arguments are constants.
+    :raises UnsupportedSQLError: For ``||`` over a number or a date, a string literal as the start or length of a
+        substring, an argument that is always NULL, or an argument the translation does not know.
+    :raises ValueError: For an argument of a type DuckDB rejects, a value DuckDB's function rejects, e.g. a start of a
+        substring beyond its range, an argument more than DuckDB's function takes (sqlglot sets it as another
+        argument, e.g. the third argument of ``strpos``), or ``substring`` without a start.
+    """
+    others: list[str] = sorted(
+        set(_set_arguments(expression)) - _STRING_FUNCTION_ARGUMENTS[type(expression)]
+    )
+    if others:
+        raise ValueError(
+            f"DuckDB has no {_FUNCTION_NAMES[type(expression)]} with these arguments: {_sql(expression)}"
+        )
+    if isinstance(expression, exp.Substring) and expression.args.get("start") is None:
+        raise ValueError(f"substring needs a start: {_sql(expression)}")
+
+    def argument(node: exp.Expr) -> Value:
+        """An argument, folded into a constant if there are no relations."""
+        return (
+            Constant(_constant(node))
+            if relations is None
+            else _expression(node, relations)
+        )
+
+    def string(node: exp.Expr) -> Value:
+        """An argument that must be a string; NULL is refused (DuckDB gives NULL)."""
+        value: Value = argument(node)
+        kind: str = _argument_kind(value, relations)
+        _refuse_null_argument(kind, expression)
+        if kind != "string":
+            if isinstance(expression, exp.DPipe):
+                raise UnsupportedSQLError(
+                    f"|| over {_with_article(kind)}",
+                    f"{_sql(expression)}: DuckDB casts it to a VARCHAR, which is not translated yet",
+                )
+            raise ValueError(
+                f"{_FUNCTION_NAMES[type(expression)]} needs a string, not "
+                f"{_argument_text(value, kind, relations)}: {_sql(expression)}"
+            )
+        return value
+
+    def integer(node: exp.Expr) -> Value:
+        """The start or length of a substring, which must be an integer; NULL is refused (DuckDB gives NULL)."""
+        value: Value = argument(node)
+        _refuse_null_argument(_argument_kind(value, relations), expression)
+        _check_integer_argument(value, expression, relations)
+        return value
+
+    result: Value
+    if isinstance(expression, exp.Substring):
+        length: exp.Expr | None = expression.args.get("length")
+        result = Substring(
+            string(expression.this),
+            integer(expression.args["start"]),
+            None if length is None else integer(length),
+        )
+    elif isinstance(expression, exp.Trim):
+        side: str = str(expression.args.get("position") or "BOTH").upper()
+        characters: exp.Expr | None = expression.expression
+        trim: type[Trim | LTrim | RTrim] = {
+            "BOTH": Trim,
+            "LEADING": LTrim,
+            "TRAILING": RTrim,
+        }[side]
+        operand: Value = string(expression.this)
+        result = trim(operand, " " if characters is None else string(characters))
+    elif isinstance(expression, exp.Upper):
+        result = Upper(string(expression.this))
+    elif isinstance(expression, exp.Lower):
+        result = Lower(string(expression.this))
+    elif isinstance(expression, exp.StrPosition):
+        haystack: Value = string(expression.this)
+        result = Position(string(expression.args["substr"]), haystack)
+    elif isinstance(expression, exp.Length):
+        result = CharLength(string(expression.this))
+    else:
+        result = Concat(string(expression.this), string(expression.expression))
+    if all(isinstance(child, Constant) for child in result.children()):
+        return Constant(result.evaluate({}))
+    return result
+
+
+# the names of the string functions of sqlglot in messages:
+_FUNCTION_NAMES: dict[type[exp.Expr], str] = {
+    exp.Substring: "substring",
+    exp.Trim: "trim",
+    exp.Upper: "upper",
+    exp.Lower: "lower",
+    exp.StrPosition: "position",
+    exp.Length: "length",
+    exp.DPipe: "||",
+}
+
+
+def _argument_kind(value: Value, relations: _Relations | None) -> str:
+    """The kind of an argument of a string function, see :func:`_kind`.
+
+    :param value: The argument; a constant if there are no relations.
+    :param relations: The relations of the query; None for arguments that are constants.
+    :return: ``number``, ``string``, ``date`` or ``null`` (an argument that is always NULL).
+    """
+    if relations is not None:
+        return _kind(value, relations)
+    constant: Any = cast(Constant, value).value
+    if isinstance(constant, str):
+        return "string"
+    return "date" if isinstance(constant, datetime.date) else "number"
+
+
+def _argument_text(value: Value, kind: str, relations: _Relations | None) -> str:
+    """An argument with its type or kind, for a message, e.g. ``o.id, an INT`` or ``1, a number``.
+
+    :param value: The argument.
+    :param kind: Its kind.
+    :param relations: The relations of the query, for the type of a column; None for a constant.
+    :return: The text.
+    """
+    if isinstance(value, QualifiedColumn) and relations is not None:
+        return f"{value}, {_with_article(_type_name(value, relations))}"
+    return f"{value}, {_with_article(kind)}"
+
+
+def _check_integer_argument(
+    value: Value, expression: exp.Expr, relations: _Relations | None
+) -> None:
+    """Refuses a start or length of a substring that DuckDB does not take: it takes an INTEGER or a BIGINT.
+
+    :param value: The start or length.
+    :param expression: The call of substring, for the message.
+    :param relations: The relations of the query; None for arguments that are constants.
+    :raises UnsupportedSQLError: For a string literal, which DuckDB casts to a number, or a value whose integer type
+        is not known: one that holds a scalar subquery or a column of a derived table whose type the catalog cannot
+        name.
+    :raises ValueError: For a value that is no integer (a DECIMAL, a DOUBLE, a string column, a date), a HUGEINT (an
+        integer literal beyond a BIGINT, or a value that holds ``sum``, which is a HUGEINT over integers), as DuckDB.
+    """
+    if isinstance(value, Constant) and isinstance(value.value, str):
+        raise UnsupportedSQLError(
+            "a string literal as the start or length of substring",
+            f"{_sql(expression)}: write the number without quotes",
+        )
+    kind: str = _argument_kind(value, relations)
+    is_integer: bool = kind == "number" and (
+        isinstance(value.value, int)
+        if isinstance(value, Constant)
+        else _number_type(value, cast(_Relations, relations)).kind == "integer"
+    )
+    if not is_integer:
+        what: str = _argument_text(value, kind, relations)
+        if kind == "number":
+            what = f"{value}, a DECIMAL or DOUBLE"
+            if isinstance(value, QualifiedColumn) and relations is not None:
+                what = _argument_text(value, kind, relations)
+        raise ValueError(f"substring needs an integer, not {what}: {_sql(expression)}")
+    # the nodes that give the value: operands of arithmetic and results of a CASE, but not its conditions and not
+    # the arguments of aggregates, length, position and extract, whose types do not decide the type of the value:
+    nodes: list[Expression] = []
+    pending: list[Expression] = [value]
+    while pending:
+        node: Expression = pending.pop()
+        nodes.append(node)
+        if isinstance(node, Case):
+            pending.extend(node.results())
+        elif not isinstance(node, (AggregateCall, ExtractYear, *_STRING_INTEGERS)):
+            pending.extend(node.children())
+    for node in nodes:
+        if (isinstance(node, Constant) and isinstance(node.value, int)) and not (
+            -_LARGEST_BIGINT - 1 <= node.value <= _LARGEST_BIGINT
+        ):
+            raise ValueError(
+                f"substring needs a BIGINT, not the HUGEINT {node}: {_sql(expression)}"
+            )
+        if isinstance(node, AggregateCall) and node.function == "sum":
+            raise ValueError(
+                f"substring needs a BIGINT, not the HUGEINT {node}: {_sql(expression)}"
+            )
+        if isinstance(node, ScalarSubquery) or (
+            isinstance(node, QualifiedColumn)
+            and relations is not None
+            and _column_type(node, relations) is None
+        ):
+            raise UnsupportedSQLError(
+                f"{node} as the start or length of substring",
+                f"{_sql(expression)}: its integer type is not known, DuckDB takes no HUGEINT",
+            )
 
 
 def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
@@ -4299,7 +4758,7 @@ def _number_type(value: Value, relations: _Relations) -> _NumberType:
     if isinstance(value, Case):
         # the translation has given every result but NULL the same type:
         return _number_type(_typed_result(value, relations), relations)
-    if isinstance(value, (ExtractYear, Null)):
+    if isinstance(value, (ExtractYear, Null, *_STRING_INTEGERS)):
         return _NumberType("integer")
     if isinstance(value, ScalarSubquery):
         subquery_type: _NumberType | None = relations.subquery_number_types[
@@ -4435,6 +4894,9 @@ def _constant(expression: exp.Expr) -> _ConstantValue:
         return _date(expression.this.this)
     if isinstance(expression, exp.Neg):
         return arithmetic.neg(_number(expression.this))
+    # a string function over constants, computed as it would be per row:
+    if type(expression) in _STRING_FUNCTION_ARGUMENTS:
+        return cast(Constant, _string_function(expression, None)).value
     # extract of a date literal; DuckDB rejects any other constant, also a string literal:
     if isinstance(expression, exp.Extract):
         date: _ConstantValue = _constant(expression.expression)
@@ -4534,8 +4996,12 @@ def _date_operand_kind(operand: exp.Expr, relations: _Relations | None) -> str:
     if type(operand) in (exp.Min, exp.Max) and isinstance(operand.this, exp.Expr):
         kind: str = _date_operand_kind(operand.this, relations)
         return "string" if kind == "string literal" else kind
-    if type(operand) in _AGGREGATES or isinstance(operand, exp.Extract):
+    if type(operand) in _AGGREGATES or isinstance(
+        operand, (exp.Extract, exp.Length, exp.StrPosition)
+    ):
         return "number"
+    if type(operand) in _STRING_FUNCTION_ARGUMENTS:
+        return "string"
     # a CASE has the kind of its results, found without translating it, so a nesting of CASEs takes linear time;
     # COALESCE has the kind of the CASE of its arguments, NULLIF that of its first argument:
     if isinstance(operand, exp.Case) and relations is not None:
@@ -4642,8 +5108,10 @@ def _value_operand_kind(value: Value, relations: _Relations) -> str:
         if value.function in ("min", "max") and value.argument is not None:
             return _value_operand_kind(value.argument, relations)
         return "number"
-    if isinstance(value, ExtractYear):
+    if isinstance(value, (ExtractYear, *_STRING_INTEGERS)):
         return "number"
+    if isinstance(value, _STRING_VALUES):
+        return "string"
     return "other"
 
 
@@ -4665,8 +5133,10 @@ def _output_type(value: Value, relations: _Relations) -> ColumnType | None:
         if isinstance(value.value, datetime.date):
             return DATE
         return INT if isinstance(value.value, int) else None
-    if isinstance(value, ExtractYear):
+    if isinstance(value, (ExtractYear, *_STRING_INTEGERS)):
         return INT
+    if isinstance(value, _STRING_VALUES):
+        return VARCHAR
     if isinstance(value, AggregateCall):
         if value.function == "count":
             return INT
@@ -4812,6 +5282,8 @@ def _kind(value: Value, relations: _Relations) -> str:
         return "null"
     if isinstance(value, ScalarSubquery):
         return relations.subquery_kinds[value.number - 1]
+    if isinstance(value, _STRING_VALUES):
+        return "string"
     if isinstance(value, QualifiedColumn):
         column_type: ColumnType | None = _column_type(value, relations)
         if column_type is None:

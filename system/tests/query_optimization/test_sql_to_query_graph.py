@@ -69,6 +69,8 @@ from system.query_processing.expressions import (
     AggregateFunction,
     And,
     Case,
+    CharLength,
+    Concat,
     Constant,
     Div,
     Eq,
@@ -77,17 +79,24 @@ from system.query_processing.expressions import (
     Gte,
     IsNull,
     Like,
+    Lower,
     Lt,
     Lte,
+    LTrim,
     Mul,
     Ne,
     Neg,
     Not,
     Null,
     Or,
+    Position,
     Predicate,
     QualifiedColumn,
+    RTrim,
     Sub,
+    Substring,
+    Trim,
+    Upper,
     Value,
     aggregates_in,
 )
@@ -4433,7 +4442,7 @@ class RefusalTest(ShopTestCase):
         ),
         ("SELECT id FROM nation WHERE id = ?", "a parameter"),
         ("SELECT id FROM nation WHERE name ILIKE 'f%'", "ILIKE"),
-        ("SELECT id FROM nation WHERE name LIKE 'f!%' ESCAPE '!'", "LIKE … ESCAPE"),
+        ("SELECT id FROM nation WHERE name ILIKE 'f!%' ESCAPE '!'", "ILIKE"),
         # LIKE ANY over an array or a subquery is refused for the array or the subquery, before the lookup:
         (
             "SELECT id FROM nation WHERE name LIKE ANY (['a', 'b'])",
@@ -4448,7 +4457,7 @@ class RefusalTest(ShopTestCase):
             "SELECT id FROM nation WHERE CASE WHEN id > 1 THEN TRUE ELSE FALSE END",
             "the condition CASE WHEN nation.id > 1 THEN TRUE ELSE FALSE END (Case)",
         ),
-        ("SELECT id FROM nation WHERE upper(name) = 'X'", "the function UPPER"),
+        ("SELECT id FROM nation WHERE strlen(name) = 1", "the function STRLEN"),
         ("SELECT stddev(id) AS s FROM nation", "the function STDDEV"),
         ("SELECT id FROM nation WHERE id = divide(1, 2)", "the function DIVIDE"),
         (
@@ -5002,19 +5011,36 @@ class RefusalTest(ShopTestCase):
     def test_like_that_duckdb_accepts_but_like_cannot_express_is_refused(
         self,
     ) -> None:
-        """A LIKE with a constant or NULL on the left or a pattern that is no string literal, GLOB and SIMILAR TO are
-        refused.
+        """A LIKE with constants on both sides, NULL on a side or as the escape, the escape ``%``, a constant pattern
+        that ends with its escape, GLOB and SIMILAR TO are refused.
 
         DuckDB accepts each of them, so the translation raises UnsupportedSQLError naming the construct, never a
         plain ValueError and never a wrong :class:`Like`.
         """
         cases: list[tuple[str, str]] = [
-            ("'a' LIKE n.name", "LIKE with the constant 'a' on the left"),
+            ("'a' LIKE 'b'", "LIKE with the constant 'a' on the left"),
+            ("'a' LIKE 'b' || 'c'", "LIKE with the constant 'a' on the left"),
             ("NULL LIKE n.name", "NULL as the LIKE operand"),
-            ("n.name LIKE c.name", "the LIKE pattern c.name"),
             ("n.name LIKE NULL", "NULL as the LIKE pattern"),
             ("n.name NOT LIKE NULL", "NULL as the LIKE pattern"),
-            ("n.name LIKE 'a' || 'b'", "the expression 'a' || 'b' (DPipe)"),
+            (
+                "n.name LIKE CASE WHEN n.id > 1 THEN NULL END",
+                "NULL as the LIKE pattern",
+            ),
+            (
+                "CASE WHEN n.id > 1 THEN NULL END NOT LIKE n.name",
+                "NULL as the LIKE operand",
+            ),
+            ("n.name LIKE 'a' ESCAPE NULL", "ESCAPE NULL"),
+            ("n.name LIKE 'a%' ESCAPE '%'", "ESCAPE '%'"),
+            (
+                "n.name LIKE 'a!' ESCAPE '!'",
+                "the LIKE pattern 'a!', which ends with its escape !",
+            ),
+            (
+                "n.name LIKE 'a!!!' ESCAPE '!'",
+                "the LIKE pattern 'a!!!', which ends with its escape !",
+            ),
             ("n.name GLOB 'a*'", "the condition n.name GLOB 'a*' (Glob)"),
             # sqlglot parses SIMILAR TO as a function:
             ("n.name SIMILAR TO 'a.*'", "the function REGEXP_FULL_MATCH"),
@@ -6744,6 +6770,339 @@ class TransactionVisibilityTest(unittest.TestCase):
         self.assertEqual(cast(RelationNode, graph.node("n")).schema, NATION)
 
 
+class StringFunctionTest(ShopTestCase):
+    """The SQL-92 string functions, ``||`` and the forms of LIKE become expression trees, checked as DuckDB checks
+    them."""
+
+    def outputs_of(self, sql: str) -> list[Any]:
+        """The values of the outputs of a query.
+
+        :param sql: The query.
+        :return: The value of each output, in order.
+        """
+        return [output.value for output in self.translate(sql).outputs]
+
+    def test_every_spelling_becomes_its_expression(self) -> None:
+        """Each spelling of a function that sqlglot reads gives the same expression; CHAR_LENGTH and
+        CHARACTER_LENGTH, which DuckDB lacks, are taken as SQL-92's names of length."""
+        name: QualifiedColumn = col("c", "name")
+        cases: list[tuple[str, Any]] = [
+            ("substring(c.name FROM 2 FOR 3)", Substring(name, 2, 3)),
+            ("substring(c.name, 2, 3)", Substring(name, 2, 3)),
+            ("substr(c.name, 2, 3)", Substring(name, 2, 3)),
+            ("substring(c.name FROM 2)", Substring(name, 2)),
+            ("substring(c.name, -2)", Substring(name, -2)),
+            ("trim(c.name)", Trim(name)),
+            ("trim(BOTH FROM c.name)", Trim(name)),
+            ("trim('xy' FROM c.name)", Trim(name, "xy")),
+            ("trim(c.name, 'xy')", Trim(name, "xy")),
+            ("trim(LEADING FROM c.name)", LTrim(name)),
+            ("ltrim(c.name)", LTrim(name)),
+            ("trim(LEADING 'x' FROM c.name)", LTrim(name, "x")),
+            ("trim(TRAILING 'x' FROM c.name)", RTrim(name, "x")),
+            ("rtrim(c.name, 'x')", RTrim(name, "x")),
+            ("upper(c.name)", Upper(name)),
+            ("ucase(c.name)", Upper(name)),
+            ("lower(c.name)", Lower(name)),
+            ("lcase(c.name)", Lower(name)),
+            ("position('a' IN c.name)", Position("a", name)),
+            ("strpos(c.name, 'a')", Position("a", name)),
+            ("instr(c.name, 'a')", Position("a", name)),
+            ("length(c.name)", CharLength(name)),
+            ("len(c.name)", CharLength(name)),
+            ("char_length(c.name)", CharLength(name)),
+            ("character_length(c.name)", CharLength(name)),
+            ("c.name || '!'", Concat(name, "!")),
+            ("'<' || c.name || '>'", Concat(Concat("<", name), ">")),
+        ]
+        for written, expected in cases:
+            with self.subTest(written=written):
+                self.assertEqual(
+                    self.outputs_of(f"SELECT {written} AS x FROM customer c"),
+                    [expected],
+                )
+
+    def test_functions_nest_and_mix_with_arithmetic_aggregates_and_case(self) -> None:
+        """Functions take functions, a CASE of strings and columns as arguments; length and position are numbers in
+        arithmetic and in aggregates; min and max take a function."""
+        name: QualifiedColumn = col("c", "name")
+        outputs: list[Any] = self.outputs_of(
+            "SELECT upper(substring(trim(c.name) FROM length(c.name) - 1)) AS a, "
+            "length(c.name) * 2 AS b, "
+            "lower(CASE WHEN c.id > 1 THEN c.name ELSE 'x' END) AS c, "
+            "position(c.name IN c.name || c.name) AS d FROM customer c"
+        )
+        self.assertEqual(
+            outputs[0], Upper(Substring(Trim(name), Sub(CharLength(name), 1)))
+        )
+        self.assertEqual(outputs[1], Mul(CharLength(name), 2))
+        self.assertIsInstance(outputs[2], Lower)
+        self.assertEqual(outputs[3], Position(name, Concat(name, name)))
+
+        # aggregates of functions and functions of aggregates:
+        outputs = self.outputs_of(
+            "SELECT max(upper(c.name)) AS a, count(DISTINCT lower(c.name)) AS b, "
+            "sum(length(c.name)) AS s, upper(min(c.name)) AS u FROM customer c"
+        )
+        self.assertEqual(
+            outputs,
+            [
+                AggregateCall("max", Upper(name)),
+                AggregateCall("count", Lower(name), distinct=True),
+                AggregateCall("sum", CharLength(name)),
+                Upper(AggregateCall("min", name)),
+            ],
+        )
+
+    def test_functions_over_constants_are_folded(self) -> None:
+        """A function over constants only becomes a constant, also inside arithmetic and as a LIMIT-free filter."""
+        self.assertEqual(
+            self.outputs_of(
+                "SELECT upper('abc') AS a, 1 + length('héllo') AS b, 'a' || 'b' || 'c' AS c, "
+                "substring('hello' FROM -3 FOR 2) AS d, trim(LEADING 'x' FROM 'xxa') AS e, "
+                "position('l' IN 'hello') AS f FROM customer c"
+            ),
+            [
+                Constant("ABC"),
+                Constant(6),
+                Constant("abc"),
+                Constant("ll"),
+                Constant("a"),
+                Constant(3),
+            ],
+        )
+        self.assertEqual(
+            self.filter_constant("length('abc') + position('c' IN 'abc')"), Constant(6)
+        )
+
+    def test_where_filters_and_join_predicates(self) -> None:
+        """A condition with functions over one relation is a filter, over two relations a join predicate; an
+        equality of functions over two relations is a join predicate, not an edge."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM nation n, customer c WHERE upper(c.name) LIKE 'A%' "
+            "AND substring(n.name, 1, 1) = substring(c.name, 1, 1) AND c.nation_id = n.id"
+        )
+
+        # the LIKE filters c, the equality of substrings is a join predicate next to the edge:
+        self.assertEqual(
+            graph.node("c").filters, (Like(Upper(col("c", "name")), "A%"),)
+        )
+        (join,) = graph.join_predicates
+        self.assertEqual(
+            join.predicate,
+            Eq(Substring(col("n", "name"), 1, 1), Substring(col("c", "name"), 1, 1)),
+        )
+        self.assertEqual(len(graph.edges), 1)
+
+    def test_like_with_any_string_values_and_escape(self) -> None:
+        """LIKE takes a column, a function or ``||`` as the pattern, a function or a constant as the operand next to
+        a column pattern, and an escape of one character; ESCAPE '' is no escape."""
+        name: QualifiedColumn = col("c", "name")
+        nation: QualifiedColumn = col("n", "name")
+        cases: list[tuple[str, Predicate]] = [
+            ("c.name LIKE n.name", Like(name, nation)),
+            ("c.name LIKE n.name || '%'", Like(name, Concat(nation, "%"))),
+            ("upper(c.name) LIKE upper(n.name)", Like(Upper(name), Upper(nation))),
+            ("'SPAIN' LIKE n.name", Like("SPAIN", nation)),
+            ("c.name LIKE 'a!%' ESCAPE '!'", Like(name, "a!%", "!")),
+            ("c.name NOT LIKE 'a!%' ESCAPE '!'", Not(Like(name, "a!%", "!"))),
+            ("NOT c.name LIKE 'a!%' ESCAPE '!'", Not(Like(name, "a!%", "!"))),
+            ("c.name LIKE 'a%' ESCAPE ''", Like(name, "a%")),
+            ("c.name LIKE 'a' || '%'", Like(name, "a%")),
+            ("c.name LIKE n.name ESCAPE '!'", Like(name, nation, "!")),
+        ]
+        for condition, expected in cases:
+            with self.subTest(condition=condition):
+                graph: QueryGraph = self.translate(
+                    f"SELECT c.id FROM nation n, customer c WHERE {condition}"
+                )
+                conditions: list[Predicate] = [
+                    *graph.node("c").filters,
+                    *graph.node("n").filters,
+                    *(join.predicate for join in graph.join_predicates),
+                ]
+                self.assertEqual(conditions, [expected])
+
+    def test_unnamed_concatenation_gets_duckdbs_name(self) -> None:
+        """An output ``a || b`` without a name gets DuckDB's name, also nested and over constants; another function
+        without a name must be named, as sqlglot drops its spelling."""
+        sql: str = (
+            "SELECT c.name || '!', c.name || c.name || 'x', 'a' || 'b' FROM customer c"
+        )
+        graph: QueryGraph = self.translate(sql)
+        self.assertEqual(
+            [output.column_name for output in graph.outputs],
+            UnnamedOutputTest.duckdb_names(cast(UnnamedOutputTest, self), sql),
+        )
+        for output in ("upper(c.name)", "substr(c.name, 1, 2) || 'x'"):
+            with self.subTest(output=output):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(f"SELECT {output} FROM customer c")
+                self.assertEqual(
+                    raised.exception.construct, "a computed output without a name"
+                )
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """Arguments of a type DuckDB rejects, an escape of more than one byte, ``locate`` and arguments DuckDB's
+        function rejects are a ValueError that says why; DuckDB rejects each of them too.
+        """
+        cases: list[tuple[str, str]] = [
+            ("upper(c.id)", "upper needs a string, not c.id, an INT"),
+            ("lower(o.order_date)", "lower needs a string, not o.order_date, a DATE"),
+            ("length(o.total)", "length needs a string, not o.total, a DECIMAL(15,2)"),
+            ("trim(c.id FROM c.name)", "trim needs a string, not c.id, an INT"),
+            ("position(1 IN c.name)", "position needs a string, not 1, a number"),
+            ("upper(1)", "upper needs a string, not 1, a number"),
+            ("substring(c.id, 1)", "substring needs a string, not c.id, an INT"),
+            ("substring(c.name, 1.5)", "substring needs an integer, not 1.5"),
+            ("substring(c.name, 2e0)", "substring needs an integer, not 2.0"),
+            ("substring(c.name, o.total)", "substring needs an integer, not o.total"),
+            ("substring(c.name, c.id / 2)", "substring needs an integer, not c.id / 2"),
+            ("substring(c.name, c.name)", "substring needs an integer, not c.name"),
+            (
+                "substring(c.name, o.order_date)",
+                "substring needs an integer, not o.order_date",
+            ),
+            (
+                "substring(c.name, 9223372036854775808)",
+                "substring needs a BIGINT, not the HUGEINT 9223372036854775808",
+            ),
+            (
+                "substring('abc', 4294967296)",
+                "Substring offset outside of supported range",
+            ),
+            ("locate('a', c.name)", "DuckDB has no function locate"),
+            ("charindex('a', c.name)", "DuckDB has no function charindex"),
+            ("position('a', c.name)", "DuckDB has no position(x, s)"),
+            (
+                "ltrim(c.name, 'a', 'b')",
+                "DuckDB has no ltrim of more than two arguments",
+            ),
+            ("rtrim(c.name, 'a', 'b', 'c')", "DuckDB has no rtrim of more than two"),
+            ("substr(c.name)", "substring needs a start"),
+            (
+                "substring(c.name, 1, 2, 3)",
+                "DuckDB has no substring with these arguments",
+            ),
+            ("length(c.name, 1)", "DuckDB has no length with these arguments"),
+            ("strpos(c.name, 'a', 2)", "DuckDB has no position with these arguments"),
+            ("o.order_date + length(c.name)", "DuckDB has no + of a date and a number"),
+            (
+                "upper(c.name) + 1",
+                "arithmetic needs numbers, not upper(c.name), a string",
+            ),
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        try:
+            for statement in ArithmeticOverColumnsTest.DUCKDB_TABLES:
+                connection.execute(statement)
+            connection.execute("INSERT INTO customer VALUES (1, 'a', 1)")
+            connection.execute(
+                "INSERT INTO orders VALUES (1, 1, DATE '2024-01-01', 1.00)"
+            )
+            for output, message in cases:
+                with self.subTest(output=output):
+                    sql: str = f"SELECT {output} AS x FROM customer c, orders o"
+                    # DuckDB rejects it:
+                    with self.assertRaises(duckdb.Error):
+                        connection.execute(sql).fetchall()
+
+                    # the translation too, saying why:
+                    with self.assertRaises(ValueError) as raised:
+                        self.translate(sql)
+                    self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                    self.assertIn(message, str(raised.exception))
+
+            # an escape of more than one byte, in DuckDB and here:
+            for escape in ("!!", "é"):
+                with self.subTest(escape=escape):
+                    sql = f"SELECT c.id FROM customer c WHERE c.name LIKE 'a' ESCAPE '{escape}'"
+                    with self.assertRaises(duckdb.Error):
+                        connection.execute(sql).fetchall()
+                    with self.assertRaisesRegex(ValueError, "Invalid escape string"):
+                        self.translate(sql)
+        finally:
+            connection.close()
+
+    def test_names_of_tables_and_the_conditions_of_a_case_are_not_checked_as_calls(
+        self,
+    ) -> None:
+        """``locate`` may name a table with a column list, and a CASE that gives the start of a substring may test
+        a HUGEINT or a scalar subquery in its condition: DuckDB runs these queries, and they are translated.
+        """
+        cases: list[str] = [
+            "WITH locate(x) AS (SELECT c.id FROM customer c) SELECT locate.x FROM locate",
+            "SELECT locate.x FROM (SELECT c.id FROM customer c) AS locate(x)",
+            "SELECT locate.x FROM (SELECT c.id FROM customer c) locate(x)",
+            "SELECT substring(c.name, CASE WHEN c.id < 10000000000000000000 THEN 1 ELSE 2 END) AS s "
+            "FROM customer c",
+            "SELECT substring(c.name, CASE WHEN c.id > (SELECT count(*) FROM nation) THEN 1 ELSE 2 END) AS s "
+            "FROM customer c",
+            "SELECT substring(c.name, position('a' IN c.name)) AS s FROM customer c",
+        ]
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        try:
+            for statement in ArithmeticOverColumnsTest.DUCKDB_TABLES:
+                connection.execute(statement)
+            for sql in cases:
+                with self.subTest(sql=sql):
+                    # DuckDB runs it, and it is translated:
+                    connection.execute(sql).fetchall()
+                    self.assertEqual(len(self.translate(sql).outputs), 1)
+        finally:
+            connection.close()
+
+    def test_sum_as_the_start_of_a_substring_is_a_hugeint(self) -> None:
+        """``sum`` of an INT column is a HUGEINT, which DuckDB's substring does not take."""
+        with self.assertRaisesRegex(ValueError, "HUGEINT sum"):
+            self.translate(
+                "SELECT substring(c.name, sum(c.id)) AS x FROM customer c GROUP BY c.name"
+            )
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """``||`` over a number or a date (DuckDB casts it to VARCHAR), a string literal as the start of a
+        substring, a NULL argument, a scalar subquery as the start and a function that is no string function are
+        refused naming the construct."""
+        cases: list[tuple[str, str]] = [
+            ("c.name || c.id", "|| over a number"),
+            ("c.name || 1", "|| over a number"),
+            ("o.order_date || 'x'", "|| over a date"),
+            ("1 || 2", "|| over a number"),
+            (
+                "substring(c.name, '2')",
+                "a string literal as the start or length of substring",
+            ),
+            ("upper(NULL)", "NULL as an argument of a string function"),
+            ("substring(c.name, NULL)", "NULL as an argument of a string function"),
+            ("c.name || NULL", "NULL as an argument of a string function"),
+            (
+                "substring(c.name, (SELECT count(*) FROM nation))",
+                "(subquery 1) as the start or length of substring",
+            ),
+            ("strlen(c.name)", "the function STRLEN"),
+            ("concat(c.name, 'x')", "the function CONCAT"),
+        ]
+        for output, construct in cases:
+            with self.subTest(output=output):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(f"SELECT {output} AS x FROM customer c, orders o")
+                self.assertEqual(raised.exception.construct, construct)
+
+    def test_like_whose_escape_is_no_literal_is_refused(self) -> None:
+        """sqlglot parses only a literal after ESCAPE; a column there, as a later sqlglot might parse it, is refused
+        as not translated."""
+        unsupported: list[UnsupportedSQLError] = []
+        escape: str | None = (
+            sql_to_query_graph_module._like_escape(  # pylint: disable=protected-access
+                exp.column("name", "c"), unsupported
+            )
+        )
+        self.assertIsNone(escape)
+        self.assertEqual(
+            [error.construct for error in unsupported], ["the ESCAPE c.name"]
+        )
+
+
 class EvaluationTest(ShopTestCase):
     """The extracted filters, edges and join predicates select the same rows as the original condition.
 
@@ -6805,6 +7164,27 @@ class EvaluationTest(ShopTestCase):
         "c.id = o.customer_id AND o.total - c.id > 0",
         # Q19-like: an OR with arithmetic over n and o, a join predicate:
         "(n.name = 'SPAIN' AND o.total * 2 > 3) OR (n.name = 'ITALY' AND o.total + 1 < 2)",
+        # string functions in filters, with starts inside every name (DuckDB's ASCII path differs outside):
+        "substring(c.name FROM 1 FOR 1) IN ('A', 'B')",
+        "substring(n.name, 2, 2) = 'PA' OR substr(c.name, -1) = 'y'",
+        "upper(c.name) = 'ADA' OR lower(n.name) = 'italy'",
+        "length(c.name) > 3 AND len(n.name) < 6",
+        "position('a' IN lower(n.name)) = 3",
+        "trim(BOTH 'A' FROM c.name) = 'd' OR trim(LEADING 'SP' FROM n.name) = 'AIN'",
+        "c.name || '!' = 'Bob!'",
+        # string functions over two relations, join predicates:
+        "lower(substring(n.name, 1, 1)) < lower(substring(c.name, 1, 1))",
+        "position(substring(c.name, 1, 1) IN n.name) > 0",
+        "length(c.name) + length(n.name) = 8",
+        # LIKE over values, with a column or expression as the pattern, and with ESCAPE:
+        "upper(c.name) LIKE 'A%'",
+        "lower(n.name) LIKE '%' || lower(substring(c.name, 1, 1)) || '%'",
+        "upper(n.name) LIKE '%' || upper(substring(c.name, 2, 1)) || '%'",
+        "'SPAIN' LIKE n.name",
+        "c.name LIKE 'A!\\%' ESCAPE '!' OR c.name LIKE '%!''%' ESCAPE '!'",
+        # with the escape \, the SQL pattern '%\\%' finds a backslash: A\B only:
+        "c.name LIKE '%\\\\%' ESCAPE '\\'",
+        "c.name NOT LIKE '_y' ESCAPE '' AND n.name NOT LIKE '%!%%' ESCAPE '!'",
     ]
 
     def test_graph_selects_the_rows_of_the_original_condition(self) -> None:

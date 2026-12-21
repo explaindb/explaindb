@@ -29,10 +29,10 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from decimal import Decimal
-from typing import Any, ClassVar, Literal, get_args
+from typing import Any, ClassVar, Literal, cast, get_args
 
 from system.catalog.schema import check_name
-from system.query_processing import arithmetic
+from system.query_processing import arithmetic, strings
 from system.query_processing.predicates import Clause
 
 # the exact types a constant may have; a subclass (e.g. bool for int) is refused:
@@ -552,6 +552,267 @@ class ExtractYear(Value):
     def __hash__(self) -> int:
         """Consistent with ``__eq__``."""
         return hash((ExtractYear, self.operand))
+
+
+def _as_argument(argument: Value | str | int, kind: type, function: str) -> Value:
+    """Check an argument of a string function, wrapping a plain value into a constant.
+
+    :param argument: A value expression, or a plain ``str`` or ``int``.
+    :param kind: ``str`` for an argument that is a string, ``int`` for one that is an integer.
+    :param function: The name of the function, for the message.
+    :return: The argument as a value expression.
+    :raises TypeError: For a predicate or another expression that is no :class:`Value`, or a constant (also a plain
+        value) that is not exactly of the kind, e.g. a ``bool`` or a ``Decimal`` for ``int``.
+    """
+    if isinstance(argument, Expression) and not isinstance(argument, Value):
+        raise TypeError(f"{function} needs a Value, not {argument!r}")
+    value: Value = argument if isinstance(argument, Value) else Constant(argument)
+    if isinstance(value, Constant) and type(value.value) is not kind:
+        raise TypeError(f"{function} needs a {kind.__name__}, not {value!r}")
+    return value
+
+
+class _StringFunction(Value, ABC):
+    """A string function of SQL, computed by :mod:`~system.query_processing.strings` as DuckDB computes it.
+
+    Interpreter and generated code call the same function of that module, with the values of the children in the
+    order of :meth:`children`; a ``None`` (NULL) argument gives ``None``. The constructor of every subclass takes its
+    children in that order, so a copy with other children is ``type(f)(*children)``.
+    """
+
+    # the name of the function in SQL and, unless _called says otherwise, in the module strings:
+    function_name: ClassVar[str]
+
+    def _called(self) -> str:
+        """The name of the function of the module ``strings`` that computes this expression.
+
+        :return: The name, :attr:`function_name` unless a subclass chooses another.
+        """
+        return self.function_name
+
+    def evaluate(self, _object: Any) -> Any:
+        """See :meth:`Expression.evaluate`; calls the function of the module ``strings``."""
+        function: Any = getattr(strings, self._called())
+        return function(*(child.evaluate(_object) for child in self.children()))
+
+    def compile(self) -> str:
+        """See :meth:`Expression.compile`; a call of the function of the module ``strings``."""
+        arguments: str = ", ".join(child.compile() for child in self.children())
+        return f"strings.{self._called()}({arguments})"
+
+    def imports(self) -> frozenset[str]:
+        """See :meth:`Expression.imports`; adds the import of the module ``strings``."""
+        return super().imports() | {strings.STRINGS_IMPORT}
+
+    def __eq__(self, other: object) -> bool:
+        """Two string functions are equal if they are of the same class with equal children."""
+        if not isinstance(other, _StringFunction):
+            return NotImplemented
+        return type(other) is type(self) and other.children() == self.children()
+
+    def __hash__(self) -> int:
+        """Consistent with ``__eq__``."""
+        return hash((type(self), self.children()))
+
+    def __repr__(self) -> str:
+        """E.g. ``Upper(Column('name'))``."""
+        return f"{type(self).__name__}({', '.join(map(repr, self.children()))})"
+
+
+class _UnaryStringFunction(_StringFunction, ABC):
+    """A string function of one string: ``function(operand)``."""
+
+    def __init__(self, operand: Value | str):
+        """Create the function of a string; a plain ``str`` becomes a constant.
+
+        :param operand: The string, a value expression or a ``str``.
+        :raises TypeError: If the operand is no :class:`Value` or a constant that is no ``str``.
+        """
+        self.operand: Value
+        object.__setattr__(
+            self, "operand", _as_argument(operand, str, self.function_name)
+        )
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.operand,)
+
+    def __str__(self) -> str:
+        """E.g. ``upper(c.name)``."""
+        return f"{self.function_name}({self.operand})"
+
+
+class Upper(_UnaryStringFunction):
+    """``upper(operand)``: each code point in upper case, see :func:`~system.query_processing.strings.upper`."""
+
+    function_name = "upper"
+
+
+class Lower(_UnaryStringFunction):
+    """``lower(operand)``: each code point in lower case, see :func:`~system.query_processing.strings.lower`."""
+
+    function_name = "lower"
+
+
+class CharLength(_UnaryStringFunction):
+    """``char_length(operand)``: the number of code points, an ``int``, as DuckDB's ``length`` (a BIGINT)."""
+
+    function_name = "char_length"
+
+    def __str__(self) -> str:
+        """E.g. ``length(c.name)``, as DuckDB names the function."""
+        return f"length({self.operand})"
+
+
+class Substring(_StringFunction):
+    """``substring(operand FROM start [FOR length])``, see :func:`~system.query_processing.strings.substring_for`."""
+
+    def __init__(
+        self,
+        operand: Value | str,
+        start: Value | int,
+        length: Value | int | None = None,
+    ):
+        """Create a substring; a plain ``str`` or ``int`` becomes a constant.
+
+        :param operand: The string.
+        :param start: The start: 1 is the first code point, -1 the last, 0 just before the first.
+        :param length: The number of code points; None for all up to the end (no ``FOR``).
+        :raises TypeError: If an argument is no :class:`Value`, or a constant of the wrong type.
+        """
+        self.operand: Value
+        self.start: Value
+        self.length: Value | None
+        object.__setattr__(self, "operand", _as_argument(operand, str, "substring"))
+        object.__setattr__(self, "start", _as_argument(start, int, "substring"))
+        object.__setattr__(
+            self,
+            "length",
+            None if length is None else _as_argument(length, int, "substring"),
+        )
+
+    function_name = "substring"
+
+    def _called(self) -> str:
+        """See :meth:`_StringFunction._called`; ``substring`` without a length, ``substring_for`` with one."""
+        return "substring" if self.length is None else "substring_for"
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`; the length last, if there is one."""
+        if self.length is None:
+            return (self.operand, self.start)
+        return (self.operand, self.start, self.length)
+
+    def __str__(self) -> str:
+        """E.g. ``substring(c.phone FROM 1 FOR 2)``."""
+        length: str = "" if self.length is None else f" FOR {self.length}"
+        return f"substring({self.operand} FROM {self.start}{length})"
+
+
+class _TrimFunction(_StringFunction, ABC):
+    """``trim(side characters FROM operand)``, see :func:`~system.query_processing.strings.trim`."""
+
+    # the side in SQL: BOTH, LEADING or TRAILING:
+    side: ClassVar[str]
+
+    def __init__(self, operand: Value | str, characters: Value | str = " "):
+        """Create a trim; a plain ``str`` becomes a constant.
+
+        :param operand: The string to trim.
+        :param characters: The code points to remove; a space if not given, as in SQL.
+        :raises TypeError: If an argument is no :class:`Value`, or a constant that is no ``str``.
+        """
+        self.operand: Value
+        self.characters: Value
+        object.__setattr__(self, "operand", _as_argument(operand, str, "trim"))
+        object.__setattr__(self, "characters", _as_argument(characters, str, "trim"))
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.operand, self.characters)
+
+    def __str__(self) -> str:
+        """E.g. ``trim(LEADING ' ' FROM c.name)``."""
+        return f"trim({self.side} {self.characters} FROM {self.operand})"
+
+
+class Trim(_TrimFunction):
+    """``trim(BOTH characters FROM operand)``: removes the characters at both ends."""
+
+    function_name = "trim"
+    side = "BOTH"
+
+
+class LTrim(_TrimFunction):
+    """``trim(LEADING characters FROM operand)``: removes the characters at the start."""
+
+    function_name = "ltrim"
+    side = "LEADING"
+
+
+class RTrim(_TrimFunction):
+    """``trim(TRAILING characters FROM operand)``: removes the characters at the end."""
+
+    function_name = "rtrim"
+    side = "TRAILING"
+
+
+class Position(_StringFunction):
+    """``position(needle IN haystack)``: where the needle first occurs, an ``int`` counted from 1, 0 if nowhere, see
+    :func:`~system.query_processing.strings.position`."""
+
+    function_name = "position"
+
+    def __init__(self, needle: Value | str, haystack: Value | str):
+        """Create a search; a plain ``str`` becomes a constant.
+
+        :param needle: The string to find.
+        :param haystack: The string to search.
+        :raises TypeError: If an argument is no :class:`Value`, or a constant that is no ``str``.
+        """
+        self.needle: Value
+        self.haystack: Value
+        object.__setattr__(self, "needle", _as_argument(needle, str, "position"))
+        object.__setattr__(self, "haystack", _as_argument(haystack, str, "position"))
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.needle, self.haystack)
+
+    def __str__(self) -> str:
+        """E.g. ``position('a' IN c.name)``."""
+        return f"position({self.needle} IN {self.haystack})"
+
+
+class Concat(_StringFunction):
+    """``left || right``: the two strings one after the other, ``None`` if one is ``None``, see
+    :func:`~system.query_processing.strings.concat`."""
+
+    function_name = "concat"
+
+    def __init__(self, left: Value | str, right: Value | str):
+        """Create a concatenation; a plain ``str`` becomes a constant.
+
+        :param left: The first string.
+        :param right: The second string.
+        :raises TypeError: If an argument is no :class:`Value`, or a constant that is no ``str``.
+        """
+        self.left: Value
+        self.right: Value
+        object.__setattr__(self, "left", _as_argument(left, str, "||"))
+        object.__setattr__(self, "right", _as_argument(right, str, "||"))
+
+    def children(self) -> tuple[Expression, ...]:
+        """See :meth:`Expression.children`."""
+        return (self.left, self.right)
+
+    def __str__(self) -> str:
+        """E.g. ``c.name || '!'``; a nested concatenation is put in parentheses, e.g. ``(a || b) || c``."""
+        left, right = (
+            f"({side})" if isinstance(side, Concat) else str(side)
+            for side in (self.left, self.right)
+        )
+        return f"{left} || {right}"
 
 
 # the aggregate functions of SQL that a grouping computes:
@@ -1128,125 +1389,141 @@ class IsNull(Predicate):
         return f"{_sql_operand(self.operand)} IS NULL"
 
 
-def _like_to_regex(pattern: str) -> str:
-    """Translate a ``LIKE`` pattern into a regular expression that matches without backtracking.
-
-    A naive translation (``%`` into ``.*``) lets the regex engine try every way to split a value among the ``.*``:
-    for ``'%a%a%a%b'`` on a long value without a ``b``, that takes time with a power of the length of the value.
-    Instead, the pattern is cut at every ``%`` into segments; a segment has a fixed length, since each of its
-    characters, ``_`` included, matches exactly one character. Every segment between two ``%`` is searched for at
-    its earliest position, ``(?>.*?seg)``: ``.*?`` skips as few characters as possible, and the atomic group
-    ``(?>…)`` keeps the position once found, so the engine never comes back to try a later one. The earliest
-    position is always the right one for ``LIKE``: it leaves the most room for the rest of the pattern. The last
-    segment after a ``%`` must end the value, so it becomes ``.*seg`` (``fullmatch`` anchors it at the end).
-
-    Before that, a run of ``%`` and ``_`` with at least one ``%`` is rewritten into its ``_`` followed by one ``%``,
-    e.g. ``'%_%_'`` into ``'__%'``, which matches the same strings; so no segment between two ``%`` is empty.
-
-    :param pattern: The ``LIKE`` pattern.
-    :return: The regular expression, for ``re.fullmatch`` with ``re.DOTALL``.
-    """
-    # each run of % and _ that holds a % becomes its _ followed by one %:
-    normalized: str = re.sub(
-        "[%_]+",
-        lambda run: (
-            "_" * run.group().count("_") + "%" if "%" in run.group() else run.group()
-        ),
-        pattern,
-    )
-    # translate each segment between two %: _ becomes ., every other character is escaped:
-    segments: list[str] = [
-        "".join("." if c == "_" else re.escape(c) for c in segment)
-        for segment in normalized.split("%")
-    ]
-    if len(segments) == 1:
-        return segments[0]
-    # the first segment starts the value, the middle ones are found at their earliest position, the last one ends it:
-    first: str = segments[0]
-    middle: list[str] = segments[1:-1]
-    last: str = segments[-1]
-    return first + "".join(f"(?>.*?{segment})" for segment in middle) + ".*" + last
-
-
 class Like(Predicate):
-    """True if the string value of a column matches an SQL ``LIKE`` pattern.
+    """True if a string matches an SQL ``LIKE`` pattern, optionally with an escape character (``ESCAPE``).
 
-    In the pattern, ``%`` matches any sequence of characters (also none, also newlines) and ``_`` exactly one
-    character; every other character matches itself, case-sensitively. There is no escape character, so ``\\`` is an
-    ordinary character, as in DuckDB without an ``ESCAPE`` clause. The pattern is translated once into a regular
-    expression that must match the whole value (see :func:`_like_to_regex`), e.g. ``'%xyz'`` into ``.*xyz`` and
-    ``'%a%b%'`` into ``(?>.*?a)(?>.*?b).*``. A ``None`` value (NULL) makes it UNKNOWN, as DuckDB's ``NULL LIKE …``
-    is NULL: neither TRUE nor FALSE, so ``NOT`` of it keeps no row either. Any other value that is no string raises a
-    ``TypeError``. ``NOT LIKE`` is ``Not(Like(...))``.
+    In the pattern, ``%`` matches any sequence of code points (also none, also newlines) and ``_`` exactly one code
+    point; every other character matches itself, case-sensitively. Without an escape character ``\\`` is an ordinary
+    character, as in DuckDB without ``ESCAPE``; with one, the character after it matches itself, also ``%``, ``_`` and
+    the escape character. A constant pattern is translated once into a regular expression that must match the whole
+    value (see :func:`~system.query_processing.strings.like_regex`), e.g. ``'%xyz'`` into ``.*xyz`` and ``'%a%b%'``
+    into ``(?>.*?a)(?>.*?b).*``; any other pattern, e.g. a column, is translated per row by
+    :func:`~system.query_processing.strings.like`, which keeps the translations of recent patterns. A ``None`` value
+    or pattern (NULL) makes it UNKNOWN, as DuckDB's ``NULL LIKE …`` and ``… LIKE NULL`` are NULL: neither TRUE nor
+    FALSE, so ``NOT`` of it keeps no row either. Any other value that is no string raises a ``TypeError``. ``NOT
+    LIKE`` is ``Not(Like(...))``.
+
+    DuckDB raises the error of a pattern that ends with its escape character only for a row whose match reaches the
+    end of the pattern, and with ``ESCAPE '%'`` it takes a ``%`` at the end of the pattern for a wildcard once the
+    value is used up; ``Like`` raises the error for every such pattern and treats an escaped ``%`` as a literal. The
+    translation from SQL refuses both cases.
     """
 
-    def __init__(self, operand: Column, pattern: str):
-        """Match a column against a pattern.
+    def __init__(
+        self,
+        operand: Value | str,
+        pattern: Value | str,
+        escape: Constant | str | None = None,
+    ):
+        """Match a string against a pattern.
 
-        :param operand: The column to match; a constant is refused.
-        :param pattern: The ``LIKE`` pattern, exactly a ``str``.
-        :raises TypeError: If the operand is no column or the pattern is no ``str``.
+        :param operand: The string to match, a value expression or a ``str``.
+        :param pattern: The pattern, a ``str`` or a string constant, or any value expression, e.g. a column.
+        :param escape: The escape character, ``''`` for none, or a string constant of it; None for none.
+        :raises TypeError: If the operand or the pattern is no :class:`Value` or a constant that is no ``str``, or the
+            escape is no ``str``.
+        :raises ValueError: For an escape of more than one byte in UTF-8, or a constant pattern that ends with the
+            escape character, as DuckDB.
         """
-        if not isinstance(operand, Column):
-            raise TypeError(f"LIKE needs a column, not {operand!r}")
-        if type(pattern) is not str:
-            raise TypeError(
-                f"a LIKE pattern must be a str, not {type(pattern).__name__}"
-            )
-        self.operand: Column
-        self.pattern: Constant
-        self.regex: str
-        self._compiled: re.Pattern[str]
-        object.__setattr__(self, "operand", operand)
-        object.__setattr__(self, "pattern", Constant(pattern))
-        regex: str = _like_to_regex(pattern)
+        escape_constant: Constant | None = None
+        if escape is not None:
+            escape_value: Value = _as_argument(escape, str, "ESCAPE")
+            if not isinstance(escape_value, Constant):
+                raise TypeError(f"the escape of LIKE is a constant, not {escape!r}")
+            strings.check_escape(cast(str, escape_value.value))
+            escape_constant = escape_value
+        self.operand: Value
+        self.pattern: Value
+        self.escape: Constant | None
+        self.regex: str | None
+        self._compiled: re.Pattern[str] | None
+        object.__setattr__(self, "operand", _as_argument(operand, str, "LIKE"))
+        object.__setattr__(self, "pattern", _as_argument(pattern, str, "LIKE"))
+        object.__setattr__(self, "escape", escape_constant)
+        regex: str | None = None
+        if isinstance(self.pattern, Constant):
+            regex = strings.like_regex(cast(str, self.pattern.value), self._escape())
         object.__setattr__(self, "regex", regex)
-        object.__setattr__(self, "_compiled", re.compile(regex, re.DOTALL))
+        object.__setattr__(
+            self, "_compiled", None if regex is None else re.compile(regex, re.DOTALL)
+        )
+
+    def _escape(self) -> str:
+        """The escape character.
+
+        :return: The character, ``''`` for none.
+        """
+        return "" if self.escape is None else cast(str, self.escape.value)
 
     def children(self) -> tuple[Expression, ...]:
-        """See :meth:`Expression.children`."""
-        return (self.operand, self.pattern)
+        """See :meth:`Expression.children`; the escape last, if there is one."""
+        if self.escape is None:
+            return (self.operand, self.pattern)
+        return (self.operand, self.pattern, self.escape)
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Predicate.evaluate`; false for ``None``, raises a ``TypeError`` for another value that is no
-        string."""
+        """See :meth:`Predicate.evaluate`; false if the value or the pattern is ``None``, raises a ``TypeError`` for
+        another value that is no string."""
         value: Any = self.operand.evaluate(_object)
+        if self._compiled is None:
+            return strings.like(value, self.pattern.evaluate(_object), self._escape())
         return value is not None and self._compiled.fullmatch(value) is not None
 
     def evaluate_false(self, _object: Any) -> bool:
-        """See :meth:`Predicate.evaluate_false`; a value that is not ``None`` and does not match."""
+        """See :meth:`Predicate.evaluate_false`; a value and a pattern that are not ``None`` and do not match."""
         value: Any = self.operand.evaluate(_object)
+        if self._compiled is None:
+            return strings.not_like(
+                value, self.pattern.evaluate(_object), self._escape()
+            )
         return value is not None and self._compiled.fullmatch(value) is None
 
     def compile(self) -> str:
-        """See :meth:`Expression.compile`; only the ``repr`` of the translated regex becomes code, and the column is
-        read twice, once for the test for ``None``."""
-        return self._compiled_test("is not None")
+        """See :meth:`Expression.compile`; for a constant pattern only the ``repr`` of the translated regex becomes
+        code, and the operand is computed twice, once for the test for ``None``; any other pattern is matched by a
+        call of :func:`~system.query_processing.strings.like`."""
+        return self._compiled_test("like", "is not None")
 
     def compile_false(self) -> str:
-        """See :meth:`Predicate.compile_false`, :meth:`evaluate_false` and :meth:`compile`."""
-        return self._compiled_test("is None")
+        """See :meth:`Predicate.compile_false`, :meth:`evaluate_false` and :meth:`compile`; any other pattern than a
+        constant is matched by a call of :func:`~system.query_processing.strings.not_like`.
+        """
+        return self._compiled_test("not_like", "is None")
 
-    def _compiled_test(self, match: str) -> str:
-        """The test of a value that is not ``None`` against the regex.
+    def _compiled_test(self, function: str, match: str) -> str:
+        """The test of a value against the pattern, for a match or for no match.
 
-        :param match: ``is not None`` for a match, ``is None`` for no match.
+        :param function: ``like`` for a match, ``not_like`` for no match: the function of
+            :mod:`~system.query_processing.strings` that matches a pattern that is no constant.
+        :param match: ``is not None`` for a match, ``is None`` for no match: the test of the result of the regex of a
+            constant pattern.
         :return: The source code.
         """
         operand: str = self.operand.compile()
+        if self.regex is None:
+            return f"strings.{function}({operand}, {self.pattern.compile()}, {self._escape()!r})"
         return (
             f"({operand} is not None and "
             f"re.fullmatch({self.regex!r}, {operand}, re.DOTALL) {match})"
         )
 
     def imports(self) -> frozenset[str]:
-        """See :meth:`Expression.imports`; adds ``import re``."""
-        return super().imports() | {"import re"}
+        """See :meth:`Expression.imports`; adds ``import re`` or the import of the module ``strings``."""
+        own: str = "import re" if self.regex is not None else strings.STRINGS_IMPORT
+        return super().imports() | {own}
 
     def __str__(self) -> str:
-        """``… LIKE '…'``."""
-        return f"{self.operand} LIKE {self.pattern}"
+        """``… LIKE '…'``, with ``ESCAPE '…'`` if there is an escape."""
+        escape: str = "" if self.escape is None else f" ESCAPE {self.escape}"
+        return f"{self.operand} LIKE {self.pattern}{escape}"
 
     def __repr__(self) -> str:
-        """E.g. ``Like(Column('label'), '%xyz')``."""
-        return f"Like({self.operand!r}, {self.pattern.value!r})"
+        """E.g. ``Like(Column('label'), '%xyz')``, ``Like(Column('s'), Column('p'))`` or ``Like(Column('s'), 'a!%',
+        escape='!')``."""
+        pattern: str = (
+            repr(self.pattern.value)
+            if isinstance(self.pattern, Constant)
+            else repr(self.pattern)
+        )
+        escape: str = "" if self.escape is None else f", escape={self.escape.value!r}"
+        return f"Like({self.operand!r}, {pattern}{escape})"

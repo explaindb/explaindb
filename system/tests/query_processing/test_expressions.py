@@ -40,14 +40,16 @@ from unittest import mock
 
 import duckdb
 
-from system.query_processing import arithmetic
+from system.query_processing import arithmetic, strings
 from system.query_processing.expressions import (
     Add,
     AggregateCall,
     AggregateFunction,
     And,
     Case,
+    CharLength,
     Column,
+    Concat,
     Constant,
     Div,
     Eq,
@@ -57,16 +59,23 @@ from system.query_processing.expressions import (
     Gte,
     IsNull,
     Like,
+    Lower,
     Lt,
     Lte,
+    LTrim,
     Mul,
     Ne,
     Neg,
     Not,
     Null,
     Or,
+    Position,
     Predicate,
     QualifiedColumn,
+    RTrim,
+    Substring,
+    Trim,
+    Upper,
     Value,
     aggregates_in,
 )
@@ -529,6 +538,24 @@ class TestThreeValuedLogic(unittest.TestCase):
             like.evaluate_false({"s": 5})
         with self.assertRaises(TypeError):
             eval_compiled_false(like, {"s": 5})
+
+    def test_like_with_a_null_pattern_is_unknown(self) -> None:
+        """LIKE with a pattern that is no constant is UNKNOWN when the value or the pattern is NULL, also NOT LIKE;
+        otherwise TRUE or FALSE, in both modes."""
+        like: Like = Like(Column("s"), Column("p"))
+        for row, expected in [
+            ({"s": "abc", "p": None}, None),
+            ({"s": None, "p": "a%"}, None),
+            ({"s": "abc", "p": "a%"}, True),
+            ({"s": "xyz", "p": "a%"}, False),
+        ]:
+            for compiled in (False, True):
+                with self.subTest(row=row, compiled=compiled):
+                    self.assertIs(truth_value(like, row, compiled), expected)
+                    self.assertIs(
+                        truth_value(Not(like), row, compiled),
+                        None if expected is None else not expected,
+                    )
 
     def test_is_null_is_never_unknown(self) -> None:
         """IS NULL is TRUE or FALSE over any value, a column, NULL, arithmetic, a CASE or an aggregate's column, and
@@ -1235,6 +1262,218 @@ class TestExtractYear(unittest.TestCase):
             with self.subTest(operand=operand):
                 with self.assertRaises(TypeError):
                     ExtractYear(operand)
+
+
+class TestStringFunctions(unittest.TestCase):
+    """The string functions compute as :mod:`~system.query_processing.strings`, interpreted and compiled."""
+
+    #: each string function over the columns s and t, its value on ROW and its SQL text:
+    CASES: list[tuple[Value, Any, str | None]] = [
+        (Upper(Column("s")), "HÉLLO WORLD", "upper(s)"),
+        (Lower(Column("t")), "ab", "lower(t)"),
+        (CharLength(Column("s")), 11, "length(s)"),
+        (Substring(Column("s"), 2, 3), "éll", "substring(s FROM 2 FOR 3)"),
+        (Substring(Column("s"), -5), "world", "substring(s FROM -5)"),
+        (
+            Substring(Column("s"), Column("i"), Column("i")),
+            "llo",
+            "substring(s FROM i FOR i)",
+        ),
+        (Trim(Column("p")), "x y", "trim(BOTH ' ' FROM p)"),
+        (LTrim(Column("p"), " x"), "y  ", "trim(LEADING ' x' FROM p)"),
+        (RTrim(Column("p"), Column("t")), "  x y  ", "trim(TRAILING t FROM p)"),
+        (Position("o", Column("s")), 5, "position('o' IN s)"),
+        (Position(Column("t"), Column("s")), 0, "position(t IN s)"),
+        (Concat(Column("t"), "!"), "AB!", "t || '!'"),
+        (
+            Concat(Concat("<", Column("t")), Concat(Column("t"), ">")),
+            "<ABAB>",
+            "('<' || t) || (t || '>')",
+        ),
+        (Upper(Substring(Concat(Column("t"), Column("s")), 1, 4)), "ABHÉ", None),
+    ]
+
+    #: a row with a non-ASCII string, an ASCII one, a padded one and an integer:
+    ROW: dict[str, Any] = {"s": "héllo world", "t": "AB", "p": "  x y  ", "i": 3}
+
+    def test_interpreted_and_compiled_values_and_text(self) -> None:
+        """Every function gives its value interpreted and compiled, and prints as SQL that DuckDB runs."""
+        for expression, expected, text in self.CASES:
+            with self.subTest(expression=repr(expression)):
+                # the same value both ways:
+                self.assertEqual(expression.evaluate(self.ROW), expected)
+                self.assertEqual(eval_compiled(expression, self.ROW), expected)
+                self.assertIn(strings.STRINGS_IMPORT, expression.imports())
+                if text is not None:
+                    self.assertEqual(str(expression), text)
+
+    def test_sql_text_runs_in_duckdb_with_the_same_value(self) -> None:
+        """The SQL text of each function, over the columns of ROW in a DuckDB table, gives the same value."""
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        try:
+            # ROW as the one row of a table:
+            connection.execute(
+                "CREATE TABLE r (s VARCHAR, t VARCHAR, p VARCHAR, i INTEGER)"
+            )
+            connection.execute(
+                "INSERT INTO r VALUES (?, ?, ?, ?)", list(self.ROW.values())
+            )
+            for expression, expected, _ in self.CASES:
+                with self.subTest(expression=repr(expression)):
+                    row: Any = connection.execute(
+                        f"SELECT {expression} FROM r"
+                    ).fetchone()
+                    value: Any = row[0]
+                    self.assertEqual(value, expected)
+        finally:
+            connection.close()
+
+    def test_none_argument_gives_none(self) -> None:
+        """A ``None`` argument, e.g. a column padded by an outer join, gives ``None``, interpreted and compiled."""
+        row: dict[str, Any] = {"s": None, "t": "ab", "i": None}
+        for expression in [
+            Upper(Column("s")),
+            CharLength(Column("s")),
+            Substring(Column("t"), Column("i")),
+            Substring(Column("t"), 1, Column("i")),
+            Trim(Column("t"), Column("s")),
+            Position(Column("s"), Column("t")),
+            Concat(Column("t"), Column("s")),
+            Concat(Null(), Column("t")),
+        ]:
+            with self.subTest(expression=repr(expression)):
+                self.assertIsNone(expression.evaluate(row))
+                self.assertIsNone(eval_compiled(expression, row))
+
+    def test_a_copy_by_its_children_is_equal(self) -> None:
+        """Each function is rebuilt from its children, as the binding of scalar subqueries does, also with
+        :class:`Null` or a constant in place of any child."""
+        for expression, _, _ in self.CASES:
+            with self.subTest(expression=repr(expression)):
+                children: tuple[Expression, ...] = expression.children()
+                self.assertEqual(type(expression)(*children), expression)
+                for index in range(len(children)):
+                    replaced: list[Expression] = list(children)
+                    replaced[index] = Null()
+                    copy: Expression = type(expression)(*replaced)
+                    self.assertIsNone(copy.evaluate(self.ROW))
+
+    def test_repr_equality_and_hash(self) -> None:
+        """Functions are equal if they are of the same class over equal children; the side of a trim counts."""
+        self.assertEqual(
+            repr(Substring(Column("s"), 1, 2)),
+            "Substring(Column('s'), Constant(1), Constant(2))",
+        )
+        self.assertEqual(Upper(Column("s")), Upper(Column("s")))
+        self.assertEqual(hash(Upper(Column("s"))), hash(Upper(Column("s"))))
+        self.assertNotEqual(Upper(Column("s")), Lower(Column("s")))
+        self.assertNotEqual(Trim(Column("s")), LTrim(Column("s")))
+        self.assertNotEqual(Substring(Column("s"), 1), Substring(Column("s"), 1, 2))
+        self.assertEqual(Upper(Column("s")).columns(), frozenset({"s"}))
+
+    def test_refused_arguments(self) -> None:
+        """A predicate, or a constant of the wrong type, cannot be an argument: a number where a string is needed,
+        a string, a bool or a Decimal where an integer is needed."""
+        cases: list[Callable[[], Any]] = [
+            lambda: Upper(cast(Any, Eq(Column("s"), "a"))),
+            lambda: Upper(Constant(1)),
+            lambda: Lower(cast(Any, 1)),
+            lambda: CharLength(Constant(datetime.date(2024, 1, 1))),
+            lambda: Substring(Column("s"), cast(Any, "1")),
+            lambda: Substring(Column("s"), True),
+            lambda: Substring(Column("s"), 1, Constant(Decimal("1"))),
+            lambda: Trim(Column("s"), cast(Any, 1)),
+            lambda: Position(Column("s"), Constant(1)),
+            lambda: Concat(Column("s"), Constant(1.5)),
+        ]
+        for index, case in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(TypeError):
+                    case()
+
+
+class TestLikeWithValuesAndEscape(unittest.TestCase):
+    """Like with an operand or pattern that is any string value, and with an escape character."""
+
+    def test_pattern_from_a_column_interpreted_and_compiled(self) -> None:
+        """A pattern from a column is matched per row; NULL on either side makes it false."""
+        like: Like = Like(Column("s"), Column("p"))
+        cases: list[tuple[dict[str, Any], bool]] = [
+            ({"s": "abc", "p": "a%"}, True),
+            ({"s": "abc", "p": "b%"}, False),
+            ({"s": "a%c", "p": "a!%c"}, False),
+            ({"s": None, "p": "%"}, False),
+            ({"s": "abc", "p": None}, False),
+        ]
+        for row, expected in cases:
+            with self.subTest(row=row):
+                self.assertEqual(like.evaluate(row), expected)
+                self.assertEqual(eval_compiled(like, row), expected)
+        self.assertEqual(str(like), "s LIKE p")
+        self.assertEqual(repr(like), "Like(Column('s'), Column('p'))")
+        self.assertIsNone(like.regex)
+
+    def test_expression_operand_and_pattern(self) -> None:
+        """The operand and the pattern may be string functions, e.g. ``upper(s) LIKE t || '%'``."""
+        like: Like = Like(Upper(Column("s")), Concat(Column("t"), "%"))
+        row: dict[str, Any] = {"s": "abc", "t": "AB"}
+        self.assertTrue(like.evaluate(row))
+        self.assertTrue(eval_compiled(like, row))
+        self.assertEqual(str(like), "upper(s) LIKE t || '%'")
+
+    def test_escape_with_a_constant_and_a_column_pattern(self) -> None:
+        """With ESCAPE '!', ``!%`` is a literal %, for a constant pattern and for one from a column."""
+        constant: Like = Like(Column("s"), "100!%", "!")
+        column: Like = Like(Column("s"), Column("p"), "!")
+        for value, expected in [("100%", True), ("1000", False)]:
+            with self.subTest(value=value):
+                for like, row in [
+                    (constant, {"s": value}),
+                    (column, {"s": value, "p": "100!%"}),
+                ]:
+                    self.assertEqual(like.evaluate(row), expected)
+                    self.assertEqual(eval_compiled(like, row), expected)
+        self.assertEqual(str(constant), "s LIKE '100!%' ESCAPE '!'")
+        self.assertEqual(repr(constant), "Like(Column('s'), '100!%', escape='!')")
+
+    def test_the_escape_tells_likes_apart(self) -> None:
+        """Two LIKEs with the same pattern and different escapes, or with and without one, differ."""
+        self.assertNotEqual(Like(Column("s"), "a!%", "!"), Like(Column("s"), "a!%"))
+        self.assertNotEqual(
+            Like(Column("s"), "a!%", "!"), Like(Column("s"), "a!%", "#")
+        )
+        self.assertEqual(
+            hash(Like(Column("s"), "a!%", "!")), hash(Like(Column("s"), "a!%", "!"))
+        )
+
+    def test_a_copy_by_its_children_is_equal(self) -> None:
+        """A LIKE is rebuilt from its children, as the binding of scalar subqueries does: a bound constant pattern
+        is translated into a regex as a str pattern is, and NULL makes it false."""
+        for like in [
+            Like(Column("s"), "a%"),
+            Like(Column("s"), "a!%", "!"),
+            Like(Column("s"), Column("p")),
+        ]:
+            with self.subTest(like=repr(like)):
+                rebuild: Any = type(like)
+                self.assertEqual(rebuild(*like.children()), like)
+        bound: Like = Like(Column("s"), Constant("a!%"), Constant("!"))
+        self.assertEqual(bound.regex, "a%")
+        self.assertFalse(Like(Column("s"), Null()).evaluate({"s": "a"}))
+
+    def test_refused_escapes(self) -> None:
+        """An escape of more than one byte or a constant pattern that ends with its escape is a ValueError, as in
+        DuckDB; an escape that is no string or no constant a TypeError."""
+        for escape in ["!!", "é"]:
+            with self.subTest(escape=escape):
+                with self.assertRaises(ValueError):
+                    Like(Column("s"), "a", escape)
+        with self.assertRaises(ValueError):
+            Like(Column("s"), "a!", "!")
+        for escape in [Constant(1), Column("e"), Null()]:
+            with self.subTest(escape=repr(escape)):
+                with self.assertRaises(TypeError):
+                    Like(Column("s"), "a", cast(Any, escape))
 
 
 class TestImmutable(unittest.TestCase):
@@ -2161,24 +2400,24 @@ class TestLike(unittest.TestCase):
             )
 
     def test_refused_input(self) -> None:
-        """Like raises a TypeError for an operand that is no column and for a pattern that is no exact str.
+        """Like raises a TypeError for an operand or a pattern that is no string value: a predicate, a constant that
+        is no exact str, or a plain value that is no str.
 
-        Would fail if a constant were accepted as operand, or if a str subclass, whose repr could differ, reached the
-        regex and the generated code.
+        Would fail if a str subclass, whose repr could differ, reached the regex and the generated code.
         """
 
         class Name(str):
             """A subclass of str, which could change its repr."""
 
-        # operands that are no column: a constant, a plain string, a predicate:
-        operands: list[Any] = [Constant("a"), "a", Like(Column("s"), "a")]
+        # operands that are no string value: a predicate, a constant number, a plain number, None:
+        operands: list[Any] = [Like(Column("s"), "a"), Constant(1), 1, None]
         for operand in operands:
             with self.subTest(operand=repr(operand)):
                 with self.assertRaises(TypeError):
                     Like(operand, "a%")
 
-        # patterns that are no exact str:
-        patterns: list[Any] = [None, 1, Constant("a%"), Name("a%"), b"a%"]
+        # patterns that are no string value:
+        patterns: list[Any] = [None, 1, Constant(1), Name("a%"), b"a%"]
         for pattern in patterns:
             with self.subTest(pattern=repr(pattern)):
                 with self.assertRaises(TypeError):

@@ -93,9 +93,12 @@ Like(Column("label"), "%xyz")   evaluate({"label": "big xyz"})  →  True
 ```
 
 Every other character of the pattern matches only itself: the match is case-sensitive, a `.` or `[` is no regex
-syntax, and there is no escape character, so `\` is an ordinary character, as in DuckDB without an `ESCAPE` clause.
-In SQL, `NULL LIKE '%xyz'` is `NULL` (UNKNOWN), which keeps no row; here a `None` value makes it false, as a
-comparison with `None` is. `NOT` of it must keep no row either, so every predicate also compiles a second test,
+syntax, and without an escape character `\` is an ordinary character, as in DuckDB without an `ESCAPE` clause.
+`Like(Column("s"), "100!%", "!")` has the escape `!`, so `!%` matches a `%` only. A pattern that is no constant, e.g.
+`Like(Column("s"), Column("p"))`, is translated per row: the generated code calls `strings.like(tup['s'], tup['p'],
+'')` of the module `strings`, which keeps the translations of recent patterns.
+In SQL, `NULL LIKE '%xyz'` is `NULL` (UNKNOWN), which keeps no row; here a `None` value or pattern makes it false, as
+a comparison with `None` is. `NOT` of it must keep no row either, so every predicate also compiles a second test,
 `compile_false()`, which is true only where the predicate is FALSE; `NOT` compiles the test of its part for FALSE:
 
 ```text
@@ -105,7 +108,13 @@ Not(Lt(Column("a"), 1))              compile()  →  (arithmetic.compare('>=', t
 ```
 
 UNKNOWN is the case where neither test is true; `AND` and `OR` combine both tests by Kleene's logic, with Python's
-short-circuit `and` and `or`.
+short-circuit `and` and `or`. For a pattern that is no constant, the test for FALSE calls `strings.not_like`, which is
+false if the value or the pattern is `None`.
+
+The string functions `Substring`, `Trim`, `LTrim`, `RTrim`, `Upper`, `Lower`, `CharLength`, `Position` and `Concat`
+(SQL's `||`) work like arithmetic: interpreter and generated code call the same function of the module `strings`, e.g.
+`Upper(Column("name"))` compiles to `strings.upper(tup['name'])`, so both compute alike, also for `None` (NULL),
+which gives `None`.
 
 A blocking operator ends one loop nest and starts the next. A sort emits a loop that appends every tuple to a
 buffer, then sorts the buffer, then a new loop over the buffer that holds the code of the operators above it.

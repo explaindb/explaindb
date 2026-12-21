@@ -64,7 +64,9 @@ from system.query_processing.expressions import (
     AggregateFunction,
     And,
     Case,
+    CharLength,
     Column,
+    Concat,
     Constant,
     Div,
     Eq,
@@ -74,7 +76,9 @@ from system.query_processing.expressions import (
     Gte,
     IsNull,
     Like,
+    Lower,
     Lt,
+    LTrim,
     Lte,
     Mul,
     Ne,
@@ -82,9 +86,14 @@ from system.query_processing.expressions import (
     Not,
     Null,
     Or,
+    Position,
     Predicate,
     QualifiedColumn,
+    RTrim,
     Sub,
+    Substring,
+    Trim,
+    Upper,
     Value,
 )
 from system.query_processing.operators import (
@@ -141,6 +150,19 @@ _COMPARISONS: dict[str, type[Eq | Ne | Lt | Lte | Gt | Gte]] = {
     cls.__name__: cls for cls in (Eq, Ne, Lt, Lte, Gt, Gte)
 }
 _CONNECTIVES: dict[str, type[And | Or]] = {cls.__name__: cls for cls in (And, Or)}
+# the string functions other than Substring, with the fields of their children in the order of the constructor:
+_STRING_FUNCTIONS: dict[
+    str,
+    tuple[
+        type[Upper | Lower | CharLength | Trim | LTrim | RTrim | Position | Concat],
+        tuple[str, ...],
+    ],
+] = {
+    **{cls.__name__: (cls, ("operand",)) for cls in (Upper, Lower, CharLength)},
+    **{cls.__name__: (cls, ("operand", "characters")) for cls in (Trim, LTrim, RTrim)},
+    "Position": (Position, ("needle", "haystack")),
+    "Concat": (Concat, ("left", "right")),
+}
 
 # the message of a scalar subquery with more than one row, the same as that of with_subquery_values:
 _MORE_THAN_ONE_ROW: str = (
@@ -421,7 +443,14 @@ def expression_to_json(expression: Expression) -> dict[str, Any]:
         {"op": "And", "parts": [P, ...]}                        also Or
         {"op": "Not", "part": P}
         {"op": "IsNull", "operand": E}
-        {"op": "Like", "operand": E, "pattern": "%green%"}
+        {"op": "Like", "operand": E, "pattern": "%green%"}     a constant pattern
+        {"op": "Like", "operand": E, "pattern": E}             any other pattern
+        {"op": "Like", "operand": E, "pattern": …, "escape": "!"}   with ESCAPE
+        {"op": "Upper", "operand": E}                           also Lower, CharLength
+        {"op": "Substring", "operand": E, "start": E, "length": E or null}
+        {"op": "Trim", "operand": E, "characters": E}           also LTrim, RTrim
+        {"op": "Position", "needle": E, "haystack": E}
+        {"op": "Concat", "left": E, "right": E}
         {"op": "ScalarSubquery", "number": 1}
 
     An aggregate call carries the name of the column it reads above the grouping, ``str(call)``, so that a reader in
@@ -485,12 +514,27 @@ def expression_to_json(expression: Expression) -> dict[str, Any]:
     if type(expression) is Not:  # pylint: disable=unidiomatic-typecheck
         return {"op": op, "part": expression_to_json(expression.part)}
     if type(expression) is Like:  # pylint: disable=unidiomatic-typecheck
-        if _SURROGATE.search(str(expression.pattern.value)):
-            raise ValueError(f"a LIKE pattern holds a lone surrogate: {expression!r}")
+        return _like_to_json(expression)
+    if op in _STRING_FUNCTIONS and type(expression) is _STRING_FUNCTIONS[op][0]:
+        return {
+            "op": op,
+            **{
+                field: expression_to_json(child)
+                for field, child in zip(
+                    _STRING_FUNCTIONS[op][1], expression.children(), strict=True
+                )
+            },
+        }
+    if type(expression) is Substring:  # pylint: disable=unidiomatic-typecheck
         return {
             "op": op,
             "operand": expression_to_json(expression.operand),
-            "pattern": expression.pattern.value,
+            "start": expression_to_json(expression.start),
+            "length": (
+                None
+                if expression.length is None
+                else expression_to_json(expression.length)
+            ),
         }
     if type(expression) is ScalarSubquery:  # pylint: disable=unidiomatic-typecheck
         if expression.number >= FIELD_LIMIT:
@@ -499,6 +543,31 @@ def expression_to_json(expression: Expression) -> dict[str, Any]:
             )
         return {"op": op, "number": expression.number}
     raise TypeError(f"the expression {expression!r} cannot be written as plan JSON")
+
+
+def _like_to_json(like: Like) -> dict[str, Any]:
+    """The JSON of a LIKE, see :func:`expression_to_json`.
+
+    :param like: The LIKE.
+    :return: Its JSON: a constant pattern as a string, any other as an expression; the key ``escape`` only if the
+        LIKE has an escape.
+    :raises ValueError: For a constant pattern or an escape with a lone surrogate.
+    """
+    pattern: Any = (
+        like.pattern.value
+        if isinstance(like.pattern, Constant)
+        else expression_to_json(like.pattern)
+    )
+    if isinstance(pattern, str) and _SURROGATE.search(pattern):
+        raise ValueError(f"a LIKE pattern holds a lone surrogate: {like!r}")
+    data: dict[str, Any] = {
+        "op": "Like",
+        "operand": expression_to_json(like.operand),
+        "pattern": pattern,
+    }
+    if like.escape is not None:
+        data["escape"] = like.escape.value
+    return data
 
 
 def _aggregate_call_to_json(call: AggregateCall) -> dict[str, Any]:
@@ -599,11 +668,70 @@ def _expression(data: Any, path: str, scope: _Scope, depth: int) -> Expression:
         part: Expression = _expression(fields["part"], f"{path}.part", scope, depth + 1)
         return _built(path, lambda: Not(_predicate(part)))
     if op == "Like":
-        fields = _fields(data, path, {"op", "operand", "pattern"})
+        return _like(data, path, scope, depth)
+    if op in _STRING_FUNCTIONS:
+        function, names = _STRING_FUNCTIONS[op]
+        fields = _fields(data, path, {"op", *names})
+        children: list[Expression] = [
+            _expression(fields[name], f"{path}.{name}", scope, depth + 1)
+            for name in names
+        ]
+        return _built(path, lambda: function(*map(_value, children)))
+    if op == "Substring":
+        fields = _fields(data, path, {"op", "operand", "start", "length"})
         operand = _expression(fields["operand"], f"{path}.operand", scope, depth + 1)
-        pattern: str = _string(fields["pattern"], f"{path}.pattern")
-        return _built(path, lambda: Like(_column(operand), pattern))
+        start: Expression = _expression(
+            fields["start"], f"{path}.start", scope, depth + 1
+        )
+        length: Expression | None = (
+            None
+            if fields["length"] is None
+            else _expression(fields["length"], f"{path}.length", scope, depth + 1)
+        )
+        return _built(
+            path,
+            lambda: Substring(
+                _value(operand),
+                _value(start),
+                None if length is None else _value(length),
+            ),
+        )
     raise ValueError(f"{path}: unknown expression {op!r}")
+
+
+def _like(data: Any, path: str, scope: _Scope, depth: int) -> Like:
+    """Read a LIKE, see :func:`_like_to_json`.
+
+    :param data: The JSON.
+    :param path: Where the LIKE is, for the message.
+    :param scope: The subqueries the operand and the pattern may refer to, and their values.
+    :param depth: The number of expressions and operators around this one.
+    :return: The LIKE.
+    :raises ValueError: For JSON that :func:`expression_to_json` does not write, or a LIKE its constructor refuses.
+    """
+    keys: set[str] = {"op", "operand", "pattern"}
+    if type(data) is dict and "escape" in data:  # pylint: disable=unidiomatic-typecheck
+        keys.add("escape")
+    fields: dict[str, Any] = _fields(data, path, keys)
+    operand: Expression = _expression(
+        fields["operand"], f"{path}.operand", scope, depth + 1
+    )
+    pattern: str | Expression = (
+        _string(fields["pattern"], f"{path}.pattern")
+        if type(fields["pattern"]) is not dict  # pylint: disable=unidiomatic-typecheck
+        else _expression(fields["pattern"], f"{path}.pattern", scope, depth + 1)
+    )
+    escape: str | None = (
+        _string(fields["escape"], f"{path}.escape") if "escape" in fields else None
+    )
+    return _built(
+        path,
+        lambda: Like(
+            _value(operand),
+            pattern if isinstance(pattern, str) else _value(pattern),
+            escape,
+        ),
+    )
 
 
 def _leaf(data: Any, path: str, op: str, scope: _Scope) -> Expression:
