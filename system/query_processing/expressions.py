@@ -52,9 +52,8 @@ class Expression(ABC):
     generator writes the result of :meth:`compile` into the generated program. The generated code only ever contains
     the ``repr`` of a column name or of a constant of a checked type (``float('inf')`` for an infinity or NaN), besides
     fixed operators and calls of the module :mod:`~system.query_processing.arithmetic`, so no text of a query becomes
-    code. Comparisons follow Python's semantics, e.g. ``None == None`` is true, except those with an arithmetic
-    operand or a constant that is not finite, see :meth:`_Comparison.evaluate`; SQL's three-valued logic for NULL is
-    not modelled yet.
+    code. Comparisons follow DuckDB's semantics, see :meth:`_Comparison.evaluate`, and predicates SQL's three-valued
+    logic for NULL, see :class:`Predicate`.
     """
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -282,8 +281,8 @@ class Null(Value):
     """SQL's NULL, e.g. the value of a scalar subquery that gives no row.
 
     :class:`Constant` refuses ``None``, so that ``= NULL`` is not written by mistake; a NULL is always this class.
-    Arithmetic over it gives ``None`` and a comparison with it is false, see
-    :func:`~system.query_processing.arithmetic.compare`.
+    Arithmetic over it gives ``None``, and a comparison with it is UNKNOWN, neither true nor false (see
+    :class:`Predicate`).
     """
 
     def evaluate(self, _object: Any) -> Any:
@@ -777,7 +776,17 @@ def aggregates_in(expression: Expression) -> list[AggregateCall]:
 
 
 class Predicate(Expression, Clause, ABC):
-    """An expression that is true or false for a row.
+    """An expression that is TRUE, FALSE or UNKNOWN for a row: SQL's three-valued logic.
+
+    A comparison with NULL (``None``) is UNKNOWN, e.g. ``x = NULL`` for every ``x``, and so is ``NOT`` of UNKNOWN.
+    ``AND`` and ``OR`` follow Kleene's logic: ``FALSE AND UNKNOWN`` is FALSE, ``TRUE OR UNKNOWN`` is TRUE, and
+    ``TRUE AND UNKNOWN`` and ``FALSE OR UNKNOWN`` are UNKNOWN. A filter keeps a row only if its predicate is TRUE.
+
+    The three values are told apart by two tests, each a ``bool``: :meth:`evaluate` tells whether the predicate is
+    TRUE, :meth:`evaluate_false` whether it is FALSE; UNKNOWN is neither. ``NOT p`` is TRUE where ``p`` is FALSE and
+    FALSE where ``p`` is TRUE, so :class:`Not` swaps the two tests, and a NULL never makes ``NOT p`` true. A filter,
+    the condition of a :class:`Case` and the residual of a join read only :meth:`evaluate`. Both tests compile to
+    plain Python (:meth:`compile` and :meth:`compile_false`), with the short-circuit ``and`` and ``or``.
 
     A predicate is also a :class:`Clause`, so the key-value store can evaluate it in ``read_objects`` on rows that
     are dicts. Objects with attributes, such as the dataclasses of ``system/data_classes.py``, are read with
@@ -788,7 +797,26 @@ class Predicate(Expression, Clause, ABC):
 
     @abstractmethod
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; the result is a bool."""
+        """See :meth:`Expression.evaluate`; whether the predicate is TRUE for the row, a bool (False for UNKNOWN)."""
+
+    @abstractmethod
+    def evaluate_false(self, _object: Any) -> bool:
+        """Whether the predicate is FALSE for a row; neither this nor :meth:`evaluate` is true if it is UNKNOWN.
+
+        Every predicate states it explicitly, so a new predicate cannot forget what ``NOT`` of it means; a predicate
+        that is never UNKNOWN, e.g. :class:`IsNull`, gives ``not evaluate``.
+
+        :param _object: The row, a dict from column names to values.
+        :return: True if the predicate is FALSE.
+        """
+
+    @abstractmethod
+    def compile_false(self) -> str:
+        """Python source code that tells whether this predicate is FALSE for the row ``tup``, see
+        :meth:`evaluate_false`.
+
+        :return: The source code, a single Python expression.
+        """
 
     def __eq__(self, other: object) -> bool:
         """Two predicates are equal if they are of the same class with equal sub-expressions."""
@@ -832,11 +860,11 @@ class _Comparison(Predicate, ABC):
         return (self.left, self.right)
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; compares as DuckDB, by :func:`~system.query_processing.arithmetic.compare`.
+        """See :meth:`Predicate.evaluate`; compares as DuckDB, by :func:`~system.query_processing.arithmetic.compare`.
 
         DuckDB casts a DECIMAL to DOUBLE when it compares it with a DOUBLE, NaN equals NaN and is larger than every
-        other number, and a value ``None`` (NULL, the value of an aggregate over no row) makes the comparison false. A
-        column can hold a NaN that an arithmetic expression below computed, e.g. ``0.0 / 0.0`` of a
+        other number, and a value ``None`` (NULL) makes the comparison UNKNOWN, so not TRUE. A column can hold a NaN
+        that an arithmetic expression below computed, e.g. ``0.0 / 0.0`` of a
         :class:`~system.query_processing.operators.Map`, so every comparison follows this rule.
         """
         return arithmetic.compare(
@@ -845,10 +873,34 @@ class _Comparison(Predicate, ABC):
             self.right.evaluate(_object),
         )
 
+    def evaluate_false(self, _object: Any) -> bool:
+        """See :meth:`Predicate.evaluate_false`; the opposite comparison, e.g. ``>=`` for ``<``.
+
+        DuckDB's order of values without NULL is total (NaN is the largest number), so the comparison is FALSE
+        exactly where the opposite one is TRUE; with a ``None`` both are false, as the comparison is UNKNOWN.
+        """
+        return arithmetic.compare(
+            _OPPOSITES[self.python_symbol],
+            self.left.evaluate(_object),
+            self.right.evaluate(_object),
+        )
+
     def compile(self) -> str:
         """See :meth:`Expression.compile`; a call of :func:`~system.query_processing.arithmetic.compare`."""
+        return self._compiled(self.python_symbol)
+
+    def compile_false(self) -> str:
+        """See :meth:`Predicate.compile_false`; the opposite comparison, see :meth:`evaluate_false`."""
+        return self._compiled(_OPPOSITES[self.python_symbol])
+
+    def _compiled(self, symbol: str) -> str:
+        """A call of :func:`~system.query_processing.arithmetic.compare` over the two operands.
+
+        :param symbol: The operator of Python, e.g. ``<``.
+        :return: The source code.
+        """
         return (
-            f"arithmetic.compare({self.python_symbol!r}, "
+            f"arithmetic.compare({symbol!r}, "
             f"{self.left.compile()}, {self.right.compile()})"
         )
 
@@ -860,6 +912,17 @@ class _Comparison(Predicate, ABC):
     def __str__(self) -> str:
         """The comparison in SQL, e.g. ``price < 10``."""
         return f"{self.left} {self.sql_symbol} {self.right}"
+
+
+# the operator of the comparison that is TRUE exactly where a comparison is FALSE, for the values that are not NULL:
+_OPPOSITES: dict[str, str] = {
+    "==": "!=",
+    "!=": "==",
+    "<": ">=",
+    ">=": "<",
+    ">": "<=",
+    "<=": ">",
+}
 
 
 class Eq(_Comparison):
@@ -934,6 +997,12 @@ class _Connective(Predicate, ABC):
             for part in self.parts
         )
 
+    def compile_false(self) -> str:
+        """See :meth:`Predicate.compile_false`; the other word over the tests of the parts, each in parentheses,
+        e.g. ``(a is false) or (b is false)`` for ``a AND b``."""
+        other: str = "or" if self.python_word == "and" else "and"
+        return f" {other} ".join(f"({part.compile_false()})" for part in self.parts)
+
     def __str__(self) -> str:
         """The connective in SQL; a nested ``AND``/``OR`` is put in parentheses."""
         return f" {self.sql_word} ".join(
@@ -943,29 +1012,39 @@ class _Connective(Predicate, ABC):
 
 
 class And(_Connective):
-    """True if all parts are true."""
+    """TRUE if all parts are TRUE, FALSE if one is FALSE, else UNKNOWN."""
 
     python_word = "and"
     sql_word = "AND"
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; stops at the first false part."""
+        """See :meth:`Predicate.evaluate`; stops at the first part that is not TRUE."""
         return all(part.evaluate(_object) for part in self.parts)
+
+    def evaluate_false(self, _object: Any) -> bool:
+        """See :meth:`Predicate.evaluate_false`; FALSE if one part is FALSE, also next to an UNKNOWN one."""
+        return any(part.evaluate_false(_object) for part in self.parts)
 
 
 class Or(_Connective):
-    """True if at least one part is true."""
+    """TRUE if at least one part is TRUE, FALSE if all are FALSE, else UNKNOWN."""
 
     python_word = "or"
     sql_word = "OR"
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; stops at the first true part."""
+        """See :meth:`Predicate.evaluate`; stops at the first TRUE part, which makes it TRUE also next to an UNKNOWN
+        one."""
         return any(part.evaluate(_object) for part in self.parts)
+
+    def evaluate_false(self, _object: Any) -> bool:
+        """See :meth:`Predicate.evaluate_false`; FALSE only if every part is FALSE."""
+        return all(part.evaluate_false(_object) for part in self.parts)
 
 
 class Not(Predicate):
-    """True if the part is false."""
+    """TRUE if the part is FALSE, FALSE if it is TRUE, UNKNOWN if it is UNKNOWN: it swaps the two tests of the part,
+    see :class:`Predicate`."""
 
     def __init__(self, part: Predicate):
         """Negate a predicate.
@@ -982,30 +1061,41 @@ class Not(Predicate):
         return (self.part,)
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`."""
-        return not self.part.evaluate(_object)
+        """See :meth:`Predicate.evaluate`; whether the part is FALSE."""
+        return self.part.evaluate_false(_object)
+
+    def evaluate_false(self, _object: Any) -> bool:
+        """See :meth:`Predicate.evaluate_false`; whether the part is TRUE."""
+        return self.part.evaluate(_object)
 
     def compile(self) -> str:
-        """See :meth:`Expression.compile`."""
-        return f"not ({self.part.compile()})"
+        """See :meth:`Expression.compile`; the test of the part for FALSE, in parentheses, so a surrounding ``and``
+        or ``or`` cannot split it."""
+        return f"({self.part.compile_false()})"
+
+    def compile_false(self) -> str:
+        """See :meth:`Predicate.compile_false`; the test of the part for TRUE, in parentheses."""
+        return f"({self.part.compile()})"
 
     def __str__(self) -> str:
-        """``NOT (…)``."""
+        """``NOT (…)``; ``… IS NOT NULL`` for the negation of :class:`IsNull`."""
+        if isinstance(self.part, IsNull):
+            return f"{_sql_operand(self.part.operand)} IS NOT NULL"
         return f"NOT ({self.part})"
 
 
 class IsNull(Predicate):
-    """True if the value is ``None`` (SQL ``IS NULL``)."""
+    """TRUE if the value is ``None`` (SQL ``IS NULL``), else FALSE; never UNKNOWN."""
 
-    def __init__(self, operand: Column):
-        """Test a column for ``None``.
+    def __init__(self, operand: Value):
+        """Test a value for ``None``.
 
-        :param operand: The column to test; a constant is never ``None``.
-        :raises TypeError: If the operand is no column.
+        :param operand: The value to test, e.g. a column, a CASE or an aggregate; a constant is never ``None``.
+        :raises TypeError: If the operand is no :class:`Value`, e.g. a predicate.
         """
-        if not isinstance(operand, Column):
-            raise TypeError(f"IS NULL needs a column, not {operand!r}")
-        self.operand: Column
+        if not isinstance(operand, Value):
+            raise TypeError(f"IS NULL needs a value, not {operand!r}")
+        self.operand: Value
         object.__setattr__(self, "operand", operand)
 
     def children(self) -> tuple[Expression, ...]:
@@ -1016,13 +1106,21 @@ class IsNull(Predicate):
         """See :meth:`Expression.evaluate`."""
         return self.operand.evaluate(_object) is None
 
+    def evaluate_false(self, _object: Any) -> bool:
+        """See :meth:`Predicate.evaluate_false`; the value is not ``None``, as IS NULL is never UNKNOWN."""
+        return self.operand.evaluate(_object) is not None
+
     def compile(self) -> str:
         """See :meth:`Expression.compile`."""
         return f"{self.operand.compile()} is None"
 
+    def compile_false(self) -> str:
+        """See :meth:`Predicate.compile_false`."""
+        return f"{self.operand.compile()} is not None"
+
     def __str__(self) -> str:
-        """``… IS NULL``."""
-        return f"{self.operand} IS NULL"
+        """``… IS NULL``, see :func:`_sql_operand`."""
+        return f"{_sql_operand(self.operand)} IS NULL"
 
 
 def _like_to_regex(pattern: str) -> str:
@@ -1072,16 +1170,15 @@ class Like(Predicate):
     character; every other character matches itself, case-sensitively. There is no escape character, so ``\\`` is an
     ordinary character, as in DuckDB without an ``ESCAPE`` clause. The pattern is translated once into a regular
     expression that must match the whole value (see :func:`_like_to_regex`), e.g. ``'%xyz'`` into ``.*xyz`` and
-    ``'%a%b%'`` into ``(?>.*?a)(?>.*?b).*``. A ``None`` value (NULL) makes it false, as DuckDB's ``NULL LIKE …`` is
-    NULL, which keeps no row, like a comparison with ``None`` (see :func:`~system.query_processing.arithmetic.compare`);
-    ``NOT`` of it is then true, where DuckDB's is NULL too. Any other value that is no string raises a ``TypeError``.
-    ``NOT LIKE`` is ``Not(Like(...))``.
+    ``'%a%b%'`` into ``(?>.*?a)(?>.*?b).*``. A ``None`` value (NULL) makes it UNKNOWN, as DuckDB's ``NULL LIKE …``
+    is NULL: neither TRUE nor FALSE, so ``NOT`` of it keeps no row either. Any other value that is no string raises a
+    ``TypeError``. ``NOT LIKE`` is ``Not(Like(...))``.
     """
 
     def __init__(self, operand: Column, pattern: str):
         """Match a column against a pattern.
 
-        :param operand: The column to match; a constant is refused, as for :class:`IsNull`.
+        :param operand: The column to match; a constant is refused.
         :param pattern: The ``LIKE`` pattern, exactly a ``str``.
         :raises TypeError: If the operand is no column or the pattern is no ``str``.
         """
@@ -1106,18 +1203,35 @@ class Like(Predicate):
         return (self.operand, self.pattern)
 
     def evaluate(self, _object: Any) -> bool:
-        """See :meth:`Expression.evaluate`; false for ``None``, raises a ``TypeError`` for another value that is no
+        """See :meth:`Predicate.evaluate`; false for ``None``, raises a ``TypeError`` for another value that is no
         string."""
         value: Any = self.operand.evaluate(_object)
         return value is not None and self._compiled.fullmatch(value) is not None
 
+    def evaluate_false(self, _object: Any) -> bool:
+        """See :meth:`Predicate.evaluate_false`; a value that is not ``None`` and does not match."""
+        value: Any = self.operand.evaluate(_object)
+        return value is not None and self._compiled.fullmatch(value) is None
+
     def compile(self) -> str:
         """See :meth:`Expression.compile`; only the ``repr`` of the translated regex becomes code, and the column is
         read twice, once for the test for ``None``."""
+        return self._compiled_test("is not None")
+
+    def compile_false(self) -> str:
+        """See :meth:`Predicate.compile_false`, :meth:`evaluate_false` and :meth:`compile`."""
+        return self._compiled_test("is None")
+
+    def _compiled_test(self, match: str) -> str:
+        """The test of a value that is not ``None`` against the regex.
+
+        :param match: ``is not None`` for a match, ``is None`` for no match.
+        :return: The source code.
+        """
         operand: str = self.operand.compile()
         return (
             f"({operand} is not None and "
-            f"re.fullmatch({self.regex!r}, {operand}, re.DOTALL) is not None)"
+            f"re.fullmatch({self.regex!r}, {operand}, re.DOTALL) {match})"
         )
 
     def imports(self) -> frozenset[str]:

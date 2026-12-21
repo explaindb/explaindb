@@ -320,6 +320,263 @@ class TestNanAndNone(unittest.TestCase):
         self.assertNotEqual(Null(), Constant(0))
 
 
+def eval_compiled_false(predicate: Predicate, row: dict[str, Any]) -> Any:
+    """Evaluate the compiled test of a predicate for FALSE on a row, see :func:`eval_compiled`.
+
+    :param predicate: The predicate.
+    :param row: The row, bound to ``tup``.
+    :return: The value of the compiled code of :meth:`Predicate.compile_false`.
+    """
+    namespace: dict[str, Any] = {"tup": row}
+    # the import lines and the code come from predicates that the tests built themselves:
+    exec("\n".join(sorted(predicate.imports())), namespace)  # pylint: disable=exec-used
+    return eval(predicate.compile_false(), namespace)  # pylint: disable=eval-used
+
+
+def truth_value(
+    predicate: Predicate, row: dict[str, Any], compiled: bool
+) -> bool | None:
+    """The value of a predicate in SQL's three-valued logic, from its two tests.
+
+    :param predicate: The predicate.
+    :param row: The row.
+    :param compiled: Whether to run the compiled tests instead of the interpreted ones.
+    :return: True for TRUE, False for FALSE, None for UNKNOWN.
+    :raises AssertionError: If both tests are true, which no predicate may be.
+    """
+    is_true: Any = (
+        eval_compiled(predicate, row) if compiled else predicate.evaluate(row)
+    )
+    is_false: Any = (
+        eval_compiled_false(predicate, row)
+        if compiled
+        else predicate.evaluate_false(row)
+    )
+    assert type(is_true) is bool and type(is_false) is bool, (is_true, is_false)
+    assert not (is_true and is_false), f"{predicate} is both TRUE and FALSE"
+    return True if is_true else False if is_false else None
+
+
+class TestThreeValuedLogic(unittest.TestCase):
+    """Predicates follow SQL's three-valued logic (TRUE, FALSE, UNKNOWN) as DuckDB does, interpreted and compiled.
+
+    A comparison with NULL is UNKNOWN; NOT, AND and OR follow Kleene's logic. Every expected value comes from DuckDB.
+    """
+
+    #: the row that makes the leaves TRUE, FALSE and UNKNOWN:
+    ROW: dict[str, Any] = {"t": 1, "f": 0, "u": None}
+
+    #: the leaves: a predicate over the row and its SQL over constants:
+    LEAVES: dict[str, tuple[Predicate, str]] = {
+        "TRUE": (Eq(Column("t"), 1), "(1 = 1)"),
+        "FALSE": (Eq(Column("f"), 1), "(0 = 1)"),
+        "UNKNOWN": (Eq(Column("u"), 1), "(NULL = 1)"),
+    }
+
+    def setUp(self) -> None:
+        """Opens a DuckDB connection, closed after the test."""
+        self.connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        self.addCleanup(self.connection.close)
+
+    def duckdb_value(self, sql: str) -> bool | None:
+        """The value of a condition over constants in DuckDB.
+
+        :param sql: The condition.
+        :return: True, False or None (NULL).
+        """
+        row: tuple[Any, ...] | None = self.connection.execute(
+            f"SELECT {sql}"
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def formulas(self) -> list[tuple[Predicate, str]]:
+        """Every predicate of the leaves under NOT, and every AND and OR of two leaves or negated leaves, with its SQL.
+
+        :return: The predicates with their SQL.
+        """
+        leaves: list[tuple[Predicate, str]] = list(self.LEAVES.values())
+        units: list[tuple[Predicate, str]] = leaves + [
+            (Not(predicate), f"(NOT {sql})") for predicate, sql in leaves
+        ]
+        result: list[tuple[Predicate, str]] = list(units)
+        for (left, left_sql), (right, right_sql) in itertools.product(units, units):
+            result.append((And(left, right), f"({left_sql} AND {right_sql})"))
+            result.append((Or(left, right), f"({left_sql} OR {right_sql})"))
+        # NOT over a connective, twice NOT, and connectives of three parts:
+        result.extend(
+            (Not(predicate), f"(NOT {sql})")
+            for predicate, sql in list(result)
+            if isinstance(predicate, (And, Or))
+        )
+        unknown, unknown_sql = self.LEAVES["UNKNOWN"]
+        true, true_sql = self.LEAVES["TRUE"]
+        false, false_sql = self.LEAVES["FALSE"]
+        result.extend(
+            [
+                (Not(Not(unknown)), f"(NOT (NOT {unknown_sql}))"),
+                (Not(Not(false)), f"(NOT (NOT {false_sql}))"),
+                (
+                    And(true, unknown, false),
+                    f"({true_sql} AND {unknown_sql} AND {false_sql})",
+                ),
+                (
+                    Or(false, unknown, true),
+                    f"({false_sql} OR {unknown_sql} OR {true_sql})",
+                ),
+                (
+                    Not(And(unknown, Or(false, Not(true)))),
+                    f"(NOT ({unknown_sql} AND ({false_sql} OR NOT {true_sql})))",
+                ),
+            ]
+        )
+        return result
+
+    def test_truth_tables_of_not_and_or_as_duckdb(self) -> None:
+        """NOT, AND and OR over TRUE, FALSE and UNKNOWN, also nested, give DuckDB's value in both modes."""
+        formulas: list[tuple[Predicate, str]] = self.formulas()
+        # every leaf under NOT, and 2 * 36 connectives of two units:
+        self.assertGreater(len(formulas), 100)
+        values: set[bool | None] = set()
+        for predicate, sql in formulas:
+            expected: bool | None = self.duckdb_value(sql)
+            values.add(expected)
+            for compiled in (False, True):
+                with self.subTest(sql=sql, compiled=compiled):
+                    self.assertIs(truth_value(predicate, self.ROW, compiled), expected)
+        # all three values occur:
+        self.assertEqual(values, {True, False, None})
+
+    def test_every_comparison_with_null_is_unknown(self) -> None:
+        """Every comparison with NULL on either side, or on both, is UNKNOWN, also under NOT, in both modes."""
+        operators: list[tuple[type[Predicate], str]] = [
+            (Eq, "="),
+            (Ne, "<>"),
+            (Lt, "<"),
+            (Lte, "<="),
+            (Gt, ">"),
+            (Gte, ">="),
+        ]
+        sides: list[tuple[Value, Value, str]] = [
+            (Column("x"), Null(), "1 {} NULL"),
+            (Null(), Column("x"), "NULL {} 1"),
+            (Column("u"), Column("x"), "NULL {} 1"),
+            (Column("u"), Column("u"), "NULL {} NULL"),
+            (Column("n"), Column("u"), "'nan'::DOUBLE {} NULL"),
+        ]
+        row: dict[str, Any] = {"x": 1, "u": None, "n": math.nan}
+        for (comparison, symbol), (left, right, template) in itertools.product(
+            operators, sides
+        ):
+            predicate: Predicate = comparison(left, right)  # type: ignore[call-arg]
+            sql: str = template.format(symbol)
+            # DuckDB gives NULL for the comparison and for its NOT:
+            self.assertIsNone(self.duckdb_value(sql))
+            self.assertIsNone(self.duckdb_value(f"NOT ({sql})"))
+            for compiled in (False, True):
+                with self.subTest(sql=sql, compiled=compiled):
+                    self.assertIsNone(truth_value(predicate, row, compiled))
+                    self.assertIsNone(truth_value(Not(predicate), row, compiled))
+
+    def test_comparisons_without_null_are_true_or_false(self) -> None:
+        """Without NULL, a comparison is TRUE or FALSE and its NOT the opposite, also with NaN and with a DECIMAL
+        against a DOUBLE, as DuckDB compares them."""
+        values: list[tuple[Any, str]] = [
+            (1, "1"),
+            (2, "2"),
+            (math.nan, "'nan'::DOUBLE"),
+            (math.inf, "'inf'::DOUBLE"),
+            (Decimal("0.10"), "0.10"),
+            (0.1, "0.1::DOUBLE"),
+        ]
+        operators: list[tuple[type[Predicate], str]] = [
+            (Eq, "="),
+            (Ne, "<>"),
+            (Lt, "<"),
+            (Lte, "<="),
+            (Gt, ">"),
+            (Gte, ">="),
+        ]
+        for (
+            (left, left_sql),
+            (right, right_sql),
+            (comparison, symbol),
+        ) in itertools.product(values, values, operators):
+            sql: str = f"{left_sql} {symbol} {right_sql}"
+            expected: bool | None = self.duckdb_value(sql)
+            predicate: Predicate = comparison(Column("a"), Column("b"))  # type: ignore[call-arg]
+            row: dict[str, Any] = {"a": left, "b": right}
+            for compiled in (False, True):
+                with self.subTest(sql=sql, compiled=compiled):
+                    self.assertIs(truth_value(predicate, row, compiled), expected)
+                    self.assertIs(
+                        truth_value(Not(predicate), row, compiled), not expected
+                    )
+
+    def test_like_of_null_is_unknown(self) -> None:
+        """LIKE over NULL is UNKNOWN, also NOT LIKE; over a string it is TRUE or FALSE; another value is a TypeError
+        in both tests."""
+        like: Like = Like(Column("s"), "a%")
+        for value, expected in [(None, None), ("abc", True), ("xyz", False)]:
+            for compiled in (False, True):
+                with self.subTest(value=value, compiled=compiled):
+                    self.assertIs(truth_value(like, {"s": value}, compiled), expected)
+                    self.assertIs(
+                        truth_value(Not(like), {"s": value}, compiled),
+                        None if expected is None else not expected,
+                    )
+        with self.assertRaises(TypeError):
+            like.evaluate_false({"s": 5})
+        with self.assertRaises(TypeError):
+            eval_compiled_false(like, {"s": 5})
+
+    def test_is_null_is_never_unknown(self) -> None:
+        """IS NULL is TRUE or FALSE over any value, a column, NULL, arithmetic, a CASE or an aggregate's column, and
+        IS NOT NULL the opposite, in both modes."""
+        row: dict[str, Any] = {"x": 1, "u": None, "count(*)": 0, "max(x)": None}
+        cases: list[tuple[Value, bool]] = [
+            (Column("x"), False),
+            (Column("u"), True),
+            (Null(), True),
+            (Constant(5), False),
+            (Add(Column("x"), Column("u")), True),
+            (Mul(Column("x"), 2), False),
+            (Case([(Gt(Column("x"), 5), Column("x"))]), True),
+            (Case([(Gt(Column("x"), 5), Column("x"))], Constant(0)), False),
+            (AggregateCall("count", None), False),
+            (AggregateCall("max", Column("x")), True),
+        ]
+        for value, expected in cases:
+            for compiled in (False, True):
+                with self.subTest(value=str(value), compiled=compiled):
+                    self.assertIs(truth_value(IsNull(value), row, compiled), expected)
+                    self.assertIs(
+                        truth_value(Not(IsNull(value)), row, compiled), not expected
+                    )
+
+    def test_is_not_null_text(self) -> None:
+        """The NOT of IS NULL is written IS NOT NULL; arithmetic is put in parentheses."""
+        self.assertEqual(str(Not(IsNull(Column("x")))), "x IS NOT NULL")
+        self.assertEqual(str(Not(IsNull(Add(Column("x"), 1)))), "(x + 1) IS NOT NULL")
+        self.assertEqual(str(IsNull(Mul(Column("x"), 2))), "(x * 2) IS NULL")
+        self.assertEqual(str(Not(Not(IsNull(Column("x"))))), "NOT (x IS NOT NULL)")
+
+    def test_case_takes_a_branch_only_if_its_condition_is_true(self) -> None:
+        """A condition that is UNKNOWN, also NOT of UNKNOWN, does not choose its branch, as in DuckDB."""
+        unknown: Predicate = Eq(Column("u"), 1)
+        case: Case = Case(
+            [(unknown, Constant(1)), (Not(unknown), Constant(2))], Constant(3)
+        )
+        self.assertEqual(
+            self.duckdb_value(
+                "CASE WHEN NULL = 1 THEN 1 WHEN NOT (NULL = 1) THEN 2 ELSE 3 END"
+            ),
+            3,
+        )
+        self.assertEqual(case.evaluate(self.ROW), 3)
+        self.assertEqual(eval_compiled(case, self.ROW), 3)
+
+
 class TestCompile(unittest.TestCase):
     """The Python source code that expressions compile into."""
 
@@ -356,10 +613,19 @@ class TestCompile(unittest.TestCase):
             And(Or(a, b), c).compile(), f"({a_code} or {b_code}) and {c_code}"
         )
 
-        # Not always wraps its part:
-        self.assertEqual(Not(a).compile(), f"not ({a_code})")
+        # Not is the test of its part for FALSE, always in parentheses: the opposite comparison, and the other word
+        # over the tests of the parts of a connective:
+        a_false: str = "arithmetic.compare('>=', tup['a'], 1)"
+        b_false: str = "arithmetic.compare('<=', tup['b'], 2)"
+        self.assertEqual(Not(a).compile(), f"({a_false})")
         self.assertEqual(
-            Or(Not(And(a, b)), c).compile(), f"not ({a_code} and {b_code}) or {c_code}"
+            Or(Not(And(a, b)), c).compile(), f"(({a_false}) or ({b_false})) or {c_code}"
+        )
+
+        # an And around the Not keeps the Not's or together:
+        self.assertEqual(
+            And(Not(And(a, b)), c).compile(),
+            f"(({a_false}) or ({b_false})) and {c_code}",
         )
 
 
@@ -1329,12 +1595,12 @@ class TestRefusedInput(unittest.TestCase):
         with self.assertRaises(TypeError):
             Eq(Column("a"), None)  # pyright: ignore[reportArgumentType]
 
-    def test_is_null_needs_column(self) -> None:
-        """IsNull raises a TypeError for a constant or a plain value as operand.
+    def test_is_null_needs_a_value(self) -> None:
+        """IsNull raises a TypeError for a predicate or a plain value as operand.
 
-        Would fail if IsNull accepted a constant, whose test for None is always false and hides a mistake.
+        Would fail if IsNull accepted a predicate, which is no value, or a plain value that is no expression.
         """
-        for operand in [Constant(5), 5]:
+        for operand in [Eq(Column("a"), 1), 5, None]:
             with self.subTest(operand=repr(operand)):
                 with self.assertRaises(TypeError):
                     IsNull(operand)  # pyright: ignore[reportArgumentType]

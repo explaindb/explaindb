@@ -94,8 +94,18 @@ Like(Column("label"), "%xyz")   evaluate({"label": "big xyz"})  →  True
 
 Every other character of the pattern matches only itself: the match is case-sensitive, a `.` or `[` is no regex
 syntax, and there is no escape character, so `\` is an ordinary character, as in DuckDB without an `ESCAPE` clause.
-In SQL, `NULL LIKE '%xyz'` is `NULL`, which keeps no row; here a `None` value makes it false, as a comparison with
-`None` is. `NOT` of it is then true, where SQL's is `NULL` too, as SQL's three-valued logic is not modelled yet.
+In SQL, `NULL LIKE '%xyz'` is `NULL` (UNKNOWN), which keeps no row; here a `None` value makes it false, as a
+comparison with `None` is. `NOT` of it must keep no row either, so every predicate also compiles a second test,
+`compile_false()`, which is true only where the predicate is FALSE; `NOT` compiles the test of its part for FALSE:
+
+```text
+Not(Like(Column("label"), "%xyz"))   compile()  →  ((tup['label'] is not None and
+                                                    re.fullmatch('.*xyz', tup['label'], re.DOTALL) is None))
+Not(Lt(Column("a"), 1))              compile()  →  (arithmetic.compare('>=', tup['a'], 1))
+```
+
+UNKNOWN is the case where neither test is true; `AND` and `OR` combine both tests by Kleene's logic, with Python's
+short-circuit `and` and `or`.
 
 A blocking operator ends one loop nest and starts the next. A sort emits a loop that appends every tuple to a
 buffer, then sorts the buffer, then a new loop over the buffer that holds the code of the operators above it.

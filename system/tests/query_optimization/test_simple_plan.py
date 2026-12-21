@@ -22,6 +22,7 @@
 # pylint: disable=invalid-name,missing-class-docstring,missing-function-docstring
 """Tests for simple plans: the right-deep plan of a query graph selects the rows DuckDB selects."""
 
+import itertools
 import math
 import re
 import tempfile
@@ -3028,6 +3029,248 @@ class ShopDistinctSimplePlanTest(ShopDuckDBTestCase):
                 "        TableScan(shop.orders AS o)",
             ],
         )
+
+
+class ShopNullSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with NULL, IS [NOT] NULL and NOT over values that may be NULL return DuckDB's rows,
+    interpreted and compiled, with and without the reduction by Bloom filters: SQL's three-valued logic.
+
+    ``customer c LEFT JOIN orders o ON c.id = o.customer_id`` gives nine rows: the seven orders and customers 5 and 6
+    without one. Over them, P and Q take every pair of TRUE, FALSE and UNKNOWN once:
+
+    ======== ===== ===== ===== ===== ===== ===== ======= ======= =======
+    row      o 1   o 2   o 3   o 4   o 5   o 7   o 8     c 5     c 6
+    ======== ===== ===== ===== ===== ===== ===== ======= ======= =======
+    P        TRUE  TRUE  TRUE  FALSE FALSE FALSE UNKNOWN UNKNOWN UNKNOWN
+    Q        TRUE  FALSE UNKN. TRUE  FALSE UNKN. UNKNOWN TRUE    FALSE
+    ======== ===== ===== ===== ===== ===== ===== ======= ======= =======
+    """
+
+    #: P and Q over the rows of the LEFT JOIN, see the class docstring; {c} and {o} name the id columns:
+    P: str = "CASE WHEN {o} IN (1, 2, 3) THEN 1 WHEN {o} IN (4, 5, 7) THEN 0 END = 1"
+    Q: str = (
+        "CASE WHEN {o} IN (1, 4) OR {c} = 5 THEN 1 WHEN {o} IN (2, 5) OR {c} = 6 THEN 0 END = 1"
+    )
+
+    #: the conditions over P and Q whose value is checked on every row:
+    FORMULAS: list[str] = [
+        "P",
+        "NOT P",
+        "NOT (NOT P)",
+        "P AND Q",
+        "P OR Q",
+        "NOT (P AND Q)",
+        "NOT (P OR Q)",
+        "NOT P AND Q",
+        "P OR NOT Q",
+        "NOT P OR NOT Q",
+        "NOT (NOT P AND NOT Q)",
+        "(P OR Q) AND NOT (P AND Q)",
+    ]
+
+    #: the comparison operators of SQL:
+    OPERATORS: list[str] = ["=", "<>", "<", "<=", ">", ">="]
+
+    def formula(self, text: str, c: str, o: str) -> str:
+        """A formula with P and Q written out.
+
+        :param text: The formula over P and Q, e.g. ``NOT (P AND Q)``.
+        :param c: The column of the customer id.
+        :param o: The column of the order id.
+        :return: The condition in SQL.
+        """
+        p: str = "(" + self.P.format(c=c, o=o) + ")"
+        q: str = "(" + self.Q.format(c=c, o=o) + ")"
+        return text.replace("P", p).replace("Q", q)
+
+    def queries(self) -> list[str]:
+        """The queries that are compared with DuckDB.
+
+        :return: The queries, each with ORDER BY where the order of its rows matters.
+        """
+        queries: list[str] = []
+        # the truth tables of NOT, AND and OR: each formula as TRUE, FALSE or UNKNOWN of a CASE over the nine rows,
+        # and as the condition of WHERE over a derived table, which keeps only its TRUE rows:
+        values: str = ", ".join(
+            f"CASE WHEN {self.formula(text, 'c.id', 'o.id')} THEN 'T' "
+            f"WHEN NOT ({self.formula(text, 'c.id', 'o.id')}) THEN 'F' ELSE 'U' END AS v{number}"
+            for number, text in enumerate(self.FORMULAS)
+        )
+        queries.append(
+            f"SELECT c.id, o.id AS oid, {values} FROM customer c LEFT JOIN orders o ON c.id = o.customer_id"
+        )
+        derived: str = (
+            "(SELECT c.id AS cid, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id) t"
+        )
+        queries.extend(
+            f"SELECT t.cid, t.oid FROM {derived} WHERE {self.formula(text, 't.cid', 't.oid')}"
+            for text in self.FORMULAS
+        )
+
+        # every comparison with NULL, alone, under NOT, and next to a TRUE or FALSE part:
+        for operator in self.OPERATORS:
+            queries.extend(
+                [
+                    f"SELECT o.id FROM orders o WHERE o.id {operator} NULL",
+                    f"SELECT o.id FROM orders o WHERE NOT (NULL {operator} o.total)",
+                    f"SELECT o.id FROM orders o WHERE o.id {operator} NULL OR o.id > 4",
+                    f"SELECT o.id FROM orders o WHERE NOT (o.id {operator} NULL AND o.id > 4)",
+                    f"SELECT o.id FROM orders o WHERE NOT (o.id {operator} NULL OR o.id > 4)",
+                    f"SELECT c.id, CASE WHEN NOT (o.total {operator} 1.50) THEN 'F' WHEN o.total {operator} 1.50 "
+                    f"THEN 'T' ELSE 'U' END AS v FROM customer c LEFT JOIN orders o ON c.id = o.customer_id",
+                ]
+            )
+
+        queries.extend(
+            [
+                # IN and NOT IN with NULL in the list, NOT BETWEEN with a NULL bound:
+                "SELECT o.id FROM orders o WHERE o.id IN (1, NULL)",
+                "SELECT o.id FROM orders o WHERE o.id NOT IN (1, NULL)",
+                "SELECT o.id FROM orders o WHERE o.id NOT IN (1, 2)",
+                "SELECT o.id FROM orders o WHERE o.id NOT BETWEEN 3 AND NULL",
+                "SELECT o.id FROM orders o WHERE o.id NOT BETWEEN NULL AND 3",
+                # the NULL literal in outputs, arithmetic, CASE results and aggregates, which skip it:
+                "SELECT o.id, NULL AS x, o.id + NULL AS y, -NULL AS z, NULL * 2 AS w FROM orders o",
+                "SELECT o.id, CASE WHEN o.id > 3 THEN NULL WHEN o.id > 1 THEN o.id ELSE o.total END AS x "
+                "FROM orders o",
+                "SELECT sum(NULL) AS s, avg(NULL) AS a, min(NULL) AS mi, max(NULL) AS ma, count(NULL) AS k, "
+                "count(*) AS n FROM orders o",
+                "SELECT o.customer_id, sum(CASE WHEN o.id > 3 THEN NULL ELSE o.total END) AS s, "
+                "avg(CASE WHEN o.id > 3 THEN NULL ELSE o.id END) AS a, "
+                "count(CASE WHEN o.id > 3 THEN NULL ELSE 1 END) AS k FROM orders o GROUP BY o.customer_id",
+                "SELECT o.id, CASE o.customer_id WHEN NULL THEN 'null' ELSE 'other' END AS x FROM orders o",
+                # values of the kind NULL that are no literal: a CASE of NULLs only, min(NULL) and a subquery of it,
+                # next to numbers of a CASE, which take the type of the numbers:
+                "SELECT o.id, CASE WHEN o.id = 1 THEN 1 ELSE CASE WHEN o.id = 2 THEN NULL END END AS x FROM orders o",
+                "SELECT o.id, CASE WHEN o.id = 1 THEN (SELECT max(NULL) AS m FROM nation n) ELSE 1 END AS x "
+                "FROM orders o",
+                "SELECT o.id, CASE WHEN o.id > 1 THEN o.id + (SELECT max(NULL) AS m FROM nation n) ELSE 1.5 END AS x "
+                "FROM orders o",
+                "SELECT o.id, CASE WHEN o.id > 1 THEN min(NULL) ELSE o.total END AS x FROM orders o "
+                "GROUP BY o.id, o.total",
+                # NULL in + - * with an integer is an integer, in / a DOUBLE:
+                "SELECT o.id, o.id + NULL AS a, NULL * o.id AS b, o.total / NULL AS c, "
+                "CASE WHEN o.id > 9 THEN o.id - NULL ELSE o.total END AS d FROM orders o",
+                # IS [NOT] NULL over the columns of LEFT, RIGHT and FULL JOIN, in CASE, ON and HAVING:
+                "SELECT c.id, CASE WHEN o.id IS NULL THEN 'none' ELSE 'some' END AS x, "
+                "CASE WHEN o.total IS NOT NULL THEN o.total ELSE 0 END AS t FROM customer c "
+                "LEFT JOIN orders o ON c.id = o.customer_id",
+                "SELECT n.id, c.id AS cid, CASE WHEN n.id IS NULL THEN 1 ELSE 0 END AS x FROM nation n "
+                "RIGHT JOIN customer c ON n.id = c.id",
+                "SELECT c.id, o.id AS oid, CASE WHEN c.id IS NULL THEN 'c' WHEN o.id IS NULL THEN 'o' "
+                "ELSE 'both' END AS x FROM customer c FULL JOIN orders o ON c.id = o.id",
+                "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "AND o.total IS NOT NULL AND o.id IS NULL",
+                "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "AND NOT (CASE WHEN o.id > 3 THEN o.total END > 1)",
+                "SELECT c.id, count(o.id) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "GROUP BY c.id HAVING max(o.total) IS NULL",
+                "SELECT c.id, count(o.id) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "GROUP BY c.id HAVING sum(o.total) IS NOT NULL AND NOT (sum(o.total) > 5)",
+                # IS NULL over a CASE without ELSE, arithmetic over NULL and a derived table over a LEFT JOIN:
+                "SELECT o.id FROM orders o WHERE CASE WHEN o.id > 3 THEN o.total END IS NULL",
+                "SELECT o.id FROM orders o WHERE o.id + NULL IS NULL AND NOT (o.id IS NULL)",
+                f"SELECT t.cid FROM {derived} WHERE t.oid IS NULL",
+                f"SELECT t.cid, t.oid FROM {derived} WHERE t.oid IS NOT NULL AND NOT (t.oid > 3)",
+                # aggregates over no row, which are NULL, and the value of a scalar subquery without a row:
+                "SELECT count(*) AS k FROM orders o WHERE o.id > 100 HAVING max(o.id) IS NULL",
+                "SELECT count(*) AS k FROM orders o WHERE o.id > 100 HAVING NOT (sum(o.total) > 1)",
+                "SELECT count(*) AS k FROM orders o HAVING count(*) > 5 OR min(o.id) NOT BETWEEN 1 AND 2",
+                "SELECT o.id, CASE WHEN (SELECT max(n.id) FROM nation n WHERE n.id > 10) IS NULL THEN 'none' "
+                "ELSE 'some' END AS x FROM orders o",
+                "SELECT o.id FROM orders o WHERE o.id + (SELECT max(n.id) FROM nation n WHERE n.id > 10) IS NULL",
+                "SELECT n.id FROM nation n WHERE NOT (n.id = (SELECT max(c.id) FROM customer c WHERE c.id > 100))",
+                "SELECT n.id FROM nation n WHERE NOT (n.id = (SELECT max(c.id) FROM customer c))",
+                # NOT over a value that may be NULL, in WHERE, HAVING, CASE and the residual of NOT EXISTS:
+                "SELECT o.id FROM orders o WHERE NOT (CASE WHEN o.id = 1 THEN 1 END = 1)",
+                "SELECT o.id FROM orders o WHERE CASE WHEN o.id > 3 THEN o.id END NOT IN (4, 5)",
+                "SELECT o.id FROM orders o WHERE CASE WHEN o.id > 3 THEN o.id END NOT BETWEEN 1 AND 4",
+                "SELECT o.id, CASE WHEN NOT (CASE WHEN o.id > 3 THEN o.total END > 1) THEN 1 ELSE 0 END AS x "
+                "FROM orders o",
+                "SELECT o.customer_id FROM orders o GROUP BY o.customer_id "
+                "HAVING NOT (sum(CASE WHEN o.id > 3 THEN o.total END) > 1)",
+                "SELECT c.id, sum(o.total) AS s FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "GROUP BY c.id HAVING NOT (sum(o.total) > 1)",
+                "SELECT o.id, count(*) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+                "GROUP BY o.id HAVING NOT (o.id > 1)",
+                "SELECT c.id, count(*) AS k FROM customer c FULL JOIN orders o ON c.id = o.id GROUP BY c.id "
+                "HAVING NOT (c.id > 2)",
+                "SELECT t.cid FROM (SELECT c.id AS cid, o.id AS oid FROM customer c FULL JOIN orders o "
+                "ON c.id = o.id) t WHERE NOT (t.oid > 2)",
+                "SELECT t.nid FROM (SELECT n.id AS nid, o.total AS x FROM nation n LEFT JOIN orders o "
+                "ON n.id = o.id) t WHERE NOT EXISTS (SELECT * FROM customer c WHERE c.id = t.nid AND NOT (t.x > 5))",
+                # UNKNOWN in the ON of an inner JOIN keeps no row, NULL is one value of DISTINCT and is skipped by an
+                # aggregate over DISTINCT values:
+                "SELECT c.id, o.id AS oid FROM customer c JOIN orders o ON c.id = o.customer_id "
+                "AND NOT (CASE WHEN o.id > 3 THEN o.total END > 1)",
+                "SELECT DISTINCT CASE WHEN o.id > 3 THEN NULL ELSE o.customer_id END AS k FROM orders o",
+                "SELECT count(DISTINCT CASE WHEN o.id > 3 THEN NULL ELSE o.customer_id END) AS k, "
+                "sum(DISTINCT CASE WHEN o.id > 3 THEN NULL ELSE o.customer_id END) AS s FROM orders o",
+                # NULL last in ORDER BY, ascending and descending, and NULL as a group of its own:
+                "SELECT o.id, CASE WHEN o.id > 3 THEN NULL ELSE o.total END AS x FROM orders o "
+                "ORDER BY x DESC, o.id",
+                "SELECT o.id, CASE WHEN o.id > 3 THEN NULL ELSE o.total END AS x FROM orders o ORDER BY x, o.id",
+                "SELECT t.k, count(*) AS n FROM (SELECT CASE WHEN o.id > 3 THEN NULL ELSE o.customer_id END AS k "
+                "FROM orders o) t GROUP BY t.k ORDER BY t.k",
+            ]
+        )
+        return queries
+
+    def test_queries_return_the_rows_of_duckdb_in_every_mode(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, in DuckDB's order as far as it is determined,
+        interpreted and compiled, each with and without the reduction by Bloom filters.
+        """
+        nulls: int = 0
+        unknowns: int = 0
+        for sql in self.queries():
+            with self.subTest(sql=sql):
+                # DuckDB's rows:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                nulls += sum(value is None for row in expected for value in row)
+                unknowns += sum(value == "U" for row in expected for value in row)
+                graph: QueryGraph = self.graph_of(sql)
+
+                # the rows of every mode:
+                for reduction in (False, True):
+                    for mode, rows in (
+                        (
+                            "interpreted",
+                            run_simple_plan(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                        (
+                            "compiled",
+                            query_rows_compiled(
+                                graph,
+                                self.store,
+                                self.TA_id,
+                                semi_join_reduction=reduction,
+                            ),
+                        ),
+                    ):
+                        with self.subTest(mode=mode, reduction=reduction):
+                            self.assertSameRowsInSortOrder(
+                                rows, expected, sort_positions(graph), rel_tol=REL_TOL
+                            )
+        # the queries do produce NULL and UNKNOWN:
+        self.assertGreater(nulls, 0)
+        self.assertGreater(unknowns, 0)
+
+    def test_p_and_q_take_every_pair_of_truth_values(self) -> None:
+        """P and Q of the class docstring take each of the nine pairs of TRUE, FALSE and UNKNOWN on one row."""
+        value: str = "CASE WHEN {f} THEN 'T' WHEN NOT ({f}) THEN 'F' ELSE 'U' END"
+        rows: list[tuple[Any, ...]] = self.connection.execute(
+            f"SELECT {value.format(f=self.formula('P', 'c.id', 'o.id'))}, "
+            f"{value.format(f=self.formula('Q', 'c.id', 'o.id'))} "
+            "FROM customer c LEFT JOIN orders o ON c.id = o.customer_id"
+        ).fetchall()
+        self.assertEqual(sorted(rows), sorted(itertools.product("TFU", repeat=2)))
 
 
 class TpchSimplePlanTest(DuckDBRowsTestCase):

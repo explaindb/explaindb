@@ -581,7 +581,7 @@ def _expression(data: Any, path: str, scope: _Scope, depth: int) -> Expression:
             return _built(path, lambda: Neg(_value(operand)))
         if op == "ExtractYear":
             return _built(path, lambda: ExtractYear(_value(operand)))
-        return _built(path, lambda: IsNull(_column(operand)))
+        return _built(path, lambda: IsNull(_value(operand)))
     if op == "AggregateCall":
         return _aggregate_call(data, path, scope, depth)
     if op == "Case":

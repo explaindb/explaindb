@@ -468,6 +468,8 @@ class ExpressionJsonTest(unittest.TestCase):
         Or(Eq(Column("a"), 1)),
         Not(IsNull(QualifiedColumn("o", "id"))),
         IsNull(Column("a")),
+        IsNull(Add(Column("a"), Null())),
+        Not(IsNull(Case([(Gt(Column("a"), 1), Column("a"))]))),
         Like(QualifiedColumn("p", "p_name"), "%green_%\\"),
     ]
 
@@ -585,7 +587,10 @@ class ExpressionJsonTest(unittest.TestCase):
             ({"op": "Eq", "left": column, "right": {"op": "Bad"}}, "e.right"),
             ({"op": "Neg", "operand": {"op": "Eq", "left": column, "right": one}}, "e"),
             ({"op": "ExtractYear", "operand": one}, "e"),
-            ({"op": "IsNull", "operand": one}, "e"),
+            (
+                {"op": "IsNull", "operand": {"op": "Eq", "left": column, "right": one}},
+                "e",
+            ),
             ({"op": "Like", "operand": one, "pattern": "%"}, "e"),
             ({"op": "Like", "operand": column, "pattern": 1}, "e.pattern"),
             ({"op": "And", "parts": []}, "e.parts"),

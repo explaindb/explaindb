@@ -309,8 +309,8 @@ def compare(symbol: str, left: Any, right: Any) -> bool:
     ``0.1``, and ``2**53 + 1`` equals the ``float`` ``2**53``. An ``int`` too large for a ``float``, which no integer
     type of DuckDB holds, is compared exactly. A NaN compared with a number follows DuckDB's order: NaN equals NaN and
     is larger than every other number, ``inf`` included. Other values are compared by Python's operator. A comparison
-    with ``None`` (NULL) is false, as DuckDB's is NULL, which keeps no row; ``NOT`` of it would be true here, where
-    DuckDB's is NULL too, so the SQL translator refuses ``NOT`` over such a comparison.
+    with ``None`` (NULL) is false, as DuckDB's is NULL (UNKNOWN), which keeps no row; ``NOT`` of it is UNKNOWN too,
+    which :class:`~system.query_processing.expressions.Not` tests by the opposite comparison, also false with ``None``.
 
     :param symbol: The operator of Python, one of ``== != < <= > >=``.
     :param left: The left value.

@@ -47,7 +47,23 @@ conjuncts of `HAVING` and lists the aggregates of the query, each once. As in Du
 another aggregate. In `HAVING`, a name that is both a column and an output name is the column; inside an aggregate, an
 output name is no column at all. `HAVING` without `GROUP BY` and aggregates does not group: it filters the rows, whose
 outputs then can only be constants. Without `GROUP BY`, `sum`, `avg`, `min` and `max` over no row are NULL (`None`):
-arithmetic over them is `None`, and a comparison with them keeps no row; `NOT` over such a comparison is refused.
+arithmetic over them is `None`, and a comparison with them is UNKNOWN (see **NULL** below).
+
+**NULL** is the value that is missing: the literal `NULL`, a column of the table an outer join pads, a `CASE` without
+a true condition, an aggregate over no row, a scalar subquery without a row. It may stand wherever a value may and fits
+every type; in a `CASE` only the other results decide the type. Arithmetic over NULL is NULL (`o.id + NULL`), and a
+comparison with NULL is neither true nor false but **UNKNOWN**, even `NULL = NULL`. So conditions have three values,
+as in SQL-92 and DuckDB: `NOT` of UNKNOWN is UNKNOWN, `FALSE AND UNKNOWN` is FALSE, `TRUE OR UNKNOWN` is TRUE, the
+other `AND` and `OR` with an UNKNOWN part are UNKNOWN. `WHERE`, `HAVING`, `ON` and a `CASE` condition act only on
+TRUE. Hence `x NOT IN (1, NULL)`, which is `NOT (x = 1 OR x = NULL)`, keeps no row at all. To test for NULL, write
+`x IS NULL` or `x IS NOT NULL`, which are always TRUE or FALSE. A condition is no value here: `SELECT x IS NULL AS b`
+(a BOOLEAN in DuckDB), `IS TRUE`, `IS FALSE` and `NULL` as a whole condition are refused; write a `CASE`.
+
+| `p`     | `q`     | `NOT p` | `p AND q` | `p OR q` |
+|---------|---------|---------|-----------|----------|
+| TRUE    | UNKNOWN | FALSE   | UNKNOWN   | TRUE     |
+| FALSE   | UNKNOWN | TRUE    | FALSE     | UNKNOWN  |
+| UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN   | UNKNOWN  |
 
 `ORDER BY` sorts by **outputs**, ascending (`ASC`) or descending (`DESC`): an output is named by its number
 (`ORDER BY 2`), its name (`ORDER BY revenue`) or an expression equal to its value (`ORDER BY sum(o.total)` for the
@@ -108,8 +124,8 @@ cheaper, with NULL, while `WHERE o.total > 1` would drop it. So such a conjunct 
 `r` and a column of the left side. NULL then flows on: `count(o.id)` does not count it (`count(*)` does), `sum`,
 `avg`, `min` and `max` skip it and are NULL over NULL only, arithmetic over NULL is NULL, a comparison with NULL keeps
 no row, NULL forms a group of its own, and `ORDER BY` puts it last in both directions. Refused are a conjunct of `ON`
-that does not read `r` or compares the two sides other than by an equality of two columns, a `WHERE` conjunct that
-reads `r` (DuckDB applies it after the join), and `NOT` in `HAVING` over a value that may be NULL.
+that does not read `r` or compares the two sides other than by an equality of two columns, and a `WHERE` conjunct that
+reads `r` (DuckDB applies it after the join).
 
 `a RIGHT [OUTER] JOIN r ON condition` is `r LEFT JOIN a ON condition` with the tables swapped: it keeps every row of
 `r`, and `a` is the nullable relation. The graph shows the outer edge from `r` to `a`, `r - a (left outer)`, though
@@ -230,15 +246,16 @@ and the like, window functions, `ORDER BY ALL`, `NULLS FIRST`,
 outside a conjunct of the `WHERE` of the query and with a subquery of several tables, grouping, order or limit, a
 derived table without a name or with `ORDER BY` or `LIMIT`, a scalar subquery in `GROUP BY`, `ORDER BY` or `LIMIT`,
 inside an aggregate or a derived table, or with an `ORDER BY` or `LIMIT` of its own, `ILIKE`, `LIKE … ESCAPE`,
+`IS TRUE`, `IS FALSE`, `NULL` as a condition, a condition as a value, `+`, `-` or `*` of a DECIMAL and NULL and a
+column of a derived table that is always NULL (both of DuckDB's type NULL), date arithmetic with a `CASE` of NULLs only,
 functions other than `CASE`, the aggregates and `extract` of the year, computed outputs without a name other than
 columns, constants, arithmetic and aggregates (or with a unary plus or a number such as `.5`, which DuckDB shows in
-its name), and computed outputs without a name inside a derived table unless a column alias names them. A correlated derived table, a correlated subquery, `NOT` over a
-comparison with a subquery (which is NULL without a row), a join of a computed number of a derived table (which may
+its name), and computed outputs without a name inside a derived table unless a column alias names them. A
+correlated derived table, a correlated subquery, a join of a computed number of a derived table (which may
 be a `float`) with a DECIMAL, a join on a column of a derived table that may be NULL (e.g. a column of the right
 table of a LEFT JOIN inside it), an expression as a group key (`GROUP BY n.id + 1`), an `ORDER BY` value that is no
-output (`SELECT o.id … ORDER BY o.total`), a `NULL` in a `CASE`, a string literal next to a number or date in a
-`CASE` (DuckDB casts it) and `NOT` over a `CASE` without `ELSE` or over another value that may be NULL (NULL is not
-modelled) are refused after the tables are looked up, and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an
+output (`SELECT o.id … ORDER BY o.total`) and a string literal next to a number or date in a `CASE` (DuckDB casts
+it) are refused after the tables are looked up, and so is an `ON` of a `SEMI JOIN` or `ANTI JOIN` without an
 equality of a column of each table. A correlated `IN` subquery, a subquery table with an alias of the query, an
 output name left of `IN` that stands for an expression, and an `EXISTS` whose condition reads no table of the query
 or several, has no such equality, or whose subquery has an aggregate in its `SELECT` list are refused after the

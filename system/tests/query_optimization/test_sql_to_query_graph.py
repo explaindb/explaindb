@@ -29,6 +29,7 @@ import itertools
 import math
 import re
 import textwrap
+import time
 import unittest
 from unittest import mock
 from decimal import Decimal
@@ -73,6 +74,7 @@ from system.query_processing.expressions import (
     ExtractYear,
     Gt,
     Gte,
+    IsNull,
     Like,
     Lt,
     Lte,
@@ -80,6 +82,7 @@ from system.query_processing.expressions import (
     Ne,
     Neg,
     Not,
+    Null,
     Or,
     Predicate,
     QualifiedColumn,
@@ -1561,6 +1564,169 @@ class CaseTest(ShopTestCase):
                 self.assertIn("in CASE", str(raised.exception))
 
 
+class NullTest(ShopTestCase):
+    """The NULL literal becomes :class:`Null`, ``IS [NOT] NULL`` :class:`IsNull` and its NOT; NULL fits every type."""
+
+    def test_null_literal_wherever_a_value_stands(self) -> None:
+        """NULL in an output, a comparison, an IN list, arithmetic, a CASE result and an aggregate argument."""
+        graph: QueryGraph = self.translate(
+            "SELECT NULL AS a, o.id + NULL AS b, CASE WHEN o.id > 1 THEN NULL ELSE o.total END AS c, "
+            "sum(NULL) AS d FROM orders o WHERE o.id = NULL OR o.customer_id IN (1, NULL) GROUP BY o.id, o.total"
+        )
+        total: QualifiedColumn = col("o", "total")
+
+        # NULL is a value of its own, not folded with the constants around it:
+        self.assertEqual(
+            [output.value for output in graph.outputs],
+            [
+                Null(),
+                Add(col("o", "id"), Null()),
+                Case([(Gt(col("o", "id"), 1), Null())], total),
+                AggregateCall("sum", Null()),
+            ],
+        )
+        self.assertEqual(
+            graph.node("o").filters,
+            (
+                Or(
+                    Eq(col("o", "id"), Null()),
+                    Or(
+                        Eq(col("o", "customer_id"), 1),
+                        Eq(col("o", "customer_id"), Null()),
+                    ),
+                ),
+            ),
+        )
+
+    def test_null_takes_no_part_in_the_type_of_a_case(self) -> None:
+        """A NULL result of a CASE stays NULL; the other results get their common type, as in DuckDB."""
+        graph: QueryGraph = self.translate(
+            "SELECT CASE WHEN o.id > 1 THEN o.id WHEN o.id > 0 THEN NULL ELSE o.total END AS a, "
+            "CASE WHEN o.id > 1 THEN NULL END AS b, CASE WHEN o.id > 1 THEN NULL ELSE 'x' END AS c "
+            "FROM orders o"
+        )
+        condition: Gt = Gt(col("o", "id"), 1)
+        self.assertEqual(
+            [repr(output.value) for output in graph.outputs],
+            [
+                repr(
+                    Case(
+                        [
+                            (condition, Add(col("o", "id"), Decimal("0.00"))),
+                            (Gt(col("o", "id"), 0), Null()),
+                        ],
+                        col("o", "total"),
+                    )
+                ),
+                repr(Case([(condition, Null())])),
+                repr(Case([(condition, Null())], Constant("x"))),
+            ],
+        )
+
+    def test_deeply_nested_case_with_null(self) -> None:
+        """A CASE nested 30 levels deep in THEN, the innermost one with a NULL result, translates at once: the kind
+        of each level is looked up once, not again per enclosing level.
+        """
+        # build CASE WHEN o.id > 1 THEN CASE WHEN o.id > 2 THEN … THEN NULL ELSE 1 END … END:
+        depth: int = 30
+        sql: str = "NULL"
+        for level in range(depth, 0, -1):
+            sql = f"CASE WHEN o.id > {level} THEN {sql} ELSE {level} END"
+        started: float = time.perf_counter()
+        graph: QueryGraph = self.translate(f"SELECT {sql} AS x FROM orders o")
+
+        # the translation takes far less than five seconds and gives a CASE:
+        self.assertLess(time.perf_counter() - started, 5.0)
+        self.assertIsInstance(graph.outputs[0].value, Case)
+
+    def test_null_compares_with_every_kind(self) -> None:
+        """NULL is compared with a string, a date and a number; its comparison is UNKNOWN, no type error."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id FROM orders o, nation n WHERE n.name <> NULL AND o.order_date < NULL "
+            "AND NULL >= o.total AND n.id = o.id"
+        )
+        self.assertEqual(graph.node("n").filters, (Ne(col("n", "name"), Null()),))
+        self.assertEqual(
+            graph.node("o").filters,
+            (Lt(col("o", "order_date"), Null()), Gte(Null(), col("o", "total"))),
+        )
+
+    def test_is_null_and_is_not_null(self) -> None:
+        """``IS NULL``, ``ISNULL`` and ``IS UNKNOWN`` give IsNull; ``IS NOT NULL``, ``NOTNULL`` and ``NOT … IS NULL``
+        its NOT; the operand may be any value, also in ON, CASE and HAVING."""
+        graph: QueryGraph = self.translate(
+            "SELECT c.id, CASE WHEN max(o.total) IS NULL THEN 0 ELSE 1 END AS has FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id AND o.total * 2 IS NOT NULL "
+            "WHERE c.name IS NULL AND c.id ISNULL AND c.nation_id IS UNKNOWN AND c.id NOTNULL "
+            "AND NOT c.name IS NULL GROUP BY c.id HAVING sum(o.total) IS NOT NULL"
+        )
+        name: QualifiedColumn = col("c", "name")
+        self.assertEqual(
+            graph.node("c").filters,
+            (
+                IsNull(name),
+                IsNull(col("c", "id")),
+                IsNull(col("c", "nation_id")),
+                Not(IsNull(col("c", "id"))),
+                Not(IsNull(name)),
+            ),
+        )
+        self.assertEqual(
+            graph.node("o").filters, (Not(IsNull(Mul(col("o", "total"), 2))),)
+        )
+        self.assertEqual(
+            graph.having, (Not(IsNull(AggregateCall("sum", col("o", "total")))),)
+        )
+        self.assertEqual(
+            str(graph.outputs[1].value),
+            "CASE WHEN max(o.total) IS NULL THEN 0 ELSE 1 END",
+        )
+
+    def test_not_over_a_value_that_may_be_null_translates(self) -> None:
+        """NOT over a comparison with a value that may be NULL is kept as written: the predicates follow three-valued
+        logic, so it is UNKNOWN where DuckDB's is."""
+        graph: QueryGraph = self.translate(
+            "SELECT o.id FROM orders o WHERE NOT (CASE WHEN o.id = 1 THEN 1 END = 1) "
+            "AND NOT (o.id = (SELECT max(n.id) FROM nation n))"
+        )
+        self.assertEqual(
+            [str(predicate) for predicate in graph.node("o").filters],
+            [
+                "NOT (CASE WHEN o.id = 1 THEN 1 END = 1)",
+                "NOT (o.id = (subquery 1))",
+            ],
+        )
+
+    def test_derived_columns_that_may_be_null(self) -> None:
+        """A column of a derived table that shows a CASE with a NULL result or arithmetic over NULL may be NULL, so it
+        is no join key, also of IN and NOT IN; a CASE whose results are never NULL is one.
+        """
+        refused: list[str] = [
+            "SELECT c.id FROM (SELECT CASE WHEN o.id > 1 THEN NULL ELSE o.id END AS k FROM orders o) t, customer c "
+            "WHERE t.k = c.id",
+            "SELECT c.id FROM (SELECT o.id + NULL AS k FROM orders o) t, customer c WHERE t.k = c.id",
+            "SELECT o.id FROM orders o WHERE o.id IN (SELECT CASE WHEN n.id > 1 THEN n.id END AS x FROM nation n)",
+        ]
+        for sql in refused:
+            with self.subTest(sql=sql):
+                with self.assertRaisesRegex(
+                    UnsupportedSQLError, "of a derived table that may be NULL"
+                ):
+                    self.translate(sql)
+
+        # a CASE with ELSE over columns that are never NULL is a join key:
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM (SELECT CASE WHEN o.id > 1 THEN o.id ELSE 0 END AS k FROM orders o) t, customer c "
+            "WHERE t.k = c.id"
+        )
+        self.assertEqual(len(graph.edges), 1)
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """extract of NULL is a Binder Error in DuckDB."""
+        with self.assertRaisesRegex(ValueError, "extract needs a date, not a null"):
+            self.translate("SELECT extract(year FROM NULL) AS y FROM orders o")
+
+
 class GroupByTest(ShopTestCase):
     """GROUP BY, HAVING and the aggregates count, sum, avg, min and max become the grouping of the query graph."""
 
@@ -3005,7 +3171,7 @@ class OrderByLimitTest(ShopTestCase):
             # a comparison, whose aggregate reads o.total, which need not be a group key:
             (
                 "SELECT o.customer_id FROM orders o GROUP BY o.customer_id ORDER BY sum(o.total) = 1",
-                "the expression SUM(o.total) = 1 over a column",
+                "the condition SUM(o.total) = 1 as a value",
             ),
             ("SELECT o.id FROM orders o ORDER BY 1 + 0", "ORDER BY the constant 1 + 0"),
             ("SELECT o.id FROM orders o ORDER BY TRUE", "ORDER BY the constant TRUE"),
@@ -3828,10 +3994,6 @@ class RefusalTest(ShopTestCase):
             "a scalar subquery inside a derived table",
         ),
         (
-            "SELECT id FROM nation WHERE NOT (id = (SELECT max(id) FROM customer))",
-            "NOT over a scalar subquery",
-        ),
-        (
             "SELECT id FROM nation ORDER BY (SELECT max(id) FROM customer)",
             "a subquery in ORDER BY",
         ),
@@ -4056,12 +4218,76 @@ class RefusalTest(ShopTestCase):
         ("SELECT id FROM nation WHERE FALSE", "the condition FALSE"),
         ("SELECT id FROM nation WHERE NOT TRUE", "the condition TRUE"),
         ("SELECT id FROM nation WHERE id = 1 OR TRUE", "the condition TRUE"),
-        (
-            "SELECT n.id FROM nation n WHERE n.id IS NULL",
-            "the condition n.id IS NULL (Is)",
-        ),
         ("SELECT n.id FROM nation n WHERE n.id", "the condition n.id (Column)"),
-        ("SELECT id FROM nation WHERE id = NULL", "the expression NULL (Null)"),
+        # NULL as a condition, IS TRUE, and a condition as a value, which gives a BOOLEAN:
+        ("SELECT n.id FROM nation n WHERE NULL", "the condition NULL (Null)"),
+        (
+            "SELECT n.id FROM nation n WHERE n.id = 1 OR NULL",
+            "the condition NULL (Null)",
+        ),
+        ("SELECT n.id FROM nation n WHERE n.id IS TRUE", "the condition n.id IS TRUE"),
+        (
+            "SELECT n.id FROM nation n WHERE NOT n.id IS FALSE",
+            "the condition n.id IS FALSE",
+        ),
+        (
+            "SELECT n.id FROM nation n WHERE (n.id = 1) IS NULL",
+            "the condition n.id = 1 as a value",
+        ),
+        (
+            "SELECT n.id IS NULL AS b FROM nation n",
+            "the condition n.id IS NULL as a value",
+        ),
+        ("SELECT n.id > 1 AS b FROM nation n", "the condition n.id > 1 as a value"),
+        (
+            "SELECT n.id FROM nation n WHERE NULL IS NULL",
+            "the condition NULL IS NULL without a column",
+        ),
+        # NULL in arithmetic next to a string literal or a date, which DuckDB accepts:
+        (
+            "SELECT 'a' + NULL AS x FROM nation n",
+            "a string literal in arithmetic over a column",
+        ),
+        ("SELECT o.order_date + NULL AS x FROM orders o", "date arithmetic"),
+        (
+            "SELECT o.order_date + CASE WHEN o.id = 1 THEN NULL END AS x FROM orders o",
+            "date arithmetic",
+        ),
+        # + - * of a DECIMAL and NULL, which DuckDB types as NULL:
+        (
+            "SELECT o.total + NULL AS x FROM orders o",
+            "NULL in arithmetic with a DECIMAL",
+        ),
+        (
+            "SELECT CASE WHEN o.id > 9 THEN NULL * o.total ELSE o.id END AS x FROM orders o",
+            "NULL in arithmetic with a DECIMAL",
+        ),
+        (
+            "SELECT 1.5 - CASE WHEN o.id = 1 THEN NULL END AS x FROM orders o",
+            "NULL in arithmetic with a DECIMAL",
+        ),
+        # a column of a derived table that is always NULL, which DuckDB types as NULL:
+        (
+            "SELECT c.id FROM (SELECT NULL AS k FROM orders o) t, customer c WHERE t.k = c.id",
+            "the column k of the derived table t, which is always NULL",
+        ),
+        (
+            "SELECT t.k FROM (SELECT max(NULL) AS k FROM orders o) t",
+            "the column k of the derived table t, which is always NULL",
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE o.id NOT IN (SELECT NULL AS x FROM nation n)",
+            "the column x of the derived table unnamed_subquery, which is always NULL",
+        ),
+        (
+            "SELECT CASE WHEN o.id = 1 THEN o.order_date ELSE NULL END + 1 AS x FROM orders o",
+            "date arithmetic",
+        ),
+        # WHERE over the right table of a LEFT JOIN, also with IS NULL:
+        (
+            "SELECT c.id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.id IS NULL",
+            "the condition o.id IS NULL of WHERE over a nullable table of an outer join",
+        ),
         ("SELECT id FROM nation WHERE id = 7 // 2", "the integer division 7 // 2"),
         ("SELECT id FROM nation WHERE id = 7 % 2", "the expression 7 % 2 (Mod)"),
         (
@@ -4073,7 +4299,7 @@ class RefusalTest(ShopTestCase):
             "the integer division n.id // 2",
         ),
         ("SELECT n.id % 2 AS m FROM nation n", "the expression n.id % 2 over a column"),
-        ("SELECT n.id = 1 AS b FROM nation n", "the expression n.id = 1 over a column"),
+        ("SELECT n.id = 1 AS b FROM nation n", "the condition n.id = 1 as a value"),
         # conjuncts that fit no place of the graph:
         (
             "SELECT n.id FROM nation n WHERE 1 = 1",
@@ -4123,26 +4349,6 @@ class RefusalTest(ShopTestCase):
         (
             "SELECT o.order_date + min(o.id) AS d FROM orders o GROUP BY o.order_date",
             "date arithmetic",
-        ),
-        # an aggregate over no row is NULL, and NOT of a comparison with NULL is not modelled:
-        (
-            "SELECT count(*) AS c FROM orders o HAVING NOT (sum(o.total) > 1)",
-            "NOT over a value that may be NULL",
-        ),
-        (
-            "SELECT count(*) AS c FROM orders o HAVING count(*) > 5 OR min(o.id) NOT BETWEEN 1 AND 2",
-            "NOT over a value that may be NULL",
-        ),
-        # with GROUP BY, an aggregate over a table of a LEFT JOIN and a group key of such a table may be NULL:
-        (
-            "SELECT c.id, sum(o.total) AS s FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
-            "GROUP BY c.id HAVING NOT (sum(o.total) > 1)",
-            "NOT over a value that may be NULL",
-        ),
-        (
-            "SELECT o.id, count(*) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
-            "GROUP BY o.id HAVING NOT (o.id > 1)",
-            "NOT over a value that may be NULL",
         ),
         # the ON condition of a LEFT JOIN:
         (
@@ -4218,11 +4424,6 @@ class RefusalTest(ShopTestCase):
             "a semi join of o, a nullable table of an outer join",
         ),
         (
-            "SELECT c.id, count(*) AS k FROM customer c FULL JOIN orders o ON c.id = o.id GROUP BY c.id "
-            "HAVING NOT (c.id > 2)",
-            "NOT over a value that may be NULL",
-        ),
-        (
             "SELECT n.id FROM nation n RIGHT JOIN customer c ON n.id = c.id SEMI JOIN orders o ON c.id = o.id",
             "a SEMI JOIN after a RIGHT JOIN",
         ),
@@ -4243,18 +4444,7 @@ class RefusalTest(ShopTestCase):
             "SELECT c.id FROM customer c FULL JOIN orders o ON TRUE",
             "FULL JOIN o without an equality of columns in ON",
         ),
-        # a column of a derived table over a FULL JOIN may be NULL:
-        (
-            "SELECT t.cid FROM (SELECT c.id AS cid, o.id AS oid FROM customer c FULL JOIN orders o ON c.id = o.id) t "
-            "WHERE NOT (t.oid > 2)",
-            "NOT over a value that may be NULL",
-        ),
-        # so may a column of a derived table that is a CASE without ELSE, also as a join key, unlike a count of it:
-        (
-            "SELECT t.k FROM (SELECT CASE WHEN o.id > 2 THEN o.customer_id END AS k FROM orders o) t "
-            "WHERE NOT (t.k > 2)",
-            "NOT over a value that may be NULL",
-        ),
+        # a column of a derived table that is a CASE without ELSE may be NULL, so it is no join key:
         (
             "SELECT t.k FROM (SELECT CASE WHEN o.id > 2 THEN o.customer_id END AS k FROM orders o) t, customer c "
             "WHERE t.k = c.id",
@@ -4298,12 +4488,7 @@ class RefusalTest(ShopTestCase):
             "SELECT CASE WHEN o.id = 1 THEN o.order_date END + 1 AS d FROM orders o",
             "date arithmetic",
         ),
-        # CASE with a NULL, which no expression holds, and with a string literal that DuckDB casts to the type of the
-        # other results:
-        (
-            "SELECT CASE WHEN o.id = 1 THEN NULL ELSE 2 END AS x FROM orders o",
-            "the expression NULL (Null)",
-        ),
+        # CASE with a string literal that DuckDB casts to the type of the other results:
         (
             "SELECT CASE WHEN o.id = 1 THEN o.order_date ELSE '2024-05-05' END AS x FROM orders o",
             "a string literal next to a date in CASE",
@@ -4312,47 +4497,7 @@ class RefusalTest(ShopTestCase):
             "SELECT CASE WHEN o.id = 1 THEN 'a' ELSE o.total END AS x FROM orders o",
             "a string literal next to a number in CASE",
         ),
-        # NOT over a CASE without ELSE, whose NULL is not modelled, also as NOT IN, NOT BETWEEN, in a condition of a
-        # CASE and inside an aggregate in HAVING:
-        (
-            "SELECT o.id FROM orders o WHERE NOT (CASE WHEN o.id = 1 THEN 1 END = 1)",
-            "NOT over a CASE without ELSE",
-        ),
-        (
-            "SELECT o.id FROM orders o WHERE CASE WHEN o.id = 1 THEN 1 END NOT IN (1, 2)",
-            "NOT over a CASE without ELSE",
-        ),
-        (
-            "SELECT o.id FROM orders o WHERE CASE WHEN o.id = 1 THEN 1 END NOT BETWEEN 1 AND 2",
-            "NOT over a CASE without ELSE",
-        ),
-        (
-            "SELECT CASE WHEN NOT (CASE WHEN o.id = 1 THEN 1 END = 1) THEN 1 ELSE 0 END AS x FROM orders o",
-            "NOT over a CASE without ELSE",
-        ),
-        (
-            "SELECT o.customer_id FROM orders o GROUP BY o.customer_id "
-            "HAVING NOT (sum(CASE WHEN o.id > 3 THEN o.total END) > 1)",
-            "NOT over a CASE without ELSE",
-        ),
-        # NOT over an aggregate that may be NULL, in a condition of a CASE in an output:
-        (
-            "SELECT CASE WHEN NOT (sum(o.total) > 1) THEN 1 ELSE 0 END AS x FROM orders o",
-            "NOT over a value that may be NULL",
-        ),
-        # NOT over a column of the right table of a LEFT JOIN, in a condition of a CASE in an output:
-        (
-            "SELECT c.id, CASE WHEN NOT (o.total > 5) THEN 1 ELSE 0 END AS x FROM customer c "
-            "LEFT JOIN orders o ON c.id = o.customer_id",
-            "NOT over a value that may be NULL",
-        ),
-        # a column of a derived table that may be NULL, under NOT in WHERE and as a join key; a sum without GROUP BY
-        # is NULL over no row:
-        (
-            "SELECT t.cid FROM (SELECT c.id AS cid, o.total AS x FROM customer c "
-            "LEFT JOIN orders o ON c.id = o.customer_id) t WHERE NOT (t.x > 5)",
-            "NOT over a value that may be NULL",
-        ),
+        # a column of a derived table that may be NULL as a join key; a sum without GROUP BY is NULL over no row:
         (
             "SELECT c.id FROM customer c, (SELECT c2.id AS cid, o.customer_id AS ocid FROM customer c2 "
             "LEFT JOIN orders o ON c2.id = o.customer_id) t WHERE c.id = t.ocid",
@@ -5730,12 +5875,6 @@ class ExistsTest(ShopTestCase):
                 "SELECT c.id, o.id AS oid FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
                 "WHERE EXISTS (SELECT * FROM nation n WHERE n.id = o.id)",
                 "a semi join of o, a nullable table of an outer join",
-            ),
-            # NOT in a residual over a column of a derived table that may be NULL:
-            (
-                "SELECT t.nid FROM (SELECT n.id AS nid, o.total AS x FROM nation n LEFT JOIN orders o "
-                "ON n.id = o.id) t WHERE NOT EXISTS (SELECT * FROM customer c WHERE c.id = t.nid AND NOT (t.x > 5))",
-                "NOT over a value that may be NULL",
             ),
         ]
         for sql, construct in cases:

@@ -237,6 +237,15 @@ class InJoinFilter(Predicate):
         self.join_filter.passed += passes
         return passes
 
+    def evaluate_false(self, _object: Any) -> bool:
+        """See :meth:`~system.query_processing.expressions.Predicate.evaluate_false`; the check never is UNKNOWN, so
+        it is FALSE where it does not pass."""
+        return not self.evaluate(_object)
+
+    def compile_false(self) -> str:
+        """See :meth:`~system.query_processing.expressions.Predicate.compile_false` and :meth:`evaluate_false`."""
+        return f"not ({self.compile()})"
+
     def compile(self) -> str:
         """See :meth:`Expression.compile`; a call of ``contains_key`` of the filter the join's code built.
 
