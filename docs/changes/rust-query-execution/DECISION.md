@@ -38,6 +38,11 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
 - **Hash keys**: `HashKey` (`key_value`) has Python's dict equality: every number that equals a decimal of the port is
   that decimal with as few digits after the point as possible (`1`, `1.0`, `Decimal("1.00")` one key), any other float
   its bits; all NaNs one key; `0.0` and `-0.0` one key.
+- **Expressions** (`expressions.rs`): a port of `expressions.py` without `compile` and `imports`. Two enums, `Value`
+  and `Predicate`, one variant per Python class (the six comparisons one variant with an `Operator`), so a predicate
+  where a value belongs does not compile; building functions check the rest as Python's constructors and panic.
+  `evaluate` gives `Result<_, QueryError>`; `evaluate_false` gives the three-valued logic exactly as Python. A constant
+  LIKE pattern becomes a `LikePattern` when the predicate is built. A row is `Tuple`, an `IndexMap` of `Scalar`s.
 - **DISTINCT aggregates** fold their values in the order of first sight in Python (MR "DISTINCT aggregates fold their
   values in the order of first sight"), so Rust's insertion order gives the same float sums.
 

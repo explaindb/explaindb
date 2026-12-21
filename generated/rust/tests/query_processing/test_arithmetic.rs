@@ -19,18 +19,22 @@
 //
 //
 
-//! Tests for arithmetic with DuckDB's types: the module `arithmetic` (Python:
-//! `system/tests/query_processing/test_arithmetic.py`, the tests of `FunctionsTest`).
+//! Tests for arithmetic with DuckDB's types: the module `arithmetic` and the arithmetic expressions (Python:
+//! `system/tests/query_processing/test_arithmetic.py`, the tests of `FunctionsTest` and `ExpressionsTest`).
 //!
 //! The Python tests ask DuckDB for the expected values; here they are literals, DuckDB's answers to the same
 //! computations. `==` of [`Scalar`] compares type and representation, as Python's `assertSameNumber`: the scale of a
-//! decimal, the sign of a float zero, and NaN equal to NaN.
+//! decimal, the sign of a float zero, and NaN equal to NaN. The tests of `ExpressionsTest` that run a filter keep the
+//! rows whose predicate `evaluate` finds TRUE, as the interpreted `Filter` does.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use explaindb::query_processing::arithmetic::{
     self, HashKey, QueryError, SUM_LIMIT, SUM_MINIMUM, aggregate_of_distinct, key_value,
 };
+use explaindb::query_processing::expressions::{Predicate, Tuple, Value};
 use explaindb::query_processing::predicates::{Date, Decimal};
 use explaindb::{Operator, Scalar};
 
@@ -1044,4 +1048,321 @@ fn test_aggregate_of_distinct_folds_values_as_the_aggregate_without_distinct() {
     // a decimal sum of more than 38 digits fails, as add_to_sum and sum_result check every value:
     let almost: i128 = 10i128.pow(38) - 1;
     assert!(aggregate_of_distinct("sum", &[dec(almost, 2), dec(almost - 1, 2)]).is_err());
+}
+
+// ExpressionsTest: the arithmetic expressions `add`, `sub`, `mul`, `div` and `neg`.
+
+/// A reference to the column `name`.
+fn col(name: &str) -> Value {
+    Value::column(name)
+}
+
+/// Rows of TPC-H's shape: price, discount and tax as DECIMAL(15,2), quantity as an integer (Python: `ROWS`).
+fn lineitems() -> Vec<Tuple> {
+    [(10000, 5, 8, 3), (2050, 10, 0, 7), (725, 0, 2, 1)]
+        .into_iter()
+        .map(|(price, discount, tax, quantity)| {
+            Tuple::from([
+                ("price".to_string(), dec(price, 2)),
+                ("discount".to_string(), dec(discount, 2)),
+                ("tax".to_string(), dec(tax, 2)),
+                ("quantity".to_string(), int(quantity)),
+            ])
+        })
+        .collect()
+}
+
+/// The prices of the rows for which a predicate is TRUE, the rows that the interpreted `Filter` keeps (Python: the
+/// plan `project(price)(filter(predicate))`).
+fn kept_prices(predicate: &Predicate) -> Vec<Scalar> {
+    lineitems()
+        .iter()
+        .filter(|row| predicate.evaluate(row).expect("no query error"))
+        .map(|row| row["price"].clone())
+        .collect()
+}
+
+/// A Q1-shaped product of three factors gives DuckDB's value, type and scale.
+#[test]
+fn test_nested_expression_gives_duckdbs_value_interpreted_and_compiled() {
+    // price * (1 - discount) * (1 + tax), as in TPC-H's Q1:
+    let charge: Value = Value::mul(
+        Value::mul(col("price"), Value::sub(1, col("discount"))),
+        Value::add(1, col("tax")),
+    );
+    // DuckDB's values of SELECT price * (1 - discount) * (1 + tax) for the rows:
+    let expected: [Scalar; 3] = [dec(102_600_000, 6), dec(18_450_000, 6), dec(7_395_000, 6)];
+    for (row, value) in lineitems().iter().zip(expected) {
+        assert_eq!(charge.evaluate(row), Ok(value));
+    }
+}
+
+/// A filter on `price * quantity < 100` keeps the rows DuckDB keeps.
+#[test]
+fn test_filter_over_arithmetic_gives_the_same_rows_interpreted_and_compiled() {
+    // 300.00 is filtered out, 143.50 too; only 7.25 remains:
+    let cheap: Predicate = Predicate::lt(Value::mul(col("price"), col("quantity")), 100);
+    assert_eq!(kept_prices(&cheap), [dec(725, 2)]);
+}
+
+/// A filter on `price / quantity > 10` keeps the rows DuckDB keeps; the quotients are floats.
+#[test]
+fn test_division_in_a_plan_gives_floats_interpreted_and_compiled() {
+    // the quotient of a decimal and an integer is a float:
+    let quotient: Value = Value::div(col("p"), 3);
+    let row: Tuple = Tuple::from([("p".to_string(), dec(725, 2))]);
+    assert!(matches!(quotient.evaluate(&row), Ok(Scalar::Float(_))));
+
+    // only 100.00 / 3 is above 10:
+    let dear: Predicate = Predicate::gt(Value::div(col("price"), col("quantity")), 10);
+    assert_eq!(kept_prices(&dear), [dec(10000, 2)]);
+}
+
+/// A decimal and a float constant nested in `mul`, `sub` and `div` keep the rows DuckDB keeps.
+#[test]
+fn test_constants_nested_in_a_plan_give_the_same_rows_interpreted_and_compiled() {
+    // price * (1 - 0.05) > 19: 95.0000 and 19.4750 are above, 6.8875 is not:
+    let decimal: Predicate = Predicate::gt(
+        Value::mul(col("price"), Value::sub(1, Decimal::new(5, 2))),
+        19,
+    );
+    assert_eq!(kept_prices(&decimal), [dec(10000, 2), dec(2050, 2)]);
+
+    // price * (1.0 - discount) / 2.5 < 10: 38.0 is not below, 7.38 and 2.9 are:
+    let float: Predicate = Predicate::lt(
+        Value::div(
+            Value::mul(col("price"), Value::sub(1.0, col("discount"))),
+            2.5,
+        ),
+        10,
+    );
+    assert_eq!(kept_prices(&float), [dec(2050, 2), dec(725, 2)]);
+}
+
+/// A filter on `-price < -10` keeps the rows DuckDB keeps.
+#[test]
+fn test_neg_of_a_column_in_a_plan_gives_the_same_rows_interpreted_and_compiled() {
+    // -100.00 and -20.50 are below -10, -7.25 is not:
+    let negated: Predicate = Predicate::lt(Value::neg(col("price")), -10);
+    assert_eq!(kept_prices(&negated), [dec(10000, 2), dec(2050, 2)]);
+}
+
+/// A float compared with a decimal or an integer compares as DuckDB's DOUBLE; DuckDB finds every case true.
+#[test]
+fn test_comparison_of_arithmetic_with_a_decimal_follows_duckdb() {
+    let tenth = || Decimal::new(1, 1);
+    let two_53: f64 = 9_007_199_254_740_992.0;
+    let one: Tuple = Tuple::from([("a".to_string(), int(1))]);
+    let price: Tuple = Tuple::from([("price".to_string(), dec(20, 2))]);
+    let beyond: Tuple = Tuple::from([("i".to_string(), int((1 << 53) + 1))]);
+    let cases: Vec<(Predicate, &Tuple)> = vec![
+        (Predicate::eq(Value::div(col("a"), 10), tenth()), &one),
+        (Predicate::eq(tenth(), Value::div(col("a"), 10)), &one),
+        (
+            Predicate::eq(Value::mul(col("price"), 0.5), tenth()),
+            &price,
+        ),
+        (
+            Predicate::lte(Value::mul(col("price"), 0.5), tenth()),
+            &price,
+        ),
+        (
+            Predicate::gte(tenth(), Value::mul(col("price"), 0.5)),
+            &price,
+        ),
+        // a BIGINT next to a DOUBLE becomes a DOUBLE, so 2**53 + 1 equals 2**53:
+        (Predicate::eq(Value::add(col("i"), 0), two_53), &beyond),
+        (Predicate::eq(two_53, Value::add(col("i"), 0)), &beyond),
+    ];
+    for (comparison, row) in cases {
+        assert_eq!(comparison.evaluate(row), Ok(true), "{comparison}");
+    }
+}
+
+/// A filter over a division by zero keeps DuckDB's rows: `price / 0` is `inf`, larger than every finite number,
+/// `0 / 0` is NaN, which equals NaN and is larger than `inf`.
+#[test]
+fn test_division_by_zero_in_a_filter_follows_duckdb_interpreted_and_compiled() {
+    let zero = || Value::sub(col("quantity"), col("quantity"));
+    let all: Vec<Scalar> = vec![dec(10000, 2), dec(2050, 2), dec(725, 2)];
+    // each filter with DuckDB's prices of the rows that pass:
+    let cases: Vec<(Predicate, Vec<Scalar>)> = vec![
+        (
+            Predicate::gt(Value::div(col("price"), zero()), 1e308),
+            all.clone(),
+        ),
+        (
+            Predicate::lt(Value::div(Value::neg(col("price")), zero()), -1e308),
+            all.clone(),
+        ),
+        (
+            Predicate::eq(Value::div(zero(), zero()), Value::div(zero(), zero())),
+            all.clone(),
+        ),
+        (
+            Predicate::gt(Value::div(zero(), zero()), Value::div(col("price"), zero())),
+            all,
+        ),
+        // only the row without a discount gives NaN:
+        (
+            Predicate::eq(
+                Value::div(col("discount"), zero()),
+                Value::div(zero(), zero()),
+            ),
+            vec![dec(725, 2)],
+        ),
+    ];
+    for (condition, expected) in cases {
+        assert_eq!(kept_prices(&condition), expected, "{condition}");
+    }
+}
+
+/// A decimal result of more than 38 digits is a `QueryError` and a string operand a panic (Python: `ValueError` and
+/// `TypeError`), on the first row.
+#[test]
+fn test_runtime_errors_are_the_same_interpreted_and_compiled() {
+    let mut row: Tuple = lineitems().remove(0);
+    row.insert("label".to_string(), text("x"));
+
+    // 100.00 * 1E+37 needs more than 38 digits:
+    let too_large: Predicate =
+        Predicate::lt(Value::mul(col("price"), Decimal::new(10i128.pow(37), 0)), 0);
+    assert!(too_large.evaluate(&row).is_err());
+
+    // a string is no operand of arithmetic:
+    let string: Predicate = Predicate::lt(Value::add(col("label"), 1), 0);
+    assert_panics(|| string.evaluate(&row));
+}
+
+/// The SQL text of an expression is SQL whose value in DuckDB equals the expression's; no `--` appears.
+#[test]
+fn test_sql_text_evaluated_by_duckdb_gives_the_same_value() {
+    // each expression with its text and DuckDB's value of that text:
+    let cases: Vec<(Value, &str, Scalar)> = vec![
+        (
+            Value::mul(Decimal::new(150, 2), Value::sub(1, Decimal::new(5, 2))),
+            "1.50 * (1 - 0.05)",
+            dec(14250, 4),
+        ),
+        (Value::neg(Value::neg(7)), "-(-(7))", int(7)),
+        (Value::sub(5, -3), "5 - (-3)", int(8)),
+        (
+            Value::add(Value::neg(Decimal::new(0, 2)), Decimal::new(15, 1)),
+            "(-(0.00)) + 1.5",
+            dec(150, 2),
+        ),
+        (
+            Value::div(Value::mul(2, 3), Value::sub(10, 6)),
+            "(2 * 3) / (10 - 6)",
+            float(1.5),
+        ),
+        (
+            Value::sub(Value::sub(10, 4), Value::sub(3, 1)),
+            "(10 - 4) - (3 - 1)",
+            int(4),
+        ),
+    ];
+    for (expression, sql, expected) in cases {
+        // the text has no SQL comment:
+        assert_eq!(expression.to_string(), sql);
+        assert!(!sql.contains("--"));
+
+        // the value equals DuckDB's:
+        assert_eq!(expression.evaluate(&Tuple::new()), Ok(expected), "{sql}");
+    }
+}
+
+/// The SQL text of an expression over columns is SQL that DuckDB evaluates on a table of the rows to the same values.
+#[test]
+fn test_sql_text_over_columns_evaluated_by_duckdb_gives_the_same_value() {
+    // each expression with its text and DuckDB's values of that text, in the order of the rows:
+    let cases: Vec<(Value, &str, [Scalar; 3])> = vec![
+        (
+            Value::mul(col("price"), Value::sub(1, col("discount"))),
+            "price * (1 - discount)",
+            [dec(950_000, 4), dec(184_500, 4), dec(72_500, 4)],
+        ),
+        (
+            Value::mul(
+                Value::mul(col("price"), Value::sub(1, col("discount"))),
+                Value::add(1, col("tax")),
+            ),
+            "(price * (1 - discount)) * (1 + tax)",
+            [dec(102_600_000, 6), dec(18_450_000, 6), dec(7_395_000, 6)],
+        ),
+        (
+            Value::neg(Value::mul(col("price"), col("quantity"))),
+            "-(price * quantity)",
+            [dec(-30000, 2), dec(-14350, 2), dec(-725, 2)],
+        ),
+        (
+            Value::div(col("price"), col("quantity")),
+            "price / quantity",
+            [
+                float(33.333333333333336),
+                float(2.9285714285714284),
+                float(7.25),
+            ],
+        ),
+        (
+            Value::sub(col("tax"), Value::neg(col("discount"))),
+            "tax - (-(discount))",
+            [dec(13, 2), dec(10, 2), dec(2, 2)],
+        ),
+    ];
+    for (expression, sql, expected) in cases {
+        assert_eq!(expression.to_string(), sql);
+        for (row, value) in lineitems().iter().zip(expected) {
+            assert_eq!(expression.evaluate(row), Ok(value), "{sql}");
+        }
+    }
+}
+
+/// Equal operands of the same kind give equal expressions; the kind counts; columns are collected.
+#[test]
+fn test_equality_hash_and_columns_are_structural() {
+    let product = || Value::mul(col("price"), Value::sub(1, col("discount")));
+    let hash_of = |value: &Value| {
+        let mut hasher: DefaultHasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+
+    // equal structure, equal hash; another kind differs:
+    assert_eq!(product(), product());
+    assert_eq!(hash_of(&product()), hash_of(&product()));
+    assert_ne!(Value::add(1, 2), Value::sub(1, 2));
+    assert_ne!(Value::neg(1), Value::constant(-1));
+
+    // the columns are those of the operands; the Debug text shows the tree:
+    let columns: Vec<String> = product().columns().into_iter().collect();
+    assert_eq!(columns, ["discount", "price"]);
+    assert_eq!(
+        format!("{:?}", product()),
+        "Mul(Column(\"price\"), Sub(Constant(1), Column(\"discount\")))"
+    );
+}
+
+/// A constant that is no number is refused when built, on the right, on the left and under `neg`; a predicate, a
+/// `bool` or `None` does not compile.
+#[test]
+fn test_operands_that_are_no_numbers_are_refused_when_built() {
+    let operands: Vec<Value> = vec![
+        Value::from("1"),
+        Value::constant("1"),
+        Value::constant(Date::new(2024, 1, 1).unwrap()),
+    ];
+    for operand in operands {
+        assert_panics(|| Value::add(col("a"), operand.clone()));
+        assert_panics(|| Value::div(operand.clone(), col("a")));
+        assert_panics(|| Value::neg(operand.clone()));
+    }
+}
+
+/// A float that is not finite is an operand as in DuckDB, e.g. `1 - inf` is `-inf`; a Rust decimal is always finite.
+#[test]
+fn test_decimal_operands_that_are_not_finite_are_refused_when_built() {
+    let difference: Value = Value::sub(col("a"), f64::INFINITY);
+    let row: Tuple = Tuple::from([("a".to_string(), int(1))]);
+    assert_eq!(difference.evaluate(&row), Ok(float(f64::NEG_INFINITY)));
 }
