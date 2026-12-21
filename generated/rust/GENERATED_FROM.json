@@ -215,7 +215,7 @@
       "path": "src/query_processing/arithmetic.rs"
     },
     {
-      "sha256": "sha256:b5e46cfb6bd32c03",
+      "sha256": "sha256:5c69e34addcb553f",
       "sources": [
         {
           "sha256": "sha256:3beb3a1f28fb94c3",
@@ -470,7 +470,7 @@
       "path": "tests/indexes/test_utils.rs"
     },
     {
-      "sha256": "sha256:27fb3566900481e2",
+      "sha256": "sha256:49400c449fba9fab",
       "sources": [],
       "path": "tests/query_processing/arithmetic.rs"
     },

@@ -242,16 +242,14 @@ pub fn python_float_text(value: f64) -> String {
     if value.is_infinite() {
         return format!("{sign}inf");
     }
-    // Rust's `{:e}` gives the shortest digits that give the float back, e.g. `1.25e3`, as Python's `repr`; where it
-    // needs all 17 digits, the float can lie halfway between two candidates for the last digit, and Python takes the
-    // correctly rounded one (to the even digit on a tie), as Rust's exact `{:.16e}` does:
-    let mut scientific: String = format!("{:e}", value.abs());
-    if scientific
+    // Rust's `{:e}` gives the shortest number of digits that give the float back, e.g. `1.25e3`, as Python's `repr`;
+    // but on a tie in the last of these digits, Python takes the correctly rounded one (to the even digit), as Rust's
+    // exact `{:.precision$e}` does with as many digits, so the digits are written again that way:
+    let shortest: String = format!("{:e}", value.abs());
+    let digit_count: usize = shortest
         .split_once('e')
-        .is_some_and(|(mantissa, _)| mantissa.len() == 18)
-    {
-        scientific = format!("{:.16e}", value.abs());
-    }
+        .map_or(1, |(mantissa, _)| mantissa.replace('.', "").len());
+    let scientific: String = format!("{:.precision$e}", value.abs(), precision = digit_count - 1);
     let (mantissa, exponent): (&str, &str) =
         scientific.split_once('e').unwrap_or((&scientific, "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);

@@ -80,6 +80,10 @@ fn test_python_float_text_matches_pythons_repr() {
         (f64::NAN, "nan"),
         (1e22, "1e+22"),
         (2.5, "2.5"),
+        // a tie in the last of fewer digits (823849900334458.25 and 97610977572194.625 exactly): Python rounds to the
+        // even one:
+        (823849900334458.2, "823849900334458.2"),
+        (97610977572194.62, "97610977572194.62"),
         // 17 digits on a tie between two last digits (3.44599151611328125 and -1871062060253205.25 exactly):
         // Python rounds to the even one:
         (f64::from_bits(0x400b_9164_0000_0000), "3.4459915161132812"),
