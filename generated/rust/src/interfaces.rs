@@ -22,3 +22,4 @@
 //! Interfaces (Python: the package `system/interfaces/`).
 
 pub mod bit_sequence;
+pub mod query_processing;

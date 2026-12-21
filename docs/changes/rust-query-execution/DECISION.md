@@ -44,6 +44,15 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
   every variant with such checks holds a payload with private fields, so it can only be built by its function.
   `evaluate` gives `Result<_, QueryError>`; `evaluate_false` gives the three-valued logic exactly as Python. A constant
   LIKE pattern becomes a `LikePattern` when the predicate is built. A row is `Tuple`, an `IndexMap` of `Scalar`s.
+- **Operators** (`operators.rs`, part I; part II adds the set operations, `Sort`, `Limit` and `GroupBy`): the
+  interpreted push model of `operators.py`, without `compile`, `Scan`, `Print` and `Count`. The trait `Operator`
+  (`src/interfaces/query_processing/operators.rs`) is implemented by each operator; operators are `Rc<dyn Operator>`
+  owned by their parent, which they reach by a `Weak`; the state of a run lies in `Cell`/`RefCell`. `interpret_open`
+  and `interpret_next` return `Result<(), QueryError>`; programming errors (a missing column, a map clash, bad keys
+  or names) panic. Join keys are `Vec<HashKey>`, so composite keys, NaN and `None` match as in Python; tuples merge
+  in Python's direction and come out in Python's order. `TableScan` reads through the trait `ReadableStore`, a port
+  of the `Protocol`, implemented by every transactional store of `Tuple`s and shared as `Rc<RefCell<…>>`. `SHJ` has
+  no Bloom filter slot yet (the plan JSON of phase 1 refuses one).
 - **DISTINCT aggregates** fold their values in the order of first sight in Python (MR "DISTINCT aggregates fold their
   values in the order of first sight"), so Rust's insertion order gives the same float sums.
 

@@ -30,10 +30,13 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 
+use explaindb::interfaces::query_processing::operators::Operator as _;
 use explaindb::query_processing::expressions::{
     AggregateFunction, Expression, Like, Predicate, Tuple, Value, aggregates_in,
 };
+use explaindb::query_processing::operators::{Collect, Filter, Relation};
 use explaindb::query_processing::predicates::{Date, Decimal};
 use explaindb::query_processing::strings::LikePattern;
 use explaindb::{Operator, Scalar};
@@ -1556,6 +1559,140 @@ fn test_refused_escapes() {
     }
 }
 
+// TestFilter: the operator Filter with a predicate, interpreted.
+
+/// The line items of the filter tests (Python: `LINEITEMS`).
+fn lineitems() -> Vec<Tuple> {
+    [
+        (1, dec(950, 2), date(1993, 12, 31), "R"),
+        (2, dec(1200, 2), date(1994, 1, 1), "N"),
+        (3, dec(1100, 2), date(1994, 6, 15), "A"),
+        (4, dec(325, 2), date(1995, 2, 1), "R"),
+        (5, dec(2000, 2), date(1992, 3, 3), "N"),
+    ]
+    .into_iter()
+    .map(|(orderkey, price, shipdate, flag)| {
+        row(&[
+            ("orderkey", int(orderkey)),
+            ("price", price),
+            ("shipdate", Scalar::Date(shipdate)),
+            ("flag", text(flag)),
+        ])
+    })
+    .collect()
+}
+
+/// Runs a collect operator over a filter with `predicate` over `rows` in memory with the interpreter and returns the
+/// collected rows (Python: `interpret_rows`).
+fn interpret_rows(rows: Vec<Tuple>, predicate: Predicate) -> Vec<Vec<Scalar>> {
+    let sink: Rc<Collect> = Collect::new(Filter::new(Relation::new("r", rows), predicate));
+    sink.interpret_open().expect("no query error");
+    sink.interpret_close();
+    sink.result()
+}
+
+/// The values of the first column of each row.
+fn first_values(rows: &[Vec<Scalar>]) -> Vec<Scalar> {
+    rows.iter().map(|row| row[0].clone()).collect()
+}
+
+/// A filter with Decimal and date constants and an And/Or/Not mix keeps the line items 2 and 4; 3 fails on price and
+/// on flag 'A'.
+#[test]
+fn test_filter_interpreted_equals_compiled() {
+    let predicate: Predicate = Predicate::and(vec![
+        Predicate::gte(col("shipdate"), date(1994, 1, 1)),
+        Predicate::or(vec![
+            Predicate::lt(col("price"), Decimal::new(1050, 2)),
+            Predicate::negate(Predicate::eq(col("flag"), "A")),
+        ]),
+    ]);
+    let interpreted: Vec<Vec<Scalar>> = interpret_rows(lineitems(), predicate);
+    assert_eq!(first_values(&interpreted), [int(2), int(4)]);
+}
+
+/// A filter with a float infinity or NaN constant keeps DuckDB's rows: NaN equals NaN and is larger than every other
+/// number, `inf` included.
+#[test]
+fn test_constants_that_are_not_finite_compare_as_duckdb() {
+    let rows: Vec<Tuple> = [1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+        .into_iter()
+        .map(|ratio| row(&[("ratio", float(ratio))]))
+        .collect();
+
+    // each predicate with the SQL condition DuckDB runs for it and DuckDB's rows, as strings:
+    let cases: Vec<(Predicate, &str, Vec<&str>)> = vec![
+        (
+            Predicate::eq(col("ratio"), f64::NAN),
+            "ratio = 'nan'::DOUBLE",
+            vec!["nan"],
+        ),
+        (
+            Predicate::lt(col("ratio"), f64::NAN),
+            "ratio < 'nan'::DOUBLE",
+            vec!["1.5", "inf", "-inf"],
+        ),
+        (
+            Predicate::gte(col("ratio"), f64::INFINITY),
+            "ratio >= 'inf'::DOUBLE",
+            vec!["nan", "inf"],
+        ),
+        (
+            Predicate::ne(f64::INFINITY, col("ratio")),
+            "'inf'::DOUBLE <> ratio",
+            vec!["1.5", "nan", "-inf"],
+        ),
+        (
+            Predicate::gt(col("ratio"), f64::NEG_INFINITY),
+            "ratio > '-inf'::DOUBLE",
+            vec!["1.5", "nan", "inf"],
+        ),
+    ];
+    for (predicate, sql, expected) in cases {
+        // the SQL of the predicate is DuckDB's condition:
+        assert_eq!(predicate.to_string(), sql);
+
+        // the interpreter keeps DuckDB's rows:
+        let kept: Vec<String> = first_values(&interpret_rows(rows.clone(), predicate))
+            .iter()
+            .map(Scalar::to_string)
+            .collect();
+        assert_eq!(kept, expected, "{sql}");
+    }
+}
+
+/// Two NaN constants are equal with the same hash, but differ from an infinity and from the string 'nan'; Python's
+/// checks of the generated code are not ported.
+#[test]
+fn test_constant_that_is_not_finite_compiles_and_compares_as_equal() {
+    let nan: Value = Value::constant(f64::NAN);
+    assert_eq!(nan, Value::constant(f64::NAN));
+    assert_eq!(hash_of(&nan), hash_of(&Value::constant(f64::NAN)));
+    assert_eq!(
+        Predicate::lt(col("r"), f64::NAN),
+        Predicate::lt(col("r"), f64::NAN)
+    );
+    assert_ne!(nan, Value::constant(f64::INFINITY));
+    assert_ne!(nan, Value::constant("nan"));
+}
+
+/// A filter with a Decimal constant keeps the line items 1, 3 and 4 (Python: `Print` over the filter; Rust collects
+/// the rows, as `Print` is not ported).
+#[test]
+fn test_print_with_decimal_filter() {
+    let predicate: Predicate = Predicate::lt(col("price"), Decimal::new(1150, 2));
+    let interpreted: Vec<Vec<Scalar>> = interpret_rows(lineitems(), predicate);
+    assert_eq!(first_values(&interpreted), [int(1), int(3), int(4)]);
+}
+
+/// A filter with a date constant keeps three line items (Python: `Count` over the filter; Rust counts the collected
+/// rows, as `Count` is not ported).
+#[test]
+fn test_count_with_date_filter() {
+    let predicate: Predicate = Predicate::gte(col("shipdate"), date(1994, 1, 1));
+    assert_eq!(interpret_rows(lineitems(), predicate).len(), 3);
+}
+
 // TestRefusedInput: expressions refuse every input that is no valid constant or predicate.
 
 /// A constant cannot be `None`; Python's other refused types (bool, datetime, a str subclass, a list) are no
@@ -1570,6 +1707,19 @@ fn test_constant_of_wrong_type() {
 fn test_empty_connective() {
     assert_panics(|| Predicate::and(Vec::new()));
     assert_panics(|| Predicate::or(Vec::new()));
+}
+
+// TestMissingColumn: a filter on a column that a row lacks panics.
+
+/// The interpreted filter panics for a column that is not in the row (Python: `KeyError`), instead of reading it as
+/// None or as "does not match", which would hide typos.
+#[test]
+fn test_missing_column() {
+    let predicate: Predicate = Predicate::lt(col("pirce"), 10);
+    let message: String = panic_message(catch_unwind(AssertUnwindSafe(|| {
+        interpret_rows(lineitems(), predicate)
+    })));
+    assert!(message.contains("pirce"), "{message}");
 }
 
 // TestLike: the predicate LIKE with the wildcards % and _.
@@ -1903,4 +2053,77 @@ fn test_repr_round_trip_and_other_predicates() {
     assert_ne!(Predicate::like(col("s"), "a"), eq);
     assert_ne!(eq, Predicate::like(col("s"), "a"));
     assert_eq!(HashSet::from([Predicate::like(col("s"), "a"), eq]).len(), 2);
+}
+
+// TestLikeInFilter: a filter with LIKE, interpreted.
+
+/// A filter with LIKE and NOT LIKE keeps the rows 1 and 4.
+#[test]
+fn test_like_in_filter_interpreted_equals_compiled() {
+    let rows: Vec<Tuple> = [
+        (1, "big xyz"),
+        (2, "old xyz"),
+        (3, "small abc"),
+        (4, "new xyz"),
+    ]
+    .into_iter()
+    .map(|(id, label)| row(&[("id", int(id)), ("label", text(label))]))
+    .collect();
+    let predicate: Predicate = Predicate::and(vec![
+        Predicate::like(col("label"), "%xyz"),
+        Predicate::negate(Predicate::like(col("label"), "old%")),
+    ]);
+    assert_eq!(
+        first_values(&interpret_rows(rows, predicate)),
+        [int(1), int(4)]
+    );
+}
+
+/// A pattern with quotes, a backslash, a newline and `'); import os; ('` is data: it matches the rows 1 and 4 only.
+#[test]
+fn test_nasty_pattern() {
+    let pattern: &str = "%'); import os; ('\"'\\\n%";
+    // the nasty constant of TestCodeInjection holds the injection text, but other quotes follow, so it must not
+    // match:
+    let nasty_value: &str = "'); import os; ('\"\"\"'''\\\n\0";
+    let rows: Vec<Tuple> = [
+        (1, "x'); import os; ('\"'\\\ny"),
+        (2, "'); import os; ('"),
+        (3, nasty_value),
+        (4, "'); import os; ('\"'\\\n"),
+    ]
+    .into_iter()
+    .map(|(n, s)| row(&[("n", int(n)), ("s", text(s))]))
+    .collect();
+    let predicate: Predicate = Predicate::like(col("s"), pattern);
+    assert_eq!(
+        first_values(&interpret_rows(rows, predicate)),
+        [int(1), int(4)]
+    );
+}
+
+/// A filter with LIKE panics for a missing column (Python: `KeyError`).
+#[test]
+fn test_like_in_filter_missing_column() {
+    let rows: Vec<Tuple> = vec![row(&[("name", text("big xyz"))])];
+    let predicate: Predicate = Predicate::negate(Predicate::like(col("label"), "%xyz"));
+    let message: String = panic_message(catch_unwind(AssertUnwindSafe(|| {
+        interpret_rows(rows, predicate)
+    })));
+    assert!(message.contains("label"), "{message}");
+}
+
+/// A filter with LIKE keeps no row whose value is None, as DuckDB keeps no row of NULL LIKE: DuckDB's result of
+/// `SELECT n, label FROM (VALUES (1, NULL), (2, 'big xyz')) r(n, label) WHERE label LIKE '%'` is `(2, 'big xyz')`.
+#[test]
+fn test_none_is_filtered_out_as_by_duckdb() {
+    let rows: Vec<Tuple> = vec![
+        row(&[("n", int(1)), ("label", Scalar::None)]),
+        row(&[("n", int(2)), ("label", text("big xyz"))]),
+    ];
+    let predicate: Predicate = Predicate::like(col("label"), "%");
+    assert_eq!(
+        interpret_rows(rows, predicate),
+        [vec![int(2), text("big xyz")]]
+    );
 }

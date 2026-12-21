@@ -23,5 +23,6 @@
 
 pub mod arithmetic;
 pub mod expressions;
+pub mod operators;
 pub mod predicates;
 pub mod strings;
