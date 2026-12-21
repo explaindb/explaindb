@@ -30,6 +30,7 @@ use indexmap::IndexMap;
 
 use crate::error::StoreError;
 use crate::indexes::indexes::{DictionaryIndex, IndexProperties};
+use crate::query_processing::arithmetic::{HashKey, key_value};
 use crate::query_processing::predicates::{Attributes, Clause, Operator, Scalar, WhereClause};
 use crate::stores::mvcc::{
     IsolationLevel, Log, MvccState, Snapshot, TransactionalStore, Validation,
@@ -85,7 +86,7 @@ pub struct IndexCatalogueEntry {
     pub index_properties: IndexProperties,
     /// The index itself: it maps an attribute value to the object ids of the versions that have it (Python: a
     /// `KeyValueStore[object, str]`).
-    pub index: DictionaryIndex<Scalar, String>,
+    pub index: DictionaryIndex<HashKey, String>,
 }
 
 /// A fully transactional versioned (MVCC) key-value store with indexes on object attributes (Python:
@@ -104,8 +105,9 @@ pub struct IndexCatalogueEntry {
 /// transaction (snapshot read) and checks it against the where clause. The index names the candidates, the snapshot
 /// decides. Any other read scans all objects. Both return the same objects.
 ///
-/// The values of the attributes are integers and strings ([`Scalar`]), which every index can hash; Python also
-/// accepts values that cannot be hashed, for which indexing raises. A caller cannot make an index outdated through an
+/// The values of the attributes are scalars ([`Scalar`]); an index keys them by [`HashKey`], which has the equality of
+/// Python's dict keys, so `1`, `1.0` and `Decimal("1.00")` are one key there as in Python. Python also accepts values
+/// that cannot be hashed, for which indexing raises. A caller cannot make an index outdated through an
 /// object a read returns: `read_objects` and `read_object` return copies, `get` a shared reference.
 ///
 /// At most one index per attribute and operator; only equality indexes are supported.
@@ -244,7 +246,7 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedTransactionalKeyValu
     /// If `object_id` is not in `key_value_store` (Python: `KeyError`); a discarded work-in-progress version always
     /// belongs to an object of the store.
     fn deindex_wip_version(
-        index: &mut DictionaryIndex<Scalar, String>,
+        index: &mut DictionaryIndex<HashKey, String>,
         attribute: &str,
         object_id: &str,
         wip_object: &V,
@@ -254,10 +256,10 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedTransactionalKeyValu
         let Some(attribute_value) = wip_object.attribute(attribute) else {
             return;
         };
-        let attribute_value: Scalar = attribute_value.to_scalar();
+        let attribute_key: HashKey = key_value(&attribute_value.to_scalar());
 
         // how often the index lists the object under the value (none if the index has no entry for the value):
-        let Ok(listed_ids) = index.get(&attribute_value) else {
+        let Ok(listed_ids) = index.get(&attribute_key) else {
             return;
         };
         let listed: usize = listed_ids
@@ -265,14 +267,16 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedTransactionalKeyValu
             .filter(|listed_id| listed_id.as_str() == object_id)
             .count();
 
-        // how many committed versions of the object have the value, compared as the index compares its keys (with
-        // ==); a delete marker carries no object, so it is skipped (it was never indexed):
+        // how many committed versions of the object have the value, compared as the index compares its keys (by
+        // their HashKey); a delete marker carries no object, so it is skipped (it was never indexed):
         let committed: usize = key_value_store[object_id]
             .committed
             .iter()
             .filter_map(|version_entry| Self::object_of(Some(version_entry)))
             .filter(|committed_object| {
-                committed_object.attribute(attribute) == Some(attribute_value.as_scalar_ref())
+                committed_object
+                    .attribute(attribute)
+                    .is_some_and(|value| key_value(&value.to_scalar()) == attribute_key)
             })
             .count();
 
@@ -283,7 +287,7 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedTransactionalKeyValu
         // discarded version was indexed (remove one), and once if not (remove none):
         if listed > committed {
             index
-                .delete(&attribute_value, Some(&object_id.to_string()))
+                .delete(&attribute_key, Some(&object_id.to_string()))
                 .expect("the index lists the object under the value");
         }
     }
@@ -291,7 +295,7 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedTransactionalKeyValu
     /// Indexes the object with the object id `object_id` and the version `new_object` in `index` under the value of
     /// its attribute `attribute` (Python: `_index_object`); an object without that attribute is not indexed.
     fn index_object(
-        index: &mut DictionaryIndex<Scalar, String>,
+        index: &mut DictionaryIndex<HashKey, String>,
         attribute: &str,
         object_id: &str,
         new_object: &V,
@@ -301,7 +305,10 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedTransactionalKeyValu
             // add an entry to the index: here is where the inversion happens, i.e. the index maps from the attribute
             // value (key) of the object to the object id (value), whereas the store maps from the object id (key) to
             // the versions of the object (value)
-            index.put(attribute_value.to_scalar(), object_id.to_string());
+            index.put(
+                key_value(&attribute_value.to_scalar()),
+                object_id.to_string(),
+            );
         }
     }
 
@@ -353,7 +360,7 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedTransactionalKeyValu
     pub fn index_for(
         &self,
         where_clause: Option<&dyn Clause<V>>,
-    ) -> Option<&DictionaryIndex<Scalar, String>> {
+    ) -> Option<&DictionaryIndex<HashKey, String>> {
         // only a single equality comparison can use an equality index:
         let where_clause: &WhereClause = where_clause?.as_where_clause()?;
         if where_clause.operator() != Operator::Eq {
@@ -424,7 +431,7 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> IndexedStore
         }
 
         // the only type of index supported at the moment is a dictionary index with support for duplicates:
-        let mut index: DictionaryIndex<Scalar, String> = DictionaryIndex::new();
+        let mut index: DictionaryIndex<HashKey, String> = DictionaryIndex::new();
 
         // bulkload the index with every version of every object in the store:
         for (object_id, kv_entry) in &self.state.key_value_store {
@@ -570,7 +577,7 @@ impl<V: Clone + PartialEq + fmt::Debug + Attributes> TransactionalStore
         // the index names the candidates: every object with an indexed version that has the constant, each id once
         // and sorted, as a fixed order keeps the checksum of validation method 1 independent of the order in which
         // the versions entered the index (no candidates if no version has the constant):
-        let candidate_ids: BTreeSet<&String> = match index.get(constant) {
+        let candidate_ids: BTreeSet<&String> = match index.get(&key_value(constant)) {
             Ok(object_ids) => object_ids
                 .iter()
                 .filter(|object_id| object_id.starts_with(prefix))

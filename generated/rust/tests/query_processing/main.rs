@@ -24,4 +24,6 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod arithmetic;
+mod test_arithmetic;
 mod test_query_processing;

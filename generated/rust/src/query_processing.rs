@@ -21,4 +21,5 @@
 
 //! Query processing (Python: the package `system/query_processing/`).
 
+pub mod arithmetic;
 pub mod predicates;

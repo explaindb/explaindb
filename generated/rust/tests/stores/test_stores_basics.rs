@@ -28,6 +28,7 @@ use std::panic::catch_unwind;
 use std::rc::Rc;
 
 use crate::common::{Named, Stuff, create_fake_data, delete_marker, update};
+use explaindb::query_processing::arithmetic::{HashKey, key_value};
 use explaindb::{
     Attributes, Clause, DictionaryIndex, IndexProperties, IndexedStore,
     IndexedTransactionalKeyValueStore, IsolationLevel, JournalEntry, KvStoreEntry, Log, LogError,
@@ -50,7 +51,7 @@ trait IndexOnA {
 
     /// Returns the index `a_idx` of a store that can have indexes; `None` for one that cannot (Python: the return
     /// value of `_create_index_on_a`).
-    fn index_on_a(&self) -> Option<&DictionaryIndex<Scalar, String>>;
+    fn index_on_a(&self) -> Option<&DictionaryIndex<HashKey, String>>;
 }
 
 impl<V> IndexOnA for TransactionalKeyValueStore<V> {
@@ -58,7 +59,7 @@ impl<V> IndexOnA for TransactionalKeyValueStore<V> {
     fn create_index_on_a(&mut self) {}
 
     /// See [`IndexOnA::index_on_a`]: the MVCC store has no indexes, so this returns `None`.
-    fn index_on_a(&self) -> Option<&DictionaryIndex<Scalar, String>> {
+    fn index_on_a(&self) -> Option<&DictionaryIndex<HashKey, String>> {
         None
     }
 }
@@ -74,7 +75,7 @@ impl<V: Clone + PartialEq + std::fmt::Debug + Attributes> IndexOnA
 
     /// See [`IndexOnA::index_on_a`]: returns the index `a_idx` (Python: `store.indexes_by_name["a_idx"].index`);
     /// panics if [`IndexOnA::create_index_on_a`] has not created it.
-    fn index_on_a(&self) -> Option<&DictionaryIndex<Scalar, String>> {
+    fn index_on_a(&self) -> Option<&DictionaryIndex<HashKey, String>> {
         Some(&self.indexes_by_name["a_idx"].index)
     }
 }
@@ -82,9 +83,9 @@ impl<V: Clone + PartialEq + std::fmt::Debug + Attributes> IndexOnA
 /// Returns the object ids that the index `index` lists for the integer `value`, in the order of the index (Python:
 /// `list(index.get(value))`); [`StoreError::IndexKeyNotFound`] (Python: `KeyError`) if no indexed version has the
 /// value.
-fn listed(index: &DictionaryIndex<Scalar, String>, value: i64) -> Result<Vec<&str>, StoreError> {
+fn listed(index: &DictionaryIndex<HashKey, String>, value: i64) -> Result<Vec<&str>, StoreError> {
     Ok(index
-        .get(&Scalar::Int(value))?
+        .get(&key_value(&Scalar::Int(i128::from(value))))?
         .iter()
         .map(String::as_str)
         .collect())
@@ -4102,7 +4103,7 @@ impl Attributes for OwnerWithA {
             }
             PANIC_ON_READ_OF_A.with(|armed| armed.set(Some(passing_reads - 1)));
         }
-        Some(ScalarRef::Int(self.a))
+        Some(ScalarRef::Int(i128::from(self.a)))
     }
 }
 
@@ -4181,7 +4182,7 @@ fn test_logged_load_fills_the_indexes() {
         .unwrap();
 
     // the index lists every object under its value:
-    let index: &DictionaryIndex<Scalar, String> = &store.indexes_by_name["a_idx"].index;
+    let index: &DictionaryIndex<HashKey, String> = &store.indexes_by_name["a_idx"].index;
     assert_eq!(listed(index, 1), Ok(vec!["x", "z"]));
     assert_eq!(listed(index, 2), Ok(vec!["y"]));
 
@@ -6741,12 +6742,15 @@ fn test_indexed_store_creates_an_index_after_recovery() {
     // an index on the owner created now is registered and lists x once per replayed version and y once:
     recovered.create_index("owner_index", "a", "=").unwrap();
     assert!(recovered.indexes_by_name.contains_key("owner_index"));
-    let index: &DictionaryIndex<Scalar, String> = &recovered.indexes_by_name["owner_index"].index;
+    let index: &DictionaryIndex<HashKey, String> = &recovered.indexes_by_name["owner_index"].index;
     assert_eq!(
-        index.get(&Scalar::from("Ada")),
+        index.get(&key_value(&Scalar::from("Ada"))),
         Ok(&["x".to_string(), "x".to_string()][..])
     );
-    assert_eq!(index.get(&Scalar::from("Bob")), Ok(&["y".to_string()][..]));
+    assert_eq!(
+        index.get(&key_value(&Scalar::from("Bob"))),
+        Ok(&["y".to_string()][..])
+    );
 
     // reads return the same objects as before:
     assert_eq!(read_all(&mut recovered), expected);

@@ -44,8 +44,8 @@ impl Attributes for Stuff {
     /// See [`Attributes::attribute`].
     fn attribute(&self, name: &str) -> Option<ScalarRef<'_>> {
         match name {
-            "a" => Some(ScalarRef::Int(self.a)),
-            "b" => Some(ScalarRef::Int(self.b)),
+            "a" => Some(ScalarRef::Int(i128::from(self.a))),
+            "b" => Some(ScalarRef::Int(i128::from(self.b))),
             _ => None,
         }
     }
@@ -66,7 +66,7 @@ impl Attributes for Named {
     fn attribute(&self, name: &str) -> Option<ScalarRef<'_>> {
         match name {
             "a" => Some(ScalarRef::Str(&self.a)),
-            "b" => Some(ScalarRef::Int(self.b)),
+            "b" => Some(ScalarRef::Int(i128::from(self.b))),
             _ => None,
         }
     }
@@ -86,8 +86,8 @@ impl Attributes for Account {
     /// See [`Attributes::attribute`].
     fn attribute(&self, name: &str) -> Option<ScalarRef<'_>> {
         match name {
-            "a" => Some(ScalarRef::Int(self.a)),
-            "b" => Some(ScalarRef::Int(self.b)),
+            "a" => Some(ScalarRef::Int(i128::from(self.a))),
+            "b" => Some(ScalarRef::Int(i128::from(self.b))),
             _ => None,
         }
     }

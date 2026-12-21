@@ -382,7 +382,7 @@ fn operator_parse_rejects_unknown_symbols() {
 fn scalar_and_scalar_ref_round_trip() {
     let scalars: [Scalar; 4] = [
         Scalar::Int(-5),
-        Scalar::Int(i64::MAX),
+        Scalar::Int(i128::MAX),
         Scalar::Str("abc".to_string()),
         Scalar::Str(String::new()),
     ];

@@ -35,6 +35,8 @@ use explaindb::indexes::radix_trie::{
     DefaultInnerNodeFactory, DefaultLeafFactory, KeyMapping, PrefixDigitMapping,
 };
 use explaindb::indexes::utils::{Descriptor, Triangle, Vector};
+use explaindb::query_processing::arithmetic::{HashKey, key_value};
+use explaindb::query_processing::predicates::Decimal;
 use explaindb::{
     Attributes, BPlusTree, Clause, DictionaryIndex, IndexCatalogueEntry, IndexProperties,
     IndexedStore, IndexedTransactionalKeyValueStore, IsolationLevel, Log, LogError, LogRecord,
@@ -236,8 +238,8 @@ impl Attributes for Stuff {
     /// See [`Attributes::attribute`].
     fn attribute(&self, name: &str) -> Option<ScalarRef<'_>> {
         match name {
-            "a" => Some(ScalarRef::Int(self.a)),
-            "b" => Some(ScalarRef::Int(self.b)),
+            "a" => Some(ScalarRef::Int(i128::from(self.a))),
+            "b" => Some(ScalarRef::Int(i128::from(self.b))),
             _ => None,
         }
     }
@@ -312,8 +314,8 @@ impl Attributes for Row {
             PANIC_ON_NEXT_READ_OF.with(|armed| armed.set(Some((armed_name, passing_reads - 1))));
         }
         match (self, name) {
-            (Row::Ab { a, .. }, "a") => Some(ScalarRef::Int(*a)),
-            (Row::Ab { b, .. } | Row::OnlyB { b }, "b") => Some(ScalarRef::Int(*b)),
+            (Row::Ab { a, .. }, "a") => Some(ScalarRef::Int(i128::from(*a))),
+            (Row::Ab { b, .. } | Row::OnlyB { b }, "b") => Some(ScalarRef::Int(i128::from(*b))),
             _ => None,
         }
     }
@@ -326,9 +328,9 @@ fn row(a: i64, b: i64) -> Row {
 
 /// Returns the object ids that the index `index` lists for the integer `value`, in the order of the index (Python:
 /// `list(index.get(value))`); [`StoreError::IndexKeyNotFound`] if no version has the value.
-fn listed(index: &DictionaryIndex<Scalar, String>, value: i64) -> Result<Vec<&str>, StoreError> {
+fn listed(index: &DictionaryIndex<HashKey, String>, value: i64) -> Result<Vec<&str>, StoreError> {
     Ok(index
-        .get(&Scalar::Int(value))?
+        .get(&key_value(&Scalar::Int(i128::from(value))))?
         .iter()
         .map(String::as_str)
         .collect())
@@ -340,12 +342,12 @@ fn not_listed(value: i64) -> Result<Vec<&'static str>, StoreError> {
 }
 
 /// Returns the index `a_idx` of `store` (Python: `store.indexes_by_name["a_idx"].index`).
-fn a_idx<V>(store: &IndexedTransactionalKeyValueStore<V>) -> &DictionaryIndex<Scalar, String> {
+fn a_idx<V>(store: &IndexedTransactionalKeyValueStore<V>) -> &DictionaryIndex<HashKey, String> {
     &store.indexes_by_name["a_idx"].index
 }
 
 /// Returns the index `b_idx` of `store` (Python: `store.indexes_by_name["b_idx"].index`).
-fn b_idx<V>(store: &IndexedTransactionalKeyValueStore<V>) -> &DictionaryIndex<Scalar, String> {
+fn b_idx<V>(store: &IndexedTransactionalKeyValueStore<V>) -> &DictionaryIndex<HashKey, String> {
     &store.indexes_by_name["b_idx"].index
 }
 
@@ -523,7 +525,7 @@ fn test_create_index_rejects_second_index_on_same_attribute_and_operator() {
     assert_eq!(store.get_suitable_indexes("a", "="), [&a_equals]);
 
     // a1 still holds "1":
-    let a1: &DictionaryIndex<Scalar, String> = &store.indexes_by_name["a1"].index;
+    let a1: &DictionaryIndex<HashKey, String> = &store.indexes_by_name["a1"].index;
     assert_eq!(a1.size(), 1);
     assert_eq!(listed(a1, 2), Ok(vec!["1"]));
 
@@ -3041,17 +3043,24 @@ fn test_index_on_a_string_attribute() {
     store.create_index("a_idx", "a", "=").unwrap();
 
     // the index lists each object under its name:
-    let index: &DictionaryIndex<Scalar, String> = &store.indexes_by_name["a_idx"].index;
-    assert_eq!(index.get(&Scalar::from("Ada")), Ok(&["1".to_string()][..]));
-    assert_eq!(index.get(&Scalar::from("Bob")), Ok(&["2".to_string()][..]));
+    let index: &DictionaryIndex<HashKey, String> = &store.indexes_by_name["a_idx"].index;
+    assert_eq!(
+        index.get(&key_value(&Scalar::from("Ada"))),
+        Ok(&["1".to_string()][..])
+    );
+    assert_eq!(
+        index.get(&key_value(&Scalar::from("Bob"))),
+        Ok(&["2".to_string()][..])
+    );
 
     // a name that no version has is reported by its text, an integer by its digits:
     assert_eq!(
-        index.get(&Scalar::from("Eve")),
+        index.get(&key_value(&Scalar::from("Eve"))),
         Err(StoreError::IndexKeyNotFound("Eve".to_string()))
     );
-    assert_eq!(Scalar::from("Eve").to_string(), "Eve");
-    assert_eq!(Scalar::Int(7).to_string(), "7");
+    assert_eq!(key_value(&Scalar::from("Eve")).to_string(), "Eve");
+    assert_eq!(key_value(&Scalar::Int(7)).to_string(), "7");
+    assert_eq!(key_value(&Scalar::Float(7.0)).to_string(), "7");
 
     // a read of a == "Ada" goes through the index and returns "1":
     let ta_id_1: u64 = store.begin_transaction().unwrap();
@@ -3083,12 +3092,15 @@ fn test_index_on_optional_values() {
     store.create_index("a_idx", "a", "=").unwrap();
 
     // the index lists the objects with Some under their a, and the one with None nowhere:
-    let index: &DictionaryIndex<Scalar, String> = &store.indexes_by_name["a_idx"].index;
+    let index: &DictionaryIndex<HashKey, String> = &store.indexes_by_name["a_idx"].index;
     assert_eq!(
-        index.get(&Scalar::Int(1)),
+        index.get(&key_value(&Scalar::Int(1))),
         Ok(&["1".to_string(), "3".to_string()][..])
     );
-    assert_eq!(index.get(&Scalar::Int(2)), Ok(&["4".to_string()][..]));
+    assert_eq!(
+        index.get(&key_value(&Scalar::Int(2))),
+        Ok(&["4".to_string()][..])
+    );
     assert_eq!(index.size(), 2);
 
     // a read of a == 1 goes through the index and returns "1" and "3":
@@ -3101,5 +3113,37 @@ fn test_index_on_optional_values() {
             ("1".to_string(), Some(Stuff { a: 1, b: 1 })),
             ("3".to_string(), Some(Stuff { a: 1, b: 3 })),
         ])
+    );
+}
+
+/// A read through an equality index finds the objects whose value equals the constant as Python's `==` does, also for
+/// a constant of another number type: the index keys its values by `HashKey`, as Python's dict, so `a == 1.0` and
+/// `a == 1.00` find the objects with the integer `a = 1`, as a scan does.
+#[test]
+fn test_index_finds_equal_numbers_of_other_types() {
+    let mut store: IndexedTransactionalKeyValueStore<Stuff> =
+        IndexedTransactionalKeyValueStore::new();
+    store.put("1", Stuff { a: 1, b: 1 }).unwrap();
+    store.put("2", Stuff { a: 2, b: 2 }).unwrap();
+    store.create_index("a_idx", "a", "=").unwrap();
+
+    // the float 1.0 and the decimal 1.00 find the object with a = 1 through the index:
+    let constants: [Scalar; 2] = [Scalar::Float(1.0), Scalar::Decimal(Decimal::new(100, 2))];
+    for constant in constants {
+        let ta_id: u64 = store.begin_transaction().unwrap();
+        let where_a: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", constant.clone()));
+        assert!(store.index_for(Some(&*where_a)).is_some());
+        assert_eq!(
+            store.read_objects(ta_id, Some(where_a), true, ""),
+            Ok(vec![("1".to_string(), Stuff { a: 1, b: 1 })]),
+            "{constant}"
+        );
+    }
+    // the float 0.5 equals no integer:
+    let ta_id: u64 = store.begin_transaction().unwrap();
+    let where_half: Rc<dyn Clause<Stuff>> = Rc::new(WhereClause::new("a", "==", 0.5));
+    assert_eq!(
+        store.read_objects(ta_id, Some(where_half), true, ""),
+        Ok(vec![])
     );
 }

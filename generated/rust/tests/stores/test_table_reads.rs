@@ -85,8 +85,8 @@ impl Attributes for Row {
     /// column. The tags are no scalar and cannot be read by a where clause.
     fn attribute(&self, name: &str) -> Option<ScalarRef<'_>> {
         match (self, name) {
-            (Row::Part { size, .. }, "size") => Some(ScalarRef::Int(*size)),
-            (Row::Orders { total }, "total") => Some(ScalarRef::Int(*total)),
+            (Row::Part { size, .. }, "size") => Some(ScalarRef::Int(i128::from(*size))),
+            (Row::Orders { total }, "total") => Some(ScalarRef::Int(i128::from(*total))),
             _ => None,
         }
     }

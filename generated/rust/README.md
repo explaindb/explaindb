@@ -59,6 +59,7 @@ The port is built in steps (see
 | 6 | radix trie (`RadixTrie`) and Christmas tree (`ChristmasTree`) | done |
 | 7 | layer of a storage hierarchy (`StorageLayer`) with address conversion | done |
 | 8 | bit sequences, bitmap indexes and Bloom filter | in progress: the integer, the list and the WAH bit sequence (`IntegerBitSequence`, `BitListBitSequence`, `WahBitSequence`); the bitmap indexes and the Bloom filter follow |
+| 9 | query execution: Rust runs the plans that Python makes (see [`docs/changes/rust-query-execution`](../../docs/changes/rust-query-execution/DECISION.md)) | in progress: the values of a query (`Decimal`, `Date`, the extended `Scalar`) and DuckDB's arithmetic (`arithmetic.rs`); expressions, operators, the plan reader and the query program follow |
 
 The notebooks and the query optimizer stay Python only.
 
@@ -162,7 +163,8 @@ committed results.
 
 | Python | Rust |
 |---|---|
-| [`system/query_processing/predicates.py`](../../system/query_processing/predicates.py) | [`src/query_processing/predicates.rs`](src/query_processing/predicates.rs) |
+| [`system/query_processing/predicates.py`](../../system/query_processing/predicates.py), and the values of Python that the query code computes with (`int`, `str`, `float`, `Decimal`, `datetime.date`, `None`) | [`src/query_processing/predicates.rs`](src/query_processing/predicates.rs) (`WhereClause`, `Scalar`, `ScalarRef`, `Decimal`, `Date`) |
+| [`system/query_processing/arithmetic.py`](../../system/query_processing/arithmetic.py) (arithmetic with DuckDB's types) | [`src/query_processing/arithmetic.rs`](src/query_processing/arithmetic.rs) (`add`, `sub`, `mul`, `div`, `neg`, `add_to_sum`, `sum_result`, `average`, `compare`, `minimum`, `maximum`, `key_value` with `HashKey`, `aggregate_of_distinct`, `QueryError`) |
 | [`system/stores/VersionedKeyValueStore.py`](../../system/stores/VersionedKeyValueStore.py) | [`src/stores/versioned_key_value_store.rs`](src/stores/versioned_key_value_store.rs) |
 | [`system/stores/MVCC.py`](../../system/stores/MVCC.py) | [`src/stores/mvcc.rs`](src/stores/mvcc.rs) |
 | [`system/stores/keys.py`](../../system/stores/keys.py) (object ids of table rows) | [`src/stores/keys.rs`](src/stores/keys.rs) |
@@ -179,6 +181,8 @@ committed results.
 | exceptions raised by the stores, by the indexes, by `system/stores/keys.py`, by the storage layer and by the bit sequences (`KeyError` and its subclass `DuplicateKeyError`, `RuntimeError`, `ValueError`, `IndexError`, `NotImplementedError`, `TransactionAbortedException`, `LogWriteFailedError`) | [`src/error.rs`](src/error.rs) |
 | [`system/benchmarks/workloads.py`](../../system/benchmarks/workloads.py) (benchmark workloads) and its tests [`system/tests/benchmarks/test_store_benchmark.py`](../../system/tests/benchmarks/test_store_benchmark.py) | [`examples/benchmarks/workloads.rs`](examples/benchmarks/workloads.rs) |
 | [`system/tests/query_processing/test_query_processing.py`](../../system/tests/query_processing/test_query_processing.py) | [`tests/query_processing/test_query_processing.rs`](tests/query_processing/test_query_processing.rs) |
+| [`system/tests/query_processing/test_arithmetic.py`](../../system/tests/query_processing/test_arithmetic.py) (the tests of `FunctionsTest`) | [`tests/query_processing/test_arithmetic.rs`](tests/query_processing/test_arithmetic.rs) |
+| (no Python test file; tests of [`system/query_processing/arithmetic.py`](../../system/query_processing/arithmetic.py) and of the values) | [`tests/query_processing/arithmetic.rs`](tests/query_processing/arithmetic.rs): the text of floats and decimals as Python writes it, dates, integers beyond 128 bits, exact decimals whose operand at the common scale exceeds 128 bits, correctly rounded averages, the keys of hash tables across number types, Python's comparisons across number types, the equality of scalars by representation |
 | [`system/tests/stores/test_stores_basics.py`](../../system/tests/stores/test_stores_basics.py) | [`tests/stores/test_stores_basics.rs`](tests/stores/test_stores_basics.rs) |
 | [`system/tests/stores/test_store_anomalies.py`](../../system/tests/stores/test_store_anomalies.py) | [`tests/stores/test_store_anomalies.rs`](tests/stores/test_store_anomalies.rs) |
 | [`system/tests/stores/test_table_reads.py`](../../system/tests/stores/test_table_reads.py) | [`tests/stores/test_table_reads.rs`](tests/stores/test_table_reads.rs) |
@@ -245,7 +249,7 @@ includes the test files of that folder and, where they need them, the shared tes
 | `raise ValueError(...)` in `keys.py` | returns `Err(StoreError::InvalidObjectId(message))` | errors are values in Rust |
 | `_unescape` replaces the matches of the regular expression `_ESCAPE` with the characters in `_ESCAPES` | `unescape` looks for each `%` and looks the escape that starts there up in `ESCAPES` | the crate has no regular expressions |
 | the interface `IndexedACIDStore` (`create_index`, `drop_index`, `get_suitable_indexes`) | the trait `IndexedStore`, implemented by `IndexedTransactionalKeyValueStore` | the contract lives on the trait, as on Python's interface |
-| an index of the indexed store: a `PythonDictionaryIndex` from an attribute value to object ids | `DictionaryIndex<Scalar, String>` | the attribute values are integers or strings (`Scalar`), which hash |
+| an index of the indexed store: a `PythonDictionaryIndex` from an attribute value to object ids | `DictionaryIndex<Scalar, String>` | the attribute values are scalars (`Scalar`); the index keys them by `HashKey` (`arithmetic::key_value`), which has the equality of Python's dict keys, so a read of `a == 1.0` through the index finds `a = 1` as a scan does |
 | `isinstance(where_clause, WHERE_Clause)` in `_index_for` | `Clause::as_where_clause` returns `Some` for a `WhereClause` | a clause is a trait object (`dyn Clause`), which cannot be asked for its type without `Any` |
 | the indexed store overrides `_read_objects_iterable` | it overrides `TransactionalStore::read_snapshot` | Rust's `read_snapshot` does what `_read_snapshot` and `_read_objects_iterable` do together |
 | `KeyError` and `NotImplementedError` of `create_index` and `drop_index` | `Err(StoreError::IndexNameExists)`, `IndexOnAttributeExists`, `IndexNameNotFound`, `OperatorNotSupported` | errors are values in Rust |
@@ -335,7 +339,23 @@ includes the test files of that folder and, where they need them, the shared tes
   `autocommit=True`.
 - `put` takes ownership of the value instead of copying it.
 - Python's unused parameters `persistence_layer` (of the store) and `_object` (of `delete`) are dropped.
-- Integers are `i64`; Python's have no size limit. Python also accepts `True` as an integer constant; Rust does not.
+- Integers are `i128` (`Scalar::Int`), the size of DuckDB's HUGEINT; Python's have no size limit, so an integer
+  result of the arithmetic beyond 128 bits is a `QueryError` where Python computes it exactly (DuckDB already fails
+  beyond 64 bits). Python also accepts `True` as an integer constant; Rust has no truth value among its scalars.
+- `==` of `Scalar` and `ScalarRef` compares type and representation: the decimals `1.0` and `1.00` differ, `0.0` and
+  `-0.0` differ, a NaN equals every NaN; so scalars can be keys of an index and tests check the scale of a decimal.
+  Python's `==` across types (`1 == 1.0 == Decimal("1.00")`) is `ScalarRef::compare`, and the key of a hash table of a
+  query is `HashKey` (`arithmetic::key_value`).
+- A `Decimal` holds at most 38 digits after the point and a coefficient of an `i128`, has no negative zero and no
+  positive exponent (Python's `Decimal("1E+2")` is 100 of scale 0), as the values of DuckDB's DECIMAL; so Python's
+  checks of a decimal NaN or infinity, of more than 39 digits and of a positive exponent have no counterpart.
+- Where `arithmetic.py` raises a `ValueError` (a computation DuckDB refuses), Rust returns a `QueryError` with
+  Python's message; where it raises a `TypeError` (an operand that is no number), Rust panics. `average` takes the
+  count as a `u64`, so Python's `TypeError` for a count that is no integer has no counterpart.
+  `aggregate_of_distinct` panics for an unknown aggregate function, where Python gives the first value.
+- `ScalarRef::compare` (and so `minimum`, `maximum` and a `WhereClause`) orders a decimal and a float NaN as false;
+  Python raises `decimal.InvalidOperation` there. A plan never compares the two: DuckDB casts the decimal to a float
+  first, as `arithmetic::compare` does.
 - `show` and `show_transaction_dictionary` print all levels; Python's `pprint` stops at depth 3.
 - Validation method 2, and method 1 for a transaction that read objects one by one (`read_object`, `insert_object`),
   returns `Err(StoreError::TransactionNotFound)` for a transaction in the trace of committed transactions that is no
@@ -522,6 +542,10 @@ includes the test files of that folder and, where they need them, the shared tes
 |---|---|
 | `test_query_processing.py::test_where_clause` | `test_query_processing.rs::test_where_clause`, with an integer (`Stuff`) and a string (`Named`) attribute, as a Rust field cannot hold both |
 | `test_query_processing.py::test_disjunction` | `test_query_processing.rs::test_disjunction` |
+| `test_arithmetic.py::FunctionsTest`: all tests not listed below | `test_arithmetic.rs`, same names; DuckDB's answers, which the Python tests ask DuckDB for, are literals; cases with values that the port has no counterpart for (a `bool`, a decimal NaN or infinity, integers beyond 128 bits, a decimal of a positive exponent or more than 39 digits, a count that is no integer) are left out, Python's `Decimal("1E+2")` is the decimal 100 of scale 0 and `Decimal("-0.0")` a positive zero |
+| `test_arithmetic.py::test_integers_beyond_128_bits_are_exact` | not ported: integers are `i128` (see the deviations above); `arithmetic.rs` checks the error instead |
+| `test_arithmetic.py::test_the_decimal_context_of_the_caller_does_not_matter` | not ported: Rust has no decimal context |
+| `test_arithmetic.py::ExpressionsTest` | not ported yet: follows with the expressions |
 | `test_stores_basics.py::test_KeyValueStore_basics` | `test_stores_basics.rs::test_key_value_store_basics`, for the versioned, the transactional and the indexed transactional store |
 | `test_stores_basics.py::test_get_of_an_object_without_committed_value_raises_key_error` | `test_stores_basics.rs::test_get_of_an_object_without_committed_value_raises_key_error`, checking `Err(StoreError::NotVisible)` and its message where Python checks the `KeyError`; the cases are named in the assertion messages instead of subtests; without the check that the error comes only when the iterator is advanced (Rust's `get` returns it at once) |
 | `test_stores_basics.py::test_delete_of_an_object_without_committed_value_raises_key_error` | `test_stores_basics.rs::test_delete_of_an_object_without_committed_value_raises_key_error`, checking `Err(StoreError::NotVisible)` and its message where Python checks the `KeyError`; the cases are named in the assertion messages instead of subtests; comparing the values of the versions where Python checks that they are the same objects |
