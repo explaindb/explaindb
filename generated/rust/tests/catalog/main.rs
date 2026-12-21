@@ -21,4 +21,5 @@
 
 //! The tests of the package `catalog`, one module per Python test file in `system/tests/catalog/`.
 
+mod test_schema;
 mod test_types;

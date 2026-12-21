@@ -40,6 +40,11 @@ run_queries`, reading stdin in that program only (one `ALLOWED_LINES` entry), th
   surrogates, numbers beyond a float, nesting deeper than 256) and writing as `dump_json`.
 - **Column types** (`src/catalog/types.rs`): the port of `ColumnType` with its record form, which the plan JSON and
   the row file use for types; the rest of the catalog stays in Python.
+- **Row file** (`src/datasets/row_file.rs`): the reader of `row_file.py` with all its checks and Python's messages,
+  generic over `BufRead`, staying after the end line; `Column` and `check_name` of `schema.py` come along
+  (`src/catalog/schema.rs`). The forms of the fields are checked without regular expressions; a DECIMAL beyond the
+  38 digits of the Rust `Decimal` does not fit its column. `write_rows` stays Python only; `load_rows` follows with the
+  operators, as the store of rows needs the row type of the expressions.
 - **Hash keys**: `HashKey` (`key_value`) has Python's dict equality: every number that equals a decimal of the port is
   that decimal with as few digits after the point as possible (`1`, `1.0`, `Decimal("1.00")` one key), any other float
   its bits; all NaNs one key; `0.0` and `-0.0` one key.

@@ -60,8 +60,8 @@ impl TypeKind {
     }
 }
 
-/// A record of a column type that [`ColumnType::from_record`] refuses, or a precision and scale out of range
-/// (Python: `ValueError`).
+/// A record of a column type that [`ColumnType::from_record`] refuses, a precision and scale out of range, or a name
+/// that [`check_name`](crate::catalog::schema::check_name) refuses (Python: `ValueError`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordError {
     /// What is wrong, with Python's message.

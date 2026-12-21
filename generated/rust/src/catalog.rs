@@ -19,6 +19,8 @@
 //
 //
 
-//! The catalog (Python: the package `system/catalog/`); only the column types are ported.
+//! The catalog (Python: the package `system/catalog/`); only the column types and the columns of a table are
+//! ported.
 
+pub mod schema;
 pub mod types;

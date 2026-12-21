@@ -11,7 +11,7 @@
       "path": "Cargo.toml"
     },
     {
-      "sha256": "sha256:34cda65f31bca4f9",
+      "sha256": "sha256:8adbdec2ae6794b6",
       "sources": [],
       "path": "README.md"
     },
@@ -35,12 +35,22 @@
       "path": "rust-toolchain.toml"
     },
     {
-      "sha256": "sha256:b289c172cca1b9f5",
+      "sha256": "sha256:dacb44717de3d96e",
       "sources": [],
       "path": "src/catalog.rs"
     },
     {
-      "sha256": "sha256:c8bb0dad622684f2",
+      "sha256": "sha256:e282581217d4168d",
+      "sources": [
+        {
+          "sha256": "sha256:c6ba9def1a7a7d33",
+          "path": "system/catalog/schema.py"
+        }
+      ],
+      "path": "src/catalog/schema.rs"
+    },
+    {
+      "sha256": "sha256:c063e8c5b4db951a",
       "sources": [
         {
           "sha256": "sha256:7a60a0a628cdaea3",
@@ -52,6 +62,21 @@
         }
       ],
       "path": "src/catalog/types.rs"
+    },
+    {
+      "sha256": "sha256:37331b296b11bdc4",
+      "sources": [],
+      "path": "src/datasets.rs"
+    },
+    {
+      "sha256": "sha256:dfd16f287718910c",
+      "sources": [
+        {
+          "sha256": "sha256:922f8e0a2a8776f3",
+          "path": "system/datasets/row_file.py"
+        }
+      ],
+      "path": "src/datasets/row_file.rs"
     },
     {
       "sha256": "sha256:8fbd73ff82777d16",
@@ -244,7 +269,7 @@
       "path": "src/json.rs"
     },
     {
-      "sha256": "sha256:832286f954975559",
+      "sha256": "sha256:b77d970669eaa14b",
       "sources": [],
       "path": "src/lib.rs"
     },
@@ -384,9 +409,19 @@
       "path": "src/stores/versioned_key_value_store.rs"
     },
     {
-      "sha256": "sha256:cc4002d187bdcdfc",
+      "sha256": "sha256:64f7a27761dee199",
       "sources": [],
       "path": "tests/catalog/main.rs"
+    },
+    {
+      "sha256": "sha256:56b84bb4fe1361de",
+      "sources": [
+        {
+          "sha256": "sha256:8890bcc6dc234a07",
+          "path": "system/tests/catalog/test_schema.py"
+        }
+      ],
+      "path": "tests/catalog/test_schema.rs"
     },
     {
       "sha256": "sha256:1f6e384be8f09282",
@@ -415,6 +450,21 @@
         }
       ],
       "path": "tests/common/mod.rs"
+    },
+    {
+      "sha256": "sha256:d907f059d3cf9a17",
+      "sources": [],
+      "path": "tests/datasets/main.rs"
+    },
+    {
+      "sha256": "sha256:86919aceeed97f4e",
+      "sources": [
+        {
+          "sha256": "sha256:11ad1bb3519a934e",
+          "path": "system/tests/datasets/test_row_file.py"
+        }
+      ],
+      "path": "tests/datasets/test_row_file.rs"
     },
     {
       "sha256": "sha256:75663642072acdbd",
