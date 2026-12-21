@@ -246,8 +246,8 @@ dependency_audit:
 # How to fix a finding: CONTRIBUTING.md, section Dependencies > Security audit.
 #
 # cargo-audit only reads the lockfile, so no Rust toolchain is needed: the job
-# downloads the prebuilt cargo-audit for x86_64 Linux (the runners are amd64,
-# another name for x86_64) and checks the SHA-256 of the archive before
+# downloads the prebuilt cargo-audit for x86_64 Linux (also called amd64; the
+# tag amd64 below selects such a runner) and checks the SHA-256 of the archive before
 # unpacking it, on every run. It runs cargo-audit in /tmp with an empty
 # CARGO_HOME, so no audit.toml from the checkout can change what is checked. If
 # the advisory database can no longer be read (a parse error), raise the
@@ -255,8 +255,11 @@ dependency_audit:
 # CARGO_AUDIT_SHA256 together, at least once per semester, like pip-audit.
 rust_dependency_audit:
   stage: test
+  # The cargo-audit download below runs only on x86_64; amd64 keeps the job off
+  # runners of another architecture, such as an arm64 runner on an Apple machine.
   tags:
     - test
+    - amd64
   # A small image with curl, pinned by tag and digest (a checksum of the exact
   # image). The image starts curl by default; the empty entrypoint [""] makes
   # GitLab run the script lines below in a shell instead.

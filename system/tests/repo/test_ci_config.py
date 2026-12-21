@@ -1039,6 +1039,20 @@ class CargoHomeTest(unittest.TestCase):
         )
 
 
+class Amd64RunnerTest(unittest.TestCase):
+    """Checks that the Rust audit job asks for a runner tagged ``amd64``.
+
+    The job downloads a cargo-audit binary built for x86_64 and stops on any other architecture. The project
+    also has a runner on arm64, so without the tag the job could land there and fail.
+    """
+
+    def test_rust_audit_job_asks_for_amd64(self) -> None:
+        """RUST_AUDIT_JOB in .gitlab-ci.yml carries the tags ``test`` and ``amd64``."""
+        config: dict[str, Any] = load_ci_config()
+        self.assertIn(RUST_AUDIT_JOB, config)
+        self.assertEqual(["test", "amd64"], config[RUST_AUDIT_JOB]["tags"])
+
+
 class ChecksumBeforeUnpackTest(unittest.TestCase):
     """Checks that the Rust audit job verifies the downloaded archive before it unpacks it.
 

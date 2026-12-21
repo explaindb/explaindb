@@ -136,6 +136,8 @@ the job does not read it and fails if one exists, so that every ignored advisory
 the job. If the job fails because cargo-audit cannot read the advisory database (a parse error,
 not a finding), raise `CARGO_AUDIT_VERSION` and `CARGO_AUDIT_SHA256` in the job; the checksum is
 listed on GitHub with the release asset `cargo-audit-x86_64-unknown-linux-musl-v<version>.tgz`.
+As that binary runs only on x86_64, the job asks for a runner with the tag `amd64`; the
+project's arm64 runner does not have it.
 
 To reproduce the check locally, install the version of `CARGO_AUDIT_VERSION` in the job and
 run it from the repository root as below (add the job's `--ignore` options, if any):
