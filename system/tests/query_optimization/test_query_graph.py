@@ -217,6 +217,39 @@ class TestQueryGraph(unittest.TestCase):
             "  n2.name AS other_nation",
         )
 
+    def test_distinct_is_a_flag_of_the_graph(self) -> None:
+        """A graph of a SELECT DISTINCT keeps its flag, heads its outputs ``outputs (distinct):`` and refuses a flag
+        that is no bool; a graph without the flag is no DISTINCT."""
+        plain: QueryGraph = self_join_query_graph()
+        self.assertFalse(plain.distinct)
+
+        # the same parts with the flag:
+        graph: QueryGraph = QueryGraph.of_query(
+            plain.nodes,
+            plain.edges,
+            plain.join_predicates,
+            plain.outputs,
+            distinct=True,
+        )
+        self.assertTrue(graph.distinct)
+        self.assertEqual(
+            str(graph),
+            str(plain).replace("outputs:", "outputs (distinct):"),
+        )
+
+        # binding the (no) subqueries keeps the flag:
+        self.assertTrue(graph.bind_subqueries([]).distinct)
+
+        # a flag that is no bool, e.g. 1:
+        with self.assertRaises(TypeError):
+            QueryGraph.of_query(
+                plain.nodes,
+                plain.edges,
+                plain.join_predicates,
+                plain.outputs,
+                distinct=1,  # type: ignore[arg-type]
+            )
+
     def test_self_join_maps_to_relation_ids(self) -> None:
         """Node i is relation id i; edges and join predicates both become joins of the bitset graph."""
         graph: QueryGraph = self_join_query_graph()

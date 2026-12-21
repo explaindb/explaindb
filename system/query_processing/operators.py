@@ -1578,7 +1578,8 @@ class Aggregate:
     """One aggregate of a grouping: a function over an attribute, written to an output attribute.
 
     As in SQL, every function but ``count(*)`` skips ``None`` values; an aggregate over no value other than
-    ``None`` is ``None``, a count is 0. A distinct count, ``count(DISTINCT x)``, counts the different values.
+    ``None`` is ``None``, a count is 0. A distinct aggregate, e.g. ``count(DISTINCT x)`` or ``sum(DISTINCT x)``,
+    aggregates the different values only.
     """
 
     # the function to compute:
@@ -1587,32 +1588,30 @@ class Aggregate:
     attribute: str | None
     # the name of the output attribute:
     name: str
-    # whether a count counts the different values of its attribute only:
+    # whether the function aggregates the different values of its attribute only:
     distinct: bool = False
 
     def __post_init__(self) -> None:
-        """Reject an unknown function, a missing attribute for any function but ``count``, and a distinct aggregate
-        other than a count of an attribute.
+        """Reject an unknown function, a missing attribute for any function but ``count``, and a distinct ``count(*)``.
 
         :raises ValueError: If ``function`` is not one of :data:`AggregateFunction`, if ``attribute`` is ``None`` and
-            ``function`` is not ``count``, or if ``distinct`` is set for another function or for ``count(*)``.
+            ``function`` is not ``count``, or if ``distinct`` is set for ``count(*)``.
         """
         # a Literal type is not checked at runtime, so check the function here:
         if self.function not in get_args(AggregateFunction):
             raise ValueError(f"unknown aggregate function: {self.function!r}")
         if self.attribute is None and self.function != "count":
             raise ValueError(f"{self.function} needs an attribute")
-        if self.distinct and (self.function != "count" or self.attribute is None):
-            raise ValueError(
-                f"only count of an attribute counts distinct values, not {self.function}({self.attribute or '*'})"
-            )
+        if self.distinct and self.attribute is None:
+            raise ValueError("count(*) counts rows, not distinct values")
 
     def state(self) -> dict[str, Any]:
         """Return the initial intermediate values of this aggregate for one group.
 
         Every aggregate counts the values it has seen in ``<name>_count``; all but ``count`` also keep the value so
-        far in ``<name>_value``, ``None`` before the first value (for ``avg`` the sum so far). A distinct count keeps
-        the set of the different values seen in ``<name>_seen`` instead.
+        far in ``<name>_value``, ``None`` before the first value (for ``avg`` the sum so far). A distinct aggregate
+        keeps the set of the different values seen in ``<name>_seen`` instead and computes its result from them, see
+        :func:`~system.query_processing.arithmetic.aggregate_of_distinct`.
 
         :return: The intermediate values by name.
         """
@@ -1692,7 +1691,9 @@ class GroupBy(Operator):
             tup: dict = dict(zip(self.group_attributes, key))
             for aggregate in self.aggregates:
                 if aggregate.distinct:
-                    tup[aggregate.name] = len(state[f"{aggregate.name}_seen"])
+                    tup[aggregate.name] = arithmetic.aggregate_of_distinct(
+                        aggregate.function, state[f"{aggregate.name}_seen"]
+                    )
                     continue
                 count: int = state[f"{aggregate.name}_count"]
                 if aggregate.function == "count":
@@ -1803,7 +1804,8 @@ class GroupBy(Operator):
             value = f"{group}[{aggregate.name + '_value'!r}]"
             if aggregate.distinct:
                 fields.append(
-                    f"{aggregate.name!r}: len({group}[{aggregate.name + '_seen'!r}])"
+                    f"{aggregate.name!r}: arithmetic.aggregate_of_distinct("
+                    f"{aggregate.function!r}, {group}[{aggregate.name + '_seen'!r}])"
                 )
             elif aggregate.function == "count":
                 fields.append(f"{aggregate.name!r}: {count}")

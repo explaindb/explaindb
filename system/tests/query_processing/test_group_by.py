@@ -261,6 +261,68 @@ class GroupByTypesTest(DuckDBRowsTestCase):
         for keys in (["k"], []):
             self._assertSameAsDuckDB("e", empty, keys, aggregates)
 
+    def test_every_function_over_distinct_values_gives_duckdbs_values_and_types(
+        self,
+    ) -> None:
+        """For every type of :data:`_TYPE_CASES`, each function over DISTINCT values gives DuckDB's value and type, with
+        and without a key, next to the function without DISTINCT."""
+        functions: list[AggregateFunction] = ["count", "sum", "avg", "min", "max"]
+        aggregates: list[Aggregate] = [
+            Aggregate(function, "v", f"{function}_distinct", distinct=True)
+            for function in functions
+        ] + [Aggregate(function, "v", function) for function in functions]
+        for index, (name, column_type, rows) in enumerate(_TYPE_CASES):
+            with self.subTest(type=name):
+                # one table per type, every row twice, so DISTINCT has repetitions to remove:
+                table: str = f"d_{index}"
+                data: list[dict[str, Any]] = self._table(
+                    table, f"k VARCHAR, v {column_type}", f"{rows}, {rows}"
+                )
+
+                # grouped by k and over the whole table:
+                for keys in (["k"], []):
+                    self._assertSameAsDuckDB(table, data, keys, aggregates)
+
+    def test_distinct_values_skip_null_and_count_all_nans_once(self) -> None:
+        """Over DISTINCT values, sum, avg, min and max skip NULL, take all NaNs for one value and give NULL for a group
+        without a value and over no row, as DuckDB."""
+        functions: list[AggregateFunction] = ["sum", "avg", "min", "max"]
+        aggregates: list[Aggregate] = [
+            Aggregate(function, "v", function, distinct=True) for function in functions
+        ]
+
+        # repeated values, NULL, NaNs (distinct objects) and a group of only NULL:
+        rows: list[dict[str, Any]] = self._table(
+            "n",
+            "k VARCHAR, v DOUBLE",
+            "('a', 1.0), ('a', 1.0), ('a', 2.0), ('a', NULL), ('b', 'nan'), ('b', '-nan'), ('b', 3.0), "
+            "('c', NULL)",
+        )
+        for keys in (["k"], []):
+            self._assertSameAsDuckDB("n", rows, keys, aggregates)
+
+        # no row: no group with a key, one group of NULLs without:
+        empty: list[dict[str, Any]] = self._table("m", "k VARCHAR, v DOUBLE", "")
+        for keys in (["k"], []):
+            self._assertSameAsDuckDB("m", empty, keys, aggregates)
+
+    def test_grouping_without_aggregates_keeps_each_key_once(self) -> None:
+        """A grouping without aggregates, the plan of SELECT DISTINCT, gives each different key once: NULL once, all
+        NaNs once, as DuckDB's DISTINCT."""
+        rows: list[dict[str, Any]] = self._table(
+            "g",
+            "k VARCHAR, v DOUBLE",
+            "('a', 1.0), ('a', 1.0), ('a', NULL), ('b', NULL), ('a', NULL), ('b', 'nan'), ('b', 'nan')",
+        )
+        expected: list[tuple[Any, ...]] = self.connection.execute(
+            "SELECT DISTINCT k, v FROM g"
+        ).fetchall()
+        make_plan: Callable[[str], Collect] = _grouping("g", ["k", "v"], [])
+        for mode, actual in self.run_both(make_plan, {"g": rows}):
+            with self.subTest(mode=mode):
+                self.assertSameRowsInAnyOrder(actual, expected)
+                self.assertEqual(len(actual), 4)
+
     def test_a_decimal_sum_of_more_than_28_digits_is_exact(self) -> None:
         """A sum of two DECIMAL(38,2) values needs 35 digits; it is exact and keeps the scale 2, in both modes."""
         rows: list[dict[str, Any]] = [
@@ -579,18 +641,21 @@ class GroupByWithoutAggregatesTest(DuckDBRowsTestCase):
 class AggregateTest(unittest.TestCase):
     """The checks of an :class:`Aggregate`."""
 
-    def test_only_a_count_of_an_attribute_is_distinct(self) -> None:
-        """A distinct aggregate other than a count of an attribute is a ValueError; its intermediate value is a set."""
-        # every other function, and count(*):
-        aggregates: list[tuple[AggregateFunction, str | None]] = [
-            ("sum", "v"),
-            ("min", "v"),
-            ("count", None),
-        ]
-        for function, attribute in aggregates:
-            with self.subTest(function=function, attribute=attribute):
-                with self.assertRaises(ValueError):
-                    Aggregate(function, attribute, "r", distinct=True)
+    def test_every_aggregate_of_an_attribute_may_be_distinct(self) -> None:
+        """A distinct ``count(*)`` is a ValueError; every function of an attribute may be distinct, and its
+        intermediate value is a set."""
+        # count(*) counts rows:
+        with self.assertRaises(ValueError):
+            Aggregate("count", None, "r", distinct=True)
+
+        # every function of an attribute keeps the values seen:
+        functions: list[AggregateFunction] = ["count", "sum", "avg", "min", "max"]
+        for function in functions:
+            with self.subTest(function=function):
+                self.assertEqual(
+                    Aggregate(function, "v", "r", distinct=True).state(),
+                    {"r_seen": set()},
+                )
 
         # a distinct count keeps the values seen, and each group gets a set of its own:
         counted: Aggregate = Aggregate("count", "v", "c", distinct=True)

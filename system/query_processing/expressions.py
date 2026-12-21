@@ -566,8 +566,8 @@ class AggregateCall(Value):
     each call into a column named by the call's text, ``str(call)``; above the grouping the call is that column:
     :meth:`evaluate` and :meth:`compile` read it from the row, so arithmetic and comparisons over aggregates work as
     over any column. :meth:`children` gives the argument, so a walk over an expression finds the columns the
-    argument reads; :meth:`columns` gives the one column the call reads above the grouping. ``count(DISTINCT x)``
-    counts the different values of ``x``.
+    argument reads; :meth:`columns` gives the one column the call reads above the grouping. A call with DISTINCT,
+    e.g. ``count(DISTINCT x)`` or ``sum(DISTINCT x)``, aggregates the different values of ``x`` only.
     """
 
     def __init__(
@@ -580,10 +580,9 @@ class AggregateCall(Value):
 
         :param function: One of ``count``, ``sum``, ``min``, ``max`` and ``avg``.
         :param argument: The value aggregated, e.g. ``QualifiedColumn('o', 'total')``; None for ``count(*)``.
-        :param distinct: Whether the call counts different values only, ``count(DISTINCT x)``.
+        :param distinct: Whether the call aggregates different values only, e.g. ``sum(DISTINCT x)``.
         :raises ValueError: For another function, a missing argument of any function but ``count``, an argument
-            that holds an aggregate, as DuckDB does not nest aggregates, or ``distinct`` for another call than
-            ``count`` of an argument.
+            that holds an aggregate, as DuckDB does not nest aggregates, or ``distinct`` for ``count(*)``.
         :raises TypeError: For an argument that is no :class:`Value`, e.g. a predicate.
         """
         # a Literal type is not checked at runtime, so check the function here:
@@ -598,10 +597,8 @@ class AggregateCall(Value):
                 raise ValueError(
                     f"aggregate function calls cannot be nested: {function}({argument})"
                 )
-        if distinct and (function != "count" or argument is None):
-            raise ValueError(
-                f"only count of a value counts distinct values, not {function}({argument or '*'})"
-            )
+        if distinct and argument is None:
+            raise ValueError("count(*) counts rows, not distinct values")
         self.function: AggregateFunction
         self.argument: Value | None
         self.distinct: bool

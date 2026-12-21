@@ -666,6 +666,10 @@ class QueryGraph:
 
           graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, order_by=keys, limit=10)
 
+      a query with ``SELECT DISTINCT`` keeps each different row of its outputs once::
+
+          graph = QueryGraph.of_query(nodes, edges, join_predicates, outputs, distinct=True)
+
       a query with scalar subqueries has a graph for each; its filters, join predicates, outputs and HAVING show the
       value of subquery ``n`` as :class:`ScalarSubquery` ``(n)``::
 
@@ -702,6 +706,7 @@ class QueryGraph:
         self._aggregates: tuple[AggregateCall, ...] = ()
         self._order_by: tuple[SortKey, ...] = ()
         self._limit: int | None = None
+        self._distinct: bool = False
         self._subqueries: tuple[QueryGraph, ...] = ()
         self._nullable_relations: frozenset[RelationName] = frozenset()
         # the relation id of every node name:
@@ -870,6 +875,15 @@ class QueryGraph:
         return self._limit
 
     @property
+    def distinct(self) -> bool:
+        """Whether the query is a ``SELECT DISTINCT``, which keeps each different row of its outputs once.
+
+        Its rows are those of the query without DISTINCT, each once: NULL equals NULL here, and so do all NaNs. A plan
+        removes the repetitions after the grouping and the computed outputs, before ORDER BY and LIMIT.
+        """
+        return self._distinct
+
+    @property
     def subqueries(self) -> tuple[QueryGraph, ...]:
         """The graphs of the scalar subqueries, subquery ``n`` at position ``n - 1``; empty without subqueries.
 
@@ -891,6 +905,7 @@ class QueryGraph:
         order_by: Iterable[SortKey] = (),
         limit: int | None = None,
         subqueries: Iterable[QueryGraph] = (),
+        distinct: bool = False,
     ) -> QueryGraph:
         """Builds the graph of a query and checks that its parts fit together.
 
@@ -904,6 +919,7 @@ class QueryGraph:
         :param order_by: The keys of ORDER BY, the most significant first; the attribute of each is an output name.
         :param limit: The number of rows of LIMIT; None for no LIMIT.
         :param subqueries: The graphs of the scalar subqueries, subquery ``n`` at position ``n - 1``.
+        :param distinct: Whether the query is a ``SELECT DISTINCT``, see :attr:`distinct`.
         :return: The graph; a pair that an edge and a join predicate (or several join predicates) connect is joined
             once.
         :raises ValueError: If there is no node or no output, a node name or output name repeats, an edge or join
@@ -915,8 +931,11 @@ class QueryGraph:
             with HAVING a column outside an aggregate is no group key, a sort key names no output, the limit is
             negative, a subquery has not exactly one output, a :class:`ScalarSubquery` has a number above the number
             of subqueries, or a joined relation of a semi or anti edge is read above its join (see :class:`JoinEdge`).
-        :raises TypeError: If a part has the wrong type, e.g. a limit that is not exactly an ``int`` (a ``bool``).
+        :raises TypeError: If a part has the wrong type, e.g. a limit that is not exactly an ``int`` (a ``bool``), or
+            ``distinct`` is no ``bool``.
         """
+        if type(distinct) is not bool:
+            raise TypeError(f"distinct is a bool, not {distinct!r}")
         node_tuple: tuple[Any, ...] = _tuple_of("the nodes", nodes)
         edge_tuple: tuple[Any, ...] = _tuple_of("the edges", edges)
         predicate_tuple: tuple[Any, ...] = _tuple_of(
@@ -1010,6 +1029,7 @@ class QueryGraph:
         graph._set_order_and_limit(order_tuple, limit)
         graph._set_subqueries(subquery_tuple)
         graph._check_joined_relations()
+        graph._distinct = distinct
         return graph
 
     def _set_subqueries(self, subqueries: tuple[QueryGraph, ...]) -> None:
@@ -1091,6 +1111,7 @@ class QueryGraph:
             having=[_bound(conjunct, values) for conjunct in self.having],
             order_by=self.order_by,
             limit=self.limit,
+            distinct=self.distinct,
         )
 
     def _set_nullable_relations(self) -> None:
@@ -1476,7 +1497,8 @@ class QueryGraph:
               1 - 2
 
         The graph of a query shows one line per node, filter, edge, join predicate and output, and, only if set, per
-        group key, conjunct of HAVING and sort key, the limit, and the text of each scalar subquery, indented. An inner
+        group key, conjunct of HAVING and sort key, the limit, and the text of each scalar subquery, indented; the
+        outputs of a ``SELECT DISTINCT`` are headed ``outputs (distinct):``. An inner
         edge is written ``a - b``, an outer edge ``a - b (left outer)`` or ``a - b (full outer)``, a semi edge ``a ⋉
         b`` and an anti edge ``a ▷ b``, e.g.::
 
@@ -1545,7 +1567,7 @@ class QueryGraph:
         if self.having:
             lines.append("having:")
             lines.extend(f"  {conjunct}" for conjunct in self.having)
-        lines.append("outputs:")
+        lines.append("outputs (distinct):" if self.distinct else "outputs:")
         lines.extend(
             f"  {output.value} AS {output.name}"
             + ("" if output.label is None else f" (shown as {output.label})")

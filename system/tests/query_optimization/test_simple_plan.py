@@ -2527,6 +2527,509 @@ class ShopCaseSimplePlanTest(ShopDuckDBTestCase):
                     self.assertEqual(typed_rows(rows), typed_rows(expected))
 
 
+class ShopDistinctSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of ``SELECT DISTINCT`` and of aggregates over DISTINCT values return DuckDB's rows in every mode.
+
+    Each query runs interpreted and compiled, each without and with the semi-join reduction. DuckDB returns the rows
+    of DISTINCT in no particular order, so rows are compared as multisets, unless ORDER BY determines their order (see
+    :attr:`ORDERED_QUERIES`).
+    """
+
+    #: the DISTINCT queries over nation n, customer c and orders o whose rows are compared as multisets, each with the
+    #: tolerance of its floats; the sample rows repeat c.nation_id and o.customer_id, and customers 5 and 6 have no
+    #: order:
+    QUERIES: list[tuple[str, float]] = [
+        # one table: a column with repetitions, two columns, all columns, a constant, the same column twice:
+        ("SELECT DISTINCT c.nation_id FROM customer c", 0.0),
+        (
+            "SELECT DISTINCT o.customer_id, c.nation_id FROM orders o, customer c WHERE c.id = o.customer_id",
+            0.0,
+        ),
+        ("SELECT DISTINCT * FROM customer c", 0.0),
+        ("SELECT DISTINCT 1 AS one, 'x' AS x FROM orders o", 0.0),
+        ("SELECT DISTINCT c.nation_id AS a, c.nation_id AS b FROM customer c", 0.0),
+        # every row a repetition of one row (all-duplicate input), and no row at all:
+        (
+            "SELECT DISTINCT CASE WHEN o.id > 0 THEN 'yes' END AS positive FROM orders o",
+            0.0,
+        ),
+        ("SELECT DISTINCT o.customer_id FROM orders o WHERE o.id > 100", 0.0),
+        # WHERE with a filter and an inner join over three tables:
+        (
+            "SELECT DISTINCT n.name FROM nation n, customer c, orders o "
+            "WHERE n.id = c.nation_id AND c.id = o.customer_id AND o.total > 1",
+            0.0,
+        ),
+        # a join predicate and a self join:
+        (
+            "SELECT DISTINCT n1.name AS a FROM nation n1, customer c, nation n2 "
+            "WHERE n1.id = c.nation_id AND n2.id <> n1.id AND c.nation_id = n2.id",
+            0.0,
+        ),
+        # explicit inner joins: JOIN … ON and CROSS JOIN joined by WHERE:
+        (
+            "SELECT DISTINCT c.nation_id FROM customer c JOIN orders o ON c.id = o.customer_id AND o.total > 5",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT n.name FROM nation n CROSS JOIN customer c WHERE n.id = c.nation_id",
+            0.0,
+        ),
+        # outer joins: the NULLs of the padded side count as one value:
+        (
+            "SELECT DISTINCT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT c.nation_id, o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT n.name, o.customer_id FROM orders o RIGHT JOIN customer c ON c.id = o.customer_id, "
+            "nation n WHERE n.id = c.nation_id",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT c.nation_id, o.customer_id FROM customer c FULL JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT o.order_date FROM customer c LEFT JOIN orders o ON c.id = o.customer_id AND o.total > 5",
+            0.0,
+        ),
+        # computed outputs: arithmetic with DuckDB's types, a float, a CASE with NULL, a CASE over an outer join:
+        (
+            "SELECT DISTINCT o.customer_id * 2 AS twice, o.customer_id / 2 AS half FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT o.total * 0 AS zero, o.total * 1e0 - o.total * 1e0 AS fzero FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT CASE WHEN o.total > 5 THEN 'big' END AS size FROM orders o",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT CASE WHEN o.total > 0 THEN 'some' ELSE 'none' END AS has FROM customer c "
+            "LEFT JOIN orders o ON c.id = o.customer_id",
+            0.0,
+        ),
+        ("SELECT DISTINCT extract(year FROM o.order_date) AS y FROM orders o", 0.0),
+        # GROUP BY and HAVING: DISTINCT over the groups:
+        ("SELECT DISTINCT count(*) AS k FROM orders o GROUP BY o.customer_id", 0.0),
+        (
+            "SELECT DISTINCT c.nation_id, count(*) AS k FROM customer c GROUP BY c.nation_id, c.id",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT count(*) AS k, CASE WHEN max(o.total) > 5 THEN 1 ELSE 0 END AS big FROM orders o "
+            "GROUP BY o.customer_id HAVING count(*) >= 1",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT avg(o.id) AS a FROM orders o GROUP BY o.customer_id",
+            REL_TOL,
+        ),
+        (
+            "SELECT DISTINCT count(o.id) AS k FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "GROUP BY c.id",
+            0.0,
+        ),
+        # aggregates without GROUP BY: one row, also over no row:
+        ("SELECT DISTINCT count(*) AS k, sum(o.total) AS s FROM orders o", 0.0),
+        (
+            "SELECT DISTINCT count(*) AS k, sum(o.total) AS s FROM orders o WHERE o.id > 100",
+            0.0,
+        ),
+        # HAVING without grouping:
+        ("SELECT DISTINCT 1 AS one FROM orders o HAVING 1 = 1", 0.0),
+        # subqueries: IN, NOT IN, EXISTS, NOT EXISTS with DISTINCT inside, and around them:
+        (
+            "SELECT DISTINCT c.nation_id FROM customer c WHERE c.id IN (SELECT DISTINCT o.customer_id FROM orders o)",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT c.nation_id FROM customer c WHERE c.id NOT IN "
+            "(SELECT DISTINCT o.customer_id FROM orders o)",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT c.nation_id FROM customer c WHERE EXISTS "
+            "(SELECT DISTINCT o.id FROM orders o WHERE o.customer_id = c.id)",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT c.nation_id FROM customer c WHERE NOT EXISTS "
+            "(SELECT DISTINCT o.id FROM orders o WHERE o.customer_id = c.id AND o.total > 5)",
+            0.0,
+        ),
+        # an IN subquery over two tables and one with an aggregate, which read derived tables:
+        (
+            "SELECT c.name FROM customer c WHERE c.id IN "
+            "(SELECT DISTINCT o.customer_id FROM orders o, customer d WHERE d.id = o.customer_id AND d.nation_id = 1)",
+            0.0,
+        ),
+        (
+            "SELECT c.name FROM customer c WHERE c.id IN (SELECT DISTINCT max(o.customer_id) FROM orders o "
+            "GROUP BY o.total)",
+            0.0,
+        ),
+        # a scalar subquery with DISTINCT that gives one value of several equal rows:
+        (
+            "SELECT n.name, (SELECT DISTINCT o.customer_id FROM orders o WHERE o.customer_id = 1) AS one "
+            "FROM nation n",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT c.nation_id FROM customer c WHERE c.nation_id < "
+            "(SELECT DISTINCT o.customer_id FROM orders o WHERE o.customer_id = 2)",
+            0.0,
+        ),
+        # derived tables and WITH, with DISTINCT inside, outside or both:
+        ("SELECT t.k FROM (SELECT DISTINCT o.customer_id AS k FROM orders o) t", 0.0),
+        (
+            "SELECT count(*) AS n, sum(t.k) AS s FROM (SELECT DISTINCT o.customer_id AS k FROM orders o) t",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT t.n FROM (SELECT DISTINCT c.nation_id AS n, c.id AS i FROM customer c) t",
+            0.0,
+        ),
+        (
+            "SELECT c.name, t.k FROM customer c, (SELECT DISTINCT o.customer_id AS k FROM orders o) t "
+            "WHERE c.id = t.k",
+            0.0,
+        ),
+        (
+            "WITH r AS (SELECT DISTINCT o.customer_id AS k FROM orders o) SELECT count(*) AS n FROM r",
+            0.0,
+        ),
+        (
+            "WITH r AS (SELECT DISTINCT c.nation_id AS n FROM customer c) "
+            "SELECT DISTINCT r.n, a.n AS m FROM r, r AS a WHERE r.n = a.n",
+            0.0,
+        ),
+        # aggregates over DISTINCT values of every type: INTEGER, DECIMAL, a DOUBLE, a string, a date:
+        (
+            "SELECT count(DISTINCT o.customer_id) AS a, sum(DISTINCT o.customer_id) AS b, "
+            "avg(DISTINCT o.customer_id) AS c, min(DISTINCT o.customer_id) AS d, max(DISTINCT o.customer_id) AS e "
+            "FROM orders o",
+            REL_TOL,
+        ),
+        (
+            "SELECT sum(DISTINCT o.total) AS a, avg(DISTINCT o.total) AS b, min(DISTINCT o.total) AS c, "
+            "max(DISTINCT o.total) AS d FROM orders o",
+            REL_TOL,
+        ),
+        (
+            "SELECT sum(DISTINCT o.total * 1e0) AS a, avg(DISTINCT o.customer_id * 1e0) AS b FROM orders o",
+            REL_TOL,
+        ),
+        (
+            "SELECT min(DISTINCT c.name) AS a, max(DISTINCT c.name) AS b, count(DISTINCT c.name) AS k "
+            "FROM customer c",
+            0.0,
+        ),
+        (
+            "SELECT min(DISTINCT o.order_date) AS a, max(DISTINCT o.order_date) AS b FROM orders o",
+            0.0,
+        ),
+        # with and without DISTINCT side by side, over repetitions (sum 10 against 17):
+        (
+            "SELECT sum(DISTINCT o.customer_id) AS a, sum(o.customer_id) AS b, avg(DISTINCT o.customer_id) AS c, "
+            "avg(o.customer_id) AS d FROM orders o",
+            REL_TOL,
+        ),
+        # over expressions, CASE and constants:
+        (
+            "SELECT sum(DISTINCT o.total * 2) AS a, avg(DISTINCT o.id / 2) AS b, sum(DISTINCT o.customer_id - 1) AS c "
+            "FROM orders o",
+            REL_TOL,
+        ),
+        (
+            "SELECT sum(DISTINCT CASE WHEN o.total > 5 THEN 1 END) AS a, "
+            "avg(DISTINCT CASE WHEN o.total > 5 THEN 1.5 ELSE 2.5 END) AS b FROM orders o",
+            REL_TOL,
+        ),
+        (
+            "SELECT sum(DISTINCT 2) AS a, avg(DISTINCT 1.5) AS b, count(DISTINCT 7) AS c FROM orders o",
+            0.0,
+        ),
+        # per group, in HAVING, inside arithmetic:
+        (
+            "SELECT o.customer_id, sum(DISTINCT o.total) AS s, count(DISTINCT o.order_date) AS k FROM orders o "
+            "GROUP BY o.customer_id",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id, sum(DISTINCT o.id) AS s FROM orders o GROUP BY o.customer_id "
+            "HAVING avg(DISTINCT o.total) > 1",
+            0.0,
+        ),
+        (
+            "SELECT c.nation_id, sum(DISTINCT o.customer_id) / count(DISTINCT o.customer_id) AS q "
+            "FROM customer c, orders o WHERE c.id = o.customer_id GROUP BY c.nation_id",
+            REL_TOL,
+        ),
+        # over no row: count 0, the others NULL, with and without GROUP BY:
+        (
+            "SELECT count(DISTINCT o.id) AS a, sum(DISTINCT o.id) AS b, avg(DISTINCT o.total) AS c, "
+            "min(DISTINCT o.total) AS d FROM orders o WHERE o.id > 100",
+            0.0,
+        ),
+        (
+            "SELECT o.customer_id, sum(DISTINCT o.id) AS s FROM orders o WHERE o.id > 100 GROUP BY o.customer_id",
+            0.0,
+        ),
+        # over the NULLs of an outer join, which are skipped, also in a group with NULLs only:
+        (
+            "SELECT c.id, count(DISTINCT o.customer_id) AS a, sum(DISTINCT o.total) AS b, avg(DISTINCT o.total) AS m, "
+            "max(DISTINCT o.order_date) AS d FROM customer c LEFT JOIN orders o ON c.id = o.customer_id GROUP BY c.id",
+            REL_TOL,
+        ),
+        (
+            "SELECT DISTINCT n.name, sum(DISTINCT c.nation_id) AS s FROM nation n LEFT JOIN customer c "
+            "ON n.id = c.nation_id GROUP BY n.name",
+            0.0,
+        ),
+        # DISTINCT and aggregates over DISTINCT values in one query, over a derived table:
+        (
+            "SELECT DISTINCT count(DISTINCT t.k) AS a, sum(DISTINCT t.k) AS b FROM "
+            "(SELECT o.customer_id AS k FROM orders o) t",
+            0.0,
+        ),
+    ]
+
+    #: the DISTINCT queries whose ORDER BY determines the order of their rows, compared in that order:
+    ORDERED_QUERIES: list[tuple[str, float]] = [
+        ("SELECT DISTINCT c.nation_id FROM customer c ORDER BY c.nation_id", 0.0),
+        ("SELECT DISTINCT c.nation_id AS n FROM customer c ORDER BY n DESC", 0.0),
+        ("SELECT DISTINCT c.nation_id FROM customer c ORDER BY 1 DESC LIMIT 2", 0.0),
+        (
+            "SELECT DISTINCT o.customer_id FROM orders o ORDER BY o.customer_id LIMIT 2",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT o.customer_id FROM orders o ORDER BY o.customer_id LIMIT 0",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT o.customer_id FROM orders o ORDER BY o.customer_id LIMIT 100",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT c.nation_id * 2 AS n FROM customer c ORDER BY c.nation_id * 2",
+            0.0,
+        ),
+        # NULL last, in both directions:
+        (
+            "SELECT DISTINCT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "ORDER BY o.customer_id DESC",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT o.customer_id FROM customer c LEFT JOIN orders o ON c.id = o.customer_id "
+            "ORDER BY o.customer_id LIMIT 5",
+            0.0,
+        ),
+        # two keys, over groups:
+        (
+            "SELECT DISTINCT c.nation_id, count(*) AS k FROM customer c GROUP BY c.nation_id ORDER BY k, c.nation_id",
+            0.0,
+        ),
+        (
+            "SELECT DISTINCT count(*) AS k FROM orders o GROUP BY o.customer_id ORDER BY k DESC LIMIT 1",
+            0.0,
+        ),
+        # an aggregate over DISTINCT values as a sort key:
+        (
+            "SELECT o.customer_id, sum(DISTINCT o.total) AS s FROM orders o GROUP BY o.customer_id "
+            "ORDER BY sum(DISTINCT o.total) DESC LIMIT 3",
+            0.0,
+        ),
+    ]
+
+    def rows_in_every_mode(
+        self, graph: QueryGraph
+    ) -> list[tuple[str, list[tuple[Any, ...]]]]:
+        """The rows of a graph interpreted and compiled, each without and with the semi-join reduction.
+
+        :param graph: The query graph.
+        :return: The rows of each mode, with the name of the mode.
+        """
+        return [
+            ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+            ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+            (
+                "interpreted, reduced",
+                run_simple_plan(
+                    graph, self.store, self.TA_id, semi_join_reduction=True
+                ),
+            ),
+            (
+                "compiled, reduced",
+                query_rows_compiled(
+                    graph, self.store, self.TA_id, semi_join_reduction=True
+                ),
+            ),
+        ]
+
+    def test_plans_return_the_rows_of_duckdb_in_every_mode(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows in every mode."""
+        for sql, rel_tol in self.QUERIES:
+            with self.subTest(sql=sql):
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in self.rows_in_every_mode(graph):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInAnyOrder(rows, expected, rel_tol)
+
+    def test_ordered_plans_return_the_rows_of_duckdb_in_order_in_every_mode(
+        self,
+    ) -> None:
+        """For every ordered query, the simple plan returns DuckDB's rows in DuckDB's order in every mode."""
+        for sql, rel_tol in self.ORDERED_QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows, with and without the LIMIT:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql
+                ).fetchall()
+                unlimited: list[tuple[Any, ...]] = self.connection.execute(
+                    without_limit(sql)
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                for mode, rows in self.rows_in_every_mode(graph):
+                    with self.subTest(mode=mode):
+                        self.assertSameRowsInSortOrder(
+                            rows,
+                            expected,
+                            sort_positions(graph),
+                            graph.limit,
+                            rel_tol,
+                            unlimited,
+                        )
+
+    def test_distinct_removes_the_repetitions_of_the_query_without_it(self) -> None:
+        """Every DISTINCT query of :attr:`QUERIES` and :attr:`ORDERED_QUERIES` gives each row once, and most of them
+        remove repetitions that the query without DISTINCT has, so the comparison with DuckDB is not vacuous.
+        """
+        removed: int = 0
+        for sql, _ in self.QUERIES + self.ORDERED_QUERIES:
+            if not sql.startswith("SELECT DISTINCT"):
+                continue
+            with self.subTest(sql=sql):
+                # each row of DISTINCT once:
+                rows: list[tuple[Any, ...]] = run_simple_plan(
+                    self.graph_of(sql), self.store, self.TA_id
+                )
+                self.assertEqual(len(rows), len(Counter(typed_rows(rows))))
+
+                # the same query without DISTINCT, and without the LIMIT, which might cut the repetitions:
+                plain: str = without_limit(sql.replace("SELECT DISTINCT", "SELECT", 1))
+                all_rows: list[tuple[Any, ...]] = run_simple_plan(
+                    self.graph_of(plain), self.store, self.TA_id
+                )
+                self.assertGreaterEqual(
+                    set(typed_rows(all_rows)), set(typed_rows(rows))
+                )
+                removed += len(all_rows) > len(set(typed_rows(all_rows)))
+        self.assertGreater(removed, 30)
+
+    def test_a_scalar_subquery_with_distinct_gives_one_value_of_equal_rows(
+        self,
+    ) -> None:
+        """A scalar subquery whose rows are all equal is an error without DISTINCT and one value with it, in both
+        modes, as in DuckDB."""
+        template: str = (
+            "SELECT n.name FROM nation n WHERE n.id = "
+            "(SELECT {} o.customer_id FROM orders o WHERE o.customer_id = 1)"
+        )
+        # with DISTINCT: SPAIN, whose id is 1:
+        graph: QueryGraph = self.graph_of(template.format("DISTINCT"))
+        for mode, rows in self.rows_in_every_mode(graph):
+            with self.subTest(mode=mode):
+                self.assertEqual(rows, [("SPAIN",)])
+        self.assertEqual(
+            self.connection.execute(template.format("DISTINCT")).fetchall(),
+            [("SPAIN",)],
+        )
+
+        # without DISTINCT: two rows, an error in both modes:
+        graph = self.graph_of(template.format(""))
+        for run in (run_simple_plan, query_rows_compiled):
+            with self.subTest(run=run.__name__):
+                with self.assertRaisesRegex(ValueError, "More than one row"):
+                    run(graph, self.store, self.TA_id)
+
+    def test_distinct_is_a_grouping_by_the_outputs_below_sort_and_limit(self) -> None:
+        """DISTINCT is a GroupBy without aggregates on the attribute of every output, each once, above the map of
+        the computed outputs and the grouping of the query, below the sort and the limit.
+        """
+        graph: QueryGraph = self.graph_of(
+            "SELECT DISTINCT o.customer_id AS c, count(*) AS k, max(o.id) * 2 AS m, o.customer_id AS again "
+            "FROM orders o GROUP BY o.customer_id ORDER BY k DESC, c LIMIT 2"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `o.customer_id, count(*), m`",
+                "    Limit to `2` rows",
+                "      Sort on `count(*) DESC, o.customer_id ASC`",
+                "        GroupBy `o.customer_id, count(*), m` computing ``",
+                "          Map computing `m = max(o.id) * 2`",
+                "            GroupBy `o.customer_id` computing `count(*) AS count(*), max(o.id) AS max(o.id)`",
+                "              TableScan(shop.orders AS o)",
+            ],
+        )
+
+    def test_a_derived_table_with_distinct_groups_in_its_own_plan(self) -> None:
+        """The plan of a derived table with DISTINCT holds its grouping below the renaming of its columns; the outer
+        query without DISTINCT has none."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT t.k FROM (SELECT DISTINCT o.customer_id AS k FROM orders o) t"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump,
+            [
+                "Collect",
+                "  Project on `t.k`",
+                "    Project on `t.k`",
+                "      Map computing `t.k = o.customer_id`",
+                "        GroupBy `o.customer_id` computing ``",
+                "          TableScan(shop.orders AS o)",
+            ],
+        )
+
+    def test_aggregates_over_distinct_values_in_the_plan(self) -> None:
+        """An aggregate over DISTINCT values is an Aggregate with ``distinct`` set in the GroupBy, named by its text,
+        next to the same function without DISTINCT."""
+        graph: QueryGraph = self.graph_of(
+            "SELECT sum(DISTINCT o.total) AS a, sum(o.total) AS b, avg(DISTINCT o.id * 2) AS c FROM orders o"
+        )
+        dump: list[str] = dump_of(
+            simple_plan(graph, self.store, self.TA_id)
+        ).splitlines()
+        self.assertEqual(
+            dump[2:],
+            [
+                "    GroupBy computing `sum(DISTINCT o.total) AS sum(DISTINCT o.total), sum(o.total) AS sum(o.total), "
+                "avg(DISTINCT o.id * 2) AS avg(DISTINCT o.id * 2)`",
+                "      Map computing `o.id * 2 = o.id * 2`",
+                "        TableScan(shop.orders AS o)",
+            ],
+        )
+
+
 class TpchSimplePlanTest(DuckDBRowsTestCase):
     """Simple plans of the select-project-join parts of TPC-H queries select the same rows as DuckDB.
 

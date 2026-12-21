@@ -39,7 +39,10 @@ with a fixed order already runs every select-project-join query whose relations 
    DuckDB: each of its conjuncts becomes a `Filter` above the joins.
 6. **Compute.** Outputs that are neither a plain column nor an aggregate, such as `o.total * 2 AS doubled` or
    `sum(o.total) / count(*) AS mean`, are computed by one `Map` above the joins and the grouping, each as a new column
-   named after its output. A query without such outputs has no `Map`.
+   named after its output. A query without such outputs has no `Map`. `SELECT DISTINCT` then gets a `GroupBy` on
+   the column of every output and without aggregates, which keeps each different row once: DISTINCT is a grouping by
+   all outputs. An aggregate over DISTINCT values, e.g. `sum(DISTINCT o.total)`, is computed by the `GroupBy` of
+   step 5 from the set of the different values of each group.
 7. **Sort and limit.** `ORDER BY` becomes a `Sort` above that `Map`, where every output is a column: a sort key reads
    the column of its output (`o.customer_id`, `sum(o.total)` or the name of a computed output). `LIMIT` becomes a
    `Limit` above the `Sort`, which passes on the first rows of the sorted order.

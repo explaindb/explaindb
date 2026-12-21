@@ -39,15 +39,15 @@ A column of another type gets a zero of the common type added (`o.id + 0.00`), w
 
 A query may **group** its rows: `GROUP BY` lists the **group keys**, columns whose equal values form a group, and the
 outputs may hold the **aggregates** `count(*)`, `count`, `sum`, `avg`, `min` and `max` over a column, a constant or
-arithmetic, also inside arithmetic, e.g. `sum(o.total) / count(*) AS mean`, and `count(DISTINCT x)`, which counts the
-different values of `x`. `HAVING` is a condition per group; it is
-split into conjuncts as `WHERE` is. The graph keeps the group keys and the conjuncts of `HAVING` and lists the
-aggregates of the query, each once. As in DuckDB, every column of an output or of `HAVING` that is not inside an
-aggregate must be a group key, and an aggregate may stand neither in `WHERE` nor inside another aggregate. In
-`HAVING`, a name that is both a column and an output name is the column; inside an aggregate, an output name is no
-column at all. `HAVING` without `GROUP BY` and aggregates does not group: it filters the rows, whose outputs then can
-only be constants. Without `GROUP BY`, `sum`, `avg`, `min` and `max` over no row are NULL (`None`): arithmetic over
-them is `None`, and a comparison with them keeps no row; `NOT` over such a comparison is refused.
+arithmetic, also inside arithmetic, e.g. `sum(o.total) / count(*) AS mean`, and each of them over the **DISTINCT**
+values of its argument, e.g. `count(DISTINCT x)`, which counts the different values of `x`, or `sum(DISTINCT x)`.
+`HAVING` is a condition per group; it is split into conjuncts as `WHERE` is. The graph keeps the group keys and the
+conjuncts of `HAVING` and lists the aggregates of the query, each once. As in DuckDB, every column of an output or of
+`HAVING` that is not inside an aggregate must be a group key, and an aggregate may stand neither in `WHERE` nor inside
+another aggregate. In `HAVING`, a name that is both a column and an output name is the column; inside an aggregate, an
+output name is no column at all. `HAVING` without `GROUP BY` and aggregates does not group: it filters the rows, whose
+outputs then can only be constants. Without `GROUP BY`, `sum`, `avg`, `min` and `max` over no row are NULL (`None`):
+arithmetic over them is `None`, and a comparison with them keeps no row; `NOT` over such a comparison is refused.
 
 `ORDER BY` sorts by **outputs**, ascending (`ASC`) or descending (`DESC`): an output is named by its number
 (`ORDER BY 2`), its name (`ORDER BY revenue`) or an expression equal to its value (`ORDER BY sum(o.total)` for the
@@ -55,6 +55,13 @@ output `sum(o.total) AS revenue`). As in DuckDB, a name of an output wins over a
 the first `n` rows; `n` is an integer of 0 or more. As in DuckDB, NULL (`None`) comes last, ascending and
 descending. The graph keeps the sort keys, by output name, and the limit. Sorting by a value that is no output,
 `NULLS FIRST`, `OFFSET` and a limit that is no integer are refused.
+
+`SELECT DISTINCT` keeps each different row of the outputs once; NULL counts as one value, as in DuckDB, so the NULLs
+of an outer join give one row. The graph is that of the query without `DISTINCT`, with its outputs headed
+`outputs (distinct):`, and the plan groups the rows by all outputs: `DISTINCT` is a `GROUP BY` over every output,
+without aggregates. It applies after the grouping of the query, so `SELECT DISTINCT count(*) … GROUP BY …` keeps
+each different count once, and before `ORDER BY` and `LIMIT`. A derived table, a `WITH` query and a scalar subquery may
+use `DISTINCT`, too; in `IN` and `EXISTS` subqueries it changes no row. `DISTINCT ON (…)` is refused.
 
 A table in `FROM` may be a **derived table**, a query in parentheses with a name: `FROM (SELECT …) AS shipping`. The
 inner query becomes a query graph of its own, and the derived table one node of the outer graph whose columns are the
@@ -196,6 +203,8 @@ enumeration algorithms can use.
   SEMI JOIN and ANTI JOIN
   [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md), for IN subqueries
   and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md), for
+  `SELECT DISTINCT` and `sum(DISTINCT x)`
+  [`docs/changes/sql-distinct/DECISION.md`](../../changes/sql-distinct/DECISION.md), for
   IN subqueries with GROUP BY and HAVING
   [`docs/changes/sql-in-subquery-grouped/DECISION.md`](../../changes/sql-in-subquery-grouped/DECISION.md), for
   IN subqueries with a computed output or several tables
@@ -213,8 +222,8 @@ What cannot be translated yet is refused **before** any table is looked up, with
 `FULL JOIN … ON`, `SEMI JOIN … ON`, `ANTI JOIN … ON` (`USING`, `NATURAL`, `ASOF`, …), joins in parentheses or
 nested (`a JOIN b JOIN c ON … ON …`), a
 `SEMI JOIN` or `ANTI JOIN` after another join of its `FROM` item, `GROUP BY ALL`, `ROLLUP`
-and the like, `DISTINCT` inside an aggregate other than `count`, window functions, `ORDER BY ALL`, `NULLS FIRST`,
-`ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`,
+and the like, window functions, `ORDER BY ALL`, `NULLS FIRST`,
+`ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT ON`,
 `WITH RECURSIVE`, `WITH` inside a subquery,
 `LATERAL`, subqueries other than derived tables, scalar subqueries, `x [NOT] IN (SELECT …)` as a conjunct of `WHERE`
 (also under `OR`, after `ANY` or `ALL`) and `EXISTS`, the forms of such an `IN` that are not translated, `EXISTS`

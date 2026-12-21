@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import decimal
 import math
+from collections.abc import Iterable
 from decimal import Decimal
 from operator import eq, ge, gt, le, lt, ne
 from typing import Any, Callable, overload
@@ -371,6 +372,39 @@ def key_value(value: Any) -> Any:
     :return: :data:`NAN` for a NaN, else the value itself.
     """
     return value if value == value else NAN
+
+
+def aggregate_of_distinct(function: str, values: Iterable[Any]) -> Any:
+    """Computes an aggregate over the different values of a group, for ``sum(DISTINCT x)`` and the like of ``GroupBy``.
+
+    The values are added, compared and counted as ``GroupBy`` does for an aggregate without DISTINCT: a sum by
+    :func:`add_to_sum` and :func:`sum_result`, an average by :func:`average`, min and max by :func:`minimum` and
+    :func:`maximum`.
+
+    :param function: One of ``count``, ``sum``, ``avg``, ``min`` and ``max``.
+    :param values: The different values of the group, without ``None``, each NaN as :data:`NAN` (see
+        :func:`key_value`).
+    :return: The number of values for ``count``; for the others the aggregate, ``None`` without any value.
+    """
+    total: Any = None
+    count: int = 0
+    for value in values:
+        count += 1
+        if function in ("sum", "avg"):
+            total = add_to_sum(total, value)
+        elif count == 1:
+            total = value
+        elif function == "min":
+            total = minimum(total, value)
+        elif function == "max":
+            total = maximum(total, value)
+    if function == "count":
+        return count
+    if function == "sum":
+        return sum_result(total)
+    if function == "avg":
+        return average(total, count) if count else None
+    return total
 
 
 def _is_nan(value: Any) -> bool:

@@ -660,8 +660,8 @@ class TestAggregateCall(unittest.TestCase):
         self.assertNotEqual(AggregateCall("max", column), column)
 
     def test_distinct_count(self) -> None:
-        """``count(DISTINCT x)`` reads the column named by its text, differs from ``count(x)``, and only a count of a
-        value is distinct."""
+        """``count(DISTINCT x)`` reads the column named by its text, differs from ``count(x)``, every function of a
+        value may be distinct, and ``count(*)`` may not."""
         column: QualifiedColumn = QualifiedColumn("o", "id")
         distinct: AggregateCall = AggregateCall("count", column, distinct=True)
 
@@ -680,16 +680,17 @@ class TestAggregateCall(unittest.TestCase):
         )
         self.assertNotEqual(distinct, AggregateCall("count", column))
 
-        # any other function and count(*) cannot be distinct:
-        calls: list[tuple[AggregateFunction, Value | None]] = [
-            ("sum", column),
-            ("max", column),
-            ("count", None),
-        ]
-        for function, argument in calls:
-            with self.subTest(function=function, argument=argument):
-                with self.assertRaisesRegex(ValueError, "distinct values"):
-                    AggregateCall(function, argument, distinct=True)
+        # every other function of a value can be distinct, too, and is written so:
+        functions: list[AggregateFunction] = ["sum", "avg", "min", "max"]
+        for function in functions:
+            with self.subTest(function=function):
+                call: AggregateCall = AggregateCall(function, column, distinct=True)
+                self.assertEqual(str(call), f"{function}(DISTINCT o.id)")
+                self.assertNotEqual(call, AggregateCall(function, column))
+
+        # count(*) counts rows and cannot be distinct:
+        with self.assertRaisesRegex(ValueError, "distinct values"):
+            AggregateCall("count", None, distinct=True)
 
     def test_refused_calls(self) -> None:
         """An unknown function, a missing argument, a nested aggregate and a predicate as the argument are refused."""

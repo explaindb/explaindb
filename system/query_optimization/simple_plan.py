@@ -219,12 +219,14 @@ def simple_plan(
     An output that is neither a plain column nor an aggregate, e.g. ``o.total * 2 AS doubled`` or
     ``sum(o.total) / count(*) AS mean``, is computed by a :class:`Map` above the joins and the grouping, as a new
     column named after the output; a query without such outputs has no map. Names cannot clash: qualified columns
-    have a dot, aggregates parentheses, output names neither. A query with ORDER BY gets a :class:`Sort` above that
-    map, each key reading the attribute of its output (see :func:`attribute_of`), and a query with LIMIT a
-    :class:`Limit` above the sort. The plan ends in a
-    :class:`Project` on the attributes of the outputs (see :func:`attribute_of`), each once in the order it first
-    occurs in the SELECT list, and a :class:`Collect`. If two outputs show the same column, the collected rows therefore
-    have fewer values than the query has outputs: :func:`run_simple_plan` gives the rows of the query.
+    have a dot, aggregates parentheses, output names neither. A ``SELECT DISTINCT`` (see :attr:`QueryGraph.distinct`)
+    gets a :class:`GroupBy` above that map on the attributes of its outputs (see :func:`attribute_of`), each once,
+    without aggregates, which keeps each different row once. A query with ORDER BY gets a :class:`Sort` above that
+    map and that grouping, each key reading the attribute of its output (see :func:`attribute_of`), and a query with
+    LIMIT a :class:`Limit` above the sort. The plan ends in a :class:`Project` on the attributes of the outputs, each
+    once in the order it first occurs in the SELECT list, and a :class:`Collect`. If two outputs show the same column,
+    the collected rows therefore have fewer values than the query has outputs: :func:`run_simple_plan` gives the rows
+    of the query.
 
     A derived table is planned like a relation: the plan of its query (see :func:`_derived_scan`) takes the place of
     the scan.
@@ -273,7 +275,8 @@ def simple_plan(
 def _rows(
     graph: QueryGraph, store: ReadableStore, TA_id: int, semi_join_reduction: bool
 ) -> Operator:
-    """The plan of a query graph below its projection: joins, grouping, HAVING, computed outputs, sort and limit.
+    """The plan of a query graph below its projection: joins, grouping, HAVING, computed outputs, DISTINCT, sort and
+    limit.
 
     :param graph: A query graph of a query, with relations and outputs.
     :param store: The store holding the tables of the graph.
@@ -372,6 +375,10 @@ def _rows(
     }
     if computations:
         plan = Map(plan, computations)
+
+    # SELECT DISTINCT: a grouping by the attribute of every output, without aggregates, keeps each different row once:
+    if graph.distinct:
+        plan = GroupBy(plan, _projected_columns(graph), [])
 
     # ORDER BY and LIMIT below the projection, where every output is an attribute:
     if graph.order_by:

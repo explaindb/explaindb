@@ -30,9 +30,10 @@ Arithmetic on constants is folded with DuckDB's types, so a folded constant equa
 integers give an ``int``, with a number that has a point a ``Decimal``; ``/`` and any number written with an exponent
 (``1e2``) give a ``float``, as DuckDB's DOUBLE. Arithmetic over columns becomes an expression tree (``Add``, ``Sub``,
 ``Mul``, ``Div``, ``Neg``), which computes with the same types when the plan runs. The aggregates ``count``, ``sum``,
-``avg``, ``min`` and ``max`` and ``count(DISTINCT x)`` become
-:class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in HAVING. ORDER BY sorts by outputs,
-named by their name, their number or their value; LIMIT takes an integer. ``extract(year FROM date)`` becomes
+``avg``, ``min`` and ``max``, also over DISTINCT values (``sum(DISTINCT x)``), become
+:class:`~system.query_processing.expressions.AggregateCall`, in the outputs and in HAVING. ``SELECT DISTINCT`` keeps
+each different row once, see :attr:`~system.query_optimization.query_graph.QueryGraph.distinct`. ORDER BY sorts by
+outputs, named by their name, their number or their value; LIMIT takes an integer. ``extract(year FROM date)`` becomes
 :class:`~system.query_processing.expressions.ExtractYear`. A scalar subquery ``(SELECT one value FROM …)`` in the
 SELECT list, WHERE or HAVING that reads no column of the outer query gets a graph of its own and becomes a
 :class:`~system.query_optimization.query_graph.ScalarSubquery` of the outer graph, which runs it before the outer
@@ -128,7 +129,17 @@ _COMPARISONS: dict[type[exp.Expr], Callable[[Value, Value], Predicate]] = {
 # a third name part, * EXCLUDE, …) is refused:
 _ALLOWED_ARGUMENTS: dict[type[exp.Expr], frozenset[str]] = {
     exp.Select: frozenset(
-        {"expressions", "from_", "joins", "where", "group", "having", "order", "limit"}
+        {
+            "expressions",
+            "distinct",
+            "from_",
+            "joins",
+            "where",
+            "group",
+            "having",
+            "order",
+            "limit",
+        }
     ),
     exp.Group: frozenset({"expressions"}),
     exp.Order: frozenset({"expressions"}),
@@ -308,12 +319,12 @@ _YEAR_UNITS: frozenset[str] = frozenset({"year", "years", "y", "yr", "yrs"})
 
 
 class UnsupportedSQLError(ValueError):
-    """Valid SQL that cannot be translated into a query graph yet, e.g. a query with DISTINCT."""
+    """Valid SQL that cannot be translated into a query graph yet, e.g. a query with OFFSET."""
 
     def __init__(self, construct: str, detail: str = ""):
         """Create the error for an SQL construct.
 
-        :param construct: The construct, e.g. ``"DISTINCT"``.
+        :param construct: The construct, e.g. ``"OFFSET"``.
         :param detail: Further explanation, appended to the message.
         """
         message: str = (
@@ -321,7 +332,7 @@ class UnsupportedSQLError(ValueError):
             "GROUP BY columns HAVING condition ORDER BY outputs LIMIT n is translated"
         )
         super().__init__(f"{message}; {detail}" if detail else message)
-        #: the construct that is not supported, e.g. ``"DISTINCT"``:
+        #: the construct that is not supported, e.g. ``"OFFSET"``:
         self.construct: str = construct
 
 
@@ -512,8 +523,12 @@ def sql_to_query_graph(
     ``SEMI JOIN t ON x = y AND condition`` from the table of ``x``, and ``x NOT IN (…)`` as an ANTI JOIN. The subquery
     reads no column of the query (it is uncorrelated); its names are resolved in its own tables first, as in DuckDB.
     A subquery with GROUP BY or HAVING, over several tables or with an output that is no column is the derived table
-    ``unnamed_subquery`` that the join reads, see :func:`_read_rows_from_derived_table`. ``count(DISTINCT x)`` counts
-    the different values of ``x``.
+    ``unnamed_subquery`` that the join reads, see :func:`_read_rows_from_derived_table`. An aggregate over DISTINCT
+    values, e.g. ``count(DISTINCT x)`` or ``sum(DISTINCT x)``, aggregates the different values of ``x``.
+
+    ``SELECT DISTINCT`` keeps each different row of the outputs once (see :attr:`QueryGraph.distinct`), also in a
+    derived table, a common table expression and a scalar subquery; in an IN subquery that becomes a semi or anti join
+    and in EXISTS it changes no row. ``DISTINCT ON (…)`` is refused.
 
     ``WITH r AS (SELECT …), … SELECT …`` names queries, common table expressions; each reference to one, also in a
     subquery or in another common table expression, is translated as the derived table ``(SELECT …) AS r``, see
@@ -895,6 +910,7 @@ def _translate_select(
         outer_edges,
         on_filters,
         semi_edges,
+        bool(tree.args.get("distinct")),
     )
     # after the graph has checked that every column of HAVING outside an aggregate is a group key, as DuckDB does:
     _refuse_negated_null(
@@ -1115,16 +1131,16 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     subquery (:func:`_inline_common_table_expressions` has taken the one at the start of the statement out), set
     operations, explicit JOIN other than ``[INNER] JOIN … ON``, ``CROSS JOIN``, ``LEFT|RIGHT|FULL [OUTER] JOIN … ON``,
     ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS,
-    ``GROUP BY ()``, window functions, DISTINCT inside an aggregate other than ``count``, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST,
-    FETCH, LIMIT … PERCENT; DISTINCT; LATERAL; subqueries other than derived tables (a SELECT in parentheses with a
-    name in FROM), scalar subqueries (see :func:`_is_scalar_subquery`), ``x [NOT] IN (SELECT …)`` as a conjunct of
-    WHERE of the query, of a derived table or of a scalar subquery, and EXISTS; then the forms of such an IN that are
-    not translated (see :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT …
-    FROM t WHERE …)`` of the WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a
-    derived table; parameters; ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``,
-    ``avg``, ``min`` and ``max`` and ``extract`` of the year; in the SELECT list and in that of every derived table,
-    ``*`` with a name and a computed output (no column) without a name, unless a column alias of its derived table
-    names it or, in the SELECT list of the query, :func:`_duckdb_name` gives DuckDB's name for it.
+    ``GROUP BY ()``, window functions, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST, FETCH,
+    LIMIT … PERCENT; DISTINCT ON; LATERAL; subqueries other than derived tables (a SELECT in parentheses with a name in
+    FROM), scalar subqueries (see :func:`_is_scalar_subquery`), ``x [NOT] IN (SELECT …)`` as a conjunct of WHERE of the
+    query, of a derived table or of a scalar subquery, and EXISTS; then the forms of such an IN that are not translated
+    (see :func:`_refuse_unsupported_in`) and EXISTS other than a conjunct ``[NOT] EXISTS (SELECT … FROM t WHERE …)`` of
+    the WHERE of the query (see :func:`_refuse_unsupported_exists`); ORDER BY and LIMIT in a derived table; parameters;
+    ILIKE, LIKE … ESCAPE, functions other than CASE, the aggregates ``count``, ``sum``, ``avg``, ``min`` and ``max`` and
+    ``extract`` of the year; in the SELECT list and in that of every derived table, ``*`` with a name and a computed
+    output (no column) without a name, unless a column alias of its derived table names it or, in the SELECT list of the
+    query, :func:`_duckdb_name` gives DuckDB's name for it.
 
     :param tree: The tree of the statement.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
@@ -1149,8 +1165,11 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
 
     # forms of ORDER BY and LIMIT that are not translated, then the clauses of the later steps:
     _refuse_unsupported_order_and_limit(tree)
-    if any(select.args.get("distinct") for select in selects):
-        raise UnsupportedSQLError("DISTINCT")
+    # SELECT DISTINCT is translated, DISTINCT ON (…) is not:
+    for select in selects:
+        distinct: exp.Expr | None = select.args.get("distinct")
+        if distinct is not None and distinct.args.get("on") is not None:
+            raise UnsupportedSQLError("DISTINCT ON", _sql(distinct))
 
     # subqueries and LATERAL first; a derived table and a scalar subquery are translated, see
     # _extract_scalar_subqueries, and so is x [NOT] IN (SELECT …) as a conjunct of WHERE of a translated SELECT; the
@@ -1311,7 +1330,8 @@ def _refuse_unsupported_exists(tree: exp.Select) -> None:
     """Refuses an EXISTS that is no conjunct of WHERE and an EXISTS whose subquery is not translated.
 
     The subquery of a translated EXISTS is ``SELECT … FROM t WHERE condition``: one table, no GROUP BY, HAVING, ORDER
-    BY, LIMIT or OFFSET; DISTINCT, any other subquery and the other clauses are refused by the other checks.
+    BY, LIMIT or OFFSET; any other subquery and the other clauses are refused by the other checks. Its SELECT list,
+    also with DISTINCT, is not read.
 
     :param tree: The tree of the statement, whose subqueries other than those of EXISTS are refused.
     :raises UnsupportedSQLError: For an EXISTS whose subquery is no SELECT, e.g. ``EXISTS (VALUES (1))``; an EXISTS in
@@ -1704,7 +1724,7 @@ def _refuse_unsupported_grouping(tree: exp.Select) -> None:
 
     :param tree: The tree of the statement, a SELECT.
     :raises UnsupportedSQLError: For GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, a window function,
-        DISTINCT inside an aggregate other than ``count``, or ORDER BY or FILTER inside an aggregate.
+        or ORDER BY or FILTER inside an aggregate.
     """
     for group in tree.find_all(exp.Group):
         if group.args.get("all"):
@@ -1715,11 +1735,8 @@ def _refuse_unsupported_grouping(tree: exp.Select) -> None:
     if tree.find(exp.Window) is not None:
         raise UnsupportedSQLError("a window function (OVER)")
     for aggregate in tree.find_all(exp.AggFunc):
-        # count(DISTINCT x) is translated; _aggregate rejects the forms that DuckDB rejects, e.g. count(DISTINCT a, b):
-        if isinstance(aggregate.this, exp.Distinct) and not isinstance(
-            aggregate, exp.Count
-        ):
-            raise UnsupportedSQLError("DISTINCT inside an aggregate", _sql(aggregate))
+        # DISTINCT inside an aggregate is translated; _aggregate rejects the forms that DuckDB rejects, e.g.
+        # count(DISTINCT a, b):
         if isinstance(aggregate.this, exp.Order):
             raise UnsupportedSQLError("ORDER BY inside an aggregate", _sql(aggregate))
     if tree.find(exp.Filter) is not None:
@@ -3917,37 +3934,49 @@ def _extract_year(expression: exp.Extract, relations: _Relations) -> ExtractYear
 def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
     """Translates a call of ``count``, ``sum``, ``avg``, ``min`` or ``max`` into an :class:`AggregateCall`.
 
-    ``count(*)`` and ``count()`` count rows, ``count(DISTINCT x)`` the different values of ``x``; any other argument
-    is translated as a value, see :func:`_expression`.
+    ``count(*)`` and ``count()`` count rows; any other argument is translated as a value, see :func:`_expression`.
+    With DISTINCT, e.g. ``count(DISTINCT x)`` or ``sum(DISTINCT x)``, the call aggregates the different values of
+    ``x``; it is checked as the call without DISTINCT.
 
     :param expression: The call, e.g. ``sum(l.l_extendedprice * (1 - l.l_discount))``.
     :param relations: The relations of the query.
     :return: The aggregate call.
-    :raises UnsupportedSQLError: For ``count(n.*)`` or ``min`` and ``max`` with a second argument.
-    :raises ValueError: For an argument that holds an aggregate, ``sum`` or ``avg`` of a string or a date, ``count``
-        with two arguments (also ``count(DISTINCT a, b)``), ``count(DISTINCT *)``, ``count(DISTINCT n.*)``, or ``*`` or
-        ``n.*`` as the argument of any other function, all of which DuckDB rejects.
+    :raises UnsupportedSQLError: For ``count(n.*)`` or ``min`` and ``max`` with a second argument, also after
+        DISTINCT.
+    :raises ValueError: For an argument that holds an aggregate, ``sum`` or ``avg`` of a string or a date, ``count``,
+        ``sum`` or ``avg`` with two arguments (also after DISTINCT), DISTINCT without a value, ``count(DISTINCT *)``,
+        ``count(DISTINCT n.*)``, or ``*`` or ``n.*`` as the argument of any other function, all of which DuckDB rejects.
     """
     function: AggregateFunction = _AGGREGATES[type(expression)]
-    # _refuse_unsupported_grouping has refused DISTINCT inside any other function:
-    if isinstance(expression.this, exp.Distinct):
-        values: list[exp.Expr] = expression.this.expressions
-        if len(values) != 1:
+    distinct: bool = isinstance(expression.this, exp.Distinct)
+    argument: exp.Expr | None = expression.this
+    values: list[exp.Expr] = expression.this.expressions if distinct else []
+    # a second argument stands after the first, or after DISTINCT among its values:
+    if set(_set_arguments(expression)) - {"this", "big_int"} or len(values) > 1:
+        if function == "count":
             raise ValueError(f"DuckDB has no count of two values: {_sql(expression)}")
-        if isinstance(values[0], exp.Star) or (
-            isinstance(values[0], exp.Column) and isinstance(values[0].this, exp.Star)
+        # DuckDB's min and max of two values give a list of the smallest or largest values; sqlglot does not parse
+        # sum or avg of two values without DISTINCT, so only min and max get here without it:
+        if function in ("min", "max") or not distinct:
+            raise UnsupportedSQLError(
+                f"{function} with a second argument", _sql(expression)
+            )
+        raise ValueError(f"DuckDB has no {function} of two values: {_sql(expression)}")
+    # DuckDB does not parse DISTINCT without a value, e.g. count(DISTINCT):
+    if distinct and not values:
+        raise ValueError(f"DISTINCT needs a value: {_sql(expression)}")
+    if distinct:
+        if function == "count" and (
+            isinstance(values[0], exp.Star)
+            or (
+                isinstance(values[0], exp.Column)
+                and isinstance(values[0].this, exp.Star)
+            )
         ):
             raise ValueError(
                 f"DuckDB has no count of the distinct rows: {_sql(expression)}"
             )
-        return AggregateCall("count", _expression(values[0], relations), distinct=True)
-    if set(_set_arguments(expression)) - {"this", "big_int"}:
-        if function == "count":
-            raise ValueError(f"DuckDB has no count of two values: {_sql(expression)}")
-        raise UnsupportedSQLError(
-            f"{function} with a second argument", _sql(expression)
-        )
-    argument: exp.Expr | None = expression.this
+        argument = values[0]
     if argument is None or isinstance(argument, exp.Star):
         if function != "count":
             raise ValueError(f"only count counts rows: {_sql(expression)}")
@@ -3968,7 +3997,7 @@ def _aggregate(expression: exp.Expr, relations: _Relations) -> AggregateCall:
         raise ValueError(
             f"DuckDB has no {function} of {_with_article(what)}: {_sql(expression)}"
         )
-    return AggregateCall(function, value)
+    return AggregateCall(function, value, distinct)
 
 
 @dataclass(frozen=True)
@@ -4913,6 +4942,7 @@ def _build_graph(
     outer_edges: list[JoinEdge],
     on_filters: dict[RelationName, list[Predicate]],
     semi_edges: list[JoinEdge],
+    distinct: bool,
 ) -> QueryGraph:
     """Sorts the conjuncts of WHERE by the relations they read and builds the graph.
 
@@ -4932,6 +4962,7 @@ def _build_graph(
     :param outer_edges: The outer edges of the LEFT, RIGHT and FULL JOINs.
     :param on_filters: The filters of ON of every nullable table of a LEFT or RIGHT JOIN.
     :param semi_edges: The edges of the SEMI and ANTI JOINs, in the order of FROM; they follow the inner edges.
+    :param distinct: Whether the query is a ``SELECT DISTINCT``.
     :return: The query graph.
     :raises UnsupportedSQLError: For a conjunct that reads no column, three or more relations or a nullable table of
         an outer join.
@@ -5011,4 +5042,5 @@ def _build_graph(
         order_by=tuple(order_by),
         limit=limit,
         subqueries=tuple(subqueries),
+        distinct=distinct,
     )

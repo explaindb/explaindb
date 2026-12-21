@@ -225,7 +225,7 @@ class StatementTest(ShopShellTestCase):
         """Unsupported SQL, an unknown table, a parse error and INSERT are errors; the next statement still runs."""
         before: int = self.transactions()
         self.shell.run_text(
-            "SELECT DISTINCT n.name FROM nation n;\n"
+            "SELECT row_number() OVER () FROM nation n;\n"
             "SELECT x FROM missing;\n"
             "SELEC 1;\n"
             "INSERT INTO nation VALUES (9, 'X');\n"
@@ -239,7 +239,7 @@ class StatementTest(ShopShellTestCase):
         ]
         self.assertEqual(len(errors), 4, self.err.getvalue())
         self.assertNotIn("\x1b", self.err.getvalue())
-        self.assertIn("DISTINCT is not supported", errors[0])
+        self.assertIn("is not supported", errors[0])
         self.assertIn("missing", errors[1])
         self.assertIn("INSERT", errors[3])
 

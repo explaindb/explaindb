@@ -448,6 +448,7 @@ class ExpressionJsonTest(unittest.TestCase):
         AggregateCall("sum", Mul(Column("a"), Column("b"))),
         AggregateCall("count", None),
         AggregateCall("count", Column("a"), distinct=True),
+        AggregateCall("sum", Column("a"), distinct=True),
         AggregateCall("avg", Column("a")),
         Case(
             [

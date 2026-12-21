@@ -165,8 +165,9 @@ pushes a new dict and never changes its input tuple; a new name that is already 
 integer, the sum of `Decimal`s a `Decimal` that keeps the scale of the values (`sum` of `DECIMAL(15,2)` values is
 `DECIMAL(38,2)` in DuckDB), and more than 38 digits are a `ValueError`; the average is always a `float` (DuckDB's
 DOUBLE), the `float` nearest to the exact quotient. `count` gives an integer, `min` and `max` keep the type of the
-values. A distinct count (`Aggregate("count", "v", "k", distinct=True)`, SQL's `count(DISTINCT v)`) keeps the set
-of the values of its group and gives its size; all `NaN`s are one value there, as in DuckDB. A value that is no
+values. A distinct aggregate (`Aggregate("count", "v", "k", distinct=True)`, SQL's `count(DISTINCT v)`, and likewise
+`sum`, `avg`, `min` and `max`) keeps the set of the values of its group and computes its result from that set; all
+`NaN`s are one value there, as in DuckDB. A value that is no
 number, such as a string, makes a sum or an average fail; a `float` infinity or `NaN` is summed as in DuckDB
 (`inf + -inf` is `NaN`).
 

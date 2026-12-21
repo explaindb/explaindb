@@ -64,6 +64,7 @@ from system.query_optimization.sql_to_query_graph import (
 from system.query_processing.expressions import (
     Add,
     AggregateCall,
+    AggregateFunction,
     And,
     Case,
     Constant,
@@ -1596,8 +1597,8 @@ class GroupByTest(ShopTestCase):
     ]
 
     def test_count_distinct(self) -> None:
-        """``count(DISTINCT x)`` is a distinct count, apart from ``count(x)``; DISTINCT in another aggregate is
-        refused, and the forms that DuckDB rejects are ValueErrors."""
+        """``count(DISTINCT x)`` is a distinct count, apart from ``count(x)``, and the forms that DuckDB rejects are
+        ValueErrors."""
         graph: QueryGraph = self.translate(
             "SELECT o.customer_id, count(DISTINCT o.total) AS k, count(o.total) AS n FROM orders o "
             "GROUP BY o.customer_id HAVING count(DISTINCT o.total) > 1 ORDER BY k"
@@ -1929,6 +1930,237 @@ class GroupByTest(ShopTestCase):
                     self.translate(sql)
                 self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
                 self.assertIn(message, str(raised.exception))
+
+
+class DistinctTest(ShopTestCase):
+    """``SELECT DISTINCT`` sets the flag of its graph, and DISTINCT inside an aggregate makes a distinct call."""
+
+    def derived(self, graph: QueryGraph, name: str) -> DerivedTableNode:
+        """The node of a derived table.
+
+        :param graph: The query graph.
+        :param name: The name of the relation of the derived table.
+        :return: The node, checked to be a derived table.
+        """
+        node: object = graph.node(name)
+        self.assertIsInstance(node, DerivedTableNode)
+        return cast(DerivedTableNode, node)
+
+    def test_select_distinct_sets_the_flag_and_nothing_else(self) -> None:
+        """A query with DISTINCT has the graph of the query without it, with the flag set; ``SELECT ALL`` and a query
+        without either do not set it."""
+        sql: str = (
+            "SELECT {} c.nation_id, o.total * 2 AS doubled FROM customer c, orders o "
+            "WHERE c.id = o.customer_id AND o.total > 1 ORDER BY doubled DESC LIMIT 3"
+        )
+        distinct: QueryGraph = self.translate(sql.format("DISTINCT"))
+        plain: QueryGraph = self.translate(sql.format(""))
+        everything: QueryGraph = self.translate(sql.format("ALL"))
+
+        # only the flag differs:
+        self.assertTrue(distinct.distinct)
+        self.assertFalse(plain.distinct)
+        self.assertFalse(everything.distinct)
+        for other in (plain, everything):
+            self.assertEqual(distinct.nodes, other.nodes)
+            self.assertEqual(distinct.edges, other.edges)
+            self.assertEqual(distinct.outputs, other.outputs)
+            self.assertEqual(distinct.order_by, other.order_by)
+            self.assertEqual(distinct.limit, other.limit)
+
+        # the text heads the outputs of DISTINCT:
+        self.assertIn("outputs (distinct):\n  c.nation_id AS nation_id", str(distinct))
+        self.assertNotIn("(distinct)", str(plain))
+
+    def test_distinct_over_groups_and_aggregates(self) -> None:
+        """DISTINCT over a grouped query keeps its grouping: the flag removes repeated rows of the groups."""
+        graph: QueryGraph = self.translate(
+            "SELECT DISTINCT count(*) AS k FROM orders o GROUP BY o.customer_id"
+        )
+        self.assertTrue(graph.distinct)
+        self.assertEqual(graph.group_by, (col("o", "customer_id"),))
+        self.assertEqual(graph.aggregates, (AggregateCall("count", None),))
+
+    def test_distinct_in_derived_tables_subqueries_and_with(self) -> None:
+        """The graph of a derived table, of a common table expression and of a scalar subquery carries its own flag;
+        the outer query keeps its own."""
+        # a derived table with DISTINCT inside a query without:
+        graph: QueryGraph = self.translate(
+            "SELECT t.k FROM (SELECT DISTINCT o.customer_id AS k FROM orders o) t"
+        )
+        self.assertFalse(graph.distinct)
+        self.assertTrue(self.derived(graph, "t").query.distinct)
+
+        # a common table expression with DISTINCT, read by a query with DISTINCT:
+        graph = self.translate(
+            "WITH r AS (SELECT DISTINCT c.nation_id AS n FROM customer c) "
+            "SELECT DISTINCT r.n FROM r"
+        )
+        self.assertTrue(graph.distinct)
+        self.assertTrue(self.derived(graph, "r").query.distinct)
+
+        # a scalar subquery with DISTINCT:
+        graph = self.translate(
+            "SELECT n.id FROM nation n WHERE n.id = "
+            "(SELECT DISTINCT o.customer_id FROM orders o WHERE o.customer_id = 1)"
+        )
+        self.assertFalse(graph.distinct)
+        (subquery,) = graph.subqueries
+        self.assertTrue(subquery.distinct)
+        self.assertIn("subquery 1:\n  nodes:", str(graph))
+        self.assertIn("  outputs (distinct):", str(graph))
+
+    def test_distinct_in_in_and_exists_subqueries(self) -> None:
+        """DISTINCT changes no row of a semi or anti join: an IN subquery of one column becomes the same edge with or
+        without it, and so does EXISTS; an IN subquery that reads a derived table keeps DISTINCT there.
+        """
+        templates: list[str] = [
+            "SELECT c.id FROM customer c WHERE c.id IN (SELECT {} o.customer_id FROM orders o WHERE o.total > 1)",
+            "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT {} o.customer_id FROM orders o)",
+            "SELECT c.id FROM customer c WHERE EXISTS (SELECT {} o.id FROM orders o WHERE o.customer_id = c.id)",
+            "SELECT c.id FROM customer c WHERE NOT EXISTS (SELECT {} o.id FROM orders o WHERE o.customer_id = c.id)",
+        ]
+        for template in templates:
+            with self.subTest(sql=template):
+                # the same nodes and the same semi or anti edge with and without DISTINCT:
+                with_distinct: QueryGraph = self.translate(template.format("DISTINCT"))
+                without: QueryGraph = self.translate(template.format(""))
+                self.assertFalse(with_distinct.distinct)
+                self.assertEqual(with_distinct.nodes, without.nodes)
+                self.assertEqual(with_distinct.edges, without.edges)
+                self.assertIn(with_distinct.edges[0].kind, ("semi", "anti"))
+
+        # over two tables, the IN subquery reads the derived table unnamed_subquery, which keeps DISTINCT:
+        graph: QueryGraph = self.translate(
+            "SELECT c.id FROM customer c WHERE c.id IN "
+            "(SELECT DISTINCT o.customer_id FROM orders o, customer d WHERE d.id = o.customer_id)"
+        )
+        self.assertFalse(graph.distinct)
+        self.assertTrue(self.derived(graph, "unnamed_subquery").query.distinct)
+        self.assertEqual(graph.edges[0].kind, "semi")
+
+    def test_aggregates_over_distinct_values(self) -> None:
+        """``count``, ``sum``, ``avg``, ``min`` and ``max`` over DISTINCT values are distinct calls, apart from the
+        calls without DISTINCT, in the outputs, in HAVING and in ORDER BY; ALL inside an aggregate changes nothing.
+        """
+        functions: list[AggregateFunction] = ["count", "sum", "avg", "min", "max"]
+        for function in functions:
+            with self.subTest(function=function):
+                graph: QueryGraph = self.translate(
+                    f"SELECT o.customer_id, {function}(DISTINCT o.total) AS d, {function}(o.total) AS a, "
+                    f"{function}(ALL o.total) AS b FROM orders o GROUP BY o.customer_id "
+                    f"HAVING {function}(DISTINCT o.total) > 1 ORDER BY {function}(DISTINCT o.total)"
+                )
+                distinct: AggregateCall = AggregateCall(
+                    function, col("o", "total"), distinct=True
+                )
+                plain: AggregateCall = AggregateCall(function, col("o", "total"))
+                # the distinct call and the call without DISTINCT, which ALL is, too:
+                self.assertEqual(graph.aggregates, (distinct, plain))
+                self.assertEqual(graph.having, (Gt(distinct, 1),))
+                self.assertEqual(graph.order_by, (SortKey("d", False),))
+
+        # DISTINCT over an expression and inside arithmetic:
+        graph = self.translate(
+            "SELECT sum(DISTINCT o.total * 2) / avg(DISTINCT o.id) AS q FROM orders o"
+        )
+        self.assertEqual(
+            graph.aggregates,
+            (
+                AggregateCall("sum", Mul(col("o", "total"), 2), distinct=True),
+                AggregateCall("avg", col("o", "id"), distinct=True),
+            ),
+        )
+
+    def test_outputs_without_a_name_get_duckdbs_name(self) -> None:
+        """An aggregate over DISTINCT values without a name gets DuckDB's name, which shows DISTINCT."""
+        graph: QueryGraph = self.translate(
+            "SELECT DISTINCT sum(DISTINCT o.total), avg(DISTINCT o.total * 2), min(DISTINCT c.name) "
+            "FROM orders o, customer c WHERE c.id = o.customer_id"
+        )
+        # the names DuckDB gives the columns:
+        connection: duckdb.DuckDBPyConnection = duckdb.connect(":memory:")
+        for statement in ArithmeticOverColumnsTest.DUCKDB_TABLES:
+            connection.execute(statement)
+        cursor: duckdb.DuckDBPyConnection = connection.execute(
+            "SELECT DISTINCT sum(DISTINCT o.total), avg(DISTINCT o.total * 2), min(DISTINCT c.name) "
+            "FROM orders o, customer c WHERE c.id = o.customer_id"
+        )
+        assert cursor.description is not None
+        names: list[str] = [column[0] for column in cursor.description]
+        connection.close()
+        self.assertEqual([output.column_name for output in graph.outputs], names)
+        self.assertEqual(
+            names,
+            [
+                "sum(DISTINCT o.total)",
+                "avg(DISTINCT (o.total * 2))",
+                'min(DISTINCT c."name")',
+            ],
+        )
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """What DuckDB rejects with DISTINCT is a ValueError, not a refusal."""
+        queries: list[str] = [
+            # two values or all columns inside an aggregate over DISTINCT values:
+            "SELECT sum(DISTINCT o.id, o.total) AS s FROM orders o",
+            "SELECT avg(DISTINCT o.id, o.total) AS s FROM orders o",
+            "SELECT sum(DISTINCT *) AS s FROM orders o",
+            "SELECT max(DISTINCT o.*) AS s FROM orders o",
+            # DISTINCT without a value:
+            "SELECT count(DISTINCT) AS s FROM orders o",
+            "SELECT o.id FROM orders o HAVING sum(DISTINCT) > 1",
+            # a string or a date in sum or avg:
+            "SELECT sum(DISTINCT c.name) AS s FROM customer c",
+            "SELECT avg(DISTINCT o.order_date) AS s FROM orders o",
+            # nested aggregates:
+            "SELECT sum(DISTINCT count(*)) AS s FROM orders o",
+            # the rules of grouping, ORDER BY numbers and literals as without DISTINCT:
+            "SELECT DISTINCT c.nation_id FROM customer c HAVING c.nation_id > 1",
+            "SELECT DISTINCT c.nation_id, count(*) AS k FROM customer c",
+            "SELECT DISTINCT c.nation_id FROM customer c ORDER BY 2",
+            "SELECT DISTINCT c.nation_id FROM customer c ORDER BY 'x'",
+            "SELECT DISTINCT c.nation_id FROM customer c ORDER BY count(*)",
+        ]
+        for sql in queries:
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+                self.assertFalse(SemiAntiJoinTest.duckdb_accepts(sql))
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """DISTINCT ON, ORDER BY a value that is no output of a DISTINCT query, min and max of two values, and FILTER
+        are refused with the construct named."""
+        cases: list[tuple[str, str]] = [
+            ("SELECT DISTINCT ON (c.nation_id) c.name FROM customer c", "DISTINCT ON"),
+            (
+                "SELECT t.n FROM (SELECT DISTINCT ON (c.nation_id) c.name AS n FROM customer c) t",
+                "DISTINCT ON",
+            ),
+            (
+                "SELECT DISTINCT c.nation_id FROM customer c ORDER BY c.id",
+                "ORDER BY c.id, which is no output",
+            ),
+            (
+                "SELECT DISTINCT c.nation_id * 2 AS n FROM customer c ORDER BY c.nation_id",
+                "ORDER BY c.nation_id, which is no output",
+            ),
+            (
+                "SELECT min(DISTINCT o.id, 2) AS m FROM orders o",
+                "min with a second argument",
+            ),
+            (
+                "SELECT sum(DISTINCT o.id) FILTER (WHERE o.id > 1) AS s FROM orders o",
+                "FILTER of an aggregate",
+            ),
+        ]
+        for sql, construct in cases:
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, construct)
+                self.assertTrue(SemiAntiJoinTest.duckdb_accepts(sql))
 
 
 class DerivedTableTest(ShopTestCase):
@@ -3557,15 +3789,12 @@ class RefusalTest(ShopTestCase):
         ("SELECT name FROM nation GROUP BY GROUPING SETS ((name))", "GROUPING SETS"),
         ("SELECT count(*) AS c FROM nation GROUP BY ()", "GROUP BY ()"),
         ("SELECT sum(id) OVER () AS s FROM nation", "a window function (OVER)"),
-        ("SELECT sum(DISTINCT id) AS s FROM nation", "DISTINCT inside an aggregate"),
-        ("SELECT avg(DISTINCT id) AS s FROM nation", "DISTINCT inside an aggregate"),
-        ("SELECT min(DISTINCT id) AS s FROM nation", "DISTINCT inside an aggregate"),
         ("SELECT sum(id ORDER BY id) AS s FROM nation", "ORDER BY inside an aggregate"),
         (
             "SELECT count(*) FILTER (WHERE id > 1) AS c FROM nation",
             "FILTER of an aggregate",
         ),
-        ("SELECT DISTINCT id FROM nation", "DISTINCT"),
+        ("SELECT DISTINCT ON (id) name FROM nation", "DISTINCT ON"),
         (
             "SELECT id FROM nation WHERE EXISTS (SELECT id FROM customer)",
             "an uncorrelated EXISTS",
@@ -4181,10 +4410,10 @@ class RefusalTest(ShopTestCase):
                 "SELECT id FROM nation WHERE name ILIKE 'F%' GROUP BY ALL",
                 "GROUP BY ALL",
             ),
-            # a DISTINCT aggregate comes before ORDER BY ALL, although ORDER BY ALL is outside of it:
+            # an ORDER BY inside an aggregate comes before ORDER BY ALL, although ORDER BY ALL is outside of it:
             (
-                "SELECT sum(DISTINCT id) AS c FROM nation ORDER BY ALL",
-                "DISTINCT inside an aggregate",
+                "SELECT sum(id ORDER BY id) AS c FROM nation ORDER BY ALL",
+                "ORDER BY inside an aggregate",
             ),
             # other subqueries come before EXISTS:
             (
@@ -4197,10 +4426,10 @@ class RefusalTest(ShopTestCase):
                 "SELECT id FROM nation WHERE id IN (SELECT id FROM customer GROUP BY ALL)",
                 "GROUP BY ALL",
             ),
-            # a DISTINCT aggregate inside a subquery is found, too:
+            # an ORDER BY inside an aggregate inside a subquery is found, too:
             (
-                "SELECT id FROM nation WHERE id = (SELECT sum(DISTINCT id) FROM customer)",
-                "DISTINCT inside an aggregate",
+                "SELECT id FROM nation WHERE id = (SELECT sum(id ORDER BY id) FROM customer)",
+                "ORDER BY inside an aggregate",
             ),
         ]
         for sql, construct in cases:
@@ -5163,8 +5392,8 @@ class InSubqueryTest(ShopTestCase):
                 "OFFSET",
             ),
             (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT DISTINCT o.customer_id FROM orders o)",
-                "DISTINCT",
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT DISTINCT ON (o.id) o.customer_id FROM orders o)",
+                "DISTINCT ON",
             ),
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT 1)",
@@ -5433,8 +5662,9 @@ class ExistsTest(ShopTestCase):
                 "OFFSET in EXISTS",
             ),
             (
-                "SELECT c.id FROM customer c WHERE EXISTS (SELECT DISTINCT o.id FROM orders o WHERE o.customer_id = c.id)",
-                "DISTINCT",
+                "SELECT c.id FROM customer c WHERE EXISTS "
+                "(SELECT DISTINCT ON (o.id) o.id FROM orders o WHERE o.customer_id = c.id)",
+                "DISTINCT ON",
             ),
             (
                 "SELECT c.id FROM customer c WHERE EXISTS (SELECT count(*) FROM orders o WHERE o.customer_id = c.id)",

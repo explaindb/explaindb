@@ -722,6 +722,50 @@ class FunctionsTest(ArithmeticTestCase):
         table: dict[Any, str] = {arithmetic.key_value(float("nan")): "found"}
         self.assertEqual(table.get(arithmetic.key_value(float("nan"))), "found")
 
+    def test_aggregate_of_distinct_folds_values_as_the_aggregate_without_distinct(
+        self,
+    ) -> None:
+        """``aggregate_of_distinct`` gives the count, sum, average, minimum and maximum of different values with the
+        types of the aggregates without DISTINCT, and NULL (``None``) without a value, except for count.
+        """
+        values: list[Decimal] = [Decimal("1.50"), Decimal("0.25"), Decimal("-2.00")]
+
+        # a Decimal sum keeps its scale, the average is a float, min and max keep the type:
+        self.assertEqual(arithmetic.aggregate_of_distinct("count", values), 3)
+        self.assertSameNumber(
+            arithmetic.aggregate_of_distinct("sum", values), Decimal("-0.25")
+        )
+        self.assertSameNumber(
+            arithmetic.aggregate_of_distinct("avg", values), -0.25 / 3
+        )
+        self.assertSameNumber(
+            arithmetic.aggregate_of_distinct("min", values), Decimal("-2.00")
+        )
+        self.assertSameNumber(
+            arithmetic.aggregate_of_distinct("max", values), Decimal("1.50")
+        )
+
+        # an int sum is exact beyond 64 bits, a NaN is the largest value:
+        self.assertSameNumber(
+            arithmetic.aggregate_of_distinct("sum", [2**63 - 1, 2**63 - 2]),
+            2**64 - 3,
+        )
+        self.assertTrue(
+            math.isnan(arithmetic.aggregate_of_distinct("max", [1.0, arithmetic.NAN]))
+        )
+
+        # no value: count 0, the others NULL:
+        for function in ("sum", "avg", "min", "max"):
+            with self.subTest(function=function):
+                self.assertIsNone(arithmetic.aggregate_of_distinct(function, []))
+        self.assertEqual(arithmetic.aggregate_of_distinct("count", []), 0)
+
+        # a Decimal sum of more than 38 digits fails, as add_to_sum and sum_result check every value:
+        with self.assertRaises(ValueError):
+            arithmetic.aggregate_of_distinct(
+                "sum", [Decimal("9" * 36 + ".99"), Decimal("9" * 36 + ".98")]
+            )
+
     def test_integers_beyond_128_bits_are_exact(self) -> None:
         """Integers are not limited to DuckDB's 128 bits: ``2**200`` and its neighbours are exact ints."""
         self.assertSameNumber(arithmetic.mul(2**100, 2**100), 2**200)
