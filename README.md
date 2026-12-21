@@ -38,8 +38,14 @@ A small DBMS written for reading, not for speed. Interfaces in
   (multi-version concurrency control), also with an index. On request the MVCC store writes a durable log, one
   record per committed transaction and per load of the initial state, and keeps a journal of the operations of
   each transaction in main memory.
-- **Query processing** ([`query_processing/`](system/query_processing)): operators such as scan,
-  filter, hash join, semi-join and count, plus WHERE-clause predicates.
+- **Catalog** ([`catalog/`](system/catalog)): column types, table schemas with primary and foreign keys, and the
+  catalog records that describe the tables, kept in the store itself; a schema-checking store wraps a store and checks
+  every change against the catalog.
+- **Query processing** ([`query_processing/`](system/query_processing)): operators such as table scan,
+  filter, hash join (also on a key of several columns), semi and anti join, left and full outer join, map, projection,
+  group-by with aggregates, sort, limit and count, over expression trees: comparisons, `LIKE`, `CASE`, and arithmetic
+  with DuckDB's types and results. Scan, filter and hash join also come vectorized, in pure Python and (scan and
+  filter) with numpy.
 - **Sorting and queues** ([`query_processing/sorting.py`](system/query_processing/sorting.py),
   [`query_processing/queues/`](system/query_processing/queues)): external merge sort, its runs made by
   sorting chunks or by replacement selection, with in-memory and disk-backed queues. The folder also holds the
@@ -47,10 +53,29 @@ A small DBMS written for reading, not for speed. Interfaces in
   whose flushed entries survive a crash; the MVCC store uses it as the file of its log.
 - **Query optimization** ([`query_optimization/`](system/query_optimization)): join graphs (chain,
   star, cycle, clique), cardinality estimation, the C_out cost function, plan tables and the
-  dynamic-programming join-order enumeration algorithms DPsize, DPsub and DPccp.
+  dynamic-programming join-order enumeration algorithms DPsize, DPsub and DPccp. A translator from SQL (Structured
+  Query Language, parsed with [sqlglot](https://github.com/tobymao/sqlglot)) to a query graph covers joins, `LEFT`,
+  `RIGHT` and `FULL OUTER JOIN`, `SEMI` and `ANTI JOIN`, `GROUP BY`, aggregates and `HAVING`, `ORDER BY` and `LIMIT`,
+  `CASE`, derived tables, `WITH`, uncorrelated scalar and `IN` subqueries, and `EXISTS` subqueries correlated by an
+  equality with one table of the query; `IN` and `EXISTS` become semi and anti joins. What it does not translate yet
+  it refuses with `UnsupportedSQLError`. A simple plan runs the graph with the joins in the order of `FROM`,
+  interpreted or compiled to Python code; the tests compare its rows with DuckDB's.
 
 [`DBMS.py`](system/DBMS.py) ties these parts together: it manages stores, prepared queries and query
 optimization. Unit tests for all of this live in [`system/tests/`](system/tests).
+
+**TPC-H**, the decision-support benchmark of the Transaction Processing Performance Council (22 analytical queries
+over 8 tables): [`datasets/tpch.py`](system/datasets/tpch.py) generates TPC-H with DuckDB at run time and loads it
+into a schema-checking store; the query texts, too, come from DuckDB at run time, so none are part of this
+repository. 18 of the 22 queries translate and run in full, with the same rows as in DuckDB: Q1, Q3 to Q16, Q18, Q19
+and Q21. Not yet translated are Q2 and Q17 with their correlated scalar subqueries, Q20 with an `IN` subquery inside
+another and Q22 with a `NOT EXISTS` inside a derived table. The tests also run these queries with other constants,
+as TPC-H does, and `uv run python -m system.benchmarks.tpch` times them interpreted, compiled and in DuckDB (see
+[Running the Tests](#running-the-tests)). The tutorial pages
+[From SQL to the Query Graph](<docs/tutorial/04 Query Optimization/From SQL to the Query Graph.md>) and
+[From the Query Graph to a Plan](<docs/tutorial/04 Query Optimization/From the Query Graph to a Plan.md>) explain
+the translation and the plans. This workload is derived from the TPC-H Benchmark and is not comparable to published
+TPC-H Benchmark results, as this implementation does not comply with all requirements of the TPC-H Benchmark.
 
 An AI-generated port of the store core to Rust, in progress, lives in [`generated/rust/`](generated/rust): a language
 model generates it from the Python code (change the Python, then regenerate), with the Python names where Rust's
@@ -337,6 +362,15 @@ Alternatively, you may run the notebooks in an IDE like
 ```sh
 uv run python -m unittest discover system/tests/
 ```
+
+The TPC-H benchmark times every TPC-H query that runs in full, its simple plan interpreted and compiled and DuckDB on
+the same data, at the scale factors 0.01 and 0.1 (about 15 minutes); a run at 0.01 alone is quicker:
+
+```sh
+uv run python -m system.benchmarks.tpch --scale-factors 0.01 --repetitions 1
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-benchmark) for its options and for comparing two runs.
 
 ## API Documentation
 
