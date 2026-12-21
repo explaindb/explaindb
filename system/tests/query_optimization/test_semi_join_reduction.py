@@ -736,6 +736,7 @@ class TpchSemiJoinReductionTest(unittest.TestCase):
         11: Counter({("nation", "supplier"): 2}),
         16: Counter({("part", "partsupp"): 1}),
         17: Counter({("unnested_1", "part"): 1}),
+        20: Counter({("nation", "supplier"): 1, ("unnested_1", "partsupp"): 1}),
         21: Counter({("orders", "l1"): 1, ("nation", "supplier"): 1}),
     }
 

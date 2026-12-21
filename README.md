@@ -73,10 +73,10 @@ optimization. Unit tests for all of this live in [`system/tests/`](system/tests)
 **TPC-H**, the decision-support benchmark of the Transaction Processing Performance Council (22 analytical queries
 over 8 tables): [`datasets/tpch.py`](system/datasets/tpch.py) generates TPC-H with DuckDB at run time and loads it
 into a schema-checking store; the query texts, too, come from DuckDB at run time, so none are part of this
-repository. 20 of the 22 queries translate and run in full, with the same rows as in DuckDB: Q1 to Q19 and Q21. Not
-yet translated are Q20 with a correlated subquery inside an `IN` subquery and Q22 with a `NOT EXISTS` inside a derived
-table. The tests also run these queries with other constants,
-as TPC-H does, a nightly CI job compares them with DuckDB at scale factor 0.1 with new constants each night (see
+repository. 21 of the 22 queries translate and run in full, with the same rows as in DuckDB: Q1 to Q21. Not yet
+translated is Q22 with a `NOT EXISTS` and a scalar subquery inside a derived table. The tests also run these queries
+with other constants, as TPC-H does, a nightly CI job compares them with DuckDB at scale factor 0.1 with new constants
+each night (see
 [CONTRIBUTING.md](CONTRIBUTING.md#tpc-h-nightly)), and `uv run python -m system.benchmarks.tpch` times them
 interpreted, compiled and in DuckDB (see [Running the Tests](#running-the-tests)). This workload is derived from the
 TPC-H Benchmark and is not comparable to published TPC-H Benchmark results, as this implementation does not comply
@@ -101,8 +101,8 @@ joins in the order of `FROM`, interpreted or compiled to Python code. The tests 
 [From the Query Graph to a Plan](<docs/tutorial/04 Query Optimization/From the Query Graph to a Plan.md>) explain
 the translation and the plans.
 
-**TPC-H: 20 of the 22 queries run in full** and give the same rows as DuckDB (Q1 to Q19 and Q21). Q20 and Q22 need
-subqueries inside a subquery or a derived table, which are not translated yet; the TPC-H paragraph in
+**TPC-H: 21 of the 22 queries run in full** and give the same rows as DuckDB (Q1 to Q21). Q22 needs subqueries
+inside a derived table, which are not translated yet; the TPC-H paragraph in
 [What's Inside](#whats-inside-the-system-package) says how they are loaded, tested and timed.
 
 What it translates:
@@ -131,12 +131,13 @@ What it translates:
 
 What it does not translate yet, among others: other correlated scalar subqueries, correlated `IN` and `EXISTS`
 subqueries that read another table of the query, aggregate all their rows or read a column that is no group key, scalar
-subqueries and `EXISTS` inside an `IN` subquery or a derived table, an `IN` subquery directly inside an `IN` or `EXISTS`
-subquery, `EXISTS` under `OR` or with an aggregate; cross products, joins only by `<` or `OR`, and conditions over three
-or more tables; `JOIN … USING` and `NATURAL JOIN`; `GROUP BY` an expression, `ORDER BY` a column that is no output;
-window functions (`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`; `OFFSET` and `NULLS FIRST`; `WITH RECURSIVE`; `SELECT`
-without `FROM`; date arithmetic (`INTERVAL`), `CAST` to other types and further functions such as `abs`. Only queries
-run: `CREATE`, `INSERT` and other statements are refused. A query that cannot run yet ends in an error, mostly an
+subqueries other than correlated ones that are unnested and `EXISTS` inside an `IN` subquery or a derived table, an `IN`
+subquery inside an `EXISTS` subquery or, over several tables or with a subquery of its own, inside an `IN` subquery,
+`EXISTS` under `OR` or with an aggregate; cross products, joins only by `<` or `OR`, and conditions over three or more
+tables; `JOIN … USING` and `NATURAL JOIN`; `GROUP BY` an expression, `ORDER BY` a column that is no output; window
+functions (`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`; `OFFSET` and `NULLS FIRST`; `WITH RECURSIVE`; `SELECT` without
+`FROM`; date arithmetic (`INTERVAL`), `CAST` to other types and further functions such as `abs`. Only queries run:
+`CREATE`, `INSERT` and other statements are refused. A query that cannot run yet ends in an error, mostly an
 `UnsupportedSQLError` that names the construct and often how to write it instead.
 
 ## SQL Shell

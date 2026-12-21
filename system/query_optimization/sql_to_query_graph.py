@@ -854,7 +854,12 @@ def _prepare(
         _subquery_of(exists) for _, exists, _ in _exists_conjuncts(select)
     )
     for inner in selects[1:]:
-        if not _is_derived_table(inner) and all(inner is not s for s in in_selects):
+        # before the unnesting, a scalar subquery inside an IN or EXISTS subquery may still become a derived table:
+        if (
+            not _is_derived_table(inner)
+            and all(inner is not s for s in in_selects)
+            and (unnested or not _is_inside_in_or_exists(inner, select))
+        ):
             place: str = (
                 "a derived table"
                 if all(_set_operation_of(each) is None for each in selects)
@@ -1662,7 +1667,8 @@ def _refuse_unsupported(
         derived tables.
     :param is_subquery: Whether the statement is a scalar subquery, whose computed outputs need no name.
     :param unnested: Whether :func:`unnest_correlated_subqueries` has rewritten the tree; before, a subquery of EXISTS
-        with several tables, GROUP BY or HAVING passes, as the unnesting may give it a derived table.
+        with several tables, GROUP BY or HAVING and a scalar subquery inside an IN subquery pass, as the unnesting may
+        give them a derived table.
     :return: The tree, which is a SELECT.
     :raises UnsupportedSQLError: For the first construct found.
     """
@@ -1707,11 +1713,17 @@ def _refuse_unsupported(
             continue
         # the innermost SELECT around it, which find_all has visited before:
         parent: exp.Select = cast(exp.Select, select.parent_select)
-        is_inside_translated: bool = any(parent is each for each in translated) and all(
-            parent is not in_subquery.select for in_subquery in in_subqueries
-        )
         in_subquery_of_parent: _InSubquery | None = next(
             (each for each in _in_subqueries(parent) if each.select is select), None
+        )
+        # an IN subquery that a derived table computes may hold IN subqueries of its own, see _needs_derived_table:
+        is_inside_translated: bool = any(parent is each for each in translated) and all(
+            parent is not in_subquery.select
+            or (
+                in_subquery_of_parent is not None
+                and _needs_derived_table(in_subquery.select)
+            )
+            for in_subquery in in_subqueries
         )
         # the derived table of the set operation of an IN subquery, see _wrap_set_operations, and a derived table that
         # an IN or EXISTS subquery reads:
@@ -1735,12 +1747,43 @@ def _refuse_unsupported(
             if select.args.get("limit") is not None:
                 raise UnsupportedSQLError(f"LIMIT in {place}")
         elif is_inside_translated and in_subquery_of_parent is not None:
+            # an IN subquery inside an IN subquery becomes a semi or anti join inside its derived table, which needs
+            # one table and a column of it:
+            if any(parent is each.select for each in in_subqueries) and (
+                _needs_derived_table(select) or _in_subqueries(select)
+            ):
+                raise UnsupportedSQLError(
+                    "subquery",
+                    "an IN subquery inside an IN subquery reads one table, outputs a column of it and holds no "
+                    "subquery of its own",
+                )
             in_subqueries.append(in_subquery_of_parent)
-        elif not (is_inside_translated and _is_scalar_subquery(select)):
+        elif not (
+            _is_scalar_subquery(select)
+            and (
+                is_inside_translated
+                # before the unnesting, a scalar subquery of an IN or EXISTS subquery passes, as it may become a
+                # derived table; the reason why one is not, see below:
+                or (
+                    not unnested
+                    and (
+                        any(parent is each.select for each in in_subqueries)
+                        or any(parent is each for each in exists_selects)
+                    )
+                )
+            )
+        ):
+            # the reason why the unnesting left a correlated subquery, see unnesting.unnest_correlated_subqueries:
+            reason: str | None = select.meta.get(NOT_UNNESTED)
             raise UnsupportedSQLError(
                 "subquery",
                 "only a derived table, (SELECT …) AS t in FROM, a scalar subquery, (SELECT one value FROM …), and "
-                "x IN (SELECT …) or x NOT IN (SELECT …) as a conjunct of WHERE are translated",
+                "x IN (SELECT …) or x NOT IN (SELECT …) as a conjunct of WHERE are translated"
+                + (
+                    ""
+                    if reason is None
+                    else f"; a correlated one is not unnested: {reason}"
+                ),
             )
         translated.append(select)
     for in_subquery in in_subqueries:
@@ -1829,6 +1872,21 @@ def _refuse_unsupported(
                     f"{_sql(expression)}: name it with AS",
                 )
     return tree
+
+
+def _is_inside_in_or_exists(node: exp.Expr, top: exp.Expr) -> bool:
+    """Whether a node stands inside an IN or EXISTS subquery below a node around it.
+
+    :param node: The node, e.g. a scalar subquery.
+    :param top: A node around it, e.g. the SELECT that is prepared.
+    :return: True if an ``IN`` or ``EXISTS`` lies between the node and ``top``.
+    """
+    parent: exp.Expr | None = node.parent
+    while parent is not None and parent is not top:
+        if isinstance(parent, (exp.In, exp.Exists)):
+            return True
+        parent = parent.parent
+    return False
 
 
 def _exists_selects(tree: exp.Expr) -> list[exp.Select]:
@@ -2199,8 +2257,8 @@ def _needs_derived_table(select: exp.Select) -> bool:
     """Whether the rows of an IN subquery are no column of one of its tables, so a derived table computes them.
 
     :param select: The SELECT of the IN subquery, checked by :func:`_refuse_unsupported_in`.
-    :return: True for a subquery with GROUP BY or HAVING, with several tables or with an output that is no column
-        (an aggregate or an expression).
+    :return: True for a subquery with GROUP BY or HAVING, with several tables, with an output that is no column
+        (an aggregate or an expression), or with IN subqueries of its own.
     """
     entry: exp.Expr = select.expressions[0]
     output: exp.Expr = _unwrap(entry.this if isinstance(entry, exp.Alias) else entry)
@@ -2209,6 +2267,7 @@ def _needs_derived_table(select: exp.Select) -> bool:
         or bool(select.args.get("having"))
         or bool(select.args.get("joins"))
         or not isinstance(output, (exp.Column, exp.Star))
+        or bool(_in_subqueries(select))
     )
 
 
@@ -2989,7 +3048,7 @@ def _look_up_tables(
                     raise UnsupportedSQLError(
                         "a correlated subquery",
                         "the IN subquery reads a column of the query and needs a derived table (GROUP BY, HAVING, "
-                        "several tables or a computed output), which cannot read the query"
+                        "several tables, a computed output or an IN subquery of its own), which cannot read the query"
                         + ("" if reason is None else f"; it is not unnested: {reason}"),
                     ) from error
                 raise

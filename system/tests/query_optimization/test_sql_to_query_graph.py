@@ -4354,6 +4354,88 @@ class UnnestingTest(ShopTestCase):
                     self.translate(sql)
                 self.assertIn(reason, str(raised.exception))
 
+    def test_subqueries_inside_in_and_exists_subqueries_that_are_not_translated_are_refused_with_the_reason(
+        self,
+    ) -> None:
+        """An IN subquery inside an IN subquery reads one table and outputs a column of it, and a correlated scalar
+        subquery inside EXISTS is not unnested; the refusals say so."""
+        for sql, construct, reason in (
+            # an IN subquery inside an IN subquery over several tables, with a computed output, with an IN subquery
+            # of its own, or with a correlated scalar subquery that the unnesting turns into a join:
+            (
+                "SELECT n.id FROM nation n WHERE n.id IN (SELECT c.nation_id FROM customer c WHERE c.id IN "
+                "(SELECT o.customer_id FROM orders o, nation n2 WHERE n2.id = o.id))",
+                "subquery",
+                "an IN subquery inside an IN subquery reads one table",
+            ),
+            (
+                "SELECT n.id FROM nation n WHERE n.id IN (SELECT c.nation_id FROM customer c WHERE c.id IN "
+                "(SELECT o.customer_id + 0 FROM orders o))",
+                "subquery",
+                "an IN subquery inside an IN subquery reads one table",
+            ),
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id IN "
+                "(SELECT o2.id FROM orders o2 WHERE o2.customer_id IN (SELECT c3.id FROM customer c3)))",
+                "subquery",
+                "an IN subquery inside an IN subquery reads one table",
+            ),
+            (
+                "SELECT n.id FROM nation n WHERE n.id IN (SELECT c.nation_id FROM customer c WHERE c.id IN "
+                "(SELECT o.customer_id FROM orders o WHERE o.total > (SELECT avg(o2.total) FROM orders o2 "
+                "WHERE o2.customer_id = o.customer_id)))",
+                "subquery",
+                "an IN subquery inside an IN subquery reads one table",
+            ),
+            # a correlated IN subquery that holds an IN subquery needs a derived table, which cannot read the query:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+                "WHERE o.customer_id = c.id AND o.id IN (SELECT n.id FROM nation n))",
+                "a correlated subquery",
+                "an IN subquery of its own",
+            ),
+            # a correlated scalar subquery inside EXISTS:
+            (
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+                "AND o.total > (SELECT avg(o2.total) FROM orders o2 WHERE o2.customer_id = o.customer_id))",
+                "subquery",
+                "the subquery stands inside an EXISTS subquery",
+            ),
+            # a correlated scalar subquery inside an IN subquery that the unnesting leaves:
+            (
+                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+                "WHERE o.total > (SELECT avg(o2.total) FROM orders o2 WHERE o2.customer_id < o.customer_id))",
+                "subquery",
+                "a correlated one is not unnested",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, construct)
+                self.assertIn(reason, str(raised.exception))
+
+    def test_a_scalar_subquery_inside_a_derived_table_is_refused_before_any_catalog_lookup(
+        self,
+    ) -> None:
+        """Only a scalar subquery inside an IN or EXISTS subquery waits for the unnesting, which looks up tables; one
+        inside a derived table is refused before, so a store without any table suffices.
+        """
+        store: SchemaCheckingStore = SchemaCheckingStore(
+            IndexedTransactionalKeyValueStore()
+        )
+        with self.assertRaises(UnsupportedSQLError) as raised:
+            sql_to_query_graph(
+                "SELECT t.id FROM (SELECT n.id FROM nation n WHERE n.id = "
+                "(SELECT max(c.id) FROM customer c WHERE c.nation_id = n.id)) t",
+                store,
+                None,
+                "shop",
+            )
+        self.assertEqual(
+            raised.exception.construct, "a scalar subquery inside a derived table"
+        )
+
     def test_a_name_of_two_semi_joined_tables_is_a_column_of_the_query(self) -> None:
         """The tables of a SEMI JOIN are seen only in its ON, so a name that two of them have is the query's column."""
         for sql in (
@@ -6630,11 +6712,6 @@ class InSubqueryTest(ShopTestCase):
                 "subquery",
             ),
             (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
-                "WHERE o.id IN (SELECT n.id FROM nation n))",
-                "subquery",
-            ),
-            (
                 "SELECT c.id FROM customer c WHERE c.id IN ((SELECT o.customer_id FROM orders o))",
                 "subquery",
             ),
@@ -6794,7 +6871,7 @@ class InSubqueryTest(ShopTestCase):
                 "FROM orders o WHERE o.id = c.nation_id) t)",
                 "a correlated subquery",
             ),
-            # ORDER BY or LIMIT in a derived table of an IN or EXISTS subquery, and an IN directly inside one:
+            # ORDER BY or LIMIT in a derived table of an IN or EXISTS subquery, and an IN directly inside EXISTS:
             (
                 "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.a FROM (SELECT o.customer_id AS a FROM orders o "
                 "LIMIT 2) t)",
@@ -6806,8 +6883,8 @@ class InSubqueryTest(ShopTestCase):
                 "ORDER BY in a derived table",
             ),
             (
-                "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.a FROM (SELECT n.id AS a FROM nation n) t "
-                "WHERE t.a IN (SELECT o.id FROM orders o))",
+                "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o WHERE o.customer_id = c.id "
+                "AND o.id IN (SELECT n.id FROM nation n))",
                 "subquery",
             ),
             (
@@ -8215,12 +8292,11 @@ class TpchTest(unittest.TestCase):
     #: the construct each query is refused for before any lookup in the catalog: the first one in the fixed order of
     #: the checks:
     EXPECTED: dict[int, str] = {
-        **{number: "subquery" for number in (20,)},
         22: "EXISTS outside a conjunct of WHERE",
     }
 
     #: the queries whose full text is translated, with GROUP BY, ORDER BY, LIMIT, derived tables, scalar subqueries,
-    #: IN subqueries, EXISTS and correlated scalar subqueries:
+    #: IN subqueries, also inside IN subqueries, EXISTS and correlated scalar subqueries:
     FULL_QUERIES: tuple[int, ...] = (
         1,
         2,
@@ -8241,6 +8317,7 @@ class TpchTest(unittest.TestCase):
         17,
         18,
         19,
+        20,
         21,
     )
 

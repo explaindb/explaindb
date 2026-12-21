@@ -479,8 +479,12 @@ def _unnest(select: exp.Select, resolved: dict[int, str], tree: exp.Expr) -> Non
         or select.find(exp.Exists) is not None
     ):
         raise _NotUnnested("the subquery holds a scalar subquery or EXISTS of its own")
-    if _is_in_or_exists_subquery(query):
-        raise _NotUnnested("the subquery stands inside an IN or EXISTS subquery")
+    # the derived table joins the tables of an IN subquery, which the translation then reads from a derived table of
+    # its own; the subquery of EXISTS reads one relation:
+    if _is_in_or_exists_subquery(query) and isinstance(
+        query.find_ancestor(exp.Exists, exp.In), exp.Exists
+    ):
+        raise _NotUnnested("the subquery stands inside an EXISTS subquery")
     for key, words in (
         ("group", "GROUP BY"),
         ("having", "HAVING"),

@@ -183,7 +183,7 @@ class TimeScaleFactorTest(unittest.TestCase):
     def test_refuses_queries_that_do_not_run_in_full(self) -> None:
         """A query outside ``TpchTest.FULL_QUERIES`` or no repetition raises ValueError before anything is loaded."""
         with self.assertRaises(ValueError):
-            tpch.time_scale_factor(0.01, [20], 1)
+            tpch.time_scale_factor(0.01, [22], 1)
         with self.assertRaises(ValueError):
             tpch.time_scale_factor(0.01, [6], 0)
 

@@ -2252,6 +2252,18 @@ class ShopInSubquerySimplePlanTest(ShopDuckDBTestCase):
         "UNION SELECT n.id FROM nation n) AS t)",
         "WITH big AS (SELECT o.customer_id AS k FROM orders o WHERE o.total > 20) "
         "SELECT c.id FROM customer c WHERE c.id IN (SELECT big.k FROM big)",
+        # IN subqueries inside an IN subquery, also NOT IN and correlated with the IN subquery, which a derived table
+        # computes, and inside a scalar subquery and a derived table of an IN subquery:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id IN "
+        "(SELECT n.id FROM nation n WHERE n.id = o.customer_id))",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT t.k FROM (SELECT o.customer_id AS k FROM orders o "
+        "WHERE o.id IN (SELECT n.id FROM nation n)) t)",
+        "SELECT c.id FROM customer c WHERE c.id > (SELECT min(o.customer_id) FROM orders o WHERE o.id IN "
+        "(SELECT n.id FROM nation n))",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id IN "
+        "(SELECT n.id FROM nation n))",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o WHERE o.id NOT IN "
+        "(SELECT n.id FROM nation n) AND o.customer_id IN (SELECT c2.id FROM customer c2 WHERE c2.nation_id = 1))",
     ]
 
     #: IN subqueries correlated with the table of the left side, compared with and without the semi-join reduction:
@@ -2678,6 +2690,15 @@ class ShopCorrelatedSubquerySimplePlanTest(ShopDuckDBTestCase):
         "ON o2.customer_id = o.customer_id AND o2.id <> o.id WHERE o.total > c.nation_id)",
         "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, (SELECT n.id FROM nation n UNION "
         "SELECT o3.id FROM orders o3) t WHERE t.id = o.id AND o.customer_id = c.id)",
+        # a correlated scalar subquery inside an IN subquery, by an inner join (also with a second IN, as in TPC-H
+        # Q20) and by a LEFT JOIN, under NOT IN:
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o WHERE o.id IN "
+        "(SELECT n.id FROM nation n) AND o.total > (SELECT 0.5 * sum(o2.total) FROM orders o2 "
+        "WHERE o2.customer_id = o.customer_id))",
+        "SELECT c.id FROM customer c WHERE c.id IN (SELECT o.customer_id FROM orders o "
+        "WHERE (SELECT count(*) FROM orders o2 WHERE o2.customer_id = o.customer_id AND o2.total > 20) = 0)",
+        "SELECT c.id FROM customer c WHERE c.id NOT IN (SELECT o.customer_id FROM orders o "
+        "WHERE o.total < (SELECT max(o2.total) FROM orders o2 WHERE o2.customer_id = o.customer_id))",
         # an EXISTS and an IN next to a correlated scalar subquery:
         "SELECT c.id FROM customer c WHERE EXISTS (SELECT * FROM orders o, nation n WHERE o.id = n.id "
         "AND o.customer_id = c.id) AND c.id IN (SELECT o.customer_id FROM orders o WHERE o.customer_id = c.id "

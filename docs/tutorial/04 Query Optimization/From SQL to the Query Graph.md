@@ -299,7 +299,10 @@ column of the subquery with a column of the query; a column of the query may als
 aggregates, e.g. `count(*) + c.nation_id`. Any other correlated subquery is refused, with the reason: a correlation
 like `o.customer_id < c.id` needs a cross product, a subquery without an aggregate may return several rows (an error
 in SQL that only running it shows), and a correlated subquery in the `SELECT` list or in `HAVING` is not unnested yet.
-TPC-H Q2 and Q17 are unnested this way.
+TPC-H Q2 and Q17 are unnested this way, and so is the scalar subquery inside the `IN` subquery of Q20: the derived
+table joins the tables of the `IN` subquery, which is then read from a derived table of its own, as any `IN`
+subquery over several tables; an `IN` subquery inside it that reads one table and outputs a column of it, as Q20's
+`ps_partkey IN (SELECT p_partkey …)`, becomes a semi join inside that derived table.
 
 The same idea unnests a correlated `EXISTS` or `IN` whose subquery reads several tables or groups, which the semi
 edge cannot read directly. Its conjuncts that read the query are pulled above the body, and the body becomes a
@@ -359,6 +362,8 @@ enumeration algorithms can use.
   [`docs/changes/sql-subqueries-over-derived-tables/DECISION.md`](../../changes/sql-subqueries-over-derived-tables/DECISION.md),
   for correlated EXISTS and IN subqueries over several tables
   [`docs/changes/sql-correlated-exists-in-derived/DECISION.md`](../../changes/sql-correlated-exists-in-derived/DECISION.md),
+  for subqueries inside IN subqueries
+  [`docs/changes/sql-subqueries-inside-in-subqueries/DECISION.md`](../../changes/sql-subqueries-inside-in-subqueries/DECISION.md),
   for
   WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md), for LIKE
   [`docs/changes/sql-like/DECISION.md`](../../changes/sql-like/DECISION.md), for arithmetic in the outputs
