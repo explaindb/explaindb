@@ -19,7 +19,8 @@
 #
 """From SQL text to a query graph, for select-project-join queries with grouping, order and limit: ``SELECT outputs
 FROM tables WHERE condition GROUP BY columns HAVING condition ORDER BY outputs LIMIT n``; a table in FROM may be a
-derived table, ``(SELECT …) AS name``, which is translated into a query graph of its own.
+derived table, ``(SELECT …) AS name``, which is translated into a query graph of its own. ``WITH r AS (SELECT …)``
+at the start of the query names a query, and every reference to ``r`` is translated as a derived table.
 
 sqlglot parses the text, lower-cases the identifiers (as DuckDB does) and resolves every column to its table; the
 translation into a :class:`QueryGraph` is done here. Every sqlglot node type that is not listed here is refused, so
@@ -472,6 +473,10 @@ def sql_to_query_graph(
     reads one table and no column of the query (it is uncorrelated), and its output is a column; its names are
     resolved in its own table first, as in DuckDB. ``count(DISTINCT x)`` counts the different values of ``x``.
 
+    ``WITH r AS (SELECT …), … SELECT …`` names queries, common table expressions; each reference to one, also in a
+    subquery or in another common table expression, is translated as the derived table ``(SELECT …) AS r``, see
+    :func:`_inline_common_table_expressions`.
+
     :param sql: The query, in DuckDB's dialect.
     :param store: The store whose catalog has the tables.
     :param TA_id: The transaction the tables are looked up in; None reads in a transaction of its own, which needs
@@ -480,7 +485,8 @@ def sql_to_query_graph(
     :return: The query graph.
     :raises UnsupportedSQLError: If the query is valid SQL that cannot be translated yet, e.g. a correlated subquery;
         ``construct`` names it.
-    :raises ValueError: If the SQL is invalid: a parse error, no or several statements, an unknown table or column
+    :raises ValueError: If the SQL is invalid: a parse error, no or several statements, two common table expressions
+        of one name or a circular reference among them, an unknown table or column
         (also a column of a table joined by SEMI or ANTI JOIN outside its ON or of the table of EXISTS outside its
         subquery), an invalid SEMI or ANTI JOIN, an IN subquery with more than one output, an aggregate over columns
         of the query only in the SELECT list of EXISTS,
@@ -522,7 +528,8 @@ def _translate(
     :raises RecursionError: If an expression is nested too deeply.
     """
     # refuse what cannot be translated, also in the subqueries and derived tables, before any lookup in the catalog:
-    prepared: _Prepared = _prepare(_parse(sql), sql, is_subquery=False)
+    tree: exp.Expr = _inline_common_table_expressions(_parse(sql))
+    prepared: _Prepared = _prepare(tree, sql, is_subquery=False)
     graph, _ = _translate_prepared(prepared, store, TA_id, namespace, ())
     return graph
 
@@ -885,6 +892,97 @@ def _parse(sql: str) -> exp.Expr:
     return statements[0]
 
 
+def _inline_common_table_expressions(tree: exp.Expr) -> exp.Expr:
+    """Replaces every reference to a common table expression of the WITH of the statement by a derived table.
+
+    ``WITH r(a) AS (SELECT …) SELECT … FROM r, r AS q`` becomes ``SELECT … FROM (SELECT …) AS r(a), (SELECT …) AS
+    q(a)``, anywhere in the statement, also in its subqueries. As in DuckDB, a reference is a table name without a
+    namespace, in any case, so the name hides a table of the catalog; the column aliases of a reference rename the
+    first columns, the remaining ones keep those of the common table expression; and its query may read the other
+    common table expressions of the WITH, also later ones. DuckDB binds the query of a common table expression where
+    it is read, as it does a derived table, so both give the same rows; an unread one is not translated at all, as
+    DuckDB does not bind it.
+
+    :param tree: The statement, changed in place.
+    :return: The statement without its WITH; a reference with another argument than column aliases, e.g.
+        TABLESAMPLE, stays a table, which :func:`_refuse_unsupported` refuses.
+    :raises UnsupportedSQLError: For WITH RECURSIVE and a WITH inside the statement or inside the query of a common
+        table expression that is read.
+    :raises ValueError: For two common table expressions of the same name and for one that reads itself, also
+        through others (a circular reference), as DuckDB rejects them.
+    """
+    with_: exp.With | None = tree.args.get("with_")
+    if with_ is None:
+        return tree
+    if with_.args.get("recursive"):
+        raise UnsupportedSQLError("WITH RECURSIVE")
+    definitions: dict[str, exp.CTE] = {}
+    for cte in with_.expressions:
+        name: str = cte.alias_or_name.lower()
+        if name in definitions:
+            raise ValueError(f"the common table expression {name} is defined twice")
+        definitions[name] = cte
+    tree.set("with_", None)
+    # the queries of the common table expressions with their references inlined, each built when it is first read:
+    inlined: dict[str, exp.Expr] = {}
+
+    def inline(node: exp.Expr, reading: tuple[str, ...]) -> None:
+        """Replaces every reference in a tree by a derived table.
+
+        :param node: The tree, changed in place.
+        :param reading: The common table expressions whose queries the tree is part of, the outermost first.
+        :raises UnsupportedSQLError: For a WITH inside the tree, whose names may hide those of the outer one.
+        :raises ValueError: For a circular reference.
+        """
+        if node.find(exp.With) is not None:
+            raise UnsupportedSQLError(
+                "WITH inside a subquery", "write the WITH at the start of the query"
+            )
+        for table in list(node.find_all(exp.Table)):
+            name: str = table.name.lower()
+            # a name with a namespace is a table; a reference with another argument, e.g. TABLESAMPLE, stays a table,
+            # which a later check refuses for that argument, as it refuses it on a table:
+            if name not in definitions or any(
+                key not in {"this", "alias"} for key in _set_arguments(table)
+            ):
+                continue
+            if name in reading:
+                raise ValueError(
+                    f"circular reference to the common table expression {name}"
+                )
+            if name not in inlined:
+                query: exp.Expr = definitions[name].this.copy()
+                inline(query, (*reading, name))
+                inlined[name] = query
+            table.replace(_derived_table(table, definitions[name], inlined[name]))
+
+    inline(tree, ())
+    return tree
+
+
+def _derived_table(table: exp.Table, cte: exp.CTE, query: exp.Expr) -> exp.Subquery:
+    """The derived table that replaces a reference to a common table expression.
+
+    :param table: The reference, a table name, maybe with an alias and column aliases.
+    :param cte: The common table expression, maybe with column aliases.
+    :param query: Its query, with the references inside it inlined.
+    :return: The derived table, named by the alias of the reference or else by its name; its column aliases are
+        those of the reference, followed by the remaining ones of the common table expression.
+    """
+    alias: exp.TableAlias | None = table.args.get("alias")
+    referenced: list[exp.Identifier] = [] if alias is None else alias.columns
+    defined: list[exp.Identifier] = cte.args["alias"].columns
+    columns: list[exp.Identifier] = [
+        column.copy() for column in [*referenced, *defined[len(referenced) :]]
+    ]
+    name: exp.Identifier = (
+        table.this if alias is None or not alias.name else alias.this
+    ).copy()
+    return exp.Subquery(
+        this=query.copy(), alias=exp.TableAlias(this=name, columns=columns)
+    )
+
+
 def _expression_around_star(star: exp.Star) -> exp.Expr | None:
     """The expression that ``*`` or ``a.*`` stands in, e.g. ``(o.*) + 1``, which DuckDB refuses.
 
@@ -907,7 +1005,8 @@ def _expression_around_star(star: exp.Star) -> exp.Expr | None:
 def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select:
     """Refuses the first construct that cannot be translated yet, searching the whole tree, also inside subqueries.
 
-    The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH, set
+    The checks run in a fixed order, so a query is always refused for the same construct: no FROM, WITH inside a
+    subquery (:func:`_inline_common_table_expressions` has taken the one at the start of the statement out), set
     operations, explicit JOIN other than ``LEFT [OUTER] JOIN … ON``, ``SEMI JOIN … ON`` and ``ANTI JOIN … ON`` (see
     :func:`_check_join`); GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, ``GROUP BY ()``, window functions, DISTINCT
     inside an aggregate other than ``count``, ORDER BY and FILTER inside an aggregate; ORDER BY ALL, NULLS FIRST,
@@ -930,7 +1029,9 @@ def _refuse_unsupported(tree: exp.Expr, is_subquery: bool = False) -> exp.Select
     if any(select.args.get("from_") is None for select in selects):
         raise UnsupportedSQLError("SELECT without FROM")
     if tree.find(exp.With) is not None:
-        raise UnsupportedSQLError("WITH")
+        raise UnsupportedSQLError(
+            "WITH inside a subquery", "write the WITH at the start of the query"
+        )
     # _parse returns a SELECT or a set operation, so a tree that is no SELECT is a set operation:
     if not isinstance(tree, exp.Select) or tree.find(exp.SetOperation) is not None:
         raise UnsupportedSQLError("a set operation (UNION, INTERSECT, EXCEPT)")

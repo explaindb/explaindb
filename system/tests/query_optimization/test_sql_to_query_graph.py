@@ -1936,6 +1936,244 @@ class DerivedTableTest(ShopTestCase):
             )
 
 
+class CommonTableExpressionTest(ShopTestCase):
+    """Every reference to a common table expression of WITH is translated as a derived table with its query."""
+
+    def derived(self, graph: QueryGraph, name: str) -> DerivedTableNode:
+        """The node of a derived table.
+
+        :param graph: The query graph.
+        :param name: The name of the relation of the derived table.
+        :return: The node, checked to be a derived table.
+        """
+        node: object = graph.node(name)
+        self.assertIsInstance(node, DerivedTableNode)
+        return cast(DerivedTableNode, node)
+
+    def test_reference_is_a_derived_table_named_after_the_reference(self) -> None:
+        """``FROM r`` gives a derived table named ``r``, ``FROM r AS q`` one named ``q``, both with the query of
+        ``r``."""
+        graph: QueryGraph = self.translate(
+            "WITH r AS (SELECT o.customer_id AS cid, sum(o.total) AS s FROM orders o GROUP BY o.customer_id) "
+            "SELECT r.cid, q.s FROM r, r AS q WHERE r.cid = q.cid"
+        )
+
+        # two derived tables with the same query, each reading orders under a name of its own:
+        self.assertEqual([node.name for node in graph.nodes], ["r", "q"])
+        for name, inner in (("r", "o"), ("q", "o_1")):
+            node: DerivedTableNode = self.derived(graph, name)
+            self.assertEqual(node.columns, ("cid", "s"))
+            self.assertEqual(
+                [output.value for output in node.query.outputs],
+                [
+                    col(inner, "customer_id"),
+                    AggregateCall("sum", col(inner, "total")),
+                ],
+            )
+
+        # the outer query joins them like two tables:
+        self.assertEqual(
+            graph.edges, (JoinEdge("r", "q", ((col("r", "cid"), col("q", "cid")),)),)
+        )
+
+    def test_the_query_of_q15_reads_a_common_table_expression_twice(self) -> None:
+        """In the shape of TPC-H Q15, the common table expression is read in FROM and in a scalar subquery, each a
+        derived table with a graph of its own."""
+        graph: QueryGraph = self.translate(
+            "WITH revenue AS (SELECT o.customer_id AS supplier_no, sum(o.total) AS total_revenue FROM orders o "
+            "GROUP BY supplier_no) SELECT c.id, c.name, total_revenue FROM customer c, revenue "
+            "WHERE c.id = supplier_no AND total_revenue = (SELECT max(total_revenue) FROM revenue) ORDER BY c.id"
+        )
+
+        # the derived table of FROM is joined with customer and compared with the subquery's value:
+        self.assertEqual(
+            self.derived(graph, "revenue").columns, ("supplier_no", "total_revenue")
+        )
+        self.assertEqual(
+            graph.edges,
+            (
+                JoinEdge(
+                    "c", "revenue", ((col("c", "id"), col("revenue", "supplier_no")),)
+                ),
+            ),
+        )
+        self.assertEqual(
+            self.derived(graph, "revenue").filters,
+            (Eq(col("revenue", "total_revenue"), ScalarSubquery(1)),),
+        )
+
+        # the subquery reads a derived table of its own with the same query:
+        (subquery,) = graph.subqueries
+        self.assertEqual(
+            subquery.outputs[0].value,
+            AggregateCall("max", col("revenue", "total_revenue")),
+        )
+        self.assertEqual(
+            self.derived(subquery, "revenue").query.group_by, (col("o", "customer_id"),)
+        )
+
+    def test_column_aliases_of_the_definition_and_of_the_reference(self) -> None:
+        """The column aliases of a reference rename the first columns, the remaining ones keep those of the
+        definition, which rename the first outputs of the query, as in DuckDB."""
+        for sql, columns in (
+            (
+                "WITH r(a, b) AS (SELECT o.id, o.total FROM orders o) SELECT * FROM r",
+                ("a", "b"),
+            ),
+            (
+                "WITH r(a) AS (SELECT o.id, o.total FROM orders o) SELECT * FROM r",
+                ("a", "total"),
+            ),
+            (
+                "WITH r(a, b) AS (SELECT o.id, o.total FROM orders o) SELECT * FROM r AS q(x)",
+                ("x", "b"),
+            ),
+            (
+                "WITH r(a) AS (SELECT o.id, o.total FROM orders o) SELECT * FROM r AS q(x, y)",
+                ("x", "y"),
+            ),
+        ):
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                self.assertEqual(
+                    self.derived(graph, "q" if " q(" in sql else "r").columns, columns
+                )
+                self.assertEqual(
+                    tuple(output.name for output in graph.outputs), columns
+                )
+
+    def test_common_table_expression_reads_an_earlier_or_a_later_one(self) -> None:
+        """The query of a common table expression may read the others of the WITH, also later ones, as in DuckDB."""
+        for sql in (
+            "WITH r AS (SELECT o.id FROM orders o), s AS (SELECT r.id FROM r WHERE r.id > 1) SELECT * FROM s",
+            "WITH s AS (SELECT r.id FROM r WHERE r.id > 1), r AS (SELECT o.id FROM orders o) SELECT * FROM s",
+        ):
+            with self.subTest(sql=sql):
+                graph: QueryGraph = self.translate(sql)
+                inner: DerivedTableNode = self.derived(
+                    self.derived(graph, "s").query, "r"
+                )
+                self.assertEqual(inner.query.outputs[0].value, col("o", "id"))
+                self.assertEqual(inner.filters, (Gt(col("r", "id"), 1),))
+
+    def test_name_hides_a_table_unless_written_with_its_namespace(self) -> None:
+        """A common table expression named ``nation`` hides the table for ``nation`` in any case, not for
+        ``shop.nation``."""
+        hidden: QueryGraph = self.translate(
+            'WITH "NATION" AS (SELECT o.id FROM orders o) SELECT n.id FROM Nation n'
+        )
+        self.assertEqual(self.derived(hidden, "n").query.nodes[0].name, "o")
+        table: QueryGraph = self.translate(
+            "WITH nation AS (SELECT o.id FROM orders o) SELECT n.id FROM shop.nation n"
+        )
+        self.assertNotIsInstance(table.node("n"), DerivedTableNode)
+
+    def test_unread_common_table_expression_is_not_translated(self) -> None:
+        """A common table expression that is never read is not translated, also if it reads no table or itself, as
+        DuckDB does not bind it."""
+        graph: QueryGraph = self.translate(
+            "WITH x AS (SELECT missing FROM nowhere), y AS (SELECT y.a FROM y) SELECT n.id FROM nation n"
+        )
+        self.assertEqual([node.name for node in graph.nodes], ["n"])
+
+    def test_what_duckdb_accepts_but_is_not_translated_is_refused(self) -> None:
+        """WITH RECURSIVE, WITH inside a subquery or a common table expression, TABLESAMPLE on a reference and what a
+        derived table refuses are refused."""
+        for sql, construct in (
+            (
+                "WITH RECURSIVE r AS (SELECT n.id FROM nation n) SELECT * FROM r",
+                "WITH RECURSIVE",
+            ),
+            (
+                "SELECT * FROM (WITH r AS (SELECT n.id FROM nation n) SELECT r.id FROM r) t",
+                "WITH inside a subquery",
+            ),
+            (
+                "SELECT n.id FROM nation n WHERE n.id = (WITH r AS (SELECT c.id FROM customer c) "
+                "SELECT max(r.id) FROM r)",
+                "WITH inside a subquery",
+            ),
+            (
+                "WITH s AS (WITH r AS (SELECT n.id FROM nation n) SELECT r.id FROM r) SELECT * FROM s",
+                "WITH inside a subquery",
+            ),
+            # a WITH inside one that redefines a name of the outer one:
+            (
+                "WITH r AS (SELECT n.id FROM nation n), s AS (WITH r AS (SELECT c.id FROM customer c) "
+                "SELECT r.id FROM r) SELECT * FROM s",
+                "WITH inside a subquery",
+            ),
+            (
+                "WITH r AS (SELECT * FROM (WITH r AS (SELECT n.id FROM nation n) SELECT * FROM r) d) SELECT * FROM r",
+                "WITH inside a subquery",
+            ),
+            # a reference with another argument is refused as on a table:
+            (
+                "WITH r AS (SELECT n.id FROM nation n) SELECT * FROM r TABLESAMPLE 50%",
+                "TABLESAMPLE",
+            ),
+            (
+                "WITH r AS (SELECT n.id FROM nation n) SELECT * FROM (r JOIN customer c USING (id))",
+                "explicit JOIN",
+            ),
+            # DuckDB reads the query where it is read, so it may read a table around the reference (correlated):
+            (
+                "WITH r AS (SELECT o.id FROM nation n) SELECT o.id FROM orders o, r",
+                "a correlated derived table (LATERAL)",
+            ),
+            (
+                "WITH r AS (SELECT o.id FROM nation n) SELECT o.id FROM orders o WHERE EXISTS (SELECT * FROM r)",
+                "subquery",
+            ),
+            (
+                "WITH r AS (SELECT n.id FROM nation n ORDER BY n.id) SELECT * FROM r",
+                "ORDER BY in a derived table",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(UnsupportedSQLError) as raised:
+                    self.translate(sql)
+                self.assertEqual(raised.exception.construct, construct)
+
+    def test_what_duckdb_rejects_is_a_value_error(self) -> None:
+        """Two common table expressions of one name, a circular reference, a reference named twice or by a name its
+        alias hides and more column aliases than columns are errors, as in DuckDB."""
+        for sql, message in (
+            (
+                "WITH r AS (SELECT n.id FROM nation n), R AS (SELECT n.id FROM nation n) SELECT * FROM r",
+                "the common table expression r is defined twice",
+            ),
+            (
+                "WITH nation AS (SELECT n.id FROM nation n) SELECT * FROM nation",
+                "circular reference to the common table expression nation",
+            ),
+            (
+                "WITH s AS (SELECT r.id FROM r), r AS (SELECT s.id FROM s) SELECT * FROM s",
+                "circular reference to the common table expression s",
+            ),
+            (
+                "WITH r AS (SELECT n.id FROM nation n) SELECT * FROM r, r",
+                "the alias r occurs twice in FROM",
+            ),
+            (
+                "WITH r AS (SELECT n.id FROM nation n) SELECT r.id FROM r AS q",
+                "Column 'id' could not be resolved for table: 'r'",
+            ),
+            (
+                "WITH r(a) AS (SELECT n.id, n.name FROM nation n) SELECT * FROM r AS q(x, y, z)",
+                'table "q" has 2 columns available but 3 columns specified',
+            ),
+            (
+                "WITH r(a, b) AS (SELECT n.id FROM nation n) SELECT * FROM r",
+                'table "r" has 1 columns available but 2 columns specified',
+            ),
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaisesRegex(ValueError, re.escape(message)) as raised:
+                    self.translate(sql)
+                self.assertNotIsInstance(raised.exception, UnsupportedSQLError)
+
+
 class ExtractYearTest(ShopTestCase):
     """``extract(year FROM date)`` is the year of a date, a BIGINT in DuckDB."""
 
@@ -2771,7 +3009,10 @@ class RefusalTest(ShopTestCase):
     REFUSALS: list[tuple[str, str]] = [
         # the shapes of step 2 of the design, in the order of the checks:
         ("SELECT 1", "SELECT without FROM"),
-        ("WITH x AS (SELECT id FROM nation) SELECT id FROM x", "WITH"),
+        (
+            "SELECT * FROM (WITH x AS (SELECT id FROM nation) SELECT id FROM x) t",
+            "WITH inside a subquery",
+        ),
         (
             "SELECT id FROM nation UNION SELECT id FROM customer",
             "a set operation (UNION, INTERSECT, EXCEPT)",
@@ -5101,7 +5342,6 @@ class TpchTest(unittest.TestCase):
     EXPECTED: dict[int, str] = {
         **{number: "subquery" for number in (20,)},
         22: "EXISTS outside a conjunct of WHERE",
-        15: "WITH",
         18: "an IN subquery with GROUP BY or HAVING",
     }
 
@@ -5127,6 +5367,7 @@ class TpchTest(unittest.TestCase):
         12,
         13,
         14,
+        15,
         16,
         19,
         21,

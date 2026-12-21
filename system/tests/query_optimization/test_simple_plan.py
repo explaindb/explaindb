@@ -1067,6 +1067,47 @@ class ShopDerivedTableSimplePlanTest(ShopDuckDBTestCase):
         )
 
 
+class ShopWithSimplePlanTest(ShopDuckDBTestCase):
+    """Simple plans of queries with WITH return the rows of DuckDB in both modes."""
+
+    #: the queries over nation n, customer c and orders o that are compared; those with ORDER BY in order:
+    QUERIES: list[str] = [
+        # the shape of TPC-H Q15: the customers with the largest sum of orders, read in FROM and in a subquery:
+        "WITH revenue AS (SELECT o.customer_id AS supplier_no, sum(o.total) AS total_revenue FROM orders o "
+        "GROUP BY supplier_no) SELECT c.id, c.name, total_revenue FROM customer c, revenue "
+        "WHERE c.id = supplier_no AND total_revenue = (SELECT max(total_revenue) FROM revenue) ORDER BY c.id",
+        # a common table expression joined with itself, with column aliases of the definition and a reference:
+        "WITH r(cid, n) AS (SELECT o.customer_id, count(*) AS k FROM orders o GROUP BY o.customer_id) "
+        "SELECT r.cid, q.m FROM r, r AS q(other, m) WHERE r.cid = q.other AND r.n > 1",
+        # a common table expression that reads a later one, which hides the table orders:
+        "WITH big AS (SELECT orders.id, orders.total FROM orders WHERE orders.total > 5), "
+        "orders AS (SELECT o.id, o.total FROM shop.orders o) SELECT * FROM big ORDER BY big.id DESC",
+    ]
+
+    def test_plans_return_the_rows_of_duckdb_in_both_modes(self) -> None:
+        """For every query, the simple plan returns DuckDB's rows, in DuckDB's order if it sorts, interpreted and
+        compiled."""
+        for sql in self.QUERIES:
+            with self.subTest(sql=sql):
+                # DuckDB's rows; shop.orders is its main.orders:
+                expected: list[tuple[Any, ...]] = self.connection.execute(
+                    sql.replace("shop.orders", "main.orders")
+                ).fetchall()
+                graph: QueryGraph = self.graph_of(sql)
+                self.assertGreater(len(expected), 0)
+                for mode, rows in (
+                    ("interpreted", run_simple_plan(graph, self.store, self.TA_id)),
+                    ("compiled", query_rows_compiled(graph, self.store, self.TA_id)),
+                ):
+                    with self.subTest(mode=mode):
+                        if graph.order_by:
+                            self.assertSameRowsInSortOrder(
+                                rows, expected, sort_positions(graph), None, 0.0
+                            )
+                        else:
+                            self.assertSameRowsInAnyOrder(rows, expected, 0.0)
+
+
 class ShopScalarSubquerySimplePlanTest(ShopDuckDBTestCase):
     """Scalar subqueries run before their query, and the query returns the rows of DuckDB, in both modes."""
 

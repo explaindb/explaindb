@@ -62,6 +62,14 @@ in the whole query, so in `FROM (SELECT t.id FROM nation t) t` the outer `t` kee
 before it in the outer `FROM` (a **correlated** derived table, as with `LATERAL`), which is refused. `extract(year
 FROM date)` gives the year of a date as an integer, DuckDB's `BIGINT`.
 
+`WITH revenue AS (SELECT …) SELECT … FROM supplier, revenue …` names a query, a **common table expression**, at the
+start of the query. Each reference to `revenue`, in `FROM`, in a subquery or in another common table expression, is
+translated as the derived table `(SELECT …) AS revenue`, so a query that reads it twice (Q15, in `FROM` and in a
+scalar subquery) computes it twice. DuckDB, too, binds the query where it is read, and both give the same rows. As in
+DuckDB, the name hides a table of that name unless the namespace is written (`shop.orders`), column aliases
+`WITH r(a, b) AS …` rename the first columns, a common table expression may read the others of its `WITH`, and one
+that is never read is not translated. `WITH RECURSIVE` and a `WITH` inside a subquery are refused.
+
 A **scalar subquery** is a query in parentheses that gives one value, e.g.
 `o.total > (SELECT avg(x.total) FROM orders x)`. If it reads no column of the outer query (it is **uncorrelated**),
 its value is the same for every row, so it runs once, before the outer query. It gets a query graph of its own, and
@@ -158,7 +166,8 @@ enumeration algorithms can use.
   SEMI JOIN and ANTI JOIN
   [`docs/changes/sql-semi-anti-join/DECISION.md`](../../changes/sql-semi-anti-join/DECISION.md), for IN subqueries
   and `count(DISTINCT x)` [`docs/changes/sql-in-subquery/DECISION.md`](../../changes/sql-in-subquery/DECISION.md), for
-  EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md).
+  EXISTS [`docs/changes/sql-exists-unnesting/DECISION.md`](../../changes/sql-exists-unnesting/DECISION.md), for
+  WITH [`docs/changes/sql-with/DECISION.md`](../../changes/sql-with/DECISION.md).
 
 `sql_to_query_graph(sql, store, TA_id, namespace)` looks the tables up in the catalog in the caller's transaction, so
 a table created in that transaction is visible, one of another uncommitted transaction is not. `namespace` is used for
@@ -168,7 +177,8 @@ What cannot be translated yet is refused **before** any table is looked up, with
 `construct` names the reason: explicit joins other than `LEFT JOIN … ON`, `SEMI JOIN … ON` and `ANTI JOIN … ON`
 (`JOIN … ON`, `RIGHT JOIN`, `USING`, …), a `SEMI JOIN` or `ANTI JOIN` after a `LEFT JOIN`, `GROUP BY ALL`, `ROLLUP`
 and the like, `DISTINCT` inside an aggregate other than `count`, window functions, `ORDER BY ALL`, `NULLS FIRST`,
-`ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`, `WITH`,
+`ORDER BY +1` (a constant in DuckDB, which does not sort), `OFFSET`, `LIMIT` that is no integer, `DISTINCT`,
+`WITH RECURSIVE`, `WITH` inside a subquery,
 `LATERAL`, subqueries other than derived tables, scalar subqueries, `x [NOT] IN (SELECT …)` as a conjunct of `WHERE`
 (also under `OR`, after `ANY` or `ALL`) and `EXISTS`, the forms of such an `IN` that are not translated, `EXISTS`
 outside a conjunct of the `WHERE` of the query and with a subquery of several tables, grouping, order or limit, a
@@ -220,9 +230,9 @@ of the outer query; of the `SELECT` list they keep columns and arithmetic over c
 `sum(a * b) AS revenue` becomes `a * b AS revenue`. The output below is
 printed by `print(graph)` on these parts, with one change made afterwards: every constant of the queries (names,
 dates, numbers) is replaced by `<constant>`, as only the structure of the graphs is shown here.
-Q1, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q16, Q19 and Q21 translate as they are, with their grouping,
-`ORDER BY` and `LIMIT`; in Q4 and Q21, `EXISTS` and `NOT EXISTS` become semi and anti edges, in Q21 with the residual
-`l2.l_suppkey <> l1.l_suppkey`.
+Q1, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q15, Q16, Q19 and Q21 translate as they are, with their
+grouping, `ORDER BY` and `LIMIT`; in Q4 and Q21, `EXISTS` and `NOT EXISTS` become semi and anti edges, in Q21 with the
+residual `l2.l_suppkey <> l1.l_suppkey`; in Q15, both references to its common table expression become derived tables.
 To see the constants, load TPC-H and run the tests' helpers yourself:
 
 ```python
